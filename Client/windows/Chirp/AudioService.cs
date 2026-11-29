@@ -71,7 +71,11 @@ internal sealed class AudioService : IDisposable
     private static MMDevice Device(bool capture, string id)
     {
         using var all = new MMDeviceEnumerator();
-        return string.IsNullOrEmpty(id) ? all.GetDefaultAudioEndpoint(capture ? DataFlow.Capture : DataFlow.Render, Role.Communications) : all.GetDevice(id);
+        if (!string.IsNullOrEmpty(id)) return all.GetDevice(id);
+        // Requesting the communications render endpoint can duck other apps even for a media stream.
+        return capture
+            ? all.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications)
+            : all.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
     }
     internal static string ActiveId(bool capture, string id)
     {
@@ -296,7 +300,12 @@ internal sealed class AudioService : IDisposable
         WasapiPlayer? player = null;
         try
         {
-            player = new WasapiPlayerBuilder().WithDevice(renderDevice).WithCategory(AudioStreamCategory.Communications).WithSharedMode().WithLatency(40).Build();
+            player = new WasapiPlayerBuilder()
+                .WithDevice(renderDevice)
+                .WithCategory(AudioStreamCategory.Media)
+                .WithSharedMode()
+                .WithLatency(40)
+                .Build();
             player.Init(mixer); player.Play(); output = player;
         }
         catch { player?.Dispose(); renderDevice.Dispose(); renderDevice = null; throw; }
