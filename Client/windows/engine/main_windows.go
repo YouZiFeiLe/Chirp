@@ -314,8 +314,12 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		}
 		return nil, err
 	case "mute":
-		if e.room == nil || a.Entry != "" && e.room.join.Identity != a.Entry || a.Group != "" && groupID(e.room.snap) != a.Group {
+		if e.room == nil || a.Entry != e.room.join.Identity {
 			return nil, invalid
+		}
+		// A local mute cancels resumption even if the roster just changed.
+		if !a.Enabled && a.Group != groupID(e.room.snap) {
+			return nil, errContentPaused
 		}
 		return nil, e.room.media.mute(a.Enabled)
 	case "setListening":

@@ -312,7 +312,7 @@ public sealed partial class MainPage
         Present(DockResume, joined && routeSuspended, !resumingAudio);
         Present(DockCancel, joining);
         Present(DockJoin, !joined, !joining);
-        Present(DockMic, joined, ready);
+        Present(DockMic, joined, ready || !muted);
         Present(DockLeave, joined);
         FitDock();
     }

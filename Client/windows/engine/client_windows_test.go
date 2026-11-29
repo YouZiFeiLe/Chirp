@@ -580,6 +580,147 @@ func TestThreePartyVerificationBusy(t *testing.T) {
 	expect(b, c, retry, "completed")
 }
 
+func TestTrustedRoomMicrophoneIntent(t *testing.T) {
+	requireNative(t)
+	if _, ok := any(lk.NewRoom(nil)).(channels); !ok {
+		t.Skip("Run Build-Native.ps1 -Test for the pinned LiveKit media build")
+	}
+	f := service(t, startSFU(t))
+	a, _ := f.client(t)
+	b, _ := f.client(t)
+	c, incoming := f.client(t)
+	clients := []*engine{a, b, c}
+	for i, name := range []string{"Alice", "Bob", "Carol"} {
+		f.enroll(t, clients[i], f.account(t, name), false)
+	}
+	for _, client := range clients {
+		for _, peer := range clients {
+			if client != peer {
+				p := peer.session
+				ok(t, client.social(f.ctx, "trust", p.Member.ID, p.Device.AccountKey, p.Device.LeafKey(), p.Member.Name))
+			}
+		}
+	}
+	join := func(client *engine) {
+		t.Helper()
+		ok(t, client.joinRoom(f.ctx, store.DefaultRoomID, ""))
+	}
+	drive := func(present []*engine, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); !done(); {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out with %d members, host status %s", len(present), a.room.status)
+			}
+			for _, client := range present {
+				ok(t, client.tickRoom(f.ctx))
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+	ready := func(present ...*engine) {
+		t.Helper()
+		drive(present, func() bool {
+			for _, client := range present {
+				r := client.room
+				if len(r.snap.Members) != len(present) || groupID(r.snap) != groupID(a.room.snap) || !r.media.ready() {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	checkMuted := func(client *engine, want bool) {
+		t.Helper()
+		if got := client.roomView().(obj)["muted"]; got != want {
+			t.Fatalf("entry %s: local microphone muted = %v, want %v", client.room.join.Identity, got, want)
+		}
+	}
+	unmute := func(client *engine) {
+		t.Helper()
+		_, err := client.handle(f.ctx, command{Op: "mute", Args: args{Entry: client.room.join.Identity, Group: groupID(client.room.snap)}})
+		ok(t, err)
+		checkMuted(client, false)
+	}
+	// Stop before the entrant exchanges its trust statements or obtains keys.
+	checkPaused := func(client *engine) {
+		t.Helper()
+		r := client.room
+		old := groupID(r.snap)
+		ok(t, client.fetchSnapshot(f.ctx, r, r.action("snapshot")))
+		if groupID(r.snap) == old || r.media.ready() {
+			t.Fatal("old generation still authorized while checking the new roster")
+		}
+		if r.media.room.LocalParticipant.IsMicrophoneEnabled() {
+			t.Fatal("microphone track still active while checking the new roster")
+		}
+		checkMuted(client, false)
+	}
+
+	join(a)
+	ready(a)
+	checkMuted(a, true)
+	join(b)
+	ready(a, b)
+	checkMuted(a, true)
+	checkMuted(b, true)
+	unmute(b)
+	firstBEntry := b.room.join.Identity
+	b.leaveRoom(f.ctx)
+	ready(a)
+	checkMuted(a, true)
+
+	unmute(a)
+	join(b)
+	checkPaused(a)
+	ready(a, b)
+	checkMuted(a, false)
+	if _, err := b.handle(f.ctx, command{Op: "mute", Args: args{Entry: firstBEntry, Group: groupID(b.room.snap)}}); err == nil {
+		t.Fatal("an unmute from a previous admission was accepted")
+	}
+	checkMuted(b, true) // A fresh admission starts muted even on the same device.
+	unmute(b)
+
+	join(c)
+	checkPaused(a)
+	checkPaused(b)
+	ready(a, b, c)
+	checkMuted(a, false)
+	checkMuted(b, false)
+	checkMuted(c, true)
+	packet, err := hex.DecodeString(testVoicedOpusFrame)
+	ok(t, err)
+	currentGroup := groupID(c.room.snap)
+	heard := make(map[string]bool)
+	drive(clients, func() bool {
+		for _, speaker := range clients[:2] {
+			speaker.room.media.capture(currentGroup, packet, nil)
+		}
+		for len(incoming) > 0 {
+			if event := <-incoming; event.name == "audio" {
+				frame := event.data.(obj)
+				if frame["group"] == currentGroup && bytes.Equal(frame["packet"].([]byte), packet) {
+					heard[frame["sender"].(string)] = true
+				}
+			}
+		}
+		return heard[a.room.join.Identity] && heard[b.room.join.Identity]
+	})
+
+	c.leaveRoom(f.ctx)
+	checkPaused(a)
+	// The click was made on the previous roster but belongs to this admission.
+	_, err = a.handle(f.ctx, command{Op: "mute", Args: args{Entry: a.room.join.Identity, Group: currentGroup, Enabled: true}})
+	ok(t, err)
+	for _, id := range []string{currentGroup, groupID(a.room.snap)} {
+		if _, err := a.handle(f.ctx, command{Op: "mute", Args: args{Entry: a.room.join.Identity, Group: id}}); err != errContentPaused {
+			t.Fatalf("unmute while verifying returned %v", err)
+		}
+	}
+	ready(a, b)
+	checkMuted(a, true)
+	checkMuted(b, false)
+}
+
 func TestNativeTwoPartyRoom(t *testing.T) {
 	requireNative(t)
 	if _, ok := any(lk.NewRoom(nil)).(channels); !ok {

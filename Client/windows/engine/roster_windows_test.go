@@ -63,15 +63,18 @@ func readyRosterRoom(t *testing.T) (*activeRoom, sendPermit) {
 	return r, m.sendPermitLocked()
 }
 
-func assertRosterRetired(t *testing.T, r *activeRoom, permit sendPermit) {
+func assertRosterRetired(t *testing.T, r *activeRoom, permit sendPermit, wantMuted bool) {
 	t.Helper()
 	r.pulses.mu.Lock()
 	defer r.pulses.mu.Unlock()
 	m := r.media
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r.pulses.lease != nil || m.until != 0 || m.group != "" || !m.muted || m.members != nil || permit.validLocked(m) {
-		t.Fatal("obsolete lease, microphone or send permit survived the roster change")
+	if r.pulses.lease != nil || m.until != 0 || m.group != "" || m.members != nil || permit.validLocked(m) {
+		t.Fatal("obsolete lease or send permit survived the roster change")
+	}
+	if m.muted != wantMuted {
+		t.Fatalf("local microphone muted = %v, want %v", m.muted, wantMuted)
 	}
 	if m.slots[0].keys != nil || m.slots[1].keys != nil || r.current != (round{}) || r.candidate != (round{}) || r.installed != "" || r.previouslyReady {
 		t.Fatal("obsolete media keys or MLS round state survived the roster change")
@@ -106,7 +109,7 @@ func TestSnapshotRetiresContradictoryRosters(t *testing.T) {
 			if err := r.applySnapshot(s, ticks()); err == nil || !terminalRoomError(err) {
 				t.Fatalf("contradictory snapshot returned %v", err)
 			}
-			assertRosterRetired(t, r, permit)
+			assertRosterRetired(t, r, permit, true)
 			if len(r.snap.Members) != 2 || r.snap.Phase != "ready" || r.snap.Rotation != nil || r.snap.Revision != 8 {
 				t.Fatal("unverified snapshot was published")
 			}
@@ -141,7 +144,7 @@ func TestMemberLeaveRevokesInFlightLease(t *testing.T) {
 	r.base = server.URL
 	done := make(chan struct{})
 	go func() { defer close(done); r.refreshLease(t.Context(), 1000) }()
-	defer func() { close(respond); <-done; assertRosterRetired(t, r, permit) }()
+	defer func() { close(respond); <-done; assertRosterRetired(t, r, permit, false) }()
 	select {
 	case <-pending:
 	case <-time.After(3 * time.Second):
@@ -154,7 +157,7 @@ func TestMemberLeaveRevokesInFlightLease(t *testing.T) {
 	s.Members[0].Ready = nil
 	s.Confirmation, s.Phase = "", "collecting"
 	ok(t, r.applySnapshot(s, ticks()))
-	assertRosterRetired(t, r, permit)
+	assertRosterRetired(t, r, permit, false)
 	err := r.media.publish(permit, "alice", []byte("queued"), []string{"bob"}, false, func([]byte) error {
 		t.Fatal("queued data reached the write boundary after retirement")
 		return nil
