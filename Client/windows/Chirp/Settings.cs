@@ -540,10 +540,12 @@ public sealed partial class MainPage
         using var screen = LogScreen("audioSettings");
         var owner = Guid.NewGuid();
         var inputs = AudioService.Endpoints(true); var outputs = AudioService.Endpoints(false);
-        ComboBox Picker(string title, List<AudioService.Endpoint> options, string id) =>
-            Choice(title, new[] { T("系统通信设备", "System communications device") }.Concat(options.Select(d => d.Name)).ToArray(), options.FindIndex(d => d.Id == id) + 1);
-        var input = Picker(T("麦克风", "Microphone"), inputs, audio.InputId);
-        var output = Picker(T("扬声器", "Speakers"), outputs, audio.OutputId);
+        var defaultInput = T("系统通信设备", "System communications device");
+        var defaultOutput = T("系统默认播放设备", "System default playback device");
+        static string[] DeviceNames(string defaultName, List<AudioService.Endpoint> devices) =>
+            [defaultName, .. devices.Select(d => d.Name)];
+        var input = Choice(T("麦克风", "Microphone"), DeviceNames(defaultInput, inputs), inputs.FindIndex(d => d.Id == audio.InputId) + 1);
+        var output = Choice(T("扬声器", "Speakers"), DeviceNames(defaultOutput, outputs), outputs.FindIndex(d => d.Id == audio.OutputId) + 1);
         var preset = Choice(T("语音处理", "Voice processing"), [T("系统通信处理和 RNNoise", "Windows communications and RNNoise"), T("系统通信处理", "Windows communications"), T("软件回声消除、自动增益和 RNNoise", "Software echo cancellation, automatic gain and RNNoise")], CurrentRoute().Preset);
         var updating = false;
         var routeNotice = new InfoBar { Severity = InfoBarSeverity.Error };
@@ -585,8 +587,8 @@ public sealed partial class MainPage
             try
             {
                 inputs = AudioService.Endpoints(true); outputs = AudioService.Endpoints(false);
-                input.ItemsSource = new[] { T("系统通信设备", "System communications device") }.Concat(inputs.Select(d => d.Name)).ToArray();
-                output.ItemsSource = new[] { T("系统通信设备", "System communications device") }.Concat(outputs.Select(d => d.Name)).ToArray();
+                input.ItemsSource = DeviceNames(defaultInput, inputs);
+                output.ItemsSource = DeviceNames(defaultOutput, outputs);
                 input.SelectedIndex = inputs.FindIndex(d => d.Id == audio.InputId) + 1; output.SelectedIndex = outputs.FindIndex(d => d.Id == audio.OutputId) + 1;
                 preset.SelectedIndex = CurrentRoute().Preset;
             }
