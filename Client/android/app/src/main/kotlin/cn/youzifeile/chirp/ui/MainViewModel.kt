@@ -634,12 +634,14 @@ internal class MainViewModel(
             var entry: cn.youzifeile.chirp.data.Admission? = null
             var handedOff = false
             try {
-                calls.audio.prepareForCall()
-                entry = LogEvent.join.measure(started = true) { current.join(room, password) }
-                if (session !== current) return@launch
-                calls.leaveAndWait()
-                if (session !== current) return@launch
-                handedOff = calls.join(current, entry)
+                calls.prepareRoomSwitch {
+                    calls.audio.prepareForCall()
+                    val admitted = LogEvent.join.measure(started = true) { current.join(room, password) }
+                    entry = admitted
+                    if (session !== current) return@prepareRoomSwitch
+                    calls.leaveAndWait()
+                    if (session === current) handedOff = calls.join(current, admitted)
+                }
             } catch (e: CancellationException) {
                 calls.callStage(CallStage.authorizationCancelled, phase = DiagnosticPhase.authorizing, expected = generation)
                 throw e

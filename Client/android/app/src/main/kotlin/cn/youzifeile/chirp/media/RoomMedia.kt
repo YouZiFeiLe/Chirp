@@ -32,6 +32,7 @@ import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.RemoteAudioTrack
 import livekit.LivekitModels.Encryption
 import livekit.org.webrtc.FrameCryptorKeyDerivationAlgorithm
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
@@ -66,6 +67,7 @@ internal class RoomMedia(
     private val onFault: () -> Unit,
     private val onReady: () -> Unit,
     private val audio: AudioControl,
+    private val audioMonitor: RoomAudioMonitor,
     private val onDiagnostics: (List<TrackDiagnostic>, Long) -> Unit,
     private val onStage: (CallStage) -> Unit,
 ) : GroupMedia, AttachmentAccess {
@@ -134,6 +136,12 @@ internal class RoomMedia(
                             builder.setUseHardwareNoiseSuppressor(false)
                             builder.setUseHardwareAcousticEchoCanceler(false)
                             builder.setUseStereoInput(false)
+                            builder.setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                                override fun onWebRtcAudioTrackInitError(message: String?) = playoutFailed()
+                                override fun onWebRtcAudioTrackStartError(code: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                                    message: String?) = playoutFailed()
+                                override fun onWebRtcAudioTrackError(message: String?) = playoutFailed()
+                            })
                             builder.setAudioBufferCallback { buffer, _, _, _, bytesRead, time ->
                                 if (!gate.micAllowed || gate.systemMuted || gate.remaining() == 0L) {
                                     for (i in 0 until minOf(bytesRead, buffer.limit())) buffer.put(i, 0)
@@ -145,12 +153,14 @@ internal class RoomMedia(
                 ),
             )
             allocated = room
-            audio.attach(denoiser, room.lkObjects.audioDeviceModule as? livekit.org.webrtc.audio.JavaAudioDeviceModule) { preset ->
+            val module = room.lkObjects.audioDeviceModule as JavaAudioDeviceModule
+            audio.attach(denoiser, module) { preset ->
                 val track = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
                 track?.applyOptions(preset.options())?.getOrThrow()
                 room.audioTrackCaptureDefaults = preset.options()
                 denoiser.resetCapture()
             }
+            audioMonitor.captureModule = module
         } catch (failure: Exception) {
             audio.detach(denoiser)
             runCatching { keyProvider.stop() }.onFailure(failure::addSuppressed)
@@ -159,6 +169,10 @@ internal class RoomMedia(
             runCatching { keyProvider.rtcKeyProvider.dispose() }.onFailure(failure::addSuppressed)
             throw failure
         }
+    }
+
+    private fun playoutFailed() {
+        scope.launch(Dispatchers.Main.immediate) { if (!retired) audioMonitor.playoutFailed() }
     }
 
     suspend fun connect(access: cn.youzifeile.chirp.data.MediaAccess) {
@@ -462,10 +476,14 @@ internal class RoomMedia(
 
     suspend fun close() {
         try { pause() } finally {
-            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                try { room.release() } finally {
-                    try { denoiser.close() } finally { keyProvider.rtcKeyProvider.dispose() }
+            try {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    try { room.release() } finally {
+                        try { denoiser.close() } finally { keyProvider.rtcKeyProvider.dispose() }
+                    }
                 }
+            } finally {
+                audioMonitor.captureModule = null
             }
         }
     }

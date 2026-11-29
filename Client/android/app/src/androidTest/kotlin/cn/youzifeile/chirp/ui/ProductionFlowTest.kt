@@ -7,19 +7,34 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.telecom.DisconnectCause
 import android.view.WindowInsets
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.core.content.FileProvider
+import androidx.core.telecom.CallAttributesCompat
+import androidx.core.telecom.CallControlResult
+import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallsManager
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.MainActivity
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
+import cn.youzifeile.chirp.media.AUDIO_TAKEN_OVER
 import cn.youzifeile.chirp.media.CallPhase
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -43,6 +58,33 @@ class ProductionFlowTest {
     private fun hideKeyboard() {
         val activity = compose.activity
         compose.runOnUiThread { activity.window.insetsController?.hide(WindowInsets.Type.ime()) }
+    }
+
+    private fun answerCompetingCall() = runBlocking {
+        val attributes = CallAttributesCompat("Test call", Uri.parse("chirp:test-call"),
+            CallAttributesCompat.DIRECTION_OUTGOING, callCapabilities = CallAttributesCompat.SUPPORTS_SET_INACTIVE)
+        withTimeout(15_000) {
+            val opened = CompletableDeferred<CallControlScope>()
+            launch {
+                CallsManager(app).addCall(attributes, onAnswer = {}, onDisconnect = {}, onSetActive = {}, onSetInactive = {}) {
+                    opened.complete(this)
+                }
+            }
+            val control = opened.await()
+            try {
+                assertTrue(control.setActive() is CallControlResult.Success)
+                app.calls.state.first { it.phase == CallPhase.Idle }
+            } finally { control.disconnect(DisconnectCause(DisconnectCause.LOCAL)) }
+        }
+    }
+
+    private fun assertAdmissionReleased(session: SessionRepository, roomID: String, entryID: String) = runBlocking {
+        val request = with(session) {
+            api("rooms", roomID, "media-token").authorized().jsonPost(buildJsonObject { put("entry_id", entryID) }).build()
+        }
+        val failure = runCatching { session.http.json(request) }.exceptionOrNull() as? ChirpException
+        assertEquals("ADMISSION_CHANGED", failure?.code)
+        assertEquals(409, failure?.status)
     }
 
     private fun openRoom(name: String) {
@@ -181,21 +223,33 @@ class ProductionFlowTest {
         compose.onNode(hasContentDescription(text(R.string.close)) and inRoomInfo).performClick()
         click(text(R.string.chat))
         val editor = compose.onNodeWithContentDescription(text(R.string.chat_hint))
-        editor.performTextReplacement("draft before system hold")
+        editor.performTextReplacement("draft before the other call")
         hideKeyboard()
         compose.runOnUiThread { calls.setHeld(true) }
-        awaitState("hold pauses the microphone and preserves chat") {
-            calls.state.value.let { it.held && !it.micOn && it.chatVisible && it.draft == "draft before system hold" }
+        awaitState("recoverable playback interruption pauses the microphone and preserves chat") {
+            calls.state.value.let { it.held && !it.micOn && it.chatVisible && it.draft == "draft before the other call" }
         }
         editor.assertIsNotEnabled()
-        compose.runOnUiThread { calls.setHeld(false) }
-        awaitState("reauthorized microphone returns with the same admission", 45_000) {
+        compose.runOnUiThread { calls.resumeAudio() }
+        awaitState("resume the same admission after a recoverable interruption", 45_000) {
             calls.state.value.let { it.entryID == first && it.phase == CallPhase.Connected && it.micOn }
         }
         editor.assertIsEnabled()
+        answerCompetingCall()
+        assertEquals(AUDIO_TAKEN_OVER, calls.state.value.error)
+        assertFalse(calls.state.value.micOn)
+        assertFalse(calls.state.value.chatVisible)
+        assertTrue(calls.state.value.draft.isEmpty())
+        assertAdmissionReleased(profileSession, data.text("room_id"), first)
+        click(text(R.string.join_room))
+        awaitState("manual rejoin after the other call") { calls.state.value.phase == CallPhase.Connected }
+        val rejoined = requireNotNull(calls.state.value.entryID)
+        assertNotEquals(first, rejoined)
+        assertFalse(calls.state.value.micOn)
+        click(text(R.string.enable_mic))
+        awaitState("enable the microphone after manually rejoining") { calls.state.value.micOn }
         click(text(R.string.mute_mic))
         awaitState("mute") { !calls.state.value.micOn && !calls.state.value.micChanging }
-        editor.assertIsDisplayed()
         val back = compose.onAllNodesWithContentDescription(text(R.string.back))
         if (back.fetchSemanticsNodes().isNotEmpty()) back.onFirst().performClick()
         openRoom(data.text("locked_room_name"))
@@ -207,17 +261,31 @@ class ProductionFlowTest {
         confirm.performClick()
         awaitState("wrong password") { model.state.value.joinFailure?.reason?.code == "ROOM_PASSWORD_INCORRECT" }
         password.assertExists()
-        assertEquals(first, calls.state.value.entryID)
+        assertEquals(rejoined, calls.state.value.entryID)
         assertEquals(CallPhase.Connected, calls.state.value.phase)
         password.performTextReplacement(data.text("room_password"))
         hideKeyboard()
         confirm.performClick()
         awaitState("second secure call") { calls.state.value.let { it.room?.id == data.text("locked_room_id") && it.phase == CallPhase.Connected } }
-        assertNotEquals(first, calls.state.value.entryID)
+        val lockedEntry = requireNotNull(calls.state.value.entryID)
+        assertNotEquals(rejoined, lockedEntry)
         assertFalse(calls.state.value.micOn)
-        click(text(R.string.leave_room))
-        awaitState("leave") { calls.state.value.phase == CallPhase.Idle }
+        val recorder = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION).build()
+        try {
+            recorder.startRecording()
+            awaitState("another recorder takes the microphone during a listen-only call") {
+                calls.state.value.phase == CallPhase.Idle && calls.state.value.error == AUDIO_TAKEN_OVER
+            }
+        } finally { recorder.release() }
+        assertAdmissionReleased(profileSession, data.text("locked_room_id"), lockedEntry)
 
+        if (back.fetchSemanticsNodes().isNotEmpty()) back.onFirst().performClick()
+        openRoom(data.text("room_name"))
+        click(text(R.string.join_room))
+        awaitState("manually rejoin after the recorder stops") { calls.state.value.phase == CallPhase.Connected }
+        click(text(R.string.leave_room))
+        awaitState("manual leave") { calls.state.value.phase == CallPhase.Idle }
+        assertNull(calls.state.value.error)
         if (back.fetchSemanticsNodes().isNotEmpty()) back.onFirst().performClick()
         click(text(R.string.account))
         val signOut = hasText(text(R.string.sign_out)) and hasClickAction()
