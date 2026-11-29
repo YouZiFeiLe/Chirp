@@ -165,7 +165,7 @@ func (s *Store) PollDeviceAuthorization(ctx context.Context, id, verifier string
 	if _, err = tx.ExecContext(ctx, "DELETE FROM passkey_ceremonies WHERE token_hash = ?", tokenHash(deviceAuthorizationKey(id))); err != nil {
 		return login, err
 	}
-	return login, tx.Commit()
+	return login, s.commitChange(tx, "member/"+state.MemberID)
 }
 
 func (s *Store) CancelDeviceAuthorization(ctx context.Context, id, verifier string) error {

@@ -33,6 +33,8 @@ const testOrigin = "http://localhost:18117"
 
 type media struct{}
 
+func (media) ListRooms(context.Context) ([]string, error) { return nil, nil }
+
 func (media) Participants(context.Context, string) ([]room.Participant, error) { return nil, nil }
 func (media) RemoveParticipant(context.Context, string, string) error          { return nil }
 func (media) EndRoom(context.Context, string) error                            { return nil }

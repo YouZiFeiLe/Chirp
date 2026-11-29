@@ -2,6 +2,7 @@
 package httpstream
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,4 +48,44 @@ func Ping(w http.ResponseWriter) error {
 		return err
 	}
 	return controller.Flush()
+}
+
+// Waiter keeps transport heartbeats independent of authority and content reads.
+// An access notification or deadline always returns control to the caller to
+// revalidate the original request before sending another revision.
+type Waiter struct {
+	replaced, access <-chan struct{}
+	keepalive        *time.Ticker
+	check            *time.Timer
+}
+
+func NewWaiter(replaced, access <-chan struct{}, keepalive time.Duration) *Waiter {
+	return &Waiter{replaced: replaced, access: access, keepalive: time.NewTicker(keepalive), check: time.NewTimer(keepalive)}
+}
+
+func (s *Waiter) Stop() {
+	s.keepalive.Stop()
+	s.check.Stop()
+}
+
+func (s *Waiter) Wait(ctx context.Context, w http.ResponseWriter, changed <-chan struct{}, recheckAfter time.Duration) bool {
+	s.check.Reset(recheckAfter)
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.replaced:
+			return false
+		case <-s.access:
+			return true
+		case <-changed:
+			return true
+		case <-s.check.C:
+			return true
+		case <-s.keepalive.C:
+			if Ping(w) != nil {
+				return false
+			}
+		}
+	}
 }

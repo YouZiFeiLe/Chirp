@@ -689,10 +689,12 @@ final class CallController: ObservableObject {
     private func pauseChat() {
         chatSendTask?.cancel(); chatSendTask = nil; chatSendID = nil; chat.pause()
     }
-    func sendChat() {
-        guard canSendChat, let call = current, let deadline = call.group?.sendingDeadline else { return }
+    /// Returns true once the current draft is queued for sending.
+    @discardableResult
+    func sendChat() -> Bool {
+        guard canSendChat, let call = current, let deadline = call.group?.sendingDeadline else { return false }
         do {
-            guard let sender = try call.media?.encryptedSender(deadline: deadline, loginExpiresAt: call.login.expiresAt) else { return }
+            guard let sender = try call.media?.encryptedSender(deadline: deadline, loginExpiresAt: call.login.expiresAt) else { return false }
             let (envelope, payload) = try chat.prepare()
             let destinations = call.roster.map(\.identity)
             chatSendID = envelope.id
@@ -709,7 +711,11 @@ final class CallController: ObservableObject {
                     chat.finish(envelope.id, succeeded: false); chatSendID = nil; chatSendTask = nil
                 }
             }
-        } catch { chat.preparationFailed() }
+            return true
+        } catch {
+            chat.preparationFailed()
+            return false
+        }
     }
     private func waitForAttachmentAuthorization(_ call: ActiveCall) async throws {
         while true {

@@ -83,6 +83,14 @@ class PeerFlowTest {
             assertTrue(count("SELECT count(*) FROM call,json_each(details,'$.tracks') t WHERE time_ms >= $logStart AND event='trackSample' " +
                 "AND json_extract(t.value,'$.encryption')='verified' AND json_extract(t.value,'$.packetsReceived') > 0") > 0)
             assertTrue(count("SELECT count(*) FROM network WHERE time_ms >= $logStart AND event='mediaLease' AND http_status=200 AND duration_us>0") > 0)
+            if (!sender) {
+                val start = count("SELECT min(time_ms) FROM attachment WHERE time_ms >= $logStart AND event='download' AND outcome='started'")
+                val end = count("SELECT max(time_ms) FROM attachment WHERE time_ms >= $logStart AND event='download' AND outcome='succeeded'")
+                assertTrue(start >= logStart && end > start)
+                val duringDownload = "FROM network WHERE time_ms BETWEEN $start AND $end"
+                assertTrue(count("SELECT count(*) $duringDownload AND event='mediaLease' AND outcome='succeeded'") > 0)
+                assertEquals(0L, count("SELECT count(*) $duringDownload AND (event='groupJoin' OR (event='mediaLease' AND outcome='failed'))"))
+            }
             assertTrue(count("SELECT count(*) FROM chat WHERE time_ms >= $logStart AND event='sendMessage' AND outcome='succeeded'") > 0)
         }
         val bytes = file.readBytes().decodeToString()
@@ -292,7 +300,7 @@ class PeerFlowTest {
 
         val directory = File(login.app.cacheDir, "android-protocol/" + UUID.randomUUID()).apply { check(mkdirs()) }
         val fileName = "peer-fixture.bin"
-        val bytes = ByteArray(8193) { (it * 19 % 251).toByte() }
+        val bytes = ByteArray(19 * NETWORK_CHUNK + 8193) { (it * 19 % 251).toByte() }
         try {
             if (!sender) verifyIncomingMicrophone(peer)
             click(hasText(text(R.string.enable_mic)))

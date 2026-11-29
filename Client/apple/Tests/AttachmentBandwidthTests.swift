@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 #if SWIFT_PACKAGE
 @testable import ChirpCore
@@ -68,4 +69,17 @@ import Testing
     #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
     track.roundTripMS=400
     #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
+}
+
+@Test func pausedDownloadRechecksPermissionWhileWaitingForBandwidth() async throws {
+    let budget = AttachmentBandwidth(), checks = Mutex(0)
+    await budget.update(.paused)
+    do {
+        try await budget.acquire(128 * 1024, direction: .download, deadline: .now.advanced(by: .seconds(2))) {
+            let count = checks.withLock { $0 += 1; return $0 }
+            if count == 3 { throw CancellationError() }
+        }
+        Issue.record("Paused download consumed a grant")
+    } catch is CancellationError {}
+    #expect(checks.withLock { $0 } == 3)
 }

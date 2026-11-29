@@ -238,13 +238,26 @@ func (s *Store) Attachments(ctx context.Context, member Member, roomID, entryID 
 	}
 	return s.attachmentQuery(ctx, member, roomID, entryID, "")
 }
-func (s *Store) attachmentQuery(ctx context.Context, member Member, roomID, entryID, id string) ([]Attachment, error) {
-	query := "SELECT " + attachmentColumns + ` FROM room_attachments f JOIN attachment_recipients p ON p.attachment_id=f.id
+
+const attachmentAudience = ` FROM room_attachments f JOIN attachment_recipients p ON p.attachment_id=f.id
         JOIN room_admissions a ON a.entry_id=? AND a.member_id=? AND a.login_id=? AND a.room_id=f.room_id
         JOIN members m ON m.id=a.member_id JOIN room_settings r ON r.room_id=f.room_id
-        WHERE f.room_id=? AND p.identity=? AND p.state!='skipped' AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1
-        AND m.credential_expires_at>? AND r.deleted=0`
-	args := []any{entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID), time.Now().Unix(), time.Now().Unix()}
+        WHERE f.room_id=? AND p.identity=? AND p.state!='skipped' AND a.expires_at>unixepoch() AND m.login_id=a.login_id AND m.enabled=1
+        AND m.credential_expires_at>unixepoch() AND r.deleted=0`
+
+// AttachmentDownloadAllowed checks the original bearer, entry and delivery in
+// a fresh SQLite read before each network write, including external revocations.
+func (s *Store) AttachmentDownloadAllowed(ctx context.Context, member Member, roomID, entryID, id, token string) (bool, error) {
+	var allowed bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+attachmentAudience+
+		" AND f.id=? AND f.state='completed' AND f.expires_at>unixepoch() AND m.credential_hash=?)",
+		entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID), id, tokenHash(token)).Scan(&allowed)
+	return allowed, err
+}
+
+func (s *Store) attachmentQuery(ctx context.Context, member Member, roomID, entryID, id string) ([]Attachment, error) {
+	query := "SELECT " + attachmentColumns + attachmentAudience
+	args := []any{entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID)}
 	if id != "" {
 		query += " AND f.id=?"
 		args = append(args, id)

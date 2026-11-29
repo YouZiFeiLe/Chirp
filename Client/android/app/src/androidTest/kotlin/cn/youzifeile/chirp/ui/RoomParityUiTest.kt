@@ -263,10 +263,13 @@ class RoomParityUiTest {
         for (lang in listOf("en", "zh-CN")) {
             compose.runOnIdle { tag = lang; failure = ClientFailure("ATTACHMENT_QUOTA", 37) }
             val catalog = localized(lang).resources.getStringArray(R.array.client_error_messages)
-            assertEquals(148, catalog.map { it.substringBefore('=') }.toSet().size)
+            assertEquals(149, catalog.map { it.substringBefore('=') }.toSet().size)
             val quota = catalog.single { it.startsWith("ATTACHMENT_QUOTA=") }.substringAfter('=')
-            assertTrue(quota.contains("20 MiB") && quota.contains("100 MiB"))
             compose.onNodeWithText(quota + localized(lang).getString(R.string.retry_after, 37)).assertExists()
+            val tooLarge = catalog.single { it.startsWith("ATTACHMENT_TOO_LARGE=") }.substringAfter('=')
+            assertTrue(tooLarge.contains("100 MiB"))
+            compose.runOnIdle { failure = ClientFailure("ATTACHMENT_TOO_LARGE") }
+            compose.onNodeWithText(tooLarge).assertIsDisplayed()
             val retryUnlock = catalog.single { it.startsWith("RESUMPTION_PROOF_INVALID=") }.substringAfter('=')
             compose.runOnIdle { failure = ClientFailure("RESUMPTION_PROOF_INVALID") }
             compose.onNodeWithText(retryUnlock).assertExists()

@@ -43,7 +43,7 @@ func avatarFixture(t *testing.T) []byte {
 
 func TestAvatarNormalizesPixelsAndRejectsHugeDimensionsBeforeDecode(t *testing.T) {
 	input := avatarFixture(t)
-	normalized, err := normalizeAvatar(append(bytes.Clone(input), []byte("private-source-payload")...))
+	normalized, err := normalizeAvatar(t.Context(), append(bytes.Clone(input), []byte("private-source-payload")...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,17 +63,24 @@ func TestAvatarNormalizesPixelsAndRejectsHugeDimensionsBeforeDecode(t *testing.T
 	if err := jpeg.Encode(&jpg, im, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := normalizeAvatar(jpg.Bytes()); err != nil {
+	if _, err := normalizeAvatar(t.Context(), jpg.Bytes()); err != nil {
 		t.Fatal("valid JPEG rejected", err)
 	}
 	huge := bytes.Clone(input)
 	binary.BigEndian.PutUint32(huge[16:20], 8193)
 	binary.BigEndian.PutUint32(huge[29:33], crc32.ChecksumIEEE(huge[12:29]))
-	if _, err := normalizeAvatar(huge); !errors.Is(err, errAvatarDimensions) {
+	if _, err := normalizeAvatar(t.Context(), huge); !errors.Is(err, errAvatarDimensions) {
 		t.Fatal("huge dimensions were not rejected before pixel decode", err)
 	}
+	// The area limit applies even when both edges fit.
+	binary.BigEndian.PutUint32(huge[16:20], 4096)
+	binary.BigEndian.PutUint32(huge[20:24], 1025)
+	binary.BigEndian.PutUint32(huge[29:33], crc32.ChecksumIEEE(huge[12:29]))
+	if _, err := normalizeAvatar(t.Context(), huge); !errors.Is(err, errAvatarDimensions) {
+		t.Fatal("area limit not checked before decode", err)
+	}
 	for _, bad := range [][]byte{nil, []byte("<svg></svg>"), input[:len(input)/2]} {
-		if _, err := normalizeAvatar(bad); err == nil {
+		if _, err := normalizeAvatar(t.Context(), bad); err == nil {
 			t.Fatal("invalid image accepted")
 		}
 	}
@@ -184,4 +191,111 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 	}
 	request("PATCH", "/v1/me", token, "application/json", []byte(`{"display_name":"restore"}`), false, 403)
 	request("PUT", "/v1/me/avatar", token, "image/png", input, false, 403)
+}
+
+func TestAvatarPreservesTransparencyAndHonorsCancellation(t *testing.T) {
+	for _, side := range []int{2, avatarSize} {
+		src := image.NewNRGBA(image.Rect(0, 0, side, side))
+		for y := range side {
+			for x := range side {
+				c := color.NRGBA{R: 255} // Hidden red must not survive in the served PNG.
+				if x >= side/2 {
+					c = color.NRGBA{G: 255, A: 128}
+				}
+				src.SetNRGBA(x, y, c)
+			}
+		}
+		var data bytes.Buffer
+		if err := png.Encode(&data, src); err != nil {
+			t.Fatal(err)
+		}
+		normalized, err := normalizeAvatar(t.Context(), data.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := png.Decode(bytes.NewReader(normalized))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first := color.NRGBAModel.Convert(got.At(0, 0)); first != (color.NRGBA{}) {
+			t.Fatal("transparent pixel retained hidden color", first)
+		}
+		last := color.NRGBAModel.Convert(got.At(avatarSize-1, avatarSize-1)).(color.NRGBA)
+		if last.G < 254 || last.A != 128 || last.R != 0 || last.B != 0 {
+			t.Fatal("alpha or color lost", last)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := normalizeAvatar(ctx, avatarFixture(t)); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled work produced an avatar", err)
+	}
+}
+
+func TestAvatarUploadSlotsAndSessionChange(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, testdb.Path(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	member, token, err := db.AddMember(ctx, "Test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(db, &fakeMedia{}, room.Issuer{}, "", "https://auth.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := s.handler()
+	input := avatarFixture(t)
+	put := func(body io.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("PUT", "/v1/me/avatar", body)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "image/png")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	slow := func() (*io.PipeWriter, <-chan int) {
+		t.Helper()
+		reader, writer := io.Pipe()
+		result := make(chan int, 1)
+		go func() {
+			result <- put(reader).Code
+			reader.Close()
+		}()
+		t.Cleanup(func() { writer.Close() })
+		if _, err := writer.Write(input[:1]); err != nil {
+			t.Fatal(err)
+		}
+		return writer, result
+	}
+	first, firstDone := slow()
+	if got := put(bytes.NewReader(input)); got.Code != 200 {
+		t.Fatalf("slow upload held decoder: %d %s", got.Code, got.Body)
+	}
+	second, secondDone := slow()
+	checkBusy := func() {
+		t.Helper()
+		got := put(bytes.NewReader(input))
+		if got.Code != 429 || got.Header().Get("Retry-After") != "1" || !strings.Contains(got.Body.String(), "AVATAR_BUSY") {
+			t.Fatalf("expected bounded upload: %d %s", got.Code, got.Body)
+		}
+	}
+	checkBusy()
+	second.Close()
+	if got := <-secondDone; got != 400 {
+		t.Fatal("incomplete upload", got)
+	}
+	s.avatarProcessing <- struct{}{}
+	checkBusy()
+	<-s.avatarProcessing
+	if err := db.DisableMember(ctx, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Write(input[1:]); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if got := <-firstDone; got != 401 {
+		t.Fatal("late upload used disabled session", got)
+	}
 }

@@ -140,6 +140,7 @@ struct RoomAttachmentRow: View {
         .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 14))
         .task(id: attachments.revision) {
             thumbnail = nil
+            guard info.hasThumbnail else { return }
             let token = attachments.revision
             let image = await attachments.thumbnail(info)
             if !Task.isCancelled, attachments.revision == token, attachments.available(info) { thumbnail = image }

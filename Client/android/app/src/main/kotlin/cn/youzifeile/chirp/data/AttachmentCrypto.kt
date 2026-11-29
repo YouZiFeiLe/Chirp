@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 internal const val RECORD_BYTES = 256 * 1024
 internal const val NETWORK_CHUNK = 1024 * 1024
 internal const val MAX_ATTACHMENT = 100L * NETWORK_CHUNK
+internal const val MAX_PREVIEW_IMAGE_BYTES = 20L * NETWORK_CHUNK
 internal val attachmentIDPattern = Regex("[a-f0-9]{32}")
 internal val digestPattern = Regex("[a-f0-9]{64}")
 private val imageTypes = setOf("image/jpeg", "image/png", "image/heic", "image/heif", "image/webp", "image/gif")
@@ -39,11 +40,8 @@ internal data class AttachmentInfo(
             entryIdentityPattern.matches(sender) && name.isNotBlank() && name !in setOf(".", "..") &&
             name.encodeToByteArray().size <= 255 && name.none { it.isISOControl() || it in "/\\\u2028\u2029" } &&
             mimeType.encodeToByteArray().size <= 100 && mimeType.none(Char::isISOControl) &&
-            size in 0..maxSize(mimeType) && digestPattern.matches(digest), "ATTACHMENT_INVALID")
-    }
-
-    companion object {
-        fun maxSize(mimeType: String): Long = if (mimeType in imageTypes) 20L * NETWORK_CHUNK else MAX_ATTACHMENT
+            size in 0..MAX_ATTACHMENT && (!image || size <= MAX_PREVIEW_IMAGE_BYTES) &&
+            digestPattern.matches(digest), "ATTACHMENT_INVALID")
     }
 }
 

@@ -28,6 +28,8 @@ import (
 
 type testMedia struct{}
 
+func (testMedia) ListRooms(context.Context) ([]string, error) { return nil, nil }
+
 func (testMedia) Participants(context.Context, string) ([]room.Participant, error) {
 	return []room.Participant{}, nil
 }

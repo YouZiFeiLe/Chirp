@@ -35,10 +35,11 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 	if !ok {
 		return
 	}
-	hub, ok := s.publicHub(w, r)
-	if !ok {
+	hub, release := s.publicHub(w, r)
+	if hub == nil {
 		return
 	}
+	defer release()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256*1024))
 	if err != nil {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "群组消息过大或无效")
@@ -171,13 +172,29 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *Hub, m stor
 	stop, unregister := hub.registerStream(identity)
 	defer unregister()
 	httpstream.Start(w)
-	check := time.NewTicker(time.Second)
-	defer check.Stop()
-	ping := time.NewTicker(10 * time.Second)
-	defer ping.Stop()
+	access, unwatch := s.db.Changes().WatchAccess(m.ID, hub.roomID)
+	defer unwatch()
+	token := strings.Fields(r.Header.Get("Authorization"))[1]
+	waiter := httpstream.NewWaiter(stop, access, 10*time.Second)
+	defer waiter.Stop()
 	var sent, sentRotation uint64
+	publicKey := base64.StdEncoding.EncodeToString(key)
 	for {
-		state, changed, ok := hub.watch(identity, base64.StdEncoding.EncodeToString(key), request.SessionID)
+		deadline, err := s.db.StreamAdmission(r.Context(), token, m, hub.roomID, request.EntryID)
+		if r.Context().Err() != nil {
+			// A disconnected reader says nothing about the room's authority.
+			return
+		}
+		if errors.Is(err, store.ErrAdmissionChanged) {
+			// A bearer rotation can revoke this stream while the entry stays valid.
+			_ = httpstream.Write(w, "revoked", sent, map[string]bool{"revoked": true})
+			return
+		}
+		if err != nil {
+			hub.Reconcile(nil, false)
+			deadline = time.Now().Add(store.RecheckInterval)
+		}
+		state, changed, ok := hub.watch(identity, publicKey, request.SessionID)
 		if !ok {
 			_ = httpstream.Write(w, "revoked", sent, map[string]bool{"revoked": true})
 			return
@@ -194,23 +211,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *Hub, m stor
 			sent = state.Revision
 			sentRotation = state.RotationRevision
 		}
-		select {
-		case <-r.Context().Done():
+		if !waiter.Wait(r.Context(), w, changed, min(store.RecheckInterval, time.Until(deadline))) {
 			return
-		case <-stop:
-			return
-		case <-changed:
-		case <-ping.C:
-			if httpstream.Ping(w) != nil {
-				return
-			}
-		case <-check.C:
-			allowed, err := s.db.AdmissionAllowed(r.Context(), hub.roomID, identity)
-			if err != nil {
-				hub.Reconcile(nil, false)
-			} else if !allowed {
-				hub.Remove(identity)
-			}
 		}
 	}
 }

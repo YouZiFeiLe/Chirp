@@ -56,6 +56,7 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
     private val bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
     private val base = session.api("rooms", entry.room.id, "attachments")
     private val http = session.http
+    @Volatile private var wholeChunkDownloads = false
 
     fun watch(): Flow<AttachmentRevision> = http.events(request("events").header("Accept", "text/event-stream").build(), operation = LogEvent.attachmentEvents).transform { event ->
         when (event.name) {
@@ -110,19 +111,37 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
     suspend fun uploadChunk(info: AttachmentInfo, index: Int, bytes: ByteArray, check: () -> Unit) {
         val body = bytes.toRequestBody("application/octet-stream".toMediaType())
         retry(check) {
-            bandwidth.acquire(bytes.size, upload = true)
+            bandwidth.acquire(bytes.size, upload = true, check = check)
             check()
             http.json(request(info.id, "chunks", index.toString()).put(body).build(), setOf(204), timeout = 30_000, operation = LogEvent.uploadChunk)
         }
     }
 
-    suspend fun downloadChunk(info: AttachmentInfo, index: Int, length: Int, check: () -> Unit): ByteArray =
-        retry(check) {
-            bandwidth.acquire(length, upload = false)
-            check()
-            http.binary(request(info.id, "chunks", index.toString()).build(), length.toLong(), timeout = 30_000, operation = LogEvent.downloadChunk)
-                .also { verify(it.size == length, "ATTACHMENT_INTEGRITY") }
+    suspend fun downloadChunk(info: AttachmentInfo, index: Int, length: Int, check: () -> Unit): ByteArray {
+        require(length in 1..NETWORK_CHUNK)
+        val get = request(info.id, "chunks", index.toString()).build()
+        var chunk: ByteArray? = null
+        var offset = 0
+        while (offset < length) {
+            val part = retry(check) {
+                val count = if (wholeChunkDownloads) length - offset else minOf(length - offset, bandwidth.downloadBurstBytes)
+                bandwidth.acquire(count, upload = false, check = check)
+                check()
+                http.downloadChunkPart(get, offset, count, length).also { bytes ->
+                    if (bytes.size > count) {
+                        // Older servers return the whole chunk. Charge the additional bytes once.
+                        wholeChunkDownloads = true
+                        bandwidth.acquire(bytes.size - count, upload = false, check = check)
+                    }
+                }
+            }
+            if (part.size == length) return part
+            if (chunk == null) chunk = ByteArray(length)
+            part.copyInto(chunk, offset)
+            offset += part.size
         }
+        return checkNotNull(chunk)
+    }
 
     suspend fun complete(info: AttachmentInfo, check: () -> Unit): RemoteAttachment {
         val state = action(info, "complete", check)

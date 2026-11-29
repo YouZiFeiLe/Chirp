@@ -446,7 +446,7 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header()[name] = values
 		}
 		w.WriteHeader(captured.Code)
-		if captured.Code == 200 {
+		if captured.Code == http.StatusOK || captured.Code == http.StatusPartialContent {
 			_, _ = w.Write(captured.Body.Bytes()[:captured.Body.Len()/2])
 			w.(http.Flusher).Flush()
 			conn, _, err := w.(http.Hijacker).Hijack()

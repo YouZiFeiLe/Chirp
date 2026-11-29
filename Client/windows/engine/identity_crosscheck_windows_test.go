@@ -235,7 +235,7 @@ func TestOriginWideBansCheckpointsAndSignedFriendNames(t *testing.T) {
 	f.enroll(t, e, f.account(t, "Spruce"), false)
 	previous, err := e.vault.knownHead(f.origin, root)
 	ok(t, err)
-	if head.Version < 3 || previous != head {
+	if head.Version < 3 || previous.head != head {
 		t.Fatal("a different account lost the previously verified service checkpoint")
 	}
 	ban := store.BlacklistEntry{Sequence: 1, Kind: "device", Subject: firstLeaf, AccountID: firstID, AccountKey: root}

@@ -618,6 +618,40 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         room.cancelVerification()
         #expect(room.verification == nil)
     }
+    @Test func observedSelfRevocationSurvivesRestartAndAnOlderSignedSnapshot() async throws {
+        IdentityBusURLProtocol.state.withLock { $0 = .init() }
+        let fixture = try V5TestIdentity("self-revocation")
+        try IdentityBusURLProtocol.register(fixture)
+        let root = fixture.device.accountKey
+        let store = try testIdentityStore("self-revocation", fixture: fixture)
+        let token = "chirp_" + String(repeating: "r", count: 43)
+        IdentityBusURLProtocol.state.withLock { $0.accounts[token] = ("member_own", fixture.device) }
+        let login = try session("member_own", fixture: fixture, token: token)
+        let disk = MemoryIdentityPersistence()
+        func makeSocial() -> SocialIdentity {
+            SocialIdentity(identity: store, persistence: disk, configuration: configuration(), authority: IdentityBusURLProtocol.authorityConfiguration)
+        }
+        let social = makeSocial()
+        social.reset(for: login)
+        defer { social.reset(for: nil) }
+        try await identityCondition { social.voiceAllowed && !social.isRefreshing }
+        let earlier = try #require(IdentityBusURLProtocol.state.withLock { $0.authorization[root] })
+        var event = AuthorizationEvent(origin: IdentityBusURLProtocol.authorityConfiguration.origin, version: 2,
+            previousHash: try #require(earlier.records.last).event.digest, operation: "revoke", signer: fixture.device, targetKey: fixture.device.leafKey)
+        event.signature = try V5Crypto.sign(fixture.key, event.message)
+        let record = AuthorizationRecord(event: event, acceptedAt: Int64(Date().timeIntervalSince1970))
+        IdentityBusURLProtocol.state.withLock { $0.authorization[root] = AuthorizationAccount(root: root, records: earlier.records + [record]) }
+        await social.refresh()
+        #expect(!social.voiceAllowed && social.sendingDeadline == nil)
+        social.reset(for: nil)
+        IdentityBusURLProtocol.state.withLock { $0.authorization[root] = earlier }
+        let restored = makeSocial()
+        restored.reset(for: login)
+        defer { restored.reset(for: nil) }
+        try await identityCondition { restored.failure != nil && !restored.isRefreshing }
+        #expect(restored.blocked(accountID: "member_own", device: fixture.device))
+        #expect(!restored.voiceAllowed && restored.sendingDeadline == nil)
+    }
     @Test func redactedOwnHistoryCannotReplaceTrustOrRenewAuthorization() async throws {
         IdentityBusURLProtocol.state.withLock { $0 = .init() }
         let own = try V5TestIdentity("private-own"), friend = try V5TestIdentity("private-friend")

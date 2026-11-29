@@ -108,8 +108,8 @@ final class AttachmentLease: @unchecked Sendable {
     func register(_ info: AttachmentInfo, key: Data) throws {
         lock.lock(); defer { lock.unlock() }
         guard active, !Task.isCancelled else { throw CancellationError() }
-        guard info.isValid, key.count == 32, keys[info.id] == nil,
-              keys.count < RoomChat.maxMessages, reserved + info.ciphertextSize <= Self.maxBytes else { throw ClientFailure(.attachmentInvalid) }
+        guard info.isValid, key.count == 32, keys[info.id] == nil else { throw ClientFailure(.attachmentInvalid) }
+        guard keys.count < RoomChat.maxMessages, reserved + info.ciphertextSize <= Self.maxBytes else { throw ClientFailure(.attachmentQuota) }
         keys[info.id] = SymmetricKey(data: key)
         reserved += info.ciphertextSize
     }

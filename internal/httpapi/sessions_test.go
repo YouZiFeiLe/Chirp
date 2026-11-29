@@ -2,21 +2,40 @@ package httpapi
 
 import (
 	"context"
+	"maps"
+	"slices"
+	"sync"
+	"testing"
+
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
-	"testing"
 )
 
 type sessionTestMedia struct {
+	mu           sync.Mutex
 	participants map[string][]room.Participant
 	removed      []string
+	lookups      []string
+	lists        int
+}
+
+func (m *sessionTestMedia) ListRooms(context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lists++
+	return slices.Collect(maps.Keys(m.participants)), nil
 }
 
 func (m *sessionTestMedia) Participants(_ context.Context, id string) ([]room.Participant, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lookups = append(m.lookups, id)
 	return m.participants[id], nil
 }
 func (m *sessionTestMedia) RemoveParticipant(_ context.Context, id, identity string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.removed = append(m.removed, id+":"+identity)
 	return nil
 }
@@ -90,5 +109,32 @@ func TestEnforcerStillRemovesCachedMediaTokensForDeletedRooms(t *testing.T) {
 		if err := EnforceSessions(ctx, db, media); err != nil || len(media.removed) != 1 || media.removed[0] != r.RoomID+":"+a.Identity() {
 			t.Fatal("deleted room escaped cleanup", media.removed, err)
 		}
+	}
+}
+
+func TestEnforcerSkipsInactiveTombstonesAndForeignRooms(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, testdb.Path(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for range 100 {
+		r, err := db.CreateRoom(ctx, "temporary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.DeleteRoom(ctx, r.RoomID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	media := &sessionTestMedia{participants: map[string][]room.Participant{
+		store.DefaultRoomID: {}, "foreign-room": {{ID: "another-application"}},
+	}}
+	if err := EnforceSessions(ctx, db, media); err != nil {
+		t.Fatal(err)
+	}
+	if media.lists != 1 || !slices.Equal(media.lookups, []string{store.DefaultRoomID}) || len(media.removed) != 0 {
+		t.Fatal("unexpected room inspection or removal", media.lookups, media.removed)
 	}
 }

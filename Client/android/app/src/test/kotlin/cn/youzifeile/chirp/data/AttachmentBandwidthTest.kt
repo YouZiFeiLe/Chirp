@@ -7,6 +7,20 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AttachmentBandwidthTest {
+    @Test fun pausedTransferRechecksItsMediaPermit() = runTest {
+        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        budget.policy = AttachmentPolicy.Paused
+        var permitted = true
+        val waiting = async {
+            runCatching { budget.acquire(64 * 1024, upload = false) { verify(permitted, "GROUP_LEASE_LOST") } }
+        }
+        runCurrent()
+        permitted = false
+        advanceTimeBy(30)
+        assertTrue(waiting.isCompleted)
+        assertEquals("GROUP_LEASE_LOST", (waiting.await().exceptionOrNull() as? ChirpException)?.code)
+    }
+
     @Test fun directionsHaveSeparateBudgetsAndPausedRequestsAreCancellable() = runTest {
         val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
         budget.policy = AttachmentPolicy.Constrained

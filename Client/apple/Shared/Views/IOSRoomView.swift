@@ -47,23 +47,6 @@ struct IOSRoomView: View {
                     .accessibilityIdentifier("room-audio-settings")
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 12) {
-                if call.hasSession && !isCurrent {
-                    MessageText("当前通话：\(call.roomDisplayName)").font(.caption).foregroundStyle(ChirpTheme.secondary)
-                } else if call.isBusy || call.hasSession || call.preparingRoomID != nil {
-                    ConnectionStatusLabel(call: call)
-                } else {
-                    MessageLabel("以静音状态加入，准备好后再开麦", systemImage: "mic.slash")
-                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
-                }
-                CallControlsView(call: call, room: room)
-            }
-            .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 16)
-            .background(.bar)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("room-call-controls")
-        }
         .logScreen("room")
         .onChange(of: chatAvailable) { _, available in
             if !available { section = .members; lastReadMessageID = nil }
@@ -89,6 +72,23 @@ struct IOSRoomView: View {
             ScrollView {
                 roomSections(viewportHeight: viewport.size.height)
             }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 12) {
+                if call.hasSession && !isCurrent {
+                    MessageText("当前通话：\(call.roomDisplayName)").font(.caption).foregroundStyle(ChirpTheme.secondary)
+                } else if call.isBusy || call.hasSession || call.preparingRoomID != nil {
+                    ConnectionStatusLabel(call: call)
+                } else {
+                    MessageLabel("以静音状态加入，准备好后再开麦", systemImage: "mic.slash")
+                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                }
+                CallControlsView(call: call, room: room)
+            }
+            .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 16)
+            .background(.bar)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("room-call-controls")
         }
     }
 

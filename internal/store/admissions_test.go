@@ -148,3 +148,60 @@ func TestConcurrentRoomSelectionHasOneMonotonicWinner(t *testing.T) {
 		t.Fatal("sixth room accepted")
 	}
 }
+
+func TestAdmissionNotificationsFollowCommittedScope(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	m, _, err := db.AddMember(ctx, "Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, unsubscribe := db.Changes().WatchAccess(m.ID, DefaultRoomID)
+	defer unsubscribe()
+	neighbour, unsubscribeNeighbour := db.Changes().WatchAccess("neighbour", DefaultRoomID)
+	defer unsubscribeNeighbour()
+	state, sweep := db.Changes().State(), db.Changes().Admissions()
+	if _, err := db.JoinRoom(ctx, m, DefaultRoomID, 1, 99); !errors.Is(err, ErrRoomPasswordChanged) {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan struct{}{access, neighbour, state, sweep} {
+		select {
+		case <-ch:
+			t.Fatal("failed transaction published an invalidation")
+		default:
+		}
+	}
+	if _, err := db.JoinRoom(ctx, m, DefaultRoomID, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan struct{}{access, state, sweep} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("committed join missed an observer")
+		}
+	}
+	select {
+	case <-neighbour:
+		t.Fatal("another member's join woke an unrelated access check")
+	default:
+	}
+	if _, err := db.JoinRoom(ctx, m, DefaultRoomID, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-access:
+		t.Fatal("idempotent retry woke the media or stream data path")
+	default:
+	}
+	if err := db.EndRoom(ctx, DefaultRoomID); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan struct{}{access, neighbour} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("room-wide change missed an observer")
+		}
+	}
+}

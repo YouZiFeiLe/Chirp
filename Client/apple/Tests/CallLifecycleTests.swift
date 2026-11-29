@@ -1474,8 +1474,10 @@ private final class EmptyIdentityURLProtocol: URLProtocol, @unchecked Sendable {
     fixture.call.updateProfileNames([login.member.id: "柚子"])
     #expect(fixture.call.members.first?.name == "柚子")
     #expect(fixture.call.showsChat(in: "friends"))
+    #expect(!fixture.call.sendChat())
     fixture.call.setChatDraft("Hello", entryID: fixture.call.chat.admission?.entryID)
-    fixture.call.sendChat()
+    #expect(fixture.call.sendChat())
+    #expect(fixture.call.chat.draft.isEmpty)
     try await eventually { fixture.call.chat.messages.last?.delivery == .sent }
     #expect(fixture.call.chat.messages.last?.senderName == "柚子")
     fixture.call.toggleMute()

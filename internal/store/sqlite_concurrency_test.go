@@ -32,6 +32,7 @@ func TestSQLitePragmasOnEveryConnection(t *testing.T) {
 			connections = append(connections, conn)
 			for pragma, want := range map[string]string{
 				"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "10000", "synchronous": "2", "locking_mode": "normal",
+				"journal_size_limit": strconv.Itoa(walRetentionBytes), "wal_autocheckpoint": "1000",
 			} {
 				var got string
 				if err := conn.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {

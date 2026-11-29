@@ -9,7 +9,6 @@ internal sealed record AttachmentStatus(string Name, bool Mine)
     internal bool Cached { get; init; }
     internal bool Running { get; init; }
     internal string Operation { get; init; } = "";
-    internal bool Announced { get; init; }
     internal bool Complete { get; init; }
     internal bool Terminal { get; init; }
     internal bool Cancelling { get; init; }
@@ -29,7 +28,7 @@ internal sealed record AttachmentStatus(string Name, bool Mine)
         return new(update.Str("name"), update.Bool("mine"))
         {
             Number = number, Remote = update.Str("state"), Cached = update.Bool("cached"), Complete = update.Bool("done"),
-            Running = update.Bool("running"), Operation = update.Str("operation"), Announced = update.Bool("announced"),
+            Running = update.Bool("running"), Operation = update.Str("operation"),
             Terminal = update.Bool("terminal"), Cancelling = update.Bool("cancelling"),
             Retryable = update.Bool("retryable"), Error = update.Str("error"), Progress = update.Num("progress"), Network = update.Str("network")
         };

@@ -44,9 +44,12 @@ func TestClientResumptionIsDeviceBoundAndKeepsSessionDeadline(t *testing.T) {
 	if _, err := db.CompleteClientResumption(ctx, first.ResumeToken, setupTestOrigin, wrong, mac); !errors.Is(err, ErrResumptionProof) {
 		t.Fatal("copied grant worked with a different key", err)
 	}
-	if _, err := db.db.Exec("UPDATE members SET room_join_sequence=7 WHERE id=?", first.Member.ID); err != nil {
+	entry, err := db.JoinRoom(ctx, first.Member, DefaultRoomID, 7, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
+	access, unsubscribe := db.Changes().WatchAccess(first.Member.ID, DefaultRoomID)
+	defer unsubscribe()
 	signature := identity.Sign(device.Key, message)
 	results := make(chan ClientLogin, 2)
 	var wg sync.WaitGroup
@@ -69,6 +72,17 @@ func TestClientResumptionIsDeviceBoundAndKeepsSessionDeadline(t *testing.T) {
 	if resumed.Credential == first.Credential || resumed.ExpiresAt != first.ExpiresAt || resumed.Member.LoginID != first.Member.LoginID ||
 		resumed.Member.LastLoginAt != first.Member.LastLoginAt || resumed.ResumeToken != "" {
 		t.Fatal("resumption changed the grant, login generation or deadline")
+	}
+	select {
+	case <-access:
+	default:
+		t.Fatal("bearer rotation did not wake existing streams")
+	}
+	if _, err := db.StreamAdmission(ctx, first.Credential, first.Member, entry.RoomID, entry.EntryID); !errors.Is(err, ErrAdmissionChanged) {
+		t.Fatal("old bearer retained its room stream", err)
+	}
+	if until, err := db.StreamAdmission(ctx, resumed.Credential, resumed.Member, entry.RoomID, entry.EntryID); err != nil || until.Unix() != entry.ExpiresAt {
+		t.Fatal("bearer rotation lost or extended the current entry", err)
 	}
 	if _, err := db.MemberByCredential(ctx, first.Credential); !errors.Is(err, ErrNotFound) {
 		t.Fatal("previous bearer survived rotation", err)

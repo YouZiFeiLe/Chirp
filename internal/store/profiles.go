@@ -124,5 +124,5 @@ func (s *Store) updateOwnProfile(ctx context.Context, member Member, update func
 	if err != nil {
 		return p, err
 	}
-	return p, tx.Commit()
+	return p, s.commitChange(tx, "")
 }

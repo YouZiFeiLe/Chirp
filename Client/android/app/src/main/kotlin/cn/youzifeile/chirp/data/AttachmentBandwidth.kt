@@ -12,13 +12,24 @@ internal class AttachmentBandwidth(private val clock: () -> Long = { System.nano
     @Volatile var policy = AttachmentPolicy.Normal
     private val locks = arrayOf(Mutex(), Mutex())
     private val next = longArrayOf(0, 0)
-    suspend fun acquire(bytes: Int, upload: Boolean) {
+    val downloadBurstBytes: Int get() = if (policy == AttachmentPolicy.Normal) 128 * 1024 else 64 * 1024
+
+    suspend fun acquire(bytes: Int, upload: Boolean, check: () -> Unit = {}) {
         require(bytes in 1..NETWORK_CHUNK)
         val direction = if (upload) 0 else 1
         locks[direction].withLock {
-            while (policy == AttachmentPolicy.Paused || clock() < next[direction]) sleep(25)
-            val rate = if (policy == AttachmentPolicy.Constrained) 512 * 1024 else 8 * 1024 * 1024
-            next[direction] = clock() + (bytes * 1000L / rate).coerceAtLeast(1)
+            while (true) {
+                check()
+                val current = policy
+                val now = clock()
+                val wait = next[direction] - now
+                if (current != AttachmentPolicy.Paused && wait <= 0) {
+                    val rate = if (current == AttachmentPolicy.Constrained) 512 * 1024 else 8 * 1024 * 1024
+                    next[direction] = now + (bytes * 1000L + rate - 1) / rate
+                    return
+                }
+                sleep(if (current == AttachmentPolicy.Paused) 25 else minOf(wait, 25))
+            }
         }
     }
 }

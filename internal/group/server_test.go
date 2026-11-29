@@ -52,10 +52,25 @@ func bindHTTPPeer(h *Hub, peer hubPeer) {
 }
 
 type identityStore struct {
+	changes        store.Changes
 	member         store.Member
 	unavailable    bool
 	authorityError bool
 	touches        int
+}
+
+func (s *identityStore) Changes() *store.Changes { return &s.changes }
+
+func (s *identityStore) StreamAdmission(ctx context.Context, token string, m store.Member, roomID, entryID string) (time.Time, error) {
+	current, err := s.MemberByCredential(ctx, token)
+	if err != nil || current.ParticipantIdentity() != m.ParticipantIdentity() {
+		return time.Time{}, store.ErrAdmissionChanged
+	}
+	ok, err := s.AdmissionAllowed(ctx, roomID, store.AdmissionIdentity(m, entryID))
+	if !ok && err == nil {
+		err = store.ErrAdmissionChanged
+	}
+	return time.Now().Add(store.AdmissionTTL), err
 }
 
 func (s *identityStore) MemberByCredential(_ context.Context, token string) (store.Member, error) {
@@ -91,6 +106,83 @@ func (s *identityStore) Room(_ context.Context, id string) (store.RoomConfig, er
 	return store.RoomConfig{RoomID: id}, nil
 }
 func (s *identityStore) Ping(context.Context) error { return nil }
+
+func TestUnusedRoomConfigsAreReclaimedAfterTheIdleWindow(t *testing.T) {
+	s := New(&identityStore{}, DefaultPolicy(), slog.Default())
+	for i := range 256 {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.SetPathValue("room", "room-"+strconv.Itoa(i))
+		hub, release := s.publicHub(httptest.NewRecorder(), req)
+		if hub == nil {
+			t.Fatal("room config not acquired", i)
+		}
+		release()
+	}
+	now := time.Now()
+	s.pruneIdleHubs(now.Add(time.Minute))
+	if len(s.hubs) != 257 {
+		t.Fatal("recent configs lost their server IDs", len(s.hubs))
+	}
+	s.pruneIdleHubs(now.Add(nonceLifetime))
+	if len(s.hubs) != 1 || s.hubs[store.DefaultRoomID] == nil {
+		t.Fatal("idle room configs retained", len(s.hubs))
+	}
+}
+
+func TestIdleHubCollectionPreservesRequestsMembersAndReplayWindow(t *testing.T) {
+	s := New(&identityStore{}, DefaultPolicy(), slog.Default())
+	req := httptest.NewRequest("GET", "/", nil)
+	req.SetPathValue("room", "room-2")
+	hub, release := s.publicHub(httptest.NewRecorder(), req)
+	p := peer("peer")
+	old := Request{RoomID: hub.roomID, EntryID: testEntryID, ServerID: hub.ServerID(), Operation: "join"}
+	now := time.Now()
+	hub.now = func() time.Time { return now }
+	future := now.Add(3 * nonceLifetime)
+	s.pruneIdleHubs(future)
+	if s.hubs[hub.roomID] != hub {
+		t.Fatal("collected the hub during a request")
+	}
+	state, err := hub.Apply(p.member, p.key, "join-nonce", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	s.pruneIdleHubs(future)
+	if s.hubs[hub.roomID] != hub {
+		t.Fatal("collected a hub with a member")
+	}
+	apply(t, hub, p, Request{Operation: "leave", SessionID: state.SessionID})
+	s.pruneIdleHubs(now.Add(time.Minute))
+	if _, err := hub.Apply(p.member, p.key, "join-nonce", old); !errors.Is(err, ErrReplay) {
+		t.Fatal("idle sweep forgot an unexpired proof", err)
+	}
+	_, closeStream := hub.registerStream(p.identity())
+	s.pruneIdleHubs(future)
+	if s.hubs[hub.roomID] != hub {
+		t.Fatal("collected a hub while a stream was closing")
+	}
+	closeStream()
+	defaultHub := s.hubs[store.DefaultRoomID]
+	defaultHub.mu.Lock()
+	err = defaultHub.consumeNonceLocked("peer", "default-nonce", now)
+	defaultHub.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pruneIdleHubs(future)
+	if len(s.hubs) != 1 || defaultHub.usedCount != 0 || len(defaultHub.used) != 0 {
+		t.Fatal("expired room or replay state retained", len(s.hubs), defaultHub.usedCount)
+	}
+	fresh, done := s.publicHub(httptest.NewRecorder(), req)
+	defer done()
+	if fresh.ServerID() == old.ServerID {
+		t.Fatal("recreated hub reused its instance identity")
+	}
+	if _, err := fresh.Apply(p.member, p.key, "join-nonce", old); !errors.Is(err, ErrStale) {
+		t.Fatal("recreated hub accepted a previous server identity", err)
+	}
+}
 
 type policyCountingStore struct {
 	identityStore

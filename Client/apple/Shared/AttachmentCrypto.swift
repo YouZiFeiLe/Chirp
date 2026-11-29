@@ -16,9 +16,10 @@ struct AttachmentInfo: Codable, Equatable, Sendable, Identifiable {
     static let maxFileBytes: Int64 = 100 * 1024 * 1024
     static let maxImageBytes: Int64 = 20 * 1024 * 1024
     static let maxThumbnailBytes = 6 * 1024
+    static let previewImageTypes: Set<String> = ["image/jpeg", "image/png", "image/heic", "image/heif", "image/webp", "image/gif"]
     var chunkCount: Int { max(1, Int((size + Int64(Self.chunkBytes) - 1) / Int64(Self.chunkBytes))) }
     var ciphertextSize: Int64 { size + Int64(chunkCount * 16) }
-    var isImage: Bool { ["image/jpeg", "image/png", "image/heic", "image/heif", "image/webp", "image/gif"].contains(mimeType) }
+    var isImage: Bool { Self.previewImageTypes.contains(mimeType) }
     static func validID(_ id: String) -> Bool { id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }
     var isValid: Bool {
         version == 1 && Self.validID(id) && !roomID.isEmpty && roomID.utf8.count <= 80

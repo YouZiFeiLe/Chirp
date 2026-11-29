@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,15 +57,11 @@ func TestSeparateWritersCannotOverwriteACommittedHead(t *testing.T) {
 	social := identity.SocialEvent{Origin: testOrigin, AccountID: "owner", Version: 1, Operation: "friend", FriendID: "friend", FriendKey: owner.Device.AccountKey, Signer: owner.Device}
 	social.Signature = identity.Sign(owner.Key, social.Message())
 	trust := signedEvent(state, owner, "social", "", &social)
-	entered, release := make(chan struct{}, 2), make(chan struct{})
-	clock := func() time.Time { entered <- struct{}{}; <-release; return time.Now() }
-	first.now, second.now = clock, clock
+	start := make(chan struct{})
 	result := make(chan int, 2)
-	go func() { result <- appendStatus(t, first, revoke) }()
-	go func() { result <- appendStatus(t, second, trust) }()
-	<-entered
-	<-entered
-	close(release)
+	go func() { <-start; result <- appendStatus(t, first, revoke) }()
+	go func() { <-start; result <- appendStatus(t, second, trust) }()
+	close(start)
 	a, b := <-result, <-result
 	if !((a == 204 && b == 409) || (a == 409 && b == 204)) {
 		t.Fatalf("writers returned %d, %d", a, b)
@@ -136,16 +133,12 @@ func TestOrdinaryCapacityKeepsRoomForRevocation(t *testing.T) {
 
 func TestFullOrdinaryHistoryStillAcceptsRevocationAndCompleteSnapshot(t *testing.T) {
 	t.Parallel()
-	s, err := Open(filepath.Join(t.TempDir(), "authority.db"), testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	path := filepath.Join(t.TempDir(), "authority.db")
 	owner := testidentity.New("byte-capacity")
 	now := time.Now()
 	state := emptyState(owner.Device.AccountKey)
 	enrolled := signedEvent(state, owner, "enroll", "", nil)
-	if err = state.Apply(enrolled, now); err != nil {
+	if err := state.Apply(enrolled, now); err != nil {
 		t.Fatal(err)
 	}
 	account := Account{Root: owner.Device.AccountKey, Records: []Record{{Event: enrolled, AcceptedAt: now.Unix()}}}
@@ -164,15 +157,30 @@ func TestFullOrdinaryHistoryStillAcceptsRevocationAndCompleteSnapshot(t *testing
 			rejected = event
 			break
 		}
-		if err = state.Apply(event, now); err != nil {
+		if err := state.Apply(event, now); err != nil {
 			t.Fatal(err)
 		}
 		account = candidate
 	}
 	data, _ := json.Marshal(account)
-	if _, err = s.db.Exec("INSERT INTO authorization_accounts(root,document) VALUES(?,?)", account.Root, data); err != nil {
+	legacy, err := openDatabase(path, true)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = legacy.Exec(blobTable); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacy.Exec("INSERT INTO authorization_accounts(root,document) VALUES(?,?)", account.Root, data); err != nil {
+		t.Fatal(err)
+	}
+	if err = legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
 	if appendStatus(t, s, rejected) != 503 {
 		t.Fatal("ordinary byte cap not enforced")
 	}
@@ -188,5 +196,40 @@ func TestFullOrdinaryHistoryStillAcceptsRevocationAndCompleteSnapshot(t *testing
 	s.Handler().ServeHTTP(response, httptest.NewRequest("POST", "/v5/snapshot", bytes.NewReader(body)))
 	if response.Code != 200 {
 		t.Fatal("committed history cannot be read", response.Code)
+	}
+}
+
+func TestSeparateWritersShareLastAccountSlot(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "authority.db")
+	first, second := openAuthority(t, path), openAuthority(t, path)
+	tx, err := first.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range maxAccounts - 1 {
+		root := identity.Hash([]byte(strconv.Itoa(i)))
+		if _, err = tx.Exec("INSERT INTO authorization_accounts VALUES(?,0,'','')", root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	start, done := make(chan struct{}), make(chan int, 2)
+	for i, s := range []*Server{first, second} {
+		owner := testidentity.New("last slot " + strconv.Itoa(i))
+		e := signedEvent(emptyState(owner.Device.AccountKey), owner, "enroll", "", nil)
+		go func() { <-start; done <- appendStatus(t, s, e) }()
+	}
+	close(start)
+	a, b := <-done, <-done
+	if !((a == 204 && b == 503) || (b == 204 && a == 503)) {
+		t.Fatalf("last slot returned %d,%d", a, b)
+	}
+	var count int
+	if err = first.db.QueryRow("SELECT count(*) FROM authorization_accounts").Scan(&count); err != nil || count != maxAccounts {
+		t.Fatal(count, err)
 	}
 }

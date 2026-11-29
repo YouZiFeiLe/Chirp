@@ -81,6 +81,7 @@ func New(db *store.Store, media Media, cfg config.Config, logger *slog.Logger) (
 		http.Redirect(w, r, "/admin/", http.StatusPermanentRedirect)
 	})
 	mux.Handle("/admin/", admin)
+	mux.HandleFunc("POST /internal/livekit/webhook", httpapi.LiveKitWebhook(db, media, directory, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, logger))
 	mux.Handle("/internal/", http.NotFoundHandler())
 	mux.Handle("/authorization/", http.StripPrefix("/authorization", authorizations.Handler()))
 	mux.Handle("/v1/group/", groups)
@@ -97,15 +98,17 @@ func (a *Application) Ping(ctx context.Context) error {
 func (a *Application) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	a.cancel = cancel
-	for _, run := range []func(context.Context){
+	monitors := []func(context.Context){
 		a.group.Monitor,
 		func(ctx context.Context) { httpapi.MonitorSessions(ctx, a.db, a.media, a.logger) },
 		func(ctx context.Context) { a.files.Monitor(ctx, a.logger) },
-	} {
+		func(ctx context.Context) { a.db.MonitorMaintenance(ctx, a.logger) },
+	}
+	for _, run := range monitors {
 		a.wg.Add(1)
 		go func(run func(context.Context)) { defer a.wg.Done(); run(ctx) }(run)
 	}
-	a.logger.Info("Background monitors started", "event", "application.monitors_started", "monitors", 3)
+	a.logger.Info("Background monitors started", "event", "application.monitors_started", "monitors", len(monitors))
 }
 
 // Call after HTTP requests have drained; the store belongs to the caller.

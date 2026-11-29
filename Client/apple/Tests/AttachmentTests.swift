@@ -16,6 +16,19 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
         mimeType: "application/octet-stream", size: size, digest: String(repeating: "0", count: 64), hasThumbnail: false)
 }
 
+@Test func attachmentCacheReportsQuotaWhenValidFilesFillTheRoomCache() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let lease = try AttachmentCache(directory: root).begin(), key = Data(repeating: 1, count: 32)
+    for digit in 1...5 {
+        try lease.register(attachmentInfo(id: String(repeating: String(digit), count: 32), size: AttachmentInfo.maxFileBytes), key: key)
+    }
+    do {
+        try lease.register(attachmentInfo(size: AttachmentInfo.maxFileBytes), key: key)
+        Issue.record("Oversubscribed the attachment cache")
+    } catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentQuota.rawValue) }
+}
+
 @Test func attachmentStreamsLargeFilesAndRetiresAllKeysOnClear() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -261,20 +274,55 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     }
 }
 
-@Test func photoPreparationRejectsOversizeAndInvalidImagesWithoutLeavingCacheFiles() throws {
+@Test func attachmentPreparationKeepsOriginalFilesAboveThePreviewLimit() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = try photoFixture(in: root)
+    let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
+    defer { cache.end(lease) }
+    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
+    let writer = try FileHandle(forWritingTo: url)
+    defer { try? writer.close() }
+    try writer.truncate(atOffset: UInt64(AttachmentInfo.maxImageBytes))
+    let previewable = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission)
+    #expect(previewable.info.isImage && previewable.info.hasThumbnail && previewable.thumbnail != nil)
+    lease.discard(previewable.info)
+
+    // Invalid image bytes expose any accidental attempt to run the image decoder.
+    try writer.seek(toOffset: 0)
+    try writer.write(contentsOf: Data("ordinary attachment".utf8))
+    for size in [AttachmentInfo.maxImageBytes + 1, AttachmentInfo.maxFileBytes] {
+        try writer.truncate(atOffset: UInt64(size))
+        let original = try Data(contentsOf: url, options: .mappedIfSafe)
+        let file = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission,
+                                                           contentType: .png, name: "Holiday.png")
+        #expect(file.isValid && file.info.name == "Holiday.png" && file.info.size == size)
+        #expect(file.info.mimeType == "application/octet-stream" && !file.info.isImage)
+        #expect(!file.info.hasThumbnail && file.thumbnail == nil)
+        #expect(try !FileManager.default.fileExists(atPath: lease.url(file.info.id, thumbnail: true).path))
+        var digest = SHA256()
+        try AttachmentCrypto.decrypt(info: file.info, lease: lease) { digest.update(data: $0) }
+        #expect(digest.finalize() == SHA256.hash(data: original))
+        lease.discard(file.info)
+    }
+}
+
+@Test func attachmentPreparationRejectsFilesAbove100MiBAndInvalidSmallImages() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
     let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
-    let url = root.appendingPathComponent("provider-file")
+    let url = root.appendingPathComponent("file.bin")
     try Data().write(to: url)
     let writer = try FileHandle(forWritingTo: url)
-    try writer.truncate(atOffset: UInt64(AttachmentInfo.maxImageBytes + 1)); try writer.close()
-    do {
-        _ = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, contentType: .jpeg, name: "Photo.jpg")
-        Issue.record("Oversize photo accepted")
-    } catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentQuota.rawValue) }
+    try writer.truncate(atOffset: UInt64(AttachmentInfo.maxFileBytes + 1)); try writer.close()
+    for type: UTType? in [nil, .jpeg] {
+        do {
+            _ = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, contentType: type)
+            Issue.record("File larger than 100 MiB accepted")
+        } catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentTooLarge.rawValue) }
+    }
     #expect(cache.size() == 0)
     try Data("invalid image".utf8).write(to: url)
     #expect(throws: (any Error).self) {

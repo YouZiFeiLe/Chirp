@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,7 +20,9 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
-type stateMedia struct{ calls atomic.Int32 }
+type stateMedia struct{ calls, lists atomic.Int32 }
+
+func (m *stateMedia) ListRooms(context.Context) ([]string, error) { m.lists.Add(1); return nil, nil }
 
 func (m *stateMedia) Participants(context.Context, string) ([]room.Participant, error) {
 	m.calls.Add(1)
@@ -69,7 +72,7 @@ func TestStateVersionsPublicContentAndCoalescesConcurrentReaders(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if media.calls.Load() != 5 {
+	if media.calls.Load() != 0 || media.lists.Load() != 1 {
 		t.Fatal("subscribers caused separate SFU reads", media.calls.Load())
 	}
 	a, err := db.JoinRoom(ctx, m, "friends", 1, 0)
@@ -79,7 +82,6 @@ func TestStateVersionsPublicContentAndCoalescesConcurrentReaders(t *testing.T) {
 	if err := db.TouchAdmission(ctx, a.RoomID, a.Identity()); err != nil {
 		t.Fatal(err)
 	}
-	invalidateState(s)
 	same, err := s.stateSnapshot(ctx)
 	if err != nil || same.Revision != first.Revision {
 		t.Fatal("admission TTL changed public version", same.Revision, err)
@@ -95,7 +97,6 @@ func TestStateVersionsPublicContentAndCoalescesConcurrentReaders(t *testing.T) {
 		if err := mutate(); err != nil {
 			t.Fatal(err)
 		}
-		invalidateState(s)
 		next, err := s.stateSnapshot(ctx)
 		if err != nil || next.Revision != first.Revision+uint64(i)+1 {
 			t.Fatal("public mutation did not advance version", next.Revision, err)
@@ -186,7 +187,6 @@ func TestAuthenticatedStateStreamsReplaceOldConnectionsAndObserveRevocation(t *t
 	if _, err := db.UpdateOwnDisplayName(context.Background(), m, "Updated by another request"); err != nil {
 		t.Fatal(err)
 	}
-	invalidateState(s)
 	name, hint = readStateEvent(t, reader)
 	if name != "state" || hint["revision"].(float64) <= 1 {
 		t.Fatal("profile event missing", name, hint)
@@ -210,7 +210,7 @@ func TestStateAuthorityFailureClosesTheStreamWithoutPresentingCachedDataAsFresh(
 	defer server.Close()
 	req, _ := http.NewRequest("GET", server.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: store.RecheckInterval + 5*time.Second}
 	response, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestStateAuthorityFailureClosesTheStreamWithoutPresentingCachedDataAsFresh(
 		t.Fatal("database outage was not distinguished from revocation", name)
 	}
 	// The public endpoint must check current authority even while a public
-	// content cache entry is still within its one-second reuse window.
+	// content cache entry is still within its reuse window.
 	stateRequest, _ := http.NewRequest("GET", server.URL+"/v1/state", nil)
 	stateRequest.Header.Set("Authorization", "Bearer "+token)
 	stateResponse, err := client.Do(stateRequest)
@@ -240,5 +240,78 @@ func TestStateAuthorityFailureClosesTheStreamWithoutPresentingCachedDataAsFresh(
 	invalidateState(s)
 	if _, err := s.stateSnapshot(context.Background()); err == nil {
 		t.Fatal("closed authority returned cached fresh data")
+	}
+}
+
+func TestStateStreamDetectsRevocationByAnotherStore(t *testing.T) {
+	t.Parallel()
+	s, db, m, token, _ := stateTestServer(t)
+	other, err := store.Open(t.Context(), db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	server := httptest.NewServer(s.handler())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), store.RecheckInterval+4*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	first, _ := readStateEvent(t, reader)
+	if first != "state" {
+		t.Fatal(first)
+	}
+	local := db.Changes().State()
+	if err := other.DisableMember(ctx, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-local:
+		t.Fatal("independent handles shared an in-process notification")
+	default:
+	}
+	if event, _ := readStateEvent(t, reader); event != "revoked" {
+		t.Fatal(event)
+	}
+}
+
+type cancelledStateMedia struct {
+	stateMedia
+	started chan struct{}
+}
+
+func (m *cancelledStateMedia) ListRooms(ctx context.Context) ([]string, error) {
+	if m.lists.Add(1) == 1 {
+		close(m.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, nil
+}
+
+func TestCancelledReaderDoesNotPoisonSharedState(t *testing.T) {
+	s, _, _, _, _ := stateTestServer(t)
+	media := &cancelledStateMedia{started: make(chan struct{})}
+	s.directory = room.NewDirectory(media, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.stateSnapshot(ctx)
+		result <- err
+	}()
+	<-media.started
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if snapshot, err := s.stateSnapshot(t.Context()); err != nil || snapshot.Revision != 1 || media.lists.Load() != 2 {
+		t.Fatal("next reader inherited cancelled refresh", err)
 	}
 }

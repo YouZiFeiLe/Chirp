@@ -13,6 +13,16 @@ import (
 	"time"
 )
 
+const (
+	uploadBudget = iota
+	downloadBudget
+)
+
+var attachmentDownloadClient = &http.Client{
+	Transport:     http.DefaultTransport.(*http.Transport).Clone(),
+	CheckRedirect: client.CheckRedirect,
+}
+
 type remoteFile struct {
 	ID        string
 	Room      string `json:"room_id"`
@@ -111,55 +121,72 @@ func (t *transfer) request(ctx context.Context, method, suffix string, body, out
 	_, err := request(ctx, attachmentRequestName(method, suffix), method, t.base+suffix, body, t.credential, h, out, 256<<10)
 	return err
 }
-func (t *transfer) budget(ctx context.Context, n int64, direction int) error {
+
+// Download grants cover one HTTP range. The burst and charge use the same
+// media policy, including when a waiting request wakes after a quality change.
+func (t *transfer) budget(ctx context.Context, n int64, direction int) (int64, error) {
 	m := t.media
+	s := t.session
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 		if err := t.ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
+		s.mu.Lock()
+		running, reportedPolicy := t.running, t.networkPolicy
+		s.mu.Unlock()
 		m.mu.Lock()
 		now := ticks()
 		if m.closed {
 			m.mu.Unlock()
-			return errors.New("ATTACHMENT_UNAVAILABLE")
+			return 0, errors.New("ATTACHMENT_UNAVAILABLE")
 		}
 		rate := m.fileRateLocked()
-		ready := rate > 0 && now < m.until && now >= m.nextFile[direction]
-		if ready && n > 0 {
-			m.nextFile[direction] = now + max(1, n*1000/rate)
-		}
-		m.mu.Unlock()
+		count := n
+		burst := int64(128 << 10)
 		policy := ""
 		if rate == 0 {
 			policy = "paused"
 		} else if rate < 8<<20 {
 			policy = "constrained"
+			burst = 64 << 10
 		}
-		s := t.session
-		s.mu.Lock()
-		var update obj
-		if t.running && t.networkPolicy != policy {
+		if running && policy != reportedPolicy {
+			m.mu.Unlock()
+			s.mu.Lock()
 			t.networkPolicy = policy
-			update = t.eventLocked()
-		}
-		s.mu.Unlock()
-		if update != nil {
+			update := t.eventLocked()
+			s.mu.Unlock()
 			s.report("transfer", update)
+			// Reporting may block. Recheck the lease before granting any bytes.
+			continue
 		}
+		if direction == downloadBudget {
+			count = min(n, burst)
+		}
+		next := m.nextFile[direction]
+		ready := rate > 0 && (now >= next || direction == downloadBudget && n == 0)
+		if ready && count > 0 {
+			m.nextFile[direction] = now + max(1, count*1000/rate)
+		}
+		m.mu.Unlock()
 		if ready {
-			return nil
+			return count, nil
 		}
-		if err := waitAttachment(ctx, 25*time.Millisecond); err != nil {
-			return err
+		delay := 25 * time.Millisecond
+		if next > now {
+			delay = min(delay, time.Duration(next-now)*time.Millisecond)
+		}
+		if err := waitAttachment(ctx, delay); err != nil {
+			return 0, err
 		}
 	}
 }
 func (t *transfer) api(ctx context.Context, method, suffix string, body, out any) error {
 	return retryAttachment(ctx, func(ctx context.Context) error {
-		if err := t.budget(ctx, 0, 0); err != nil {
+		if _, err := t.budget(ctx, 0, uploadBudget); err != nil {
 			return err
 		}
 		return t.request(ctx, method, suffix, body, out)
@@ -177,41 +204,85 @@ func (t *transfer) control(ctx context.Context, op string, out any) error {
 		return t.request(ctx, "POST", "/"+t.d.Info.ID+"/"+op, body, out)
 	})
 }
-func (t *transfer) chunk(ctx context.Context, index int, size int64) (result []byte, resultErr error) {
+func (t *transfer) chunk(ctx context.Context, index int, block []byte) error {
+	size := int64(len(block))
+	for offset := int64(0); offset < size; {
+		// Waiting for the initial media permit uses the transfer deadline.
+		// The HTTP retry window starts when this range can actually be sent.
+		count, err := t.budget(ctx, size-offset, downloadBudget)
+		if err != nil {
+			return err
+		}
+		first := true
+		err = retryAttachment(ctx, func(attemptCtx context.Context) error {
+			if !first {
+				var err error
+				count, err = t.budget(attemptCtx, size-offset, downloadBudget)
+				if err != nil {
+					return err
+				}
+			}
+			first = false
+			return t.chunkRange(attemptCtx, index, offset, size, block[offset:offset+count])
+		})
+		if err != nil {
+			return err
+		}
+		offset += count
+	}
+	// The final response may have been in flight when the room lost its lease.
+	// Check permission again before fetch authenticates and persists this block.
+	_, err := t.budget(ctx, 0, downloadBudget)
+	return err
+}
+
+func (t *transfer) chunkRange(ctx context.Context, index int, offset, size int64, part []byte) (resultErr error) {
 	span := installationLog.begin()
 	status := 0
 	defer func() { installationLog.finish(span, logOp{"network", "downloadChunk"}, resultErr, status) }()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/%s/chunks/%d", t.base, t.d.Info.ID, index), nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	count := int64(len(part))
+	bounds := fmt.Sprintf("%d-%d", offset, offset+count-1)
 	req.Header = t.headers()
 	req.Header.Set("Authorization", "Bearer "+t.credential)
-	resp, err := client.Do(req)
+	req.Header.Set("Range", "bytes="+bounds)
+	resp, err := attachmentDownloadClient.Do(req)
 	if err != nil {
-		return nil, errors.New("SERVER_UNAVAILABLE")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("SERVER_UNAVAILABLE")
 	}
 	status = resp.StatusCode
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &apiError{code: fmt.Sprintf("HTTP_%d", resp.StatusCode), status: resp.StatusCode, authenticated: true, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	if status == http.StatusOK {
+		return errAttachmentIntegrity
+	}
+	if status != http.StatusPartialContent {
+		return &apiError{code: fmt.Sprintf("HTTP_%d", status), status: status, authenticated: true, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.Header.Get("Content-Type") != "application/octet-stream" {
-		return nil, invalid
+		return invalid
 	}
-	if resp.ContentLength > size {
-		return nil, errAttachmentIntegrity
+	ranges := resp.Header.Values("Content-Range")
+	if len(ranges) != 1 || ranges[0] != fmt.Sprintf("bytes %s/%d", bounds, size) {
+		return errAttachmentIntegrity
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, size+1))
+	if resp.ContentLength >= 0 && resp.ContentLength != count {
+		return errAttachmentIntegrity
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, count+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if int64(len(b)) != size {
-		return nil, errAttachmentIntegrity
+	if len(b) != len(part) {
+		return errAttachmentIntegrity
 	}
-	return b, nil
+	copy(part, b)
+	return nil
 }
 func (t *transfer) receipt() {
 	s := t.session

@@ -69,6 +69,7 @@ services:
     user: "65534:65534"
     # LiveKit 1.13.11 的 LIVEKIT_KEYS 接收 YAML key: secret；与 app 使用同一来源。
     environment:
+      LIVEKIT_WEBHOOK_API_KEY: ${LIVEKIT_API_KEY:-chirp}
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-chirp}: ${LIVEKIT_API_SECRET:?请填写 LiveKit 签名凭据}"
     ports:
       - "${CHIRP_HTTP_PUBLISH_IP:-127.0.0.1}:7880:7880/tcp"

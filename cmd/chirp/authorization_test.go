@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/base64"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -48,4 +50,42 @@ func TestAuthorizationMaintenanceUsesUnifiedBinaryWithoutMediaConfig(t *testing.
 			t.Fatal("invalid authorization command accepted", args)
 		}
 	}
+}
+
+func TestAuthorizationDatabaseConversionCommands(t *testing.T) {
+	t.Setenv("CHIRP_PUBLIC_ORIGIN", "https://fixture.test")
+	path := filepath.Join(t.TempDir(), "authorization.db")
+	invoke := func(args ...string) error { return run(append([]string{"authorization"}, args...), io.Discard) }
+	if err := invoke("-upgrade-db", path); err == nil {
+		t.Fatal("created a missing database")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	version := func(want int) {
+		t.Helper()
+		var n int
+		if err := db.QueryRow("PRAGMA user_version").Scan(&n); err != nil || n != want {
+			t.Fatalf("version %d, want %d: %v", n, want, err)
+		}
+	}
+	if err := invoke("-upgrade-db", path); err != nil {
+		t.Fatal(err)
+	}
+	version(1)
+	for _, args := range [][]string{{"-restore-legacy-db", path, "-generate-key"}, {"-upgrade-db", path, "-restore-legacy-db", path}, {"-restore-legacy-db", path, "-origin", "invalid"}} {
+		if err := invoke(args...); err == nil {
+			t.Fatalf("accepted incompatible arguments %v", args)
+		}
+	}
+	version(1)
+	if err := invoke("-restore-legacy-db", path); err != nil {
+		t.Fatal(err)
+	}
+	version(0)
 }

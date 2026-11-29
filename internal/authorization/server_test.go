@@ -2,6 +2,7 @@ package authorization
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,8 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
+
+const blobTable = "CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL)"
 
 func TestSignedSnapshotsBindChallengeOriginCompleteHistoryAndPersist(t *testing.T) {
 	t.Parallel()
@@ -169,4 +172,14 @@ func TestPrivateSocialBodiesRequireActiveOwnerProof(t *testing.T) {
 	if snapshot(request, 200).Accounts[0].Records[1].Event.Social != nil {
 		t.Fatal("revoked reader obtained contact list")
 	}
+}
+
+func (s *Server) account(ctx context.Context, root string) (Account, error) {
+	c := <-s.readers
+	defer func() { s.readers <- c }()
+	h, err := s.readHistories(ctx, c, []string{root})
+	if err != nil {
+		return Account{}, err
+	}
+	return h[0].account, nil
 }

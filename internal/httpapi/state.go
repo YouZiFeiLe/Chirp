@@ -27,16 +27,17 @@ type clientState struct {
 	Members  []store.MemberProfile `json:"members"`
 }
 
-// Cross-process admin/passkey writes are observed by one shared read per second,
-// independent of the subscriber count. TTL renewals do not change public state.
+// Readers share one content revision. Capture the invalidation generation before
+// reading either data source so a racing commit forces another refresh.
 type stateFeed struct {
-	mu        sync.Mutex
-	current   clientState
-	digest    [32]byte
-	checked   time.Time
-	err       error
-	streamsMu sync.Mutex
-	streams   map[string]chan struct{}
+	mu         sync.Mutex
+	current    clientState
+	digest     [32]byte
+	checked    time.Time
+	generation <-chan struct{}
+	err        error
+	streamsMu  sync.Mutex
+	streams    map[string]chan struct{}
 }
 
 func newStateFeed() *stateFeed {
@@ -56,7 +57,12 @@ func (s *Server) stateSnapshot(ctx context.Context) (clientState, error) {
 	if err := ctx.Err(); err != nil {
 		return clientState{}, err
 	}
-	if !f.checked.IsZero() && time.Since(f.checked) < time.Second {
+	generation := s.store.Changes().State()
+	reuse := store.RecheckInterval
+	if f.err != nil {
+		reuse = time.Second
+	}
+	if f.generation == generation && time.Since(f.checked) < reuse {
 		return f.current, f.err
 	}
 	rooms, err := s.directory.Rooms(ctx, s.store, group.Protocol)
@@ -64,6 +70,11 @@ func (s *Server) stateSnapshot(ctx context.Context) (clientState, error) {
 	if err == nil {
 		profiles, err = s.store.MemberProfiles(ctx)
 	}
+	// A departing reader cannot cache its cancellation for other connections.
+	if ctx.Err() != nil {
+		return clientState{}, ctx.Err()
+	}
+	f.generation = generation
 	if err != nil {
 		f.checked = time.Now()
 		f.err = err
@@ -133,13 +144,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, m store.Member) 
 	stop, unregister := s.state.register(m.ParticipantIdentity())
 	defer unregister()
 	token := strings.Fields(r.Header.Get("Authorization"))[1]
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	access, unwatch := s.store.Changes().WatchAccess(m.ID, "")
+	defer unwatch()
+	waiter := httpstream.NewWaiter(stop, access, 10*time.Second)
+	defer waiter.Stop()
 	httpstream.Start(w)
 	var sent uint64
-	keepalive := time.Now()
 	for {
-		// A cached public snapshot never substitutes for current login authority.
+		changed := s.store.Changes().State()
+		state, snapshotErr := s.stateSnapshot(r.Context())
+		// Validate the original bearer after the potentially slow media read.
 		current, err := s.store.MemberByCredential(r.Context(), token)
 		if err != nil || !current.Enabled || current.ParticipantIdentity() != m.ParticipantIdentity() {
 			event := "revoked"
@@ -151,9 +165,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, m store.Member) 
 			_ = httpstream.Write(w, event, sent, map[string]bool{"available": false})
 			return
 		}
-		state, err := s.stateSnapshot(r.Context())
-		if err != nil {
-			logging.Request(r, s.logger).Warn("State stream snapshot failed", "event", "state.stream_failed", "error", err)
+		if snapshotErr != nil {
+			logging.Request(r, s.logger).Warn("State stream snapshot failed", "event", "state.stream_failed", "error", snapshotErr)
 			_ = httpstream.Write(w, "unavailable", sent, map[string]bool{"available": false})
 			return
 		}
@@ -166,19 +179,14 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, m store.Member) 
 				return
 			}
 			sent = state.Revision
-			keepalive = time.Now()
-		} else if time.Since(keepalive) >= 10*time.Second {
-			if httpstream.Ping(w) != nil {
-				return
-			}
-			keepalive = time.Now()
 		}
-		select {
-		case <-r.Context().Done():
+		// Align all readers to the shared refresh deadline. Per-connection
+		// tickers can otherwise miss a cache expiry by a fraction of a second.
+		s.state.mu.Lock()
+		next := time.Until(s.state.checked.Add(store.RecheckInterval))
+		s.state.mu.Unlock()
+		if !waiter.Wait(r.Context(), w, changed, min(next, time.Until(time.Unix(current.CredentialExpiresAt, 0)))) {
 			return
-		case <-stop:
-			return
-		case <-tick.C:
 		}
 	}
 }

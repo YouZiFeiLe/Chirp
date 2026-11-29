@@ -23,8 +23,8 @@ public sealed partial class MainPage
         transcript.Draft = value;
         foreach (var page in App.Pages) { page.SynchronizeDraft(); page.UpdateRestoreButtons(); }
     }
-    private readonly List<Button> restoreButtons = new();
-    private void UpdateRestoreButtons() { foreach (var button in restoreButtons) button.IsEnabled = transcript.Draft.Length == 0; }
+    private readonly Dictionary<ChatTimeline.Message, Button> restoreButtons = new();
+    private void UpdateRestoreButtons() { foreach (var button in restoreButtons.Values) button.IsEnabled = transcript.Draft.Length == 0; }
     private void UpdateSendButton() => SendChat.IsEnabled = !routeSuspended && call.Bool("ready") && transcript.CanSend;
     private void SynchronizeDraft()
     {
@@ -91,7 +91,7 @@ public sealed partial class MainPage
             }
             return Task.CompletedTask;
         });
-        restore.IsEnabled = transcript.Draft.Length == 0; restoreButtons.Add(restore); content.Children.Add(restore);
+        restore.IsEnabled = transcript.Draft.Length == 0; restoreButtons[row] = restore; content.Children.Add(restore);
     }
     private async Task SendDraft()
     {

@@ -214,7 +214,7 @@ func (s *Store) ExchangeClientAuthorization(ctx context.Context, code, verifier,
 	if err = consumeClientAuthorization(ctx, tx, code, clientID); err != nil {
 		return login, err
 	}
-	return login, tx.Commit()
+	return login, s.commitChange(tx, "member/"+memberID)
 }
 
 // Both login transports commit credential replacement and the last-login time
@@ -267,8 +267,20 @@ func issueClientLogin(ctx context.Context, tx *sql.Tx, memberID string) (ClientL
 }
 
 func (s *Store) RevokeClientCredential(ctx context.Context, credential string) error {
-	_, err := s.write(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE credential_hash = ?", tokenHash(credential))
-	return err
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id string
+	err = tx.QueryRowContext(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE credential_hash = ? RETURNING id", tokenHash(credential)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.commitChange(tx, "member/"+id)
 }
 
 func (m Member) ParticipantIdentity() string { return m.ID + "." + m.LoginID }
@@ -297,6 +309,6 @@ func (s *Store) RevokeParticipant(ctx context.Context, identity string) error {
 	if !found || loginID == "" {
 		return nil
 	}
-	_, err := s.write(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE id = ? AND login_id = ?", memberID, loginID)
-	return err
+	result, err := s.write(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE id = ? AND login_id = ?", memberID, loginID)
+	return s.notifyAccessRows(result, err, "member/"+memberID)
 }

@@ -253,7 +253,7 @@ internal class MainViewModel(
                 networkClock.check(manual = true, ::showClock)
                 state.first { it.clock.status != ClockStatus.Checking }
                 val (next, local) = saved.restore(app.server, app.http, { origin, account ->
-                    IdentitySetup.loadRecord(app.identities, IdentitySetup.scope(origin, account)).active
+                    IdentitySetup.activeForLogin(app.identities, origin, account)
                 }) {
                     ensureActive()
                     if (foregroundAuth !== authenticate || !windowFocused.value || state.value.lockedUntil != expires) throw CancellationException()
@@ -544,7 +544,9 @@ internal class MainViewModel(
         verify(next.login.expiresAt > nowSeconds(), "SESSION_EXPIRED")
         local.validate()
         verify(local.device == next.login.device, "DEVICE_IDENTITY_REQUIRED")
-        next.accountIdentity = AccountIdentity(next, local, app.identities, authorityKey)
+        next.accountIdentity = AccountIdentity(next, local, app.identities, authorityKey, onRevoked = {
+            viewModelScope.launch { clearSession(next, "IDENTITY_BLACKLISTED") }
+        })
         lockedExpiryJob?.cancel()
         autoUnlock = false
         directoryJob?.cancel()
@@ -828,7 +830,7 @@ internal class MainViewModel(
         val selected = if (signedIn == null) state.value.selectedIdentity else null
         verify(selected == null || (request.origin == selected.origin && request.account == selected.account), "DEVICE_PAIRING_INVALID")
         val known = selected ?: state.value.savedIdentities.find { it.origin == request.origin && it.account == request.account }
-        val local = IdentitySetup.loadRecord(app.identities, IdentitySetup.scope(request.origin, request.account)).active
+        val local = IdentitySetup.activeForLogin(app.identities, request.origin, request.account)
             ?: throw ChirpException("DEVICE_IDENTITY_REQUIRED")
         local.validate()
         verify(local.device.accountKey == request.root, "DEVICE_PAIRING_INVALID")

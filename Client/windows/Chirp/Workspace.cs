@@ -634,6 +634,7 @@ public sealed partial class MainPage
                     _ = Run(PublishListening);
                     break;
                 case "left": ClearCall(); RedrawRooms(); break;
+                case "authorizationError":
                 case "roomError": App.Shell.Page.ShowError(data?.ToString() ?? ""); break;
                 case "chat":
                     if (data.Str("entry") != ownEntry || (data?["file"] is not null && !AttachmentCurrent(data))) break;
@@ -725,7 +726,7 @@ public sealed partial class MainPage
             finally { Array.Clear(bytes); }
             if (!AttachmentCurrent(entry, revision) || unavailableFiles.Contains(id)) return;
             thumbnails[id] = image;
-            DrawMessages();
+            RefreshAttachment(id);
         }
         catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or System.Runtime.InteropServices.COMException) { }
     }
@@ -734,7 +735,7 @@ public sealed partial class MainPage
         transcript.Clear(); transfers.Clear(); thumbnails.Clear(); ResetAttachmentScope(); ResetDraft();
         foreach (var page in App.Pages)
         {
-            page.Messages.Items.Clear();
+            page.ResetMessageViews();
             page.followChatEnd = true;
             page.lastChatOffset = 0;
             page.ChatEmpty.Visibility = Visibility.Visible;
@@ -852,77 +853,91 @@ public sealed partial class MainPage
     {
         foreach (var page in App.Pages) { page.LayoutChat(); page.DrawMessagesHere(followLocal); }
     }
-    private void DrawMessagesHere(bool followLocal = false)
+    private readonly Dictionary<ChatTimeline.Message, (Border Card, ChatTimeline.Delivery Status)> messageViews = new();
+
+    private void ResetMessageViews()
+    {
+        Messages.Items.Clear();
+        Messages.Header = Messages.Footer = null;
+        messageViews.Clear();
+        attachmentViews.Clear();
+        restoreButtons.Clear();
+    }
+
+    private Border MessageCard(ChatTimeline.Message row)
+    {
+        var sender = Text(row.Mine ? T("你", "You") : row.Sender, 13, "ChirpHeading");
+        sender.TextTrimming = TextTrimming.CharacterEllipsis;
+        sender.MaxLines = 1;
+        var time = Secondary(row.Time.ToLocalTime().ToString("t", DisplayCulture), 12);
+        var content = Stack(Line(sender, trailing: time));
+        content.Spacing = 4;
+        if (row.FileId.Length != 0)
+        {
+            var view = new AttachmentView(row);
+            attachmentViews.Add(row.FileId, view);
+            content.Children.Add(view.Details);
+            content.Children.Add(view.Caption);
+            content.Children.Add(view.Actions);
+        }
+        else
+        {
+            var body = Text(row.Text);
+            body.IsTextSelectionEnabled = true;
+            content.Children.Add(body);
+            AddDelivery(content, row);
+        }
+        return new Border
+        {
+            Style = Design(row.Mine ? "ChirpOwnMessage" : "ChirpMessage"), Child = content,
+            Margin = row.Mine ? new Thickness(20, 3, 1, 3) : new Thickness(1, 3, 20, 3)
+        };
+    }
+
+    private void DrawMessagesHere(bool followLocal = false, bool languageChanged = false)
     {
         var scroller = ObserveChatScroller();
         var offset = scroller?.VerticalOffset ?? 0;
         var follow = followLocal || scroller is null || scroller.ScrollableHeight - offset < 100;
-        Messages.Items.Clear();
-        restoreButtons.Clear();
-        Attach.IsEnabled = !routeSuspended && call.Bool("ready") && !SendingAttachment;
-        if (preparingAttachment is { } preparing)
-            Messages.Items.Add(Stack(Text(T("正在准备附件", "Preparing attachment")), ActionButton(T("取消准备", "Cancel preparation"), () => { preparing.Cancel(); return Task.CompletedTask; })));
-        if (transcript.Trimmed) Messages.Items.Add(Text(T("较早的消息已清理，仅保留最近 1000 条。", "Earlier messages were removed. The latest 1,000 are kept.")));
-        var visibleFiles = new HashSet<string>();
+        if (languageChanged) ResetMessageViews();
+        if (transcript.Trimmed && Messages.Header is null)
+            Messages.Header = Text(T("较早的消息已清理，仅保留最近 1000 条。", "Earlier messages were removed. The latest 1,000 are kept."));
+        if (preparingAttachment is null) Messages.Footer = null;
+        else if (Messages.Footer is null)
+            Messages.Footer = Stack(Text(T("正在准备附件", "Preparing attachment")), ActionButton(T("取消准备", "Cancel preparation"),
+                () => { preparingAttachment?.Cancel(); return Task.CompletedTask; }));
+
+        var retained = transcript.Messages.ToHashSet();
+        foreach (var row in messageViews.Keys.Where(row => !retained.Contains(row)).ToArray())
+        {
+            Messages.Items.Remove(messageViews[row].Card);
+            messageViews.Remove(row);
+            attachmentViews.Remove(row.FileId);
+            restoreButtons.Remove(row);
+        }
+
+        var appended = false;
+        var sending = SendingAttachment;
         foreach (var row in transcript.Messages)
         {
-            var sender = Text(row.Mine ? T("你", "You") : row.Sender, 13, "ChirpHeading");
-            sender.TextTrimming = TextTrimming.CharacterEllipsis;
-            sender.MaxLines = 1;
-            var time = Secondary(row.Time.ToLocalTime().ToString("t", DisplayCulture), 12);
-            var content = Stack(Line(sender, trailing: time));
-            content.Spacing = 4;
-            if (row.File is { } file)
+            if (!messageViews.TryGetValue(row, out var view))
             {
-                visibleFiles.Add(file.Str("id"));
-                AddAttachmentActions(content, file);
+                var card = MessageCard(row);
+                messageViews.Add(row, (card, row.Status));
+                Messages.Items.Add(card);
+                appended = true;
             }
-            else
+            else if (view.Status != row.Status)
             {
-                var body = Text(row.Text);
-                body.IsTextSelectionEnabled = true;
-                content.Children.Add(body);
-                AddDelivery(content, row);
+                var card = MessageCard(row);
+                Messages.Items[Messages.Items.IndexOf(view.Card)] = card;
+                messageViews[row] = (card, row.Status);
             }
-            Messages.Items.Add(new Border
-            {
-                Style = Design(row.Mine ? "ChirpOwnMessage" : "ChirpMessage"), Child = content,
-                Margin = row.Mine ? new Thickness(20, 3, 1, 3) : new Thickness(1, 3, 20, 3)
-            });
+            if (row.FileId.Length != 0) UpdateAttachmentView(row.FileId, sending);
         }
-        foreach (var (id, t) in transfers)
-        {
-            if (!visibleFiles.Contains(id) && (!t.Mine || t.Announced)) continue;
-            var caption = t switch
-            {
-                { Terminal: true, Remote: "cancelled" } => T("发送方已取消附件", "The sender cancelled the attachment"),
-                { Terminal: true } => t.Error.Length > 0 ? ErrorText(t.Error) : T("附件已不可用", "File unavailable"),
-                { Cancelling: true } => T("正在确认取消", "Confirming cancellation"),
-                { Running: true, Network: "paused" } => T("语音优先，传输已暂停", "Transfer paused for voice"),
-                { Running: true, Network: "constrained" } => T("语音优先，正在低速传输", "Transferring at a reduced rate for voice"),
-                { Running: true, Operation: "export" } => T("正在保存到文件夹", "Saving to folder"),
-                { Running: true, Operation: "download", Progress: 100 } => T("正在验证附件", "Verifying attachment"),
-                { Running: true } => (t.Operation == "upload" ? T("上传", "Uploading") : T("下载", "Downloading")) + " " + t.Progress + "%",
-                { Error: "ATTACHMENT_PAUSED" } => T("下载已暂停", "Download paused"),
-                { Error.Length: > 0 } => ErrorText(t.Error),
-                { Complete: true, Remote: "delivered" } => T("服务器副本已删除，本地仍可用", "Server copy removed. Local copy available."),
-                { Complete: true, Remote: "expired" } => T("服务器副本已过期，本地仍可用", "Server copy expired. Local copy available."),
-                { Complete: true } => T("已完成", "Complete"),
-                { Remote: "delivered" or "expired", Cached: false } => T("附件已不可用", "File unavailable"),
-                { Remote: "paused" } => T("发送方已暂停上传", "The sender paused the upload"),
-                { Remote: "completed" } => T("附件可下载", "Available to download"),
-                _ => T("等待上传完成", "Waiting for upload")
-            };
-            var content = Stack(Text(t.Name + "  " + caption));
-            if (t.CanPause) content.Children.Add(ActionButton(T("暂停下载", "Pause download"), () => FileAction("pauseFile", id)));
-            if (t.CanRetry && (!t.Mine || !SendingAttachment)) content.Children.Add(ActionButton(t.Mine ? T("重试上传", "Retry upload") : T("继续下载", "Resume download"), () => FileAction("resumeFile", id)));
-            if (t.CanCancel && !cancellationRequests.Contains((attachmentRevision, id))) content.Children.Add(ActionButton(t.Cancelling ? T("重试取消", "Retry cancellation") : T("取消上传", "Cancel upload"), () => CancelFile(id)));
-            Messages.Items.Add(content);
-        }
-        ChatEmpty.Visibility = Visible(Messages.Items.Count == 0);
-        if (Messages.Items.Count == 0) return;
-        if (follow) Messages.ScrollIntoView(Messages.Items[^1]);
-        else { Messages.UpdateLayout(); scroller?.ChangeView(null, offset, null, true); }
+        ChatEmpty.Visibility = Visible(Messages.Items.Count == 0 && preparingAttachment is null);
+        if (appended && follow) Messages.ScrollIntoView(Messages.Items[^1]);
+        else if (languageChanged && scroller is not null) { Messages.UpdateLayout(); scroller.ChangeView(null, offset, null, true); }
     }
     private async void SendClick(object sender, RoutedEventArgs args) => await Run(SendDraft);
     private async void DraftKey(object sender, KeyRoutedEventArgs args)
@@ -950,8 +965,9 @@ public sealed partial class MainPage
             var result = await Rpc("upload", new { path, file = thumbnail, entry, revision, group });
             if (!AttachmentCurrent(result)) return;
             if (preparation.IsCancellationRequested) { await Rpc("cancelFile", new { id = result.Str("id"), entry, revision }); return; }
-            transfers.TryAdd(result.Str("id"), new AttachmentStatus(Path.GetFileName(path), true));
-            DrawMessages();
+            var id = result.Str("id");
+            if (transfers.TryAdd(id, new AttachmentStatus(Path.GetFileName(path), true)) && transcript.BeginUpload(id))
+                DrawMessages(followLocal: true);
         }
         catch (OperationCanceledException) when (preparation.IsCancellationRequested) { }
         finally

@@ -219,13 +219,15 @@ func waitForStartupGroup(t *testing.T, since time.Time, clients []*startupClient
 	return ready, group
 }
 
+const testVoicedOpusFrame = "28822e38f043dbaec91bf391756b9e04f658daa09409930b46f83cbbe22968267e636b99ddb9babf93d938e0d564fbc0"
+
 // Pump the same 20 ms voiced Opus frame used by the desktop decoder test.
 // Stop the clock on an exact decrypted payload from this admission.
 func firstVoice(t *testing.T, talker, listener *startupClient, sender, receiver, group string) (published, received time.Time) {
 	t.Helper()
 	published = talker.call(t, "mute", args{Entry: sender, Group: group}).at
 	talker.call(t, "room", args{})
-	packet, err := hex.DecodeString("28822e38f043dbaec91bf391756b9e04f658daa09409930b46f83cbbe22968267e636b99ddb9babf93d938e0d564fbc0")
+	packet, err := hex.DecodeString(testVoicedOpusFrame)
 	ok(t, err)
 	voice := command{Op: "voice", Args: args{Group: group, Packet: packet}}
 	ok(t, talker.input.Encode(voice))

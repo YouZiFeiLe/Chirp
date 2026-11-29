@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -28,10 +28,13 @@ type attachmentResponse struct {
 type attachmentRevision struct {
 	revision uint64
 	changed  chan struct{}
+	watchers int
 }
 type attachmentFeed struct {
 	mu           sync.Mutex
 	serverID     string
+	started      time.Time
+	floor        uint64
 	rooms        map[string]*attachmentRevision
 	streams      map[string]chan struct{}
 	disconnected map[string]time.Time
@@ -44,30 +47,60 @@ func newAttachmentFeed() *attachmentFeed {
 	if _, err := rand.Read(id[:]); err != nil {
 		panic("system random source unavailable")
 	}
-	return &attachmentFeed{serverID: hex.EncodeToString(id[:]), rooms: map[string]*attachmentRevision{}, streams: map[string]chan struct{}{}, disconnected: map[string]time.Time{}}
+	return &attachmentFeed{serverID: hex.EncodeToString(id[:]), started: time.Now(), floor: 1, rooms: map[string]*attachmentRevision{}, streams: map[string]chan struct{}{}, disconnected: map[string]time.Time{}}
 }
+
 func (f *attachmentFeed) roomLocked(room string) *attachmentRevision {
-	if f.rooms[room] == nil {
-		f.rooms[room] = &attachmentRevision{revision: 1, changed: make(chan struct{})}
+	r := f.rooms[room]
+	if r == nil {
+		r = &attachmentRevision{revision: f.floor, changed: make(chan struct{})}
+		f.rooms[room] = r
 	}
-	return f.rooms[room]
+	return r
+}
+
+// Keep the channel attached to its room for the entire lifetime of each SSE.
+func (f *attachmentFeed) watchRoom(room string) func() {
+	f.mu.Lock()
+	r := f.roomLocked(room)
+	r.watchers++
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		r.watchers--
+	}
+}
+
+// A time-based floor keeps revisions monotonic after eviction without exposing
+// how many changes other rooms have made. A very busy room can outpace the
+// floor and is retained until a later sweep can safely forget its revision.
+func (f *attachmentFeed) pruneRooms(now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if elapsed := now.Sub(f.started).Microseconds(); elapsed > 0 {
+		f.floor = max(f.floor, uint64(elapsed)+1)
+	}
+	for room, r := range f.rooms {
+		if r.watchers == 0 && r.revision < f.floor {
+			delete(f.rooms, room)
+		}
+	}
 }
 func (f *attachmentFeed) snapshot(room string) (uint64, <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r := f.roomLocked(room)
-	return r.revision, r.changed
+	if r := f.rooms[room]; r != nil {
+		return r.revision, r.changed
+	}
+	return f.floor, nil
 }
 
 // Catalog requests can fail authorization. Reading their revision must not
 // allocate a persistent feed for an arbitrary room supplied by the requester.
 func (f *attachmentFeed) currentRevision(room string) uint64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r := f.rooms[room]; r != nil {
-		return r.revision
-	}
-	return 1
+	revision, _ := f.snapshot(room)
+	return revision
 }
 func (f *attachmentFeed) notify(room string) {
 	f.mu.Lock()
@@ -80,6 +113,7 @@ func (f *attachmentFeed) notify(room string) {
 func (f *attachmentFeed) notifyAll() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.floor++
 	for _, r := range f.rooms {
 		r.revision++
 		close(r.changed)
@@ -225,11 +259,10 @@ func (s *Server) attachmentEvents(w http.ResponseWriter, r *http.Request, m stor
 		return
 	}
 	identity := store.AdmissionIdentity(m, entryID)
-	allowed, err := s.store.AdmissionAllowed(r.Context(), roomID, identity)
-	if err != nil || !allowed {
-		if err == nil {
-			err = store.ErrAdmissionChanged
-		}
+	access, unwatch := s.store.Changes().WatchAccess(m.ID, roomID)
+	defer unwatch()
+	token := strings.Fields(r.Header.Get("Authorization"))[1]
+	if _, err := s.store.StreamAdmission(r.Context(), token, m, roomID, entryID); err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
@@ -240,41 +273,32 @@ func (s *Server) attachmentEvents(w http.ResponseWriter, r *http.Request, m stor
 		return
 	}
 	defer unregister()
-	check := time.NewTicker(time.Second)
-	defer check.Stop()
-	ping := time.NewTicker(2 * time.Second)
-	defer ping.Stop()
+	unwatchRoom := f.feed.watchRoom(roomID)
+	defer unwatchRoom()
+	waiter := httpstream.NewWaiter(stop, access, 2*time.Second)
+	defer waiter.Stop()
 	httpstream.Start(w)
 	var sent uint64
 	for {
 		revision, changed := f.feed.snapshot(roomID)
+		deadline, err := s.store.StreamAdmission(r.Context(), token, m, roomID, entryID)
+		if err != nil {
+			event := "revoked"
+			if !errors.Is(err, store.ErrAdmissionChanged) {
+				event = "unavailable"
+				logging.Request(r, s.logger).Warn("Attachment stream authorization failed", "event", "attachment.stream_failed", "room_id", roomID, "error", err)
+			}
+			_ = httpstream.Write(w, event, sent, map[string]bool{"available": false})
+			return
+		}
 		if revision != sent {
 			if httpstream.Write(w, "state", revision, map[string]any{"server_id": f.feed.serverID, "room_id": roomID, "revision": revision}) != nil {
 				return
 			}
 			sent = revision
 		}
-		select {
-		case <-r.Context().Done():
+		if !waiter.Wait(r.Context(), w, changed, min(store.RecheckInterval, time.Until(deadline))) {
 			return
-		case <-stop:
-			return
-		case <-changed:
-		case <-ping.C:
-			if httpstream.Ping(w) != nil {
-				return
-			}
-		case <-check.C:
-			allowed, err := s.store.AdmissionAllowed(r.Context(), roomID, identity)
-			if err != nil {
-				logging.Request(r, s.logger).Warn("Attachment stream authorization failed", "event", "attachment.stream_failed", "room_id", roomID, "error", err)
-				_ = httpstream.Write(w, "unavailable", sent, map[string]bool{"available": false})
-				return
-			}
-			if !allowed {
-				_ = httpstream.Write(w, "revoked", sent, map[string]bool{"available": false})
-				return
-			}
 		}
 	}
 }
@@ -362,31 +386,42 @@ func (s *Server) changeAttachment(w http.ResponseWriter, r *http.Request, m stor
 	httpresponse.JSON(w, 200, attachmentResponse{Attachment: result, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes})
 }
 func (f *AttachmentStorage) verify(ctx context.Context, a store.Attachment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	file, err := f.root.Open(a.ID + "/ciphertext")
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != a.Size {
+		return store.ErrAttachmentConflict
+	}
 	digest := sha256.New()
 	buffer := make([]byte, 32*1024)
-	for index := int64(0); index < a.ChunkCount(); index++ {
+	var total int64
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		file, err := f.root.Open(fmt.Sprintf("%s/ciphertext", a.ID))
-		if err != nil {
-			return err
-		}
-		info, err := file.Stat()
-		if err != nil || info.Size() != a.Size {
-			file.Close()
+		n, err := file.Read(buffer)
+		total += int64(n)
+		if total > a.Size {
 			return store.ErrAttachmentConflict
 		}
-		n, err := io.CopyBuffer(digest, io.NewSectionReader(file, index*store.AttachmentChunkBytes, a.ChunkSize(index)), buffer)
-		file.Close()
+		digest.Write(buffer[:n])
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
 			return err
-		}
-		if n != a.ChunkSize(index) {
-			return store.ErrAttachmentConflict
 		}
 	}
-	if hex.EncodeToString(digest.Sum(nil)) != a.Digest {
+	if total != a.Size || hex.EncodeToString(digest.Sum(nil)) != a.Digest {
 		return store.ErrAttachmentConflict
 	}
 	return nil

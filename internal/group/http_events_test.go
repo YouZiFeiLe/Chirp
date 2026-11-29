@@ -23,9 +23,24 @@ import (
 )
 
 type eventAuthority struct {
+	changes          store.Changes
 	member           store.Member
 	revoked, offline atomic.Bool
 	touches          atomic.Int32
+}
+
+func (s *eventAuthority) Changes() *store.Changes { return &s.changes }
+
+func (s *eventAuthority) StreamAdmission(ctx context.Context, token string, m store.Member, roomID, entryID string) (time.Time, error) {
+	current, err := s.MemberByCredential(ctx, token)
+	if err != nil || current.ParticipantIdentity() != m.ParticipantIdentity() {
+		return time.Time{}, store.ErrAdmissionChanged
+	}
+	ok, err := s.AdmissionAllowed(ctx, roomID, store.AdmissionIdentity(m, entryID))
+	if !ok && err == nil {
+		err = store.ErrAdmissionChanged
+	}
+	return time.Now().Add(store.AdmissionTTL), err
 }
 
 func (d *eventAuthority) MemberByCredential(_ context.Context, token string) (store.Member, error) {
@@ -170,6 +185,9 @@ func TestGroupHTTPSeparatesLeaseHeartbeatSnapshotsAndAuthenticatedEvents(t *test
 		t.Fatal("watch renewed entry")
 	}
 	db.offline.Store(true)
+	monitor, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Monitor(monitor)
 	name, hint = readGroupEvent(t, replacementReader)
 	if name != "state" || hint["revision"].(float64) <= float64(ready.Revision) {
 		t.Fatal("authority suspension did not notify")
@@ -245,4 +263,24 @@ func TestBatchMonitorCannotRemoveAJoinNewerThanItsAuthorityRead(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+type cancelledStreamStore struct{ *eventAuthority }
+
+func (*cancelledStreamStore) StreamAdmission(ctx context.Context, _ string, _ store.Member, _, _ string) (time.Time, error) {
+	return time.Time{}, ctx.Err()
+}
+
+func TestClosingOneStreamDoesNotSuspendTheRoom(t *testing.T) {
+	db := &cancelledStreamStore{&eventAuthority{member: store.Member{ID: "member_test", LoginID: "login_current", Enabled: true}}}
+	s := New(db, DefaultPolicy(), slog.Default())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/group/rooms/friends/events", nil)
+	req.Header.Set("Authorization", "Bearer current-credential")
+	hub := s.hubs["friends"]
+	s.stream(httptest.NewRecorder(), req, hub, db.member, nil, Request{EntryID: testEntryID})
+	if hub.suspended {
+		t.Fatal("cancelled stream suspended other participants")
+	}
 }

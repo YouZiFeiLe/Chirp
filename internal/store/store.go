@@ -37,8 +37,9 @@ var (
 var schemaSQL string
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db      *sql.DB
+	path    string
+	changes Changes
 }
 type Member struct {
 	IsAdmin             bool   `json:"is_admin,omitempty"`
@@ -86,7 +87,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	params := url.Values{
-		"_pragma": {"busy_timeout(10000)", "foreign_keys(ON)", "synchronous(FULL)"},
+		"_pragma": {"busy_timeout(10000)", "foreign_keys(ON)", "synchronous(FULL)", fmt.Sprintf("journal_size_limit(%d)", walRetentionBytes)},
 		"_txlock": {"immediate"},
 		"cache":   {"private"},
 	}
@@ -173,13 +174,15 @@ func (s *Store) initialize(ctx context.Context) error {
 		if err := migrateLegacyLoginResumptions(ctx, tx); err != nil {
 			return err
 		}
-		return tx.Commit()
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// Execute the complete fresh schema; trigger bodies contain semicolons.
+		if _, err = tx.ExecContext(ctx, freshSchema); err != nil {
+			return err
+		}
+	} else {
 		return err
 	}
-	// Execute the complete fresh schema; trigger bodies contain semicolons.
-	if _, err = tx.ExecContext(ctx, freshSchema); err != nil {
+	if _, err = tx.ExecContext(ctx, expiryIndexes); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -276,7 +279,7 @@ func (s *Store) AddMember(ctx context.Context, name string) (Member, string, err
 	if _, err = tx.ExecContext(ctx, "UPDATE members SET login_id = ?, credential_expires_at = ? WHERE id = ?", m.LoginID, m.CredentialExpiresAt, m.ID); err != nil {
 		return Member{}, "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitChange(tx, ""); err != nil {
 		return Member{}, "", err
 	}
 	return m, token, nil
@@ -334,7 +337,7 @@ func (s *Store) DisableMember(ctx context.Context, id string) error {
 	if err = blacklistAccount(ctx, tx, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitChange(tx, "member/"+id)
 }
 
 func validName(name string) bool {
@@ -393,7 +396,11 @@ func (s *Store) UpdateMember(ctx context.Context, id, name string, enabled bool)
 			return Member{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	scope := ""
+	if !enabled {
+		scope = "member/" + id
+	}
+	if err := s.commitChange(tx, scope); err != nil {
 		return Member{}, err
 	}
 	return m, nil
@@ -420,7 +427,7 @@ func (s *Store) DeleteMember(ctx context.Context, id string) error {
 	if err := changed(result, err); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitChange(tx, "member/"+id)
 }
 
 func (s *Store) ResetCredential(ctx context.Context, id string) (string, error) {
@@ -436,6 +443,7 @@ func (s *Store) ResetCredential(ctx context.Context, id string) (string, error) 
 	if err := changed(result, err); err != nil {
 		return "", err
 	}
+	s.changes.accessChanged("member/" + id)
 	return token, nil
 }
 

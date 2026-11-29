@@ -49,6 +49,13 @@ room:
 turn:
   enabled: false
 
+# 容器内回调。deploy/compose.yaml 通过 LIVEKIT_WEBHOOK_API_KEY 选择签名密钥。
+webhook:
+  filter_params:
+    include_events: [room_started, room_finished, participant_joined, participant_left]
+  urls:
+    - http://app:18115/internal/livekit/webhook
+
 # Compose 用 LIVEKIT_API_KEY 和 LIVEKIT_API_SECRET 生成 LIVEKIT_KEYS，app 使用同一对凭据。
 # 公开 Compose 在 media-keys 卷中生成媒体凭据。运维说明请查阅知识库网站的《服务端配置与运维》。
 
