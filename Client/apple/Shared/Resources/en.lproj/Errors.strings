@@ -140,6 +140,7 @@
 "CLIENT_AUDIO_DEVICE_CHANGE_FAILED" = "Could not change the audio device. Check its connection.";
 "CLIENT_MICROPHONE_TEST_FAILED" = "The microphone test could not finish. Stop it and try again.";
 "CLIENT_AUDIO_SERVICES_RESET" = "System audio services were reset. Rejoin the call.";
+"CLIENT_AUDIO_TAKEN_OVER" = "Another app took over audio, so you left the room. Rejoin when you're ready.";
 "CLIENT_AUDIO_DECRYPTION_RECOVERY_FAILED" = "Audio decryption could not recover. Rejoin the call.";
 "ATTACHMENT_CANCELLED" = "The sender cancelled this attachment.";
 "ATTACHMENT_EXPIRED" = "This attachment expired. Ask the sender to select and send the file again.";

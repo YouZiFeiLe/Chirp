@@ -8,7 +8,8 @@ struct RoomPublicInformationView: View {
     var body: some View {
         RoomPublicInformationButton(room: room, information: isCurrent ? call.roomPublicInformation : nil,
                                     trust: isCurrent ? identity?.trust : nil, joined: isCurrent && call.hasSession,
-                                    locallyReady: isCurrent && call.isConnected)
+                                    locallyReady: isCurrent && call.isConnected,
+                                    audioInterruption: isCurrent ? call.audioInterruption : nil)
     }
     private var isCurrent: Bool { call.currentRoomID == room.roomID }
 }
@@ -21,6 +22,7 @@ struct RoomPublicInformationButton: View {
     let trust: RoomIdentity.VoiceTrust?
     var joined = true
     var locallyReady = true
+    var audioInterruption: CallAudioInterruption?
     @State private var isPresented = false
 
     var body: some View {
@@ -49,7 +51,7 @@ struct RoomPublicInformationButton: View {
 
     private var panel: some View {
         RoomPublicInformationContent(room: room, information: information, trust: trust,
-                                     joined: joined, locallyReady: locallyReady)
+                                     joined: joined, locallyReady: locallyReady, audioInterruption: audioInterruption)
             .dynamicTypeSize(dynamicTypeSize)
     }
 }
@@ -62,6 +64,7 @@ private struct RoomPublicInformationContent: View {
     let trust: RoomIdentity.VoiceTrust?
     let joined: Bool
     let locallyReady: Bool
+    let audioInterruption: CallAudioInterruption?
     @State private var securityExpanded = false
     @State private var rulesExpanded = false
     @State private var protocolExpanded = false
@@ -220,10 +223,11 @@ private struct RoomPublicInformationContent: View {
         guard joined else { return "加入后查看安全状态" }
         switch trust {
         case .pending: return "等待设备互认"
-        case .rebuilding: return "正在更新安全连接"
         case .stopped: return "语音已停止"
         default: break
         }
+        if let audioInterruption { return audioInterruption.status }
+        if trust == .rebuilding { return "正在更新安全连接" }
         guard fresh else { return "房间状态待同步" }
         guard locallyReady else { return "正在建立安全连接" }
         if info?.rotationPhase != nil { return "正在更新加密密钥" }
@@ -234,10 +238,13 @@ private struct RoomPublicInformationContent: View {
         guard joined else { return "加入房间后，可以查看本次连接与换钥进度。" }
         switch trust {
         case .pending: return "完成设备互认后建立安全连接。"
-        case .rebuilding: return "全员核验完成，正在建立新的加密密钥，保持静音。"
         case .stopped: return "语音已停止，请检查授权状态或重新核验。"
         default: break
         }
+        #if os(iOS)
+        if audioInterruption != nil { return "收听恢复后，可手动打开麦克风。" }
+        #endif
+        if trust == .rebuilding { return "全员核验完成，正在建立新的加密密钥，保持静音。" }
         guard fresh else { return "暂时无法确认最新进度，正在重新同步。" }
         guard locallyReady else { return "全员核验完成，正在建立新的加密密钥，保持静音。" }
         return trust == .solo ? "这里暂时只有你，朋友加入后就能开聊。" : "当前所有参与设备已互认，可信加密语音已就绪。"

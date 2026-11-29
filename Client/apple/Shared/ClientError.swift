@@ -69,6 +69,7 @@ enum ClientErrorCode: String, Codable, CaseIterable, Sendable {
     case audioDeviceChangeFailed = "CLIENT_AUDIO_DEVICE_CHANGE_FAILED"
     case microphoneTestFailed = "CLIENT_MICROPHONE_TEST_FAILED"
     case audioServicesReset = "CLIENT_AUDIO_SERVICES_RESET"
+    case audioTakenOver = "CLIENT_AUDIO_TAKEN_OVER"
     case audioDecryptionRecoveryFailed = "CLIENT_AUDIO_DECRYPTION_RECOVERY_FAILED"
     case audioPresetRecoveryFailed = "CLIENT_AUDIO_PRESET_RECOVERY_FAILED"
     case secureConnectionNotReady = "CLIENT_SECURE_CONNECTION_NOT_READY"

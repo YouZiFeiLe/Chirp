@@ -66,6 +66,29 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     #expect(!sample.hasFrames)
 }
 
+#if os(iOS) && !SWIFT_PACKAGE
+@Test func systemDeactivationDistinguishesCompetingAudioFromADeviceChange() {
+    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .default, otherAudioHasPriority: false) == .takenOverByAnotherApp)
+    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: nil, otherAudioHasPriority: true) == .takenOverByAnotherApp)
+    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .routeDisconnected, otherAudioHasPriority: true) == .interrupted)
+    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .builtInMicMuted, otherAudioHasPriority: true) == .interrupted)
+    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: nil, otherAudioHasPriority: false) == .interrupted)
+    #expect(CallAudioSystemEvent(deactivationSource: .app, reason: nil, otherAudioHasPriority: true) == nil)
+}
+
+@Test @MainActor func audioPriorityDenialsAreDistinctFromLocalDeviceFailures() {
+    func status(_ code: AVAudioSession.ErrorCode) -> NSError { NSError(domain: NSOSStatusErrorDomain, code: code.rawValue) }
+    #expect(LiveKitCallMedia.audioInterruption(for: status(.insufficientPriority)) == .takenOverByAnotherApp)
+    let wrapped = LiveKitError(.audioSession, internalError: status(.siriIsRecording))
+    #expect(LiveKitCallMedia.audioInterruption(for: wrapped) == .takenOverByAnotherApp)
+    #expect(LiveKitCallMedia.audioInterruption(for: status(.resourceNotAvailable)) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: status(.cannotInterruptOthers), otherAudioHasPriority: false) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.audioSession), otherAudioHasPriority: false) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.audioSession), otherAudioHasPriority: true) == .takenOverByAnotherApp)
+    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.deviceAccessDenied)) == nil)
+}
+#endif
+
 #if !SWIFT_PACKAGE
 /// Opt in explicitly: exercises the app's real microphone, without any room,
 /// login, publication, audio file or network transport.

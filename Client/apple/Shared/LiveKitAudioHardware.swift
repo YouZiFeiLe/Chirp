@@ -5,6 +5,13 @@ import LiveKit
 import AppKit
 #elseif os(iOS)
 import UIKit
+
+extension CallAudioSystemEvent {
+    init?(deactivationSource: AVAudioSession.DeactivationSource, reason: AVAudioSession.InterruptionReason?, otherAudioHasPriority: Bool) {
+        guard deactivationSource == .system else { return nil }
+        self = reason == .default || (reason == nil && otherAudioHasPriority) ? .takenOverByAnotherApp : .interrupted
+    }
+}
 #endif
 
 /// SDK device access and blocking track-volume setters share a dedicated queue.
@@ -87,20 +94,26 @@ final class LiveKitAudioHardware: CallAudioHardware {
         }
         observe(AVAudioSession.didBecomeInactiveNotification) { [weak self] notification in
             guard let context = notification.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
-                  context.source == .system else { return }
-            Task { @MainActor [weak self] in self?.onEvent?(.system(.interrupted)) }
+                  let event = CallAudioSystemEvent(deactivationSource: context.source, reason: context.interruptionContext?.reason,
+                                                   otherAudioHasPriority: AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint) else { return }
+            MainActor.assumeIsolated { self?.onEvent?(.system(event)) }
         }
         observe(AVAudioSession.resumptionRecommendationNotification) { [weak self] notification in
             guard let context = notification.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return }
             let event: CallAudioSystemEvent = context.recommendation == .shouldResume ? .resumeRecommended : .resumeDeclined
-            Task { @MainActor [weak self] in self?.onEvent?(.system(event)) }
+            MainActor.assumeIsolated { self?.onEvent?(.system(event)) }
+        }
+        observe(UIApplication.didBecomeActiveNotification) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onEvent?(.system(.becameActive(otherAudioPlaying: AVAudioSession.sharedInstance().isOtherAudioPlaying)))
+            }
         }
         for name in [AVAudioSession.mediaServicesWereLostNotification, AVAudioSession.mediaServicesWereResetNotification] {
             observe(name) { [weak self] _ in Task { @MainActor [weak self] in self?.onEvent?(.system(.servicesReset)) } }
         }
         #elseif os(macOS)
         observe(NSWorkspace.willSleepNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.onEvent?(.system(.interrupted)) }
+            Task { @MainActor [weak self] in self?.onEvent?(.system(.systemSleep)) }
         }
         observe(NSWorkspace.didWakeNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] _ in
             Task { @MainActor [weak self] in await self?.refresh(); self?.onEvent?(.system(.resumeRecommended)) }

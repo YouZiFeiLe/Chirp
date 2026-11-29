@@ -131,7 +131,13 @@ struct RoomChatComposer: View {
     var body: some View {
         let entryID = call.chat.admission?.entryID
         VStack(alignment: .leading, spacing: 6) {
-            if !call.chat.isReady || !call.isConnected {
+            if let interruption = call.audioInterruption, !needsVerification {
+                HStack {
+                    MessageLabel(interruption.status, systemImage: "pause.circle")
+                    if call.canResumeAudio { Button("恢复音频", action: call.resumeAudio) }
+                }
+                .font(.caption)
+            } else if !call.chat.isReady || !call.isConnected {
                 MessageLabel(needsVerification ? "完成设备互认后才能发送" : "安全连接更新中，暂时无法发送",
                              systemImage: needsVerification ? "exclamationmark.shield" : "lock.rotation")
                     .font(.caption).foregroundStyle(needsVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.secondary)
@@ -329,6 +335,12 @@ struct RoomChatPanel: View {
     @Environment(\.roomNeedsVerification) private var needsVerification
     @ObservedObject var call: CallController
 
+    private var statusLabel: LocalizedMessage {
+        if needsVerification { return "等待设备互认" }
+        if let interruption = call.audioInterruption { return interruption.status }
+        return call.chat.isReady ? "端到端加密已就绪" : "安全连接更新中"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -337,7 +349,7 @@ struct RoomChatPanel: View {
                 Spacer(minLength: 8)
                 Image(systemName: needsVerification ? "exclamationmark.shield" : call.chat.isReady ? "lock.shield" : "lock.rotation")
                     .foregroundStyle(needsVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.accent)
-                    .messageAccessibilityLabel(needsVerification ? "等待设备互认" : call.chat.isReady ? "端到端加密已就绪" : "安全连接更新中")
+                    .messageAccessibilityLabel(statusLabel)
             }
             .padding(20)
             Divider().overlay(ChirpTheme.border)

@@ -56,8 +56,21 @@ struct CallAudioSnapshot: Equatable, Sendable {
     }
 }
 
-enum CallAudioSystemEvent: Sendable {
-    case routeChanged, interrupted, resumeRecommended, resumeDeclined, servicesReset
+enum CallAudioSystemEvent: Equatable, Sendable {
+    case routeChanged, interrupted, takenOverByAnotherApp, systemSleep, resumeRecommended, resumeDeclined, servicesReset
+    case becameActive(otherAudioPlaying: Bool)
+}
+
+enum CallAudioInterruption {
+    case waitingForSystem, needsUser, resuming
+
+    var status: LocalizedMessage {
+        switch self {
+        case .waitingForSystem: "系统音频暂不可用"
+        case .needsUser: "系统尚未建议恢复，请手动恢复音频"
+        case .resuming: "正在恢复音频"
+        }
+    }
 }
 
 enum CallAudioEvent: Sendable {
@@ -116,8 +129,10 @@ final class CallAudioController: ObservableObject {
             case let .devices(snapshot): devices = snapshot
             case let .failed(failure): error = failure; _ = cancelTest()
             case let .system(event):
-                if case .interrupted = event { _ = cancelTest() }
-                if case .servicesReset = event { _ = cancelTest() }
+                switch event {
+                case .interrupted, .takenOverByAnotherApp, .systemSleep, .servicesReset: _ = cancelTest()
+                default: break
+                }
                 onSystemEvent?(event)
             }
         }

@@ -176,6 +176,8 @@ private final class TestCallMedia: CallMedia {
     var audioSuspended = false
     var outputDeviceID: String?
     var resumeGate: CallGate?
+    var resumeAttempts = 0
+    var audioAvailable = true
     var voiceActivation: VoiceActivationControl?
     func setVoiceActivation(_ control: VoiceActivationControl) { voiceActivation = control }
     init(event: @escaping @MainActor (CallMediaEvent) -> Void) { self.event = event }
@@ -213,13 +215,17 @@ private final class TestCallMedia: CallMedia {
         if enabled { await microphoneGate?.wait() }
         guard !invalidated, !Task.isCancelled, !enabled || authorized() else { throw CancellationError() }
         microphoneChanges.append(enabled)
-        hasMicrophone = true; microphoneEnabled = enabled
+        if enabled { hasMicrophone = true }
+        microphoneEnabled = enabled
     }
-    func setAudioSuspended(_ suspended: Bool) async throws {
-        if !suspended { await resumeGate?.wait() }
+    func releaseMicrophone() async throws { hasMicrophone = false; microphoneEnabled = false }
+    func suspendAudio() { audioSuspended = true; suspendSending() }
+    func resumeAudio() async throws {
+        resumeAttempts += 1
+        await resumeGate?.wait()
         guard !invalidated, !Task.isCancelled else { throw CancellationError() }
-        audioSuspended = suspended
-        if suspended { try await pause() }
+        guard audioAvailable else { throw ClientFailure(.voiceConnectionFailed) }
+        audioSuspended = false
     }
     func setOutputDeviceID(_ id: String?) { outputDeviceID = id }
     func setPlayback(listening: Bool, volumes: [String: Double]) { self.listening = listening; self.volumes = volumes }
@@ -1095,12 +1101,12 @@ struct CallAudioLifecycleTests {
         try await eventually { !fixture.call.isChangingMicrophone }
         let oldGate = media.gate
         hardware.send(.interrupted)
-        #expect(!oldGate.isValid && !fixture.call.isConnected && !fixture.call.canSendChat)
-        try await eventually { media.audioSuspended }
+        #expect(!oldGate.isValid && !fixture.call.isConnected && !fixture.call.canSendChat && fixture.call.isMuted)
+        try await eventually { media.audioSuspended && !media.hasMicrophone }
         hardware.send(.resumeDeclined)
-        #expect(fixture.call.canResumeAudio && group.refreshCount == 0 && !media.microphoneEnabled)
+        hardware.send(.becameActive(otherAudioPlaying: false))
         fixture.call.toggleMute()
-        try await eventually { fixture.call.isMuted && !fixture.call.isChangingMicrophone }
+        #expect(fixture.call.canResumeAudio && group.refreshCount == 0 && media.resumeAttempts == 0 && !media.microphoneEnabled)
         fixture.call.resumeAudio()
         try await eventually { group.refreshCount == 1 }
         try await group.completeRound()
@@ -1108,20 +1114,154 @@ struct CallAudioLifecycleTests {
         await fixture.call.shutdown()
     }
 
-    @Test func recommendedResumeUsesFreshKeysAndPreservesTheUnmutedIntent() async throws {
+    @Test(arguments: [CallAudioSystemEvent.resumeRecommended, .becameActive(otherAudioPlaying: false)])
+    func interruptedMicrophoneRequiresAnExplicitUnmuteAfterPlaybackRecovers(resume: CallAudioSystemEvent) async throws {
         let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
         try await fixture.active()
         let media = try #require(fixture.medias.first), group = try #require(fixture.groups.first)
         fixture.call.toggleMute()
         try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        hardware.send(.becameActive(otherAudioPlaying: false))
+        #expect(media.microphoneEnabled && media.resumeAttempts == 0)
         hardware.send(.interrupted)
-        try await eventually { media.audioSuspended }
+        #expect(fixture.call.isMuted && media.audioSuspended && !fixture.call.isConnected)
+        try await eventually { !media.hasMicrophone && group.suspendCount == 1 }
+        hardware.send(.becameActive(otherAudioPlaying: true))
+        #expect(fixture.call.canResumeAudio && media.resumeAttempts == 0)
+        hardware.send(resume)
         hardware.send(.resumeRecommended)
         try await eventually { group.refreshCount == 1 }
         #expect(!fixture.call.isConnected && !media.microphoneEnabled)
         try await group.completeRound()
-        #expect(fixture.call.isConnected && !fixture.call.isMuted && media.microphoneEnabled && media.installations == 2)
+        #expect(fixture.call.isConnected && fixture.call.isMuted && !media.microphoneEnabled && media.installations == 2)
+        #expect(media.resumeAttempts == 1 && fixture.microphoneAccessRequests == 1)
+        fixture.call.toggleMute()
+        try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        #expect(fixture.microphoneAccessRequests == 2)
         await fixture.call.shutdown()
+    }
+
+    @Test func temporaryAudioFailureCanBeRetriedInTheSameRoomAfterTransportReconnects() async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
+        try await fixture.active()
+        let media = try #require(fixture.medias.first), group = try #require(fixture.groups.first)
+        fixture.call.toggleMute()
+        try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        media.audioAvailable = false
+        media.emit(.audioSystem(.interrupted))
+        hardware.send(.interrupted)
+        media.emit(.reconnecting)
+        media.emit(.reconnected)
+        hardware.send(.becameActive(otherAudioPlaying: false))
+        try await eventually { media.resumeAttempts == 1 && fixture.call.canResumeAudio }
+        #expect(fixture.call.status == "系统音频暂不可用" && fixture.call.errorMessage == nil)
+        #expect(fixture.call.currentRoomID == "friends" && fixture.cleanups.isEmpty)
+        #expect(group.refreshCount == 0 && group.suspendCount == 1 && !media.hasMicrophone && !fixture.call.canSendChat)
+        media.audioAvailable = true
+        fixture.call.resumeAudio()
+        try await eventually { group.refreshCount == 1 }
+        try await group.completeRound()
+        #expect(fixture.call.isConnected && fixture.call.isMuted && !media.microphoneEnabled)
+        await fixture.call.shutdown()
+    }
+
+    @Test(arguments: [true, false])
+    func interruptionCancelsUnmuteWhileWaitingForPermissionOrCapture(waitingForPermission: Bool) async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware), gate = CallGate()
+        try await fixture.active()
+        let media = try #require(fixture.medias.first), group = try #require(fixture.groups.first)
+        if waitingForPermission { fixture.microphoneAccessGate = gate } else { media.microphoneGate = gate }
+        fixture.call.toggleMute()
+        try await eventually { gate.entered }
+        hardware.send(.interrupted)
+        hardware.send(.resumeRecommended)
+        gate.release()
+        try await eventually { group.refreshCount == 1 }
+        try await group.completeRound()
+        #expect(fixture.call.isConnected && fixture.call.isMuted && !fixture.call.isChangingMicrophone)
+        #expect(!media.microphoneChanges.contains(true))
+        await fixture.call.shutdown()
+    }
+
+    @Test func systemSleepAndWakePreserveTheMacMicrophoneIntent() async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
+        try await fixture.active()
+        let media = try #require(fixture.medias.first), group = try #require(fixture.groups.first)
+        fixture.call.toggleMute()
+        try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        hardware.send(.systemSleep)
+        hardware.send(.resumeRecommended)
+        try await eventually { group.refreshCount == 1 }
+        try await group.completeRound()
+        #expect(fixture.call.isConnected && !fixture.call.isMuted && media.microphoneEnabled)
+        await fixture.call.shutdown()
+    }
+
+    @Test(arguments: [true, false])
+    func externalAudioTakeoverLeavesOnceAndRequiresManualRejoin(microphoneOn: Bool) async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
+        try await fixture.active()
+        let media = try #require(fixture.medias.first), gate = CallGate()
+        let entry = try #require(fixture.committed.first?.entryID)
+        let credential = try #require(fixture.call.clientSession?.credential)
+        if microphoneOn {
+            fixture.call.toggleMute()
+            try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        }
+        hardware.send(.becameActive(otherAudioPlaying: true))
+        #expect(fixture.call.isConnected && media.microphoneEnabled == microphoneOn)
+        media.stopGate = gate
+        defer { gate.release() }
+        if microphoneOn { hardware.send(.takenOverByAnotherApp) }
+        else { media.emit(.audioSystem(.takenOverByAnotherApp)) }
+        #expect(fixture.call.currentRoomID == nil && !media.gate.isValid && !media.microphoneEnabled)
+        #expect(!fixture.call.canSendChat && !fixture.call.canResumeAudio && fixture.call.isMuted)
+        try await eventually { gate.entered && fixture.cleanups.count == 1 }
+        #expect(fixture.cleanups.first?.entry == entry && fixture.cleanups.first?.room == "friends")
+        #expect(fixture.cleanups.first?.credential == credential)
+        gate.release()
+        try await eventually { fixture.call.phase == .idle }
+        hardware.send(.takenOverByAnotherApp)
+        hardware.send(.resumeRecommended)
+        hardware.send(.becameActive(otherAudioPlaying: false))
+        media.emit(.reconnected)
+        #expect(fixture.call.phase == .idle && fixture.call.errorMessage == ClientFailure(.audioTakenOver))
+        #expect(media.resumeAttempts == 0 && fixture.committed.count == 1 && fixture.cleanups.count == 1)
+        try await fixture.active()
+        media.emit(.audioSystem(.takenOverByAnotherApp))
+        #expect(fixture.call.isConnected && fixture.call.isMuted && fixture.call.errorMessage == nil)
+        #expect(fixture.committed.last?.entryID != entry && fixture.cleanups.count == 1)
+        await fixture.call.shutdown()
+    }
+
+    @Test func externalAudioTakeoverCancelsAnInFlightRoomSwitch() async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware), gate = CallGate()
+        try await fixture.active()
+        fixture.authorizing = gate
+        let joining = Task { try await fixture.start("room-next") }
+        try await eventually { gate.entered }
+        hardware.send(.takenOverByAnotherApp)
+        gate.release()
+        await #expect(throws: CancellationError.self) { try await joining.value }
+        try await eventually { fixture.call.phase == .idle }
+        #expect(fixture.call.currentRoomID == nil && fixture.medias.count == 1)
+        #expect(Set(fixture.cleanups.map(\.entry)) == Set(fixture.committed.map(\.entryID)) && fixture.cleanups.count == 2)
+        #expect(fixture.call.errorMessage == ClientFailure(.audioTakenOver))
+    }
+
+    @Test func externalAudioTakeoverCancelsAnInFlightMicrophoneRequest() async throws {
+        let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware), gate = CallGate()
+        try await fixture.active()
+        let media = try #require(fixture.medias.first)
+        fixture.microphoneAccessGate = gate
+        fixture.call.toggleMute()
+        try await eventually { gate.entered }
+        hardware.send(.takenOverByAnotherApp)
+        gate.release()
+        hardware.send(.resumeRecommended)
+        try await eventually { fixture.call.phase == .idle }
+        #expect(fixture.call.isMuted && !media.microphoneChanges.contains(true) && media.resumeAttempts == 0)
+        #expect(fixture.cleanups.count == 1 && fixture.call.errorMessage == ClientFailure(.audioTakenOver))
     }
 
     @Test(arguments: [CallAudioSystemEvent.interrupted, .routeChanged])
@@ -1374,6 +1514,27 @@ struct CallAudioLifecycleTests {
     }
 }
 
+/// Used by the loopback admission integration test with a real room API and simulated audio hardware.
+@MainActor
+func verifyAudioTakeoverRevokesAdmission(login: ClientSession) async throws {
+    let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
+    var dependencies = fixture.dependencies()
+    dependencies.makeAPI = { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) }
+    let call = CallController(dependencies: dependencies)
+    call.setClientSession(login)
+    defer { call.leave() }
+    try await call.startJoin(room: .loading(id: "friends"))
+    try await eventually { call.isConnected }
+    let admission = try #require(call.chat.admission)
+    let api = APIClient(baseURL: login.connection.apiURL, credential: login.credential)
+    defer { api.close() }
+    #expect(try await !api.freshMediaToken(admission).isEmpty)
+    hardware.send(.takenOverByAnotherApp)
+    try await eventually { call.phase == .idle }
+    #expect(call.errorMessage == ClientFailure(.audioTakenOver))
+    await #expect(throws: ClientFailure(.admissionChanged, httpStatus: 409)) { try await api.freshMediaToken(admission) }
+}
+
 @MainActor
 private final class RealGroupCallAPI: CallRoomAPI {
     let endpoint: URL
@@ -1410,6 +1571,7 @@ private final class RealGroupCallAPI: CallRoomAPI {
         "participant_identity": "member03.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600,
     ]), connection: ServerConnection(apiURL: endpoint, passkeyOrigin: testServerConnection.passkeyOrigin))
     let api = RealGroupCallAPI(endpoint: endpoint, login: login)
+    let hardware = TestCallAudioHardware()
     let media = TestCallMedia(event: { _ in })
     var receive: (@MainActor (CallMediaEvent) -> Void)?
     let dependencies = CallDependencies(authorizeIdentity: { true }, prepare: {}, makeAPI: { _ in api }, makeMedia: { _, callback in
@@ -1419,7 +1581,7 @@ private final class RealGroupCallAPI: CallRoomAPI {
             onPause: callbacks.pause, onInstall: callbacks.install, onReady: callbacks.ready, onFailure: callbacks.failed,
             approveRoster: { _ in V5Crypto.hash(Data("verified fixture roster".utf8)) },
             authorizationDeadline: { .now.advanced(by: .seconds(60)) }, authorizeMedia: callbacks.authorizeMedia)
-    }, validateAudioPreset: { _ in })
+    }, validateAudioPreset: { _ in }, makeAudio: { hardware })
     let call = CallController(dependencies: dependencies)
     call.setClientSession(login)
     do {
@@ -1434,8 +1596,24 @@ private final class RealGroupCallAPI: CallRoomAPI {
         try await eventually { call.phase == .active && media.senderKeys != firstKeys }
         #expect(call.chat.draft == "preserve across rekey" && call.isMuted)
         #expect(!media.microphoneEnabled && call.errorMessage == nil)
-        await call.shutdown()
-        #expect(call.phase == .idle && !call.hasPendingWork && media.senderKeys.isEmpty)
+        let reconnectedKeys = media.senderKeys
+        let installations = media.installations
+        call.toggleMute()
+        try await eventually { media.microphoneEnabled && !call.isChangingMicrophone }
+        hardware.send(.interrupted)
+        try await eventually { !media.hasMicrophone }
+        // Remain interrupted beyond the lifetime of an already issued media lease.
+        try await Task.sleep(for: .milliseconds(3_100))
+        #expect(call.hasSession && !call.canSendChat && call.isMuted && media.installations == installations)
+        hardware.send(.becameActive(otherAudioPlaying: false))
+        try await eventually { call.isConnected && media.senderKeys != reconnectedKeys }
+        #expect(call.isMuted && !media.microphoneEnabled && call.chat.draft == "preserve across rekey")
+        receive?(.reconnecting)
+        hardware.send(.takenOverByAnotherApp)
+        receive?(.reconnected)
+        hardware.send(.resumeRecommended)
+        try await eventually { call.phase == .idle }
+        #expect(call.errorMessage == ClientFailure(.audioTakenOver) && !call.hasPendingWork && media.senderKeys.isEmpty)
     } catch {
         await call.shutdown()
         throw error

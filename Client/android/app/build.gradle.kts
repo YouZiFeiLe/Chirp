@@ -9,11 +9,6 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val signingDirectory = rootProject.file("signing")
-val releaseSigning = Properties().apply {
-    signingDirectory.resolve("release.properties").inputStream().use { load(it) }
-}
-
 val rnnoiseDirectory = layout.buildDirectory.dir("generated/rnnoise")
 abstract class PrepareAuthorizationTrust : DefaultTask() {
     @get:InputFile @get:PathSensitive(PathSensitivity.NONE)
@@ -105,8 +100,13 @@ android {
     sourceSets["test"].resources.srcDir(rootProject.file("../../internal/identity/testdata"))
     sourceSets["androidTest"].assets.srcDir(rootProject.file("../../internal/identity/testdata"))
 
-    signingConfigs {
-        create("release") {
+    // GitHub source snapshots omit the private release signing directory.
+    val signingDirectory = rootProject.file("signing")
+    val releaseSigningConfig = if (signingDirectory.exists()) {
+        val releaseSigning = Properties().apply {
+            signingDirectory.resolve("release.properties").inputStream().use { load(it) }
+        }
+        signingConfigs.create("release") {
             storeFile = signingDirectory.resolve(releaseSigning.getProperty("storeFile"))
             storeType = releaseSigning.getProperty("storeType")
             storePassword = releaseSigning.getProperty("storePassword")
@@ -116,11 +116,11 @@ android {
             enableV2Signing = true
             enableV3Signing = true
         }
-    }
+    } else null
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = releaseSigningConfig
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))

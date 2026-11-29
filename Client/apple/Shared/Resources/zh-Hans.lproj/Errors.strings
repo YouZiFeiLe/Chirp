@@ -140,6 +140,7 @@
 "CLIENT_AUDIO_DEVICE_CHANGE_FAILED" = "无法切换音频设备，请检查设备连接。";
 "CLIENT_MICROPHONE_TEST_FAILED" = "麦克风测试未完成，请停止后重试。";
 "CLIENT_AUDIO_SERVICES_RESET" = "系统音频服务已重置，请重新加入语音。";
+"CLIENT_AUDIO_TAKEN_OVER" = "其他应用占用了音频，已自动离开房间。你可以手动重新加入。";
 "CLIENT_AUDIO_DECRYPTION_RECOVERY_FAILED" = "音轨持续无法解密，请重新加入语音。";
 "ATTACHMENT_CANCELLED" = "发送方已取消此附件。";
 "ATTACHMENT_EXPIRED" = "附件已过期，请让发送方重新选择文件发送。";
