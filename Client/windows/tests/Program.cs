@@ -91,6 +91,11 @@ using (var service = new AudioService())
     Check(service.Renew("entry-A", "group", until, 1) && service.Permitted("entry-A", "group"), "matching admission lease");
     Check(!service.Renew("entry-B", "group", until, 9), "foreign admission renewal");
     Check(service.Renew("entry-A", "group", 0, 3) && !service.Renew("entry-A", "group", until, 2) && !service.Permitted("entry-A", "group"), "revocation beats delayed snapshot");
+    service.StartCapture("group");
+    Check(!service.HasInput, "a withdrawn lease skips capture while the roster is verified");
+    Check(service.Renew("entry-A", "new-group", until, 4), "fresh verified group");
+    service.StartCapture("group");
+    Check(!service.HasInput && service.Permitted("entry-A", "new-group"), "a delayed start cannot capture for a previous roster");
     service.BeginEntry("entry-B");
     Check(!service.Renew("entry-A", "group", until, 4), "previous admission cannot renew");
 }

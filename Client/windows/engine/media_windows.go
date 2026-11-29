@@ -518,7 +518,7 @@ func (m *mediaSession) mute(value bool) error {
 	m.mu.Lock()
 	if !value && (m.closed || ticks() >= m.until) {
 		m.mu.Unlock()
-		return errors.New("CONTENT_PAUSED")
+		return errContentPaused
 	}
 	m.muted = value
 	m.recordLocked("microphoneChanged")
@@ -555,10 +555,9 @@ func (m *mediaSession) publishMicrophone() error {
 	m.pub = pub
 	allowed := !m.closed && !m.muted && !m.audioSuspended && version == m.version && ticks() < m.until
 	m.mu.Unlock()
+	// Publication succeeded. A concurrent lease withdrawal silences the track
+	// until a fresh grant, without undoing the user's successful unmute.
 	pub.SetMuted(!allowed)
-	if !allowed {
-		return errContentPaused
-	}
 	return nil
 }
 func (m *mediaSession) capture(id string, packet []byte, audioLevel *uint8) {

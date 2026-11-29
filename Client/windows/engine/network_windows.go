@@ -25,7 +25,7 @@ import (
 )
 
 const version = "2026.11.29"
-const build = 3
+const build = 4
 
 type obj = map[string]any
 

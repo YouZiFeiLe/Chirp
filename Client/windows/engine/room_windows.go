@@ -505,12 +505,15 @@ func (r *activeRoom) applySnapshot(s group.Snapshot, started int64) error {
 	return nil
 }
 func (r *activeRoom) rejectSnapshot(reason error) error {
-	return errors.Join(reason, r.retireRound(true))
+	err := r.retireRound(true)
+	r.media.forceMute()
+	return errors.Join(reason, err)
 }
 
 // Close the lease worker and the final media write gate together, before
-// exposing a different roster or touching the native MLS state.
-func (r *activeRoom) retireRound(mute bool) error {
+// exposing a different roster or touching the native MLS state. A valid
+// generation change pauses transmission without changing local mic intent.
+func (r *activeRoom) retireRound(rosterChanged bool) error {
 	m := r.media
 	r.pulses.mu.Lock()
 	m.mu.Lock()
@@ -518,7 +521,6 @@ func (r *activeRoom) retireRound(mute bool) error {
 	if r.snap.Generation != 0 {
 		m.blockedGroup = groupID(r.snap)
 	}
-	m.muted = m.muted || mute
 	m.retireLocked()
 	m.refresh.Store(false)
 	m.mu.Unlock()
@@ -531,7 +533,7 @@ func (r *activeRoom) retireRound(mute bool) error {
 		r.n.close()
 		return errors.Join(invalid, err)
 	}
-	if mute {
+	if rosterChanged {
 		r.verificationChanged()
 		clear(r.statements)
 		m.applyMicrophone()

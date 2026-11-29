@@ -161,6 +161,8 @@ internal sealed class AudioService : IDisposable
         lease = deadline;
         if (group == value) return;
         group = value;
+        // A recorder from before the pause must be reopened, even if the same group resumes.
+        captureGroup = ""; filled = 0;
         foreach (var decoder in decoders.Values) decoder.Dispose();
         decoders.Clear(); mixer.Clear();
     }
@@ -172,7 +174,8 @@ internal sealed class AudioService : IDisposable
         {
             lock (sync)
             {
-                if (!probe && (id.Length == 0 || group != id || Now >= lease)) throw new IOException("CONTENT_PAUSED");
+                // A lease can be withdrawn between the UI's ready check and opening the device.
+                if (!probe && (id.Length == 0 || group != id || Now >= lease)) return;
                 captureGroup = id; testing = probe;
                 if (probe) { test = new MicrophoneClip(); testUntil = Now + 10_000; }
                 if (!Communications)

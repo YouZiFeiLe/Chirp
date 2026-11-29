@@ -485,14 +485,16 @@ public sealed partial class MainPage
         var enable = call.Bool("muted");
         captureFailedEntry = "";
         var entry = ownEntry;
+        JsonNode? next = null;
         changingMicrophone = true;
         try
         {
             if (!enable) audio.StopCapture();
             await Rpc("mute", new { entry, group = call.Str("group"), enabled = !enable });
+            if (ownEntry == entry) next = await Rpc("room");
         }
         finally { changingMicrophone = false; }
-        if (ownEntry == entry) ApplyCall(await Rpc("room"));
+        ApplyCall(next);
     }
     private async Task RoomInfo()
     {
