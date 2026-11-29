@@ -7,24 +7,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
-	_ "modernc.org/sqlite"
 )
 
+const snapshotReaders = 4
+
 type Server struct {
-	db       *sql.DB
-	key      ed25519.PrivateKey
-	origin   string
-	mu       sync.Mutex
-	now      func() time.Time
-	requests chan struct{}
+	db            *sql.DB
+	key           ed25519.PrivateKey
+	origin        string
+	now           func() time.Time
+	readers       chan *historyConn
+	checks        chan *historyConn
+	writer        chan *historyConn
+	writeRequests chan struct{}
+	connections   []*historyConn
 }
 
 func Open(path, origin string, key ed25519.PrivateKey) (*Server, error) {
@@ -33,181 +35,236 @@ func Open(path, origin string, key ed25519.PrivateKey) (*Server, error) {
 	if err != nil || normalized != origin || len(encodedOrigin) > 2048 || len(key) != ed25519.PrivateKeySize {
 		return nil, ErrInvalid
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := openDatabase(path, true)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
-		CREATE TABLE IF NOT EXISTS authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL);`); err != nil {
-		db.Close()
+	s := &Server{
+		db: db, origin: origin, key: append(ed25519.PrivateKey(nil), key...), now: time.Now,
+		readers:       make(chan *historyConn, snapshotReaders),
+		checks:        make(chan *historyConn, 1),
+		writer:        make(chan *historyConn, 1),
+		writeRequests: make(chan struct{}, 2),
+	}
+	// One extra connection remains available for health checks.
+	db.SetMaxOpenConns(snapshotReaders + 3)
+	ctx := context.Background()
+	if err = changeLayout(ctx, db, origin, false); err != nil {
+		s.Close()
 		return nil, err
 	}
-	return &Server{db: db, key: append(ed25519.PrivateKey(nil), key...), origin: origin, now: time.Now, requests: make(chan struct{}, 2)}, nil
+	for _, pool := range []chan *historyConn{s.readers, s.checks, s.writer} {
+		for range cap(pool) {
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				s.Close()
+				return nil, err
+			}
+			c := &historyConn{Conn: conn}
+			s.connections = append(s.connections, c)
+			pool <- c
+		}
+	}
+	return s, nil
 }
 
-func (s *Server) Close() error { return s.db.Close() }
+func (s *Server) Close() error {
+	for _, c := range s.connections {
+		_ = c.Close()
+	}
+	return s.db.Close()
+}
 
 func (s *Server) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
-
-func (s *Server) tryRequest() bool {
-	select {
-	case s.requests <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if s.db.PingContext(r.Context()) != nil {
+		if s.Ping(r.Context()) != nil {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("POST /v5/snapshot", s.snapshot)
-	mux.HandleFunc("POST /v5/append", s.appendEvent)
+	mux.HandleFunc("POST /v5/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case c := <-s.readers:
+			defer func() { s.readers <- c }()
+			s.snapshot(w, r, c)
+		default:
+			http.Error(w, "busy", http.StatusTooManyRequests)
+		}
+	})
+	mux.HandleFunc("POST /v5/append", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.writeRequests <- struct{}{}:
+			defer func() { <-s.writeRequests }()
+			s.appendEvent(w, r)
+		default:
+			http.Error(w, "busy", http.StatusTooManyRequests)
+		}
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.URL.Path != "/healthz" {
-			if !s.tryRequest() {
-				http.Error(w, "busy", http.StatusTooManyRequests)
-				return
-			}
-			defer func() { <-s.requests }()
-		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
 func read(w http.ResponseWriter, r *http.Request, value any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
-	d.DisallowUnknownFields()
-	if d.Decode(value) != nil || d.Decode(new(any)) != io.EOF {
+	if !decodeJSON(http.MaxBytesReader(w, r.Body, 65536), value) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return false
 	}
 	return true
 }
 
-func (s *Server) account(ctx context.Context, root string) (Account, error) {
-	account := Account{Root: root, Records: []Record{}}
-	var data []byte
-	err := s.db.QueryRowContext(ctx, "SELECT document FROM authorization_accounts WHERE root=?", root).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return account, nil
-	}
+// readHistories reads all requested roots at one committed WAL snapshot.
+func (s *Server) readHistories(ctx context.Context, c *historyConn, roots []string) ([]*history, error) {
+	tx, err := c.begin(ctx, true)
 	if err != nil {
-		return account, err
+		return nil, err
 	}
-	err = json.Unmarshal(data, &account)
-	return account, err
+	defer tx.Rollback()
+	histories := make([]*history, 0, len(roots))
+	for _, root := range roots {
+		h, err := c.get(ctx, tx, s.origin, root)
+		if err != nil {
+			return nil, err
+		}
+		histories = append(histories, h)
+	}
+	return histories, tx.Commit()
 }
 
-// DeviceRevoked verifies the committed history at each event's acceptance time.
+// Tie the issue time to a WAL snapshot that was still current at that instant.
+// A concurrent commit during cold replay gets one retry before failing closed.
+func (s *Server) currentHistories(ctx context.Context, c *historyConn, roots []string) ([]*history, time.Time, error) {
+	for range 2 {
+		histories, err := s.readHistories(ctx, c, roots)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		issuedAt := s.now()
+		var current int64
+		if err = c.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&current); err != nil {
+			return nil, time.Time{}, err
+		}
+		if current == c.generation {
+			return histories, issuedAt, nil
+		}
+	}
+	return nil, time.Time{}, errors.New("authorization database changed during snapshot")
+}
+
 func (s *Server) DeviceRevoked(ctx context.Context, root, deviceKey string) (bool, error) {
-	if !s.tryRequest() {
+	select {
+	case c := <-s.checks:
+		defer func() { s.checks <- c }()
+		h, err := s.readHistories(ctx, c, []string{root})
+		if err != nil {
+			return false, err
+		}
+		return h[0].state.Revoked[deviceKey], nil
+	default:
 		return false, errors.New("authorization service is busy")
 	}
-	defer func() { <-s.requests }()
-	account, err := s.account(ctx, root)
-	if err != nil {
-		return false, err
-	}
-	if account.Root != root {
-		return false, ErrInvalid
-	}
-	state, err := Replay(s.origin, account)
-	if err != nil {
-		return false, err
-	}
-	return state.Revoked[deviceKey], nil
 }
 
 func (s *Server) appendEvent(w http.ResponseWriter, r *http.Request) {
-	var event Event
-	if !read(w, r, &event) {
+	var e Event
+	if !read(w, r, &e) {
 		return
 	}
-	if event.Origin != s.origin {
+	if e.Origin != s.origin {
 		http.Error(w, "invalid origin", http.StatusForbidden)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	account, err := s.account(r.Context(), event.Signer.AccountKey)
-	if err != nil {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	if _, ok := identity.Bytes(e.Signer.AccountKey, 32); !ok {
+		http.Error(w, "invalid signer", http.StatusForbidden)
 		return
 	}
-	// A retry of an already committed operation must not create a new event.
-	if event.Version > 0 && event.Version <= int64(len(account.Records)) && account.Records[event.Version-1].Event.Hash() == event.Hash() {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	state, err := Replay(s.origin, account)
-	if err != nil {
-		http.Error(w, "invalid history", http.StatusServiceUnavailable)
-		return
-	}
-	now := s.now()
-	if len(account.Records) > 0 && now.Unix() < account.Records[len(account.Records)-1].AcceptedAt {
-		http.Error(w, "authority clock moved backwards", http.StatusServiceUnavailable)
-		return
-	}
-	if err = state.Apply(event, now); err != nil {
-		status := http.StatusForbidden
-		if errors.Is(err, ErrConflict) {
-			status = http.StatusConflict
-		}
-		http.Error(w, "rejected transition", status)
-		return
-	}
-	if len(account.Records) == 0 {
-		var count int
-		if s.db.QueryRowContext(r.Context(), "SELECT count(*) FROM authorization_accounts").Scan(&count) != nil || count >= 4096 {
-			http.Error(w, "capacity reached", http.StatusServiceUnavailable)
+	select {
+	case c := <-s.writer:
+		defer func() { s.writer <- c }()
+		if err := s.append(r.Context(), c, e); err != nil {
+			status := http.StatusServiceUnavailable
+			switch {
+			case errors.Is(err, ErrConflict):
+				status = http.StatusConflict
+			case errors.Is(err, ErrInvalid):
+				status = http.StatusForbidden
+			}
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
-	}
-	previous, err := json.Marshal(account)
-	if err != nil {
-		http.Error(w, "invalid history", http.StatusServiceUnavailable)
-		return
-	}
-	newAccount := len(account.Records) == 0
-	account.Records = append(account.Records, Record{Event: event, AcceptedAt: now.Unix()})
-	data, err := json.Marshal(account)
-	if err == nil && (len(data) > 2*1024*1024 || (event.Operation != "revoke" && len(data) > 512*1024)) {
-		err = ErrInvalid
-	}
-	var changed int64
-	if err == nil {
-		// The database, not the process mutex, arbitrates writers. A second
-		// process must never overwrite a concurrent committed revocation.
-		var result sql.Result
-		if newAccount {
-			result, err = s.db.ExecContext(r.Context(), "INSERT INTO authorization_accounts(root,document) VALUES(?,?) ON CONFLICT(root) DO NOTHING", account.Root, data)
-		} else {
-			result, err = s.db.ExecContext(r.Context(), "UPDATE authorization_accounts SET document=? WHERE root=? AND document=?", data, account.Root, previous)
-		}
-		if err == nil {
-			changed, err = result.RowsAffected()
-		}
-	}
-	if err != nil {
+		w.WriteHeader(http.StatusNoContent)
+	case <-r.Context().Done():
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-		return
 	}
-	if changed != 1 {
-		http.Error(w, "authorization head changed", http.StatusConflict)
-		return
+}
+
+func (s *Server) append(ctx context.Context, c *historyConn, e Event) (err error) {
+	tx, err := c.begin(ctx, false) // BEGIN IMMEDIATE also serializes independent server processes.
+	if err != nil {
+		return err
 	}
-	w.WriteHeader(http.StatusNoContent)
+	defer tx.Rollback()
+	h, err := c.get(ctx, tx, s.origin, e.Signer.AccountKey)
+	if err != nil {
+		return err
+	}
+	if e.Version > 0 && e.Version <= h.state.Version && h.account.Records[e.Version-1].Event.Hash() == e.Hash() {
+		return nil
+	}
+	now := s.now().Unix()
+	if now < h.lastTime() {
+		return errors.New("authority clock moved backwards")
+	}
+	record := Record{Event: e, AcceptedAt: now}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	version := h.state.Version
+	if err = h.add(s.origin, record, len(data)); err != nil {
+		return err
+	}
+	// The writer owns this mutable copy. A failed statement or commit must
+	// discard it; readers use other connections and immutable copies.
+	defer func() {
+		if err != nil {
+			c.recent = nil
+		}
+	}()
+	if version == 0 {
+		var count int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM authorization_accounts").Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxAccounts && !h.exists {
+			return errCapacity
+		}
+		if !h.exists {
+			if err = execOne(ctx, tx, insertHead, h.account.Root); err != nil {
+				return err
+			}
+			h.exists = true
+		}
+	}
+	if err = execOne(ctx, tx, insertRecord, h.account.Root, e.Version, data); err != nil {
+		return err
+	}
+	if err = execOne(ctx, tx, advanceHead, e.Version, h.state.Head, h.receipt(e.Version), h.account.Root, version, e.PreviousHash, h.receipt(version)); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if version == 0 {
+		c.remember(h)
+	}
+	return nil
 }
 
 type SnapshotRequest struct {
@@ -238,6 +295,7 @@ type Snapshot struct {
 }
 
 type Envelope struct {
+	Kind      string `json:"kind,omitempty"`
 	Payload   string `json:"payload"`
 	Signature string `json:"signature"`
 }
@@ -246,7 +304,7 @@ func SnapshotMessage(origin, nonce string, payload []byte) []byte {
 	return identity.Message("Chirp authorization snapshot v5", origin, nonce, identity.Hash(payload))
 }
 
-func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
+func (s *Server) snapshot(w http.ResponseWriter, r *http.Request, c *historyConn) {
 	var request SnapshotRequest
 	if !read(w, r, &request) {
 		return
@@ -274,49 +332,68 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid read proof", http.StatusForbidden)
 		return
 	}
-	s.mu.Lock()
-	result := Snapshot{Protocol: 5, Origin: s.origin, Nonce: request.Nonce, IssuedAt: now.Unix(), Accounts: []Account{}}
-	for _, root := range request.Roots {
-		account, err := s.account(r.Context(), root)
-		if err != nil {
-			s.mu.Unlock()
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		state, replayErr := Replay(s.origin, account)
-		if replayErr != nil {
-			s.mu.Unlock()
-			http.Error(w, "invalid history", http.StatusServiceUnavailable)
-			return
-		}
-		// Peers need the complete signed sequence and device transitions, not
-		// somebody else's contact list. The digest preserves event signatures
-		// and the checkpoint chain without disclosing private social bodies.
-		if request.Device == nil || request.Device.AccountKey != root || !state.Active(*request.Device, now) {
-			for i := range account.Records {
-				event := &account.Records[i].Event
-				if event.Social != nil {
-					event.SocialHash = event.Social.Hash()
-					event.Social = nil
-				}
-			}
-		}
-		result.Accounts = append(result.Accounts, account)
+	cursors, err := parseCursors(r.Header, request.Roots)
+	if err != nil {
+		http.Error(w, "invalid cursors", http.StatusBadRequest)
+		return
 	}
-	result.IssuedAt = s.now().Unix()
-	s.mu.Unlock()
-	for _, account := range result.Accounts {
-		if len(account.Records) > 0 && account.Records[len(account.Records)-1].AcceptedAt > result.IssuedAt {
+	histories, now, err := s.currentHistories(r.Context(), c, request.Roots)
+	if err != nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if request.Device != nil && (request.SignedAt < now.Add(-time.Minute).Unix() || request.SignedAt > now.Add(time.Minute).Unix()) {
+		http.Error(w, "expired read proof", http.StatusForbidden)
+		return
+	}
+	private := make([]bool, len(histories))
+	useDelta := cursors != nil
+	for i, h := range histories {
+		if h.lastTime() > now.Unix() {
 			http.Error(w, "authority clock moved backwards", http.StatusServiceUnavailable)
 			return
 		}
+		private[i] = request.Device != nil && request.Device.AccountKey == h.account.Root && h.state.Active(*request.Device, now)
+		if cursors != nil {
+			base := cursors[h.account.Root]
+			if base.Version > h.state.Version || base.Receipt != h.receipt(base.Version) {
+				http.Error(w, "authorization prefix changed", http.StatusConflict)
+				return
+			}
+			if base.Private != private[i] {
+				useDelta = false
+			}
+		}
 	}
-	payload, err := json.Marshal(result)
+	var payload []byte
+	kind := ""
+	if useDelta {
+		result := changesSnapshot{Protocol: 5, Origin: s.origin, Nonce: request.Nonce, IssuedAt: now.Unix()}
+		for i, h := range histories {
+			base := cursors[h.account.Root]
+			head := historyCursor{h.state.Version, h.receipt(h.state.Version), private[i]}
+			result.Accounts = append(result.Accounts, accountChanges{h.account.Root, base, head, h.recordsSince(base.Version, private[i])})
+		}
+		payload, err = json.Marshal(result)
+		kind = "changes"
+	} else {
+		result := Snapshot{Protocol: 5, Origin: s.origin, Nonce: request.Nonce, IssuedAt: now.Unix()}
+		for i, h := range histories {
+			result.Accounts = append(result.Accounts, Account{h.account.Root, h.recordsSince(0, private[i])})
+		}
+		payload, err = json.Marshal(result)
+	}
 	if err != nil || len(payload) > 6*1024*1024 {
 		http.Error(w, "snapshot too large", http.StatusServiceUnavailable)
 		return
 	}
-	envelope := Envelope{Payload: base64.StdEncoding.EncodeToString(payload), Signature: identity.Sign(s.key, SnapshotMessage(s.origin, request.Nonce, payload))}
+	var message []byte
+	if useDelta {
+		message = changesMessage(s.origin, request.Nonce, payload)
+	} else {
+		message = SnapshotMessage(s.origin, request.Nonce, payload)
+	}
+	envelope := Envelope{Payload: base64.StdEncoding.EncodeToString(payload), Signature: identity.Sign(s.key, message), Kind: kind}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(envelope)
 }

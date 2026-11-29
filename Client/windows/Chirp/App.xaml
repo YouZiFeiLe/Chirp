@@ -8,81 +8,209 @@
     </ResourceDictionary.MergedDictionaries>
     <ResourceDictionary.ThemeDictionaries>
       <ResourceDictionary x:Key="Light">
-        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
-          <GradientStop Color="#78A9E3"/><GradientStop Color="#AAE8E2" Offset="0.4"/>
-          <GradientStop Color="#80D9BF" Offset="0.68"/><GradientStop Color="#EAC89B" Offset="1"/>
+        <Color x:Key="SystemAccentColor">#246448</Color>
+        <Color x:Key="SystemAccentColorDark1">#246448</Color>
+        <Color x:Key="SystemAccentColorDark2">#1E553D</Color>
+        <Color x:Key="SystemAccentColorDark3">#184430</Color>
+        <Color x:Key="SystemAccentColorLight1">#357A5B</Color>
+        <Color x:Key="SystemAccentColorLight2">#4A8E6E</Color>
+        <Color x:Key="SystemAccentColorLight3">#A9DAB5</Color>
+        <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#246448" Opacity="0.9"/>
+        <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#246448" Opacity="0.8"/>
+        <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#1E553D"/>
+        <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#357A5B"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" Color="#E6FFFFFF"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorSelectedTextBrush" Color="#FFFFFF"/>
+        <LinearGradientBrush x:Key="TextControlElevationBorderFocusedBrush" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
+          <LinearGradientBrush.RelativeTransform>
+            <ScaleTransform ScaleY="-1" CenterY="0.5"/>
+          </LinearGradientBrush.RelativeTransform>
+          <LinearGradientBrush.GradientStops>
+            <GradientStop Offset="1.0" Color="#246448"/>
+            <GradientStop Offset="1.0" Color="#0F000000"/>
+          </LinearGradientBrush.GradientStops>
         </LinearGradientBrush>
-        <SolidColorBrush x:Key="PageBrush" Color="#F4F6F6"/>
+        <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="TextControlElevationBorderFocusedBrush"/>
+        <StaticResource x:Key="AccentButtonBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="AccentButtonBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="AccentButtonBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="AccentButtonForeground" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForeground" ResourceKey="AccentTextFillColorPrimaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForegroundPointerOver" ResourceKey="AccentTextFillColorSecondaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForegroundPressed" ResourceKey="AccentTextFillColorTertiaryBrush"/>
+        <StaticResource x:Key="NavigationViewSelectionIndicatorForeground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderTrackValueFillPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="SliderTrackValueFillPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillChecked" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="InfoBadgeBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ProgressBarForeground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ProgressRingForegroundThemeBrush" ResourceKey="AccentFillColorDefaultBrush"/>
+        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
+          <GradientStop Color="#477C5C"/><GradientStop Color="#246448" Offset="0.48"/>
+          <GradientStop Color="#5C8D6B" Offset="1"/>
+        </LinearGradientBrush>
+        <SolidColorBrush x:Key="PageBrush" Color="#F4F6F2"/>
         <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="SubtleBrush" Color="#E9EEEF"/>
-        <SolidColorBrush x:Key="EdgeBrush" Color="#D9E1E2"/>
-        <SolidColorBrush x:Key="InkBrush" Color="#18282D"/>
-        <SolidColorBrush x:Key="QuietBrush" Color="#51636A"/>
-        <SolidColorBrush x:Key="OwnMessageBrush" Color="#DDF1ED"/>
-        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#006B59"/>
-        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#DDF4EC"/>
+        <SolidColorBrush x:Key="SubtleBrush" Color="#E8F0E7"/>
+        <SolidColorBrush x:Key="EdgeBrush" Color="#D5DED3"/>
+        <SolidColorBrush x:Key="InkBrush" Color="#1C3028"/>
+        <SolidColorBrush x:Key="QuietBrush" Color="#5C6D62"/>
+        <SolidColorBrush x:Key="OwnMessageBrush" Color="#DAEADA"/>
+        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#E2EEE2"/>
         <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#FBEDEA"/>
         <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#FBE1DD"/>
         <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#AA5852"/>
         <LinearGradientBrush x:Key="RoomCoverBrush" StartPoint="0,0" EndPoint="1,0.8">
-          <GradientStop Color="#E0F2ED"/><GradientStop Color="#F4F7F4" Offset="0.58"/><GradientStop Color="#E5EFF1" Offset="1"/>
+          <GradientStop Color="#E2EEE2"/><GradientStop Color="#EBF2EA" Offset="0.58"/><GradientStop Color="#F4F6F2" Offset="1"/>
         </LinearGradientBrush>
         <LinearGradientBrush x:Key="RoomRibbonBrush" StartPoint="0,0" EndPoint="1,0.3">
-          <GradientStop Color="#527F90"/><GradientStop Color="#23857D" Offset="0.56"/><GradientStop Color="#BD8955" Offset="1"/>
+          <GradientStop Color="#477C5C"/><GradientStop Color="#246448" Offset="0.56"/><GradientStop Color="#74946E" Offset="1"/>
         </LinearGradientBrush>
-        <StaticResource x:Key="BrandBrush" ResourceKey="AccentTextFillColorPrimaryBrush"/>
-        <SolidColorBrush x:Key="DangerBrush" Color="#A8243A"/>
-        <SolidColorBrush x:Key="SignInTextBrush" Color="#F5FBF8"/>
-        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#C0DBD9"/>
-        <SolidColorBrush x:Key="Avatar0Fill" Color="#E0E6FC"/>
-        <SolidColorBrush x:Key="Avatar0Ink" Color="#3B4A96"/>
-        <SolidColorBrush x:Key="Avatar1Fill" Color="#DCEFEA"/>
-        <SolidColorBrush x:Key="Avatar1Ink" Color="#205B50"/>
-        <SolidColorBrush x:Key="Avatar2Fill" Color="#EEE2F5"/>
-        <SolidColorBrush x:Key="Avatar2Ink" Color="#6D3C80"/>
-        <SolidColorBrush x:Key="Avatar3Fill" Color="#F5E8DE"/>
-        <SolidColorBrush x:Key="Avatar3Ink" Color="#79472B"/>
+        <SolidColorBrush x:Key="BrandBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="DangerBrush" Color="#AF403D"/>
+        <SolidColorBrush x:Key="SignInTextBrush" Color="#1C3028"/>
+        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#526459"/>
+        <SolidColorBrush x:Key="Avatar0Fill" Color="#E4EBDE"/>
+        <SolidColorBrush x:Key="Avatar0Ink" Color="#47603E"/>
+        <SolidColorBrush x:Key="Avatar1Fill" Color="#EBE5DD"/>
+        <SolidColorBrush x:Key="Avatar1Ink" Color="#77604A"/>
+        <SolidColorBrush x:Key="Avatar2Fill" Color="#E5E7ED"/>
+        <SolidColorBrush x:Key="Avatar2Ink" Color="#56617B"/>
+        <SolidColorBrush x:Key="Avatar3Fill" Color="#ECE3E2"/>
+        <SolidColorBrush x:Key="Avatar3Ink" Color="#815A55"/>
         <LinearGradientBrush x:Key="SignInBackdropBrush" StartPoint="0,0" EndPoint="1,1">
-          <GradientStop Color="#102F39"/><GradientStop Color="#19484A" Offset="0.54"/><GradientStop Color="#0C3037" Offset="1"/>
+          <GradientStop Color="#E2EEE2"/><GradientStop Color="#E8F0E7" Offset="0.54"/><GradientStop Color="#DCE9DC" Offset="1"/>
         </LinearGradientBrush>
         <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>
       </ResourceDictionary>
       <ResourceDictionary x:Key="Dark">
-        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
-          <GradientStop Color="#78A9E3"/><GradientStop Color="#AAE8E2" Offset="0.4"/>
-          <GradientStop Color="#80D9BF" Offset="0.68"/><GradientStop Color="#EAC89B" Offset="1"/>
+        <Color x:Key="SystemAccentColor">#246448</Color>
+        <Color x:Key="SystemAccentColorDark1">#246448</Color>
+        <Color x:Key="SystemAccentColorDark2">#1E553D</Color>
+        <Color x:Key="SystemAccentColorDark3">#184430</Color>
+        <Color x:Key="SystemAccentColorLight1">#6BA87E</Color>
+        <Color x:Key="SystemAccentColorLight2">#A9DAB5</Color>
+        <Color x:Key="SystemAccentColorLight3">#A9DAB5</Color>
+        <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" Color="#246448"/>
+        <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#A9DAB5"/>
+        <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#A9DAB5" Opacity="0.9"/>
+        <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#A9DAB5" Opacity="0.8"/>
+        <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#A9DAB5"/>
+        <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#BBE4C5"/>
+        <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#8EC79C"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#123721"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" Color="#CC123721"/>
+        <SolidColorBrush x:Key="TextOnAccentFillColorSelectedTextBrush" Color="#FFFFFF"/>
+        <LinearGradientBrush x:Key="TextControlElevationBorderFocusedBrush" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
+          <LinearGradientBrush.RelativeTransform>
+            <ScaleTransform ScaleY="-1" CenterY="0.5"/>
+          </LinearGradientBrush.RelativeTransform>
+          <LinearGradientBrush.GradientStops>
+            <GradientStop Offset="1.0" Color="#A9DAB5"/>
+            <GradientStop Offset="1.0" Color="#12FFFFFF"/>
+          </LinearGradientBrush.GradientStops>
         </LinearGradientBrush>
-        <SolidColorBrush x:Key="PageBrush" Color="#171D20"/>
-        <SolidColorBrush x:Key="PanelBrush" Color="#21292D"/>
-        <SolidColorBrush x:Key="SubtleBrush" Color="#2B363A"/>
-        <SolidColorBrush x:Key="EdgeBrush" Color="#364246"/>
-        <SolidColorBrush x:Key="InkBrush" Color="#EFF5F4"/>
-        <SolidColorBrush x:Key="QuietBrush" Color="#B4C3C5"/>
-        <SolidColorBrush x:Key="OwnMessageBrush" Color="#22423F"/>
-        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#79E4C6"/>
-        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#193C34"/>
+        <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="TextControlElevationBorderFocusedBrush"/>
+        <StaticResource x:Key="AccentButtonBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="AccentButtonBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="AccentButtonBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="AccentButtonForeground" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForeground" ResourceKey="AccentTextFillColorPrimaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForegroundPointerOver" ResourceKey="AccentTextFillColorSecondaryBrush"/>
+        <StaticResource x:Key="HyperlinkButtonForegroundPressed" ResourceKey="AccentTextFillColorTertiaryBrush"/>
+        <StaticResource x:Key="NavigationViewSelectionIndicatorForeground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderTrackValueFillPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="SliderTrackValueFillPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillChecked" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
+        <StaticResource x:Key="InfoBadgeBackground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ProgressBarForeground" ResourceKey="AccentFillColorDefaultBrush"/>
+        <StaticResource x:Key="ProgressRingForegroundThemeBrush" ResourceKey="AccentFillColorDefaultBrush"/>
+        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
+          <GradientStop Color="#5F9974"/><GradientStop Color="#A9DAB5" Offset="0.45"/>
+          <GradientStop Color="#88B894" Offset="0.75"/><GradientStop Color="#BDD0B2" Offset="1"/>
+        </LinearGradientBrush>
+        <SolidColorBrush x:Key="PageBrush" Color="#101B17"/>
+        <SolidColorBrush x:Key="PanelBrush" Color="#192A23"/>
+        <SolidColorBrush x:Key="SubtleBrush" Color="#223A2E"/>
+        <SolidColorBrush x:Key="EdgeBrush" Color="#365044"/>
+        <SolidColorBrush x:Key="InkBrush" Color="#EDF4EB"/>
+        <SolidColorBrush x:Key="QuietBrush" Color="#AEC2B4"/>
+        <SolidColorBrush x:Key="OwnMessageBrush" Color="#2A4B3A"/>
+        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#A9DAB5"/>
+        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#213C2D"/>
         <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#291F20"/>
         <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#42282B"/>
         <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#E29B92"/>
         <LinearGradientBrush x:Key="RoomCoverBrush" StartPoint="0,0" EndPoint="1,0.8">
-          <GradientStop Color="#173638"/><GradientStop Color="#233C40" Offset="0.58"/><GradientStop Color="#253337" Offset="1"/>
+          <GradientStop Color="#213C2D"/><GradientStop Color="#1C3226" Offset="0.58"/><GradientStop Color="#192A23" Offset="1"/>
         </LinearGradientBrush>
         <StaticResource x:Key="RoomRibbonBrush" ResourceKey="CoverRibbonBrush"/>
-        <StaticResource x:Key="BrandBrush" ResourceKey="AccentTextFillColorPrimaryBrush"/>
-        <SolidColorBrush x:Key="DangerBrush" Color="#FFADB9"/>
-        <SolidColorBrush x:Key="SignInTextBrush" Color="#F5FBF8"/>
-        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#C0DBD9"/>
-        <SolidColorBrush x:Key="Avatar0Fill" Color="#323D65"/>
-        <SolidColorBrush x:Key="Avatar0Ink" Color="#CDD7FF"/>
-        <SolidColorBrush x:Key="Avatar1Fill" Color="#244641"/>
-        <SolidColorBrush x:Key="Avatar1Ink" Color="#A1DDCB"/>
-        <SolidColorBrush x:Key="Avatar2Fill" Color="#47344F"/>
-        <SolidColorBrush x:Key="Avatar2Ink" Color="#E7BAF3"/>
-        <SolidColorBrush x:Key="Avatar3Fill" Color="#514036"/>
-        <SolidColorBrush x:Key="Avatar3Ink" Color="#ECD0B9"/>
+        <SolidColorBrush x:Key="BrandBrush" Color="#A9DAB5"/>
+        <SolidColorBrush x:Key="DangerBrush" Color="#FFB4A8"/>
+        <SolidColorBrush x:Key="SignInTextBrush" Color="#EDF4EB"/>
+        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#AEC2B4"/>
+        <SolidColorBrush x:Key="Avatar0Fill" Color="#334530"/>
+        <SolidColorBrush x:Key="Avatar0Ink" Color="#BDD0B2"/>
+        <SolidColorBrush x:Key="Avatar1Fill" Color="#463C31"/>
+        <SolidColorBrush x:Key="Avatar1Ink" Color="#D6C2AA"/>
+        <SolidColorBrush x:Key="Avatar2Fill" Color="#363B4B"/>
+        <SolidColorBrush x:Key="Avatar2Ink" Color="#BDC6DE"/>
+        <SolidColorBrush x:Key="Avatar3Fill" Color="#4A3534"/>
+        <SolidColorBrush x:Key="Avatar3Ink" Color="#DCBDB7"/>
         <LinearGradientBrush x:Key="SignInBackdropBrush" StartPoint="0,0" EndPoint="1,1">
-          <GradientStop Color="#112A34"/><GradientStop Color="#184244" Offset="0.54"/><GradientStop Color="#102B31" Offset="1"/>
+          <GradientStop Color="#213C2D"/><GradientStop Color="#1C3427" Offset="0.54"/><GradientStop Color="#16291F" Offset="1"/>
         </LinearGradientBrush>
         <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
         <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>

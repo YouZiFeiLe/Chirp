@@ -51,7 +51,7 @@ func (s *Store) approveAdministrator(ctx context.Context, requestID string, boot
 		}
 	}
 	member.IsAdmin = true
-	return member, tx.Commit()
+	return member, s.commitChange(tx, "")
 }
 
 // SetAdministrator requires host access. Role changes invalidate browser sessions.

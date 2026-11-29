@@ -97,6 +97,10 @@ type Snapshot struct {
 }
 
 type Hub struct {
+	// Server.mu protects request references across config, actions and SSE.
+	requests         int
+	lastRequest      time.Time
+	presenceChanged  func()
 	mu               sync.Mutex
 	roomID           string
 	serverID         string
@@ -179,7 +183,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 			}
 			p = &participant{Member: Member{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding}, lastSeen: now, smoothRotation: r.SmoothRotation}
 			h.members[identity] = p
-			h.restartLocked(now, "member_joined")
+			h.rosterChangedLocked(now, "member_joined")
 		}
 		p.lastSeen = now
 		return h.snapshotLocked(identity, now), nil
@@ -189,7 +193,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 	}
 	if r.Operation == "leave" {
 		delete(h.members, identity)
-		h.restartLocked(now, "member_left")
+		h.rosterChangedLocked(now, "member_left")
 		return h.snapshotLocked(identity, now), nil
 	}
 	if r.Operation == "heartbeat" {
@@ -293,6 +297,13 @@ func validBase64(s string, min, max int) bool {
 	return err == nil && len(b) >= min && len(b) <= max
 }
 
+func (h *Hub) rosterChangedLocked(now time.Time, reason string) {
+	h.restartLocked(now, reason)
+	if h.presenceChanged != nil {
+		h.presenceChanged()
+	}
+}
+
 func (h *Hub) restartLocked(now time.Time, reason string) {
 	defer h.logState(reason)
 	h.updateReason = publicUpdateReason(reason, h.phase == "empty")
@@ -375,7 +386,7 @@ func (h *Hub) expireLocked(now time.Time) {
 		}
 	}
 	if changed {
-		h.restartLocked(now, "heartbeat_timeout")
+		h.rosterChangedLocked(now, "heartbeat_timeout")
 		return
 	}
 	if len(h.members) == 0 {
@@ -405,7 +416,7 @@ func (h *Hub) expireLocked(now time.Time) {
 			delete(h.members, id)
 		}
 	}
-	h.restartLocked(now, "transition_timeout")
+	h.rosterChangedLocked(now, "transition_timeout")
 }
 
 func (h *Hub) Identities() []string {
@@ -439,7 +450,7 @@ func (h *Hub) Reconcile(allowed map[string]bool, authorityAvailable bool) {
 		}
 	}
 	if changed {
-		h.restartLocked(h.now(), "admissions_reconciled")
+		h.rosterChangedLocked(h.now(), "admissions_reconciled")
 	}
 	h.expireLocked(h.now())
 }
@@ -448,7 +459,7 @@ func (h *Hub) End() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	clear(h.members)
-	h.restartLocked(h.now(), "room_ended")
+	h.rosterChangedLocked(h.now(), "room_ended")
 }
 
 func (h *Hub) Remove(identity string) {
@@ -456,7 +467,7 @@ func (h *Hub) Remove(identity string) {
 	defer h.mu.Unlock()
 	if _, ok := h.members[identity]; ok {
 		delete(h.members, identity)
-		h.restartLocked(h.now(), "admission_removed")
+		h.rosterChangedLocked(h.now(), "admission_removed")
 	}
 }
 
@@ -472,7 +483,7 @@ func (h *Hub) RemoveLogin(identity string) {
 		}
 	}
 	if changed {
-		h.restartLocked(h.now(), "login_removed")
+		h.rosterChangedLocked(h.now(), "login_removed")
 	}
 }
 
@@ -518,20 +529,26 @@ func (h *Hub) logState(reason string) {
 
 // A stable member budget spans logins/entries. One member cannot occupy the
 // room's complete replay ledger by flooding requests or repeatedly rejoining.
-func (h *Hub) consumeNonceLocked(member, nonce string, now time.Time) error {
-	if h.lastPruned.IsZero() || now.Sub(h.lastPruned) >= time.Second || h.usedCount >= 16384 {
-		for id, values := range h.used {
-			for n, deadline := range values {
-				if !now.Before(deadline) {
-					delete(values, n)
-					h.usedCount--
-				}
-			}
-			if len(values) == 0 {
-				delete(h.used, id)
+const nonceLifetime = 2 * time.Minute
+
+func (h *Hub) pruneNoncesLocked(now time.Time) {
+	for id, values := range h.used {
+		for nonce, deadline := range values {
+			if !now.Before(deadline) {
+				delete(values, nonce)
+				h.usedCount--
 			}
 		}
-		h.lastPruned = now
+		if len(values) == 0 {
+			delete(h.used, id)
+		}
+	}
+	h.lastPruned = now
+}
+
+func (h *Hub) consumeNonceLocked(member, nonce string, now time.Time) error {
+	if h.lastPruned.IsZero() || now.Sub(h.lastPruned) >= time.Second || h.usedCount >= 16384 {
+		h.pruneNoncesLocked(now)
 	}
 	values := h.used[member]
 	if _, exists := values[nonce]; exists {
@@ -544,7 +561,7 @@ func (h *Hub) consumeNonceLocked(member, nonce string, now time.Time) error {
 		values = make(map[string]time.Time)
 		h.used[member] = values
 	}
-	values[nonce] = now.Add(2 * time.Minute)
+	values[nonce] = now.Add(nonceLifetime)
 	h.usedCount++
 	return nil
 }

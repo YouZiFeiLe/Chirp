@@ -69,7 +69,7 @@ func (s *Server) adminDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "admin.room_deleted", "room_id", id)
 	// The database commit already revoked every admission. Request cancellation
-	// must not skip cleanup; the continuous monitor also checks deleted IDs.
+	// must not skip cleanup; reconciliation also checks reopened tombstones.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	groupErr := s.controlGroup(ctx, "end", id, "")

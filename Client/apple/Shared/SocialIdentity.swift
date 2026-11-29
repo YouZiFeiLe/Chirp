@@ -188,16 +188,28 @@ final class SocialIdentity {
             let api = try authorizationAPI()
             let pendingRoots = vault.accounts[scope]?.pending.map { [$0.friendKey] } ?? []
             let roots = Array(observedRoots.union(pendingRoots).union([device.accountKey])).sorted()
-            var response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:])
+            var response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
             guard self.login?.credential == login.credential, refreshID == id else { return }
             guard var own = response.accounts[device.accountKey] else { throw V5IdentityError.untrusted }
             if own.devices[device.leafKey] == nil && !own.revoked.contains(device.leafKey) {
                 try await api.append(event(operation: "enroll", account: own))
-                response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:])
+                response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
                 guard self.login?.credential == login.credential, refreshID == id, let enrolled = response.accounts[device.accountKey] else { return }
                 own = enrolled
             }
-            guard own.active(device) else { authorizationDeadline = nil; onRevoked?(); throw V5IdentityError.untrusted }
+            guard own.active(device) else {
+                authorizationDeadline = nil
+                authorized.removeAll()
+                hasSocialSnapshot = false
+                defer { onRevoked?() }
+                if own.revoked.contains(device.leafKey) {
+                    // Pin the observed revocation before sign-out can discard this session.
+                    vault.checkpoints[origin, default: [:]][device.accountKey] = own.checkpoint
+                    vault.localRevocations[origin + "|" + device.accountKey, default: []].insert(device.leafKey)
+                    do { try persist() } catch { storageCorrupt = true; throw error }
+                }
+                throw V5IdentityError.untrusted
+            }
             guard own.hasCompleteSocial else { throw V5IdentityError.untrusted }
             var value = vault.accounts[scope] ?? SocialAccountState()
             var committed = SocialAccountState()

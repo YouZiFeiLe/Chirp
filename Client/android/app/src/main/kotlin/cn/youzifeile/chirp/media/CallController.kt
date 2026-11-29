@@ -290,7 +290,17 @@ internal class CallController(
             }
             roomTrust = trust
             launch { trust.follow() }
-            launch { join.session.accountIdentity.view.collect { if (activeEntry === entry) refreshDisplayNames() } }
+            launch {
+                join.session.accountIdentity.view.collect { view ->
+                    if (activeEntry === entry) {
+                        if (!view.synced && state.value.phase == CallPhase.Connected) {
+                            micRequested = false
+                            pauseMedia()
+                        }
+                        refreshDisplayNames()
+                    }
+                }
+            }
             SecureGroup(
                 join.session, entry,
                 install = { group, keys ->
@@ -597,7 +607,9 @@ internal class CallController(
         if (state.value.phase != CallPhase.Connected || held.value || fileJob?.isActive == true ||
             state.value.attachmentPreparing || current.gate.remaining() == 0L) return
         fileJob = scope?.launch {
-            mutableState.update { it.copy(attachmentPreparing = true) }
+            mutableState.update { state ->
+                state.copy(attachmentPreparing = true, failure = state.failure?.takeUnless { it.code == "ATTACHMENT_TOO_LARGE" })
+            }
             try {
                 val audience = current.recipients.toSet()
                 val groupID = current.gate.groupID

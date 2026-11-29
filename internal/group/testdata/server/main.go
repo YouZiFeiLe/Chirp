@@ -26,6 +26,7 @@ import (
 )
 
 type fixtureStore struct {
+	changes              store.Changes
 	authorityUnavailable atomic.Bool
 	touches              atomic.Uint64
 	mu                   sync.Mutex
@@ -33,6 +34,20 @@ type fixtureStore struct {
 	devices              map[string]identity.Device
 	policies             map[string]identity.RoomPolicy
 	origin               string
+}
+
+func (s *fixtureStore) Changes() *store.Changes { return &s.changes }
+
+func (s *fixtureStore) StreamAdmission(ctx context.Context, token string, m store.Member, roomID, entryID string) (time.Time, error) {
+	current, err := s.MemberByCredential(ctx, token)
+	if err != nil || current.ParticipantIdentity() != m.ParticipantIdentity() {
+		return time.Time{}, store.ErrAdmissionChanged
+	}
+	ok, err := s.AdmissionAllowed(ctx, roomID, store.AdmissionIdentity(m, entryID))
+	if !ok && err == nil {
+		err = store.ErrAdmissionChanged
+	}
+	return time.Now().Add(store.AdmissionTTL), err
 }
 
 func (*fixtureStore) MemberByCredential(_ context.Context, token string) (store.Member, error) {

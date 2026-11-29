@@ -32,21 +32,34 @@ actor AttachmentBandwidth {
             next[.download] = .now.advanced(by: .milliseconds(100))
         }
     }
-    func acquire(_ bytes: Int, direction: AttachmentDirection = .upload, deadline: ContinuousClock.Instant) async throws {
+    func acquire(_ bytes: Int, direction: AttachmentDirection = .upload, deadline: ContinuousClock.Instant,
+                 check: (@Sendable () async throws -> Void)? = nil) async throws {
+        _ = try await acquire(upTo: bytes, direction: direction, limitDownloadBurst: false, deadline: deadline, check: check)
+    }
+
+    func acquire(upTo bytes: Int, direction: AttachmentDirection, limitDownloadBurst: Bool,
+                 deadline: ContinuousClock.Instant, check: (@Sendable () async throws -> Void)? = nil) async throws -> Int {
         guard bytes > 0, bytes <= AttachmentTransport.chunkBytes, queues[direction, default: []].count < 8 else { throw ClientFailure(.attachmentBusy) }
         let id = UUID(); queues[direction, default: []].append(id)
         defer { queues[direction]?.removeAll { $0 == id } }
         while true {
             try Task.checkCancellation()
+            try await check?()
             let now = ContinuousClock.now
             guard now < deadline else { throw URLError(.timedOut) }
-            if policy != .paused, queues[direction]?.first == id, now >= next[direction, default: now] {
-                let rate = policy == .constrained ? constrainedRate : normalRate
-                next[direction] = now.advanced(by: .seconds(Double(bytes) / Double(rate)))
-                return
+            var wake = min(deadline, now.advanced(by: .milliseconds(25)))
+            if policy != .paused, queues[direction]?.first == id {
+                let available = next[direction, default: now]
+                if now >= available {
+                    let rate = policy == .constrained ? constrainedRate : normalRate
+                    let burst = policy == .constrained ? 64 * 1024 : 128 * 1024
+                    let count = limitDownloadBurst ? min(bytes, burst) : bytes
+                    next[direction] = now.advanced(by: .seconds(Double(count) / Double(rate)))
+                    return count
+                }
+                wake = min(wake, available)
             }
-            let remaining = now.duration(to: deadline)
-            try await Task.sleep(for: min(.milliseconds(25), remaining))
+            try await Task.sleep(until: wake)
         }
     }
 }

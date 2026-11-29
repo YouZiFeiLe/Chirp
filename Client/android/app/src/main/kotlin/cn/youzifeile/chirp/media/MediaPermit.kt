@@ -16,19 +16,23 @@ internal class MediaPermit(
 }
 
 internal class MediaGate(val groupID: String, private val wall: () -> Long = System::currentTimeMillis,
-    private val monotonic: () -> Long = { SystemClock.elapsedRealtime() }) {
+    private val monotonic: () -> Long = { SystemClock.elapsedRealtime() },
+    private val authorizationDeadline: () -> Long = { Long.MAX_VALUE }) {
     private data class Leases(val current: MediaPermit, val previous: MediaPermit? = null, val overlapUntil: Long = 0)
     @Volatile private var leases: Leases? = null
     private var revoked = false
     @Volatile var micAllowed = false
     @Volatile var systemMuted = false
 
-    fun remainingIfGranted(): Long? = leases?.current?.remaining(wall(), monotonic())
+    private fun usableMillis(permit: MediaPermit, now: Long, elapsed: Long): Long =
+        minOf(permit.remaining(now, elapsed), (authorizationDeadline() - elapsed).coerceAtLeast(0))
+
+    fun remainingIfGranted(): Long? = leases?.current?.let { usableMillis(it, wall(), monotonic()) }
     fun remaining(): Long = remainingIfGranted() ?: 0
 
     fun maySend(epoch: Long): Boolean {
         val permit = leases?.current ?: return false
-        return permit.keyEpoch.toLong() == epoch && permit.remaining(wall(), monotonic()) > 0
+        return permit.keyEpoch.toLong() == epoch && usableMillis(permit, wall(), monotonic()) > 0
     }
 
     /** Queued frames may use the previous receive key only within its own lease and the one-second overlap. */
@@ -37,7 +41,7 @@ internal class MediaGate(val groupID: String, private val wall: () -> Long = Sys
         val now = wall()
         val elapsed = monotonic()
         val current = state.current
-        if (current.remaining(now, elapsed) == 0L) return null
+        if (usableMillis(current, now, elapsed) == 0L) return null
         if ((current.keyEpoch % 2UL).toInt() == index) return current.keyEpoch.toLong()
         val previous = state.previous ?: return null
         return previous.keyEpoch.toLong().takeIf {
@@ -50,7 +54,7 @@ internal class MediaGate(val groupID: String, private val wall: () -> Long = Sys
         val now = wall()
         val elapsed = monotonic()
         val state = leases
-        verify(!revoked && (state?.current?.remaining(now, elapsed) ?: 1) > 0 && permit.remaining(now, elapsed) > 0,
+        verify(!revoked && (state?.current?.remaining(now, elapsed) ?: 1) > 0 && usableMillis(permit, now, elapsed) > 0,
             "GROUP_LEASE_LOST")
         leases = when {
             state == null -> {

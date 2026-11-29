@@ -27,11 +27,15 @@ import (
 
 const fileRecord = 256 * 1024
 const fileChunk = 1024 * 1024
+const maxAttachmentSize = 100 << 20
+const maxPreviewImageSize = 20 << 20
 
 var fileID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 var hashID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var errAttachmentInvalid = errors.New("ATTACHMENT_INVALID")
 var errAttachmentIntegrity = errors.New("ATTACHMENT_INTEGRITY")
+var errAttachmentTooLarge = errors.New("ATTACHMENT_TOO_LARGE")
+var errAttachmentSourceUnavailable = errors.New("ATTACHMENT_SOURCE_UNAVAILABLE")
 
 type fileInfo struct {
 	Version   int    `json:"version"`
@@ -52,6 +56,12 @@ type descriptor struct {
 
 func (i fileInfo) records() int64    { return max(1, (i.Size+fileRecord-1)/fileRecord) }
 func (i fileInfo) cipherSize() int64 { return i.Size + 16*i.records() }
+func (i fileInfo) sizeLimit() int64 {
+	if i.isImage() {
+		return maxPreviewImageSize
+	}
+	return maxAttachmentSize
+}
 func (d *descriptor) valid(room, sender string) bool {
 	i := d.Info
 	nameInvalid := strings.ContainsFunc(i.Name, func(r rune) bool {
@@ -61,7 +71,7 @@ func (d *descriptor) valid(room, sender string) bool {
 		i.Room == room && len(room) > 0 && len(room) <= 80 && i.Sender == sender && len(sender) <= 256 &&
 		len(strings.FieldsFunc(sender, func(r rune) bool { return r == '.' })) == 3 &&
 		len(i.Name) > 0 && len(i.Name) <= 255 && i.Name != "." && i.Name != ".." && !nameInvalid &&
-		len(i.MIME) <= 100 && i.Size >= 0 && i.Size <= 100<<20 && (!i.isImage() || i.Size <= 20<<20) &&
+		len(i.MIME) <= 100 && i.Size >= 0 && i.Size <= i.sizeLimit() &&
 		hashID.MatchString(i.Digest) && len(d.Key) == 32 && len(d.Thumbnail) <= 6144 && i.Thumbnail == (d.Thumbnail != nil)
 }
 func (d *descriptor) transform(ctx context.Context, in io.Reader, out io.Writer, encrypt bool, check func() error) (resultErr error) {
@@ -276,15 +286,30 @@ func exportFilename(name string) string {
 
 func (e *engine) upload(ctx context.Context, path string, thumbnail []byte) (any, error) {
 	r, s := e.room, e.fileScope.Load()
-	if r == nil || s == nil || !r.media.ready() || ctx.Err() != nil {
-		return nil, invalid
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || s == nil {
+		return nil, errors.New("ATTACHMENT_UNAVAILABLE")
+	}
+	if !r.media.ready() {
+		return nil, errContentPaused
 	}
 	stat, err := os.Stat(path)
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() > 100<<20 {
-		return nil, invalid
+	if err != nil || !stat.Mode().IsRegular() {
+		return nil, errAttachmentSourceUnavailable
 	}
-	id := hex.EncodeToString(random(16))
-	d := descriptor{Info: fileInfo{Version: 1, ID: id, Room: r.join.Room, Sender: r.join.Identity, Name: filepath.Base(path), MIME: attachmentMIME(path), Size: stat.Size(), Digest: strings.Repeat("0", 64)}, Key: random(32)}
+	info := fileInfo{Version: 1, Room: r.join.Room, Sender: r.join.Identity, Name: filepath.Base(path), MIME: attachmentMIME(path), Size: stat.Size()}
+	if info.Size > maxAttachmentSize {
+		return nil, errAttachmentTooLarge
+	}
+	// Send the original bytes without asking peers to decode an oversized image.
+	if info.Size > info.sizeLimit() {
+		info.MIME = "application/octet-stream"
+	}
+	info.ID = hex.EncodeToString(random(16))
+	info.Digest = strings.Repeat("0", 64)
+	d := descriptor{Info: info, Key: random(32)}
 	if d.Info.isImage() {
 		config, err := jpeg.DecodeConfig(bytes.NewReader(thumbnail))
 		if err != nil || config.Width <= 0 || config.Height <= 0 || max(config.Width, config.Height) > 256 {
@@ -319,7 +344,7 @@ func (e *engine) upload(ctx context.Context, path string, thumbnail []byte) (any
 		s.discard(t)
 		return nil, err
 	}
-	return obj{"id": id, "entry": s.entry, "revision": s.revision}, nil
+	return obj{"id": info.ID, "entry": s.entry, "revision": s.revision}, nil
 }
 
 // Seal a newly selected file at most once. Network retries below only read the
@@ -474,7 +499,7 @@ func (t *transfer) upload(ctx context.Context) error {
 			continue
 		}
 		if err = retryAttachment(ctx, func(ctx context.Context) error {
-			if err := t.budget(ctx, size, 0); err != nil {
+			if _, err := t.budget(ctx, size, uploadBudget); err != nil {
 				return err
 			}
 			return t.request(ctx, "PUT", fmt.Sprintf("%s/chunks/%d", id, n), buf, nil)
@@ -643,15 +668,7 @@ func (t *transfer) fetch(ctx context.Context) error {
 		buf := make([]byte, size)
 		got, _ := f.ReadAt(buf, off)
 		if int64(got) != size || fmt.Sprintf("%x", sha256.Sum256(buf)) != remote.Hashes[n] {
-			err = retryAttachment(ctx, func(ctx context.Context) error {
-				if err := t.budget(ctx, size, 1); err != nil {
-					return err
-				}
-				var err error
-				buf, err = t.chunk(ctx, n, size)
-				return err
-			})
-			if err != nil {
+			if err = t.chunk(ctx, n, buf); err != nil {
 				return err
 			}
 			if fmt.Sprintf("%x", sha256.Sum256(buf)) != remote.Hashes[n] {

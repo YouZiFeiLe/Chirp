@@ -13,6 +13,7 @@ class AuthorizationTrustTest {
     private val pin = publicKey(signer)
     private val nonce = base64(ByteArray(32) { 4 })
     private val root = publicKey(ByteArray(32) { 9 })
+    private val device = DeviceIdentity.issue(ByteArray(32) { 9 }, publicKey(ByteArray(32) { 10 }))
 
     private fun envelope(origin: String): JsonObject {
         val payload = buildJsonObject {
@@ -61,8 +62,9 @@ class AuthorizationTrustTest {
         val origin = "https://first.test:443"
         val response = envelope(origin)
         fun check(key: String = pin, service: String = origin, challenge: String = nonce, roots: List<String> = listOf(root),
-            known: Map<String, Checkpoint> = emptyMap()) = verifySnapshot(response, key, service, challenge, roots, known, root to "me")
-        assertEquals(Checkpoint(), check().getValue(root).checkpoint)
+            known: Map<String, Checkpoint> = emptyMap()) = AuthorizationBatch(roots, AuthorizationReader(service, key, device, "me"),
+                known, emptyMap()).verifySnapshot(response, challenge)
+        assertEquals(Checkpoint(receipt = ""), check().getValue(root).checkpoint)
         assertThrows(ChirpException::class.java) { check(key = publicKey(ByteArray(32) { 8 })) }
         assertThrows(ChirpException::class.java) { check(service = "https://second.test:443") }
         assertThrows(ChirpException::class.java) { check(challenge = base64(randomBytes(32))) }

@@ -16,6 +16,8 @@ import (
 )
 
 type Store interface {
+	Changes() *store.Changes
+	StreamAdmission(context.Context, string, store.Member, string, string) (time.Time, error)
 	MemberByCredential(context.Context, string) (store.Member, error)
 	AdmissionAllowed(context.Context, string, string) (bool, error)
 	ActiveAdmissions(context.Context) (map[string]string, error)
@@ -35,7 +37,8 @@ type Server struct {
 }
 
 func New(db Store, policy Policy, logger *slog.Logger, origins ...string) *Server {
-	s := &Server{db: db, hubs: map[string]*Hub{store.DefaultRoomID: NewHub(store.DefaultRoomID, policy, logger)}, policy: policy, logger: logger}
+	s := &Server{db: db, hubs: make(map[string]*Hub), policy: policy, logger: logger}
+	s.hubs[store.DefaultRoomID] = s.newHub(store.DefaultRoomID)
 	if len(origins) > 0 {
 		s.origin, _ = v5.NormalizeOrigin(origins[0])
 	}
@@ -92,10 +95,11 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.member(w, r); !ok {
 		return
 	}
-	hub, ok := s.publicHub(w, r)
-	if !ok {
+	hub, release := s.publicHub(w, r)
+	if hub == nil {
 		return
 	}
+	defer release()
 	db, identityOK := s.db.(identityAuthorityStore)
 	if !identityOK {
 		httpresponse.Error(w, 503, "V5_IDENTITY_UNAVAILABLE", "身份授权不可用")
@@ -156,12 +160,20 @@ func (s *Server) Monitor(ctx context.Context) {
 	health := logging.FailureTracker{Logger: s.logger, Event: "group.authority"}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	cleanup := time.NewTicker(time.Minute)
+	defer cleanup.Stop()
+	changed := s.db.Changes().Admissions()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-cleanup.C:
+			s.pruneIdleHubs(now)
+			continue
 		case <-ticker.C:
+		case <-changed:
 		}
+		changed = s.db.Changes().Admissions()
 		// Capture participants before reading authority. A join committed after
 		// the batch read must not be removed using that older database snapshot.
 		hubs := s.hubSnapshot()
@@ -216,7 +228,27 @@ func (s *Server) LiveIdentities(roomID string) []string {
 	return ids
 }
 
-func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*Hub, bool) {
+// Keep recently issued config IDs usable across the config-to-join gap.
+// The default room is permanent, but its expired proofs can also be freed.
+func (s *Server) pruneIdleHubs(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, hub := range s.hubs {
+		if hub.requests != 0 {
+			continue
+		}
+		hub.mu.Lock()
+		if len(hub.members) == 0 && len(hub.streams) == 0 {
+			hub.pruneNoncesLocked(now)
+			if id != store.DefaultRoomID && hub.usedCount == 0 && now.Sub(hub.lastRequest) >= nonceLifetime {
+				delete(s.hubs, id)
+			}
+		}
+		hub.mu.Unlock()
+	}
+}
+
+func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*Hub, func()) {
 	id := r.PathValue("room")
 	if _, err := s.db.Room(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -225,15 +257,27 @@ func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*Hub, bool) 
 			logging.Request(r, s.logger).Error("Group room lookup failed", "event", "group.room_lookup_failed", "error", err)
 			httpresponse.Error(w, 503, "UNAVAILABLE", "无法验证房间")
 		}
-		return nil, false
+		return nil, nil
 	}
 	logging.Annotate(r.Context(), "room_id", id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	hub := s.hubs[id]
 	if hub == nil {
-		hub = NewHub(id, s.policy, s.logger)
+		hub = s.newHub(id)
 		s.hubs[id] = hub
 	}
-	return hub, true
+	hub.requests++
+	return hub, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		hub.requests--
+		hub.lastRequest = time.Now()
+	}
+}
+
+func (s *Server) newHub(id string) *Hub {
+	hub := NewHub(id, s.policy, s.logger)
+	hub.presenceChanged = s.db.Changes().StateChanged
+	return hub
 }

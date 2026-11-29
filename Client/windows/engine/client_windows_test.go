@@ -863,8 +863,8 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 	third, _ := f.client(t)
 	f.enroll(t, third, f.account(t, "East"), false)
 	ok(t, third.joinRoom(f.ctx, store.DefaultRoomID, ""))
-	drive(func() bool { return groupID(right.room.snap) != originalGroup && len(right.room.snap.Members) == 3 })
 	for _, reader := range []*engine{left, right} {
+		drive(func() bool { return groupID(reader.room.snap) != originalGroup && len(reader.room.snap.Members) == 3 })
 		if key, err := reader.room.n.key(left.room.join.Identity, false); err == nil {
 			clear(key)
 			t.Fatal("old MLS sender key remained exportable while the new roster awaited trust")

@@ -120,7 +120,9 @@
 
 "ATTACHMENT_UNAVAILABLE" = "This attachment expired or belongs to another room visit.";
 
-"ATTACHMENT_QUOTA" = "The attachment or storage limit was reached. Images: 20 MiB; files: 100 MiB.";
+"ATTACHMENT_TOO_LARGE" = "This file exceeds the 100 MiB limit. Choose a file of 100 MiB or less.";
+
+"ATTACHMENT_QUOTA" = "The attachment storage limit was reached.";
 
 "ATTACHMENT_CONFLICT" = "The upload state changed. Please send the attachment again.";
 

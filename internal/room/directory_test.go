@@ -3,20 +3,31 @@ package room
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
 type directoryMedia struct {
-	calls       atomic.Int32
-	lists       map[string][]Participant
-	unavailable string
+	calls, discoveries atomic.Int32
+	lists              map[string][]Participant
+	unavailable        string
+}
+
+func (m *directoryMedia) ListRooms(context.Context) ([]string, error) {
+	m.discoveries.Add(1)
+	ids := slices.Collect(maps.Keys(m.lists))
+	if m.unavailable != "" {
+		ids = append(ids, m.unavailable)
+	}
+	return ids, nil
 }
 
 func (m *directoryMedia) Participants(_ context.Context, id string) ([]Participant, error) {
@@ -118,8 +129,22 @@ func TestDirectoryCoalescesAndFiltersStaleRoomEntries(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if media.calls.Load() != 5 {
-		t.Fatal("per-client requests did not share one five-room snapshot", media.calls.Load())
+	if media.calls.Load() != 3 || media.discoveries.Load() != 1 {
+		t.Fatal("expected one discovery and three open rooms", media.calls.Load())
+	}
+	media.lists["room-2"] = nil
+	directory.Invalidate("room-2")
+	directory.Invalidate("room-2")
+	updated, err := directory.Rooms(ctx, db, "protocol")
+	if err != nil || len(updated[1].Participants) != 0 || media.calls.Load() != 4 || media.discoveries.Load() != 1 {
+		t.Fatal("duplicate hints did not refresh just the affected room", err)
+	}
+	// A missed notification is repaired by the next full reconciliation.
+	media.lists["room-2"] = []Participant{{ID: current.Identity()}}
+	directory.fetched = time.Time{}
+	updated, err = directory.Rooms(ctx, db, "protocol")
+	if err != nil || len(updated[1].Participants) != 1 || media.discoveries.Load() != 2 {
+		t.Fatal("full refresh missed a participant", err)
 	}
 	if err := db.LeaveRoom(ctx, member, "room-2", current.EntryID); err != nil {
 		t.Fatal(err)
@@ -127,5 +152,45 @@ func TestDirectoryCoalescesAndFiltersStaleRoomEntries(t *testing.T) {
 	rooms, err := directory.Rooms(ctx, db, "protocol")
 	if err != nil || len(rooms[1].Participants) != 0 {
 		t.Fatal("cached SFU state retained revoked admission", err)
+	}
+}
+
+type changingDirectoryMedia struct {
+	entered, release chan struct{}
+	calls            atomic.Int32
+}
+
+func (*changingDirectoryMedia) ListRooms(context.Context) ([]string, error) {
+	return []string{"friends"}, nil
+}
+func (m *changingDirectoryMedia) Participants(ctx context.Context, id string) ([]Participant, error) {
+	if m.calls.Add(1) == 1 {
+		close(m.entered)
+		select {
+		case <-m.release:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return []Participant{{ID: "new arrival"}}, nil
+}
+
+func TestDirectoryKeepsInvalidationRacingARefresh(t *testing.T) {
+	media := &changingDirectoryMedia{entered: make(chan struct{}), release: make(chan struct{})}
+	directory := NewDirectory(media, nil)
+	configs := []store.RoomConfig{{RoomID: "friends"}}
+	finished := make(chan struct{})
+	go func() {
+		directory.mediaSnapshot(t.Context(), configs)
+		close(finished)
+	}()
+	<-media.entered
+	directory.Invalidate("friends")
+	close(media.release)
+	<-finished
+	roster := directory.mediaSnapshot(t.Context(), configs)["friends"]
+	if len(roster) != 1 || roster[0].ID != "new arrival" || media.calls.Load() != 2 {
+		t.Fatal("a refresh overwrote a newer invalidation", roster)
 	}
 }

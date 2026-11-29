@@ -159,14 +159,17 @@ final class RoomAttachmentController: ObservableObject {
         let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               let size = (attributes[.size] as? NSNumber)?.int64Value,
-              size >= 0, size <= AttachmentInfo.maxFileBytes else { throw ClientFailure(.attachmentQuota) }
+              size >= 0 else { throw ClientFailure(.attachmentInvalid) }
+        guard size <= AttachmentInfo.maxFileBytes else { throw ClientFailure(.attachmentTooLarge) }
         let type = contentType ?? UTType(filenameExtension: source.pathExtension)
-        let mime = type?.preferredMIMEType ?? "application/octet-stream"
+        var mime = type?.preferredMIMEType ?? "application/octet-stream"
+        if size > AttachmentInfo.maxImageBytes, mime.hasPrefix("image/") {
+            mime = "application/octet-stream"
+        }
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var metadata = AttachmentInfo(version: 1, id: id, roomID: admission.roomID, sender: admission.identity,
             name: name ?? source.lastPathComponent, mimeType: mime, size: size, digest: String(repeating: "0", count: 64),
-            hasThumbnail: mime.hasPrefix("image/") && ["image/jpeg", "image/png", "image/heic", "image/heif", "image/webp", "image/gif"].contains(mime))
-        guard !metadata.isImage || size <= AttachmentInfo.maxImageBytes else { throw ClientFailure(.attachmentQuota) }
+            hasThumbnail: AttachmentInfo.previewImageTypes.contains(mime))
         guard metadata.isValid else { throw ClientFailure(.attachmentInvalid) }
         var key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         defer { key.resetBytes(in: 0..<key.count) }
@@ -566,7 +569,7 @@ final class RoomAttachmentController: ObservableObject {
                 var plaintext = Data()
                 defer { plaintext.resetBytes(in: 0..<plaintext.count) }
                 try AttachmentCrypto.decrypt(info: info, lease: lease) { data in
-                    guard plaintext.count + data.count <= AttachmentInfo.maxImageBytes else { throw ClientFailure(.attachmentQuota) }
+                    guard plaintext.count + data.count <= AttachmentInfo.maxImageBytes else { throw ClientFailure(.attachmentInvalid) }
                     plaintext.append(data)
                 }
                 let image = try AttachmentImages.decode(plaintext)

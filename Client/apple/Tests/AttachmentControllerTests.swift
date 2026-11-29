@@ -163,6 +163,26 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
     }
 }
 
+@Test @MainActor func filePickerReportsOversizeBeforeUploadAndSendsLargeImagesAsFiles() async throws {
+    let h = try TransferControllerHarness(); defer { h.close() }
+    let url = h.root.appendingPathComponent("Original.jpg")
+    try Data().write(to: url)
+    let file = try FileHandle(forWritingTo: url)
+    defer { try? file.close() }
+    try file.truncate(atOffset: UInt64(AttachmentInfo.maxFileBytes + 1))
+    h.controller.send(source: url)
+    try await h.wait { !h.controller.isSending }
+    #expect(h.controller.error?.code == ClientErrorCode.attachmentTooLarge.rawValue)
+    #expect(h.fixture.counts == (0, 0, 0) && h.announcements == 0)
+
+    try file.truncate(atOffset: UInt64(AttachmentInfo.maxImageBytes + 1))
+    h.controller.send(source: url)
+    try await h.wait { !h.controller.isSending }
+    let id = try #require(h.controller.states.keys.first), info = try #require(h.fixture.info(id))
+    #expect(h.controller.error == nil && h.fixture.counts == (1, 1, 0))
+    #expect(info.name == "Original.jpg" && info.mimeType == "application/octet-stream" && !info.hasThumbnail)
+}
+
 @Test @MainActor func attachmentAutomaticallyDownloadsAfterCompletionAndKeepsCacheAfterReceipt() async throws {
     let h = try TransferControllerHarness(); defer { h.close() }
     let descriptor = try h.incomingFile(), info = descriptor.info

@@ -101,7 +101,8 @@ func (f *AttachmentStorage) Monitor(ctx context.Context, logger *slog.Logger) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-gc.C:
+		case now := <-gc.C:
+			f.feed.pruneRooms(now)
 			cleanup.Observe(ctx, f.Reap(ctx, logger))
 		case <-ticker.C:
 			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -299,37 +300,23 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 			s.attachmentError(w, r, store.ErrNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		reader := io.NewSectionReader(file, index*store.AttachmentChunkBytes, length)
-		buffer := make([]byte, 64*1024)
-		for {
-			// Larger HTTP blocks do not enlarge the authorization check quantum.
-			if !f.feed.online(store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry"))) {
-				return
-			}
-			current, err := s.store.Attachment(r.Context(), m, a.RoomID, r.Header.Get("X-Chirp-Entry"), a.ID)
-			if err != nil || current.State != store.AttachmentCompleted {
-				if err != nil && !errors.Is(err, store.ErrNotFound) && r.Context().Err() == nil {
-					logging.Request(r, s.logger).Warn("Attachment download authorization failed", "event", "attachment.download_failed", "error", err)
-				}
-				return
-			}
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
-			n, err := reader.Read(buffer)
-			if n > 0 {
-				if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
-					return
-				}
-			}
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					logging.Request(r, s.logger).Warn("Attachment download read failed", "event", "attachment.read_failed", "error", err)
-				}
-				return
-			}
+		rangeHeader := r.Header.Get("Range")
+		if r.Header.Get("If-Range") != "" {
+			rangeHeader = "" // A matching validator is required to serve a conditional range.
 		}
+		first, last, status := attachmentChunkRange(rangeHeader, length)
+		var contentRange string
+		switch status {
+		case http.StatusRequestedRangeNotSatisfiable:
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", length))
+			httpresponse.Error(w, status, "ATTACHMENT_INVALID", "附件块范围无效")
+			return
+		case http.StatusPartialContent:
+			contentRange = fmt.Sprintf("bytes %d-%d/%d", first, last, length)
+		}
+		reader := io.NewSectionReader(file, index*store.AttachmentChunkBytes+first, last-first+1)
+		s.writeAttachmentChunk(w, r, m, a, reader, contentRange)
+		return
 	}
 	if a.Owner != store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry")) {
 		s.attachmentError(w, r, store.ErrNotFound)
@@ -439,6 +426,88 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 		f.feed.notify(a.RoomID)
 	}
 	w.WriteHeader(204)
+}
+
+// Offsets in a single byte range refer to this chunk, including a short final chunk.
+func attachmentChunkRange(header string, size int64) (first, last int64, status int) {
+	unit, spec, ok := strings.Cut(header, "=")
+	if !ok || !strings.EqualFold(unit, "bytes") || strings.Contains(spec, ",") {
+		return 0, size - 1, http.StatusOK
+	}
+	start, end, ok := strings.Cut(spec, "-")
+	if !ok {
+		return 0, 0, http.StatusRequestedRangeNotSatisfiable
+	}
+	if start == "" {
+		suffix, err := strconv.ParseUint(end, 10, 63)
+		if err != nil || suffix == 0 {
+			return 0, 0, http.StatusRequestedRangeNotSatisfiable
+		}
+		return size - min(int64(suffix), size), size - 1, http.StatusPartialContent
+	}
+	offset, err := strconv.ParseUint(start, 10, 63)
+	if err != nil || int64(offset) >= size {
+		return 0, 0, http.StatusRequestedRangeNotSatisfiable
+	}
+	last = size - 1
+	if end != "" {
+		limit, err := strconv.ParseUint(end, 10, 63)
+		if err != nil || limit < offset {
+			return 0, 0, http.StatusRequestedRangeNotSatisfiable
+		}
+		last = min(int64(limit), last)
+	}
+	return int64(offset), last, http.StatusPartialContent
+}
+
+func (s *Server) writeAttachmentChunk(w http.ResponseWriter, r *http.Request, m store.Member, a store.Attachment, reader *io.SectionReader, contentRange string) {
+	entry := r.Header.Get("X-Chirp-Entry")
+	token := strings.Fields(r.Header.Get("Authorization"))[1]
+	identity := store.AdmissionIdentity(m, entry)
+	length := reader.Size()
+	buffer := make([]byte, 64*1024)
+	controller := http.NewResponseController(w)
+	for remaining := length; remaining > 0; {
+		block := buffer[:min(int64(len(buffer)), remaining)]
+		if _, err := io.ReadFull(reader, block); err != nil {
+			logging.Request(r, s.logger).Warn("Attachment download read failed", "event", "attachment.read_failed", "error", err)
+			if remaining == length {
+				s.attachmentError(w, r, store.ErrNotFound)
+			}
+			return
+		}
+		// Check after disk I/O. Only bytes already handed to the transport can
+		// outlive this decision, and the next write always starts a fresh check.
+		allowed, err := s.store.AttachmentDownloadAllowed(r.Context(), m, a.RoomID, entry, a.ID, token)
+		if err != nil || !allowed || !s.attachments.feed.online(identity) {
+			if err != nil && r.Context().Err() == nil {
+				logging.Request(r, s.logger).Warn("Attachment download authorization failed", "event", "attachment.download_failed", "error", err)
+			}
+			if remaining == length && r.Context().Err() == nil {
+				if err == nil {
+					err = store.ErrNotFound
+				}
+				s.attachmentError(w, r, err)
+			}
+			return
+		}
+		if remaining == length {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if contentRange != "" {
+				w.Header().Set("Content-Range", contentRange)
+				w.WriteHeader(http.StatusPartialContent)
+			}
+		}
+		_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		n, err := w.Write(block)
+		if err != nil || n != len(block) {
+			return
+		}
+		remaining -= int64(n)
+	}
 }
 
 // Refresh an idle deadline as bytes arrive rather than timing out a slow but

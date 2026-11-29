@@ -301,12 +301,19 @@ func (s *Server) removeLogin(w http.ResponseWriter, r *http.Request, identity st
 	}
 	s.audit(r, "admin.login_revoked", "participant_id", identity)
 	cleanupErr := s.controlGroup(ctx, "remove", "", identity)
-	ids, err := s.store.AllRoomIDs(ctx)
+	ids, err := s.media.ListRooms(ctx)
 	if err != nil {
-		s.internalError(w, r, err)
-		return
+		cleanupErr = err
 	}
 	for _, roomID := range ids {
+		known, err := s.store.KnownRoom(ctx, roomID)
+		if err != nil {
+			cleanupErr = err
+			continue
+		}
+		if !known {
+			continue
+		}
 		participants, err := s.media.Participants(ctx, roomID)
 		if err != nil {
 			cleanupErr = err

@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func Path(t *testing.T) string {
+func Path(t testing.TB) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "chirp.db")
 }

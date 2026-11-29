@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +33,10 @@ type fakeMedia struct {
 	ends         int
 	room         string
 	participants map[string][]room.Participant
+}
+
+func (m *fakeMedia) ListRooms(context.Context) ([]string, error) {
+	return slices.Collect(maps.Keys(m.participants)), m.err
 }
 
 func (m *fakeMedia) Participants(_ context.Context, id string) ([]room.Participant, error) {

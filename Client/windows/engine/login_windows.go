@@ -530,6 +530,9 @@ func (e *engine) recover(ctx context.Context, file []byte, password string, veri
 }
 func (e *engine) deviceChallenge(ctx context.Context, d *deviceKey) (string, error) {
 	s := e.flow.setup
+	if e.account.Denied[d.Device.LeafKey()] {
+		return "", errDeviceRevoked
+	}
 	if err := d.Device.Validate(time.Now()); err != nil {
 		return "", err
 	}
@@ -596,7 +599,7 @@ func (s *session) validFor(account string, device identity.Device, now time.Time
 
 func (e *engine) acceptLogin(s *session) obj {
 	e.session = s
-	e.auth = authority{friends: e.account.Friends}
+	e.auth = authority{}
 	return obj{"step": "signedIn", "member": s.Member, "canEnroll": e.canEnroll(), "expires": s.Expires, "login": s.Identity}
 }
 func routeKey(value string) (string, error) {

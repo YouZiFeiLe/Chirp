@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"golang.org/x/sys/windows"
@@ -18,6 +19,7 @@ import (
 type checkpoint struct {
 	Version int64
 	Hash    string
+	Receipt string `json:",omitempty"`
 }
 type deviceKey struct {
 	Seed   []byte
@@ -47,23 +49,48 @@ type vault struct {
 	dirty       bool
 }
 
-// Signed history belongs to the service origin and root, even when a different
-// local account observed the longer prefix.
-func (v *vault) knownHead(origin, root string) (checkpoint, error) {
-	var head checkpoint
+type historyPins struct {
+	head     checkpoint
+	versions map[int64]checkpoint
+}
+
+// An older installation can have a higher event hash while another account
+// already pins acceptance times at a lower version. Full replay checks both.
+func (v *vault) knownHead(origin, root string) (historyPins, error) {
+	pins := historyPins{versions: make(map[int64]checkpoint)}
 	for scope, account := range v.Accounts {
 		if !strings.HasPrefix(scope, origin+"|") {
 			continue
 		}
-		next := account.Heads[root]
-		if next.Version == head.Version && next.Hash != head.Hash {
-			return checkpoint{}, invalid
+		next, exists := account.Heads[root]
+		if !exists {
+			continue
 		}
-		if next.Version > head.Version {
-			head = next
+		if next.Version < 0 || next.Version > authorization.MaxRecords || next.Version == 0 && (next.Hash != "" || next.Receipt != "") {
+			return historyPins{}, invalid
+		}
+		if next.Version > 0 {
+			if _, ok := identity.Bytes(next.Hash, 32); !ok {
+				return historyPins{}, invalid
+			}
+			if _, ok := identity.Bytes(next.Receipt, 32); next.Receipt != "" && !ok {
+				return historyPins{}, invalid
+			}
+		}
+		if other, ok := pins.versions[next.Version]; ok {
+			if other.Hash != next.Hash || other.Receipt != "" && next.Receipt != "" && other.Receipt != next.Receipt {
+				return historyPins{}, invalid
+			}
+			if next.Receipt == "" {
+				next.Receipt = other.Receipt
+			}
+		}
+		pins.versions[next.Version] = next
+		if next.Version >= pins.head.Version {
+			pins.head = next
 		}
 	}
-	return head, nil
+	return pins, nil
 }
 
 func (v *vault) acceptBlacklist(origin string, next []store.BlacklistEntry) bool {
@@ -164,10 +191,10 @@ func loadVault(dir string) (*vault, error) {
 	return v, nil
 }
 func (v *vault) save() (err error) {
+	defer func() { v.dirty = err != nil }()
 	if v.unavailable {
 		return errors.New("IDENTITY_STORE_UNAVAILABLE")
 	}
-	defer func() { v.dirty = err != nil }()
 	plain, err := json.Marshal(v)
 	if err != nil {
 		return err

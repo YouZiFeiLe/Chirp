@@ -96,6 +96,7 @@ struct RoomChatComposer: View {
     @State private var pickerEntryID: String?
     @State private var pickerRevision: UUID?
     #if os(iOS)
+    @FocusState private var draftFocused: Bool
     @State private var photoPicker: RoomPhotoPickerContext?
     #endif
 
@@ -166,6 +167,9 @@ struct RoomChatComposer: View {
                 TextField("发条消息…", text: Binding(
                     get: { call.chat.admission?.entryID == entryID ? call.chat.draft : "" },
                     set: { call.setChatDraft($0, entryID: entryID) }), axis: .vertical)
+                    #if os(iOS)
+                    .focused($draftFocused)
+                    #endif
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .font(.body)
@@ -186,7 +190,12 @@ struct RoomChatComposer: View {
                     .messageHelp("回车发送，Shift＋回车换行")
                     #endif
                     .accessibilityIdentifier("room-chat-composer")
-                Button(action: call.sendChat) {
+                Button {
+                    guard call.sendChat() else { return }
+                    #if os(iOS)
+                    draftFocused = false
+                    #endif
+                } label: {
                     MessageLabel("发送", systemImage: "arrow.up")
                         .font(.body.weight(.semibold))
                         #if os(macOS)
@@ -209,8 +218,24 @@ struct RoomChatComposer: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityIdentifier("room-chat-send")
             }
-            MessageText("离开房间后将自动清空聊天记录")
-                .font(.caption2).foregroundStyle(ChirpTheme.secondary)
+            HStack(spacing: 8) {
+                MessageText("离开房间后将自动清空聊天记录")
+                    .font(.caption2).foregroundStyle(ChirpTheme.secondary)
+                #if os(iOS)
+                if draftFocused {
+                    Spacer(minLength: 0)
+                    Button {
+                        draftFocused = false
+                    } label: {
+                        MessageText("收起键盘").font(.subheadline)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("room-chat-hide-keyboard")
+                }
+                #endif
+            }
         }
         .fileImporter(isPresented: $showsAttachmentPicker, allowedContentTypes: [.item]) { result in
             if case let .success(url) = result, pickerEntryID == call.chat.admission?.entryID,
@@ -360,6 +385,9 @@ struct RoomChatTranscript: View, Equatable {
             .padding(18)
             .scrollTargetLayout()
         }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.immediately)
+        #endif
         .scrollPosition($scrollPosition)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)

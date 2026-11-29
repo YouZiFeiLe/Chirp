@@ -24,8 +24,8 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-const version = "2026.11.27"
-const build = 1
+const version = "2026.11.29"
+const build = 2
 
 type obj = map[string]any
 

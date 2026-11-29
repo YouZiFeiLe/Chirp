@@ -111,6 +111,7 @@ enum ClientErrorCode: String, Codable, CaseIterable, Sendable {
     case chatSendFailed = "CLIENT_CHAT_SEND_FAILED"
     case attachmentInvalid = "ATTACHMENT_INVALID"
     case attachmentUnavailable = "ATTACHMENT_UNAVAILABLE"
+    case attachmentTooLarge = "ATTACHMENT_TOO_LARGE"
     case attachmentQuota = "ATTACHMENT_QUOTA"
     case attachmentConflict = "ATTACHMENT_CONFLICT"
     case attachmentPending = "ATTACHMENT_PENDING"

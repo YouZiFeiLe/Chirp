@@ -282,7 +282,7 @@ func (s *Store) revokeDevice(ctx context.Context, member Member, key, confirmedR
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitChange(tx, "member/"+owner)
 }
 
 func validDeviceCount(ctx context.Context, tx *sql.Tx, owner, except string) (int, error) {

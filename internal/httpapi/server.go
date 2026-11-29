@@ -27,6 +27,7 @@ type Server struct {
 	directory        *room.Directory
 	preflightProofs  preflightProofs
 	passwordAttempts passwordAttempts
+	avatarUploads    chan struct{}
 	avatarProcessing chan struct{}
 	attachments      *AttachmentStorage
 	deviceRevoked    store.DeviceRevocationCheck
@@ -50,7 +51,9 @@ func NewWithAttachments(db *store.Store, media room.Backend, issuer room.Issuer,
 }
 
 func newServer(db *store.Store, media room.Backend, issuer room.Issuer, wsURL, passkeyOrigin string, logger *slog.Logger, endpoints ...config.ClientEndpoints) *Server {
-	s := &Server{store: db, media: media, issuer: issuer, wsURL: wsURL, logger: logger, directory: room.NewDirectory(media, nil, logger), preflightProofs: newPreflightProofs(), avatarProcessing: make(chan struct{}, 1)}
+	s := &Server{store: db, media: media, issuer: issuer, wsURL: wsURL, logger: logger, directory: room.NewDirectory(media, nil, logger), preflightProofs: newPreflightProofs()}
+	s.avatarUploads = make(chan struct{}, 2)
+	s.avatarProcessing = make(chan struct{}, 1)
 	s.passkeyOrigin = passkeyOrigin
 	s.state = newStateFeed()
 	s.clientEndpoints = config.DefaultClientEndpoints(passkeyOrigin)

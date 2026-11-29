@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,6 +87,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--production-only", action="store_true", help="Run only the Activity flow against the local SFU")
     mode.add_argument("--paired", action="store_true", help="Run the two-emulator peer flow in the same room on a local SFU")
+    mode.add_argument("--authorization-history", choices=["current", "d670487"],
+        help="Verify incremental reads, encrypted checkpoints and denial after a process restart against this Go service")
+    mode.add_argument("--upgrade-authorization-from", type=Path, metavar="APK_DIR",
+        help="On a disposable emulator, install the previous debug/test APK pair, then upgrade to the locally built pair")
     mode.add_argument("--startup-repeats", type=int, metavar="N",
         help="Time one first verification and N trusted rejoins with two emulators (joining talker first)")
     args = parser.parse_args()
@@ -99,11 +104,19 @@ def main():
     livekit = args.livekit_server.resolve(strict=True) if args.livekit_server else None
     sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Library/Android/sdk")))
     adb = shutil.which("adb") or str(sdk / "platform-tools/adb")
-    go = ["go"] if os.name == "nt" else ["sh", "scripts/go.sh"]
+    go = ["go"] if os.name == "nt" else ["sh", str(ROOT / "scripts/go.sh")]
     with tempfile.TemporaryDirectory(prefix="chirp-android-protocol-") as temporary:
         work = Path(temporary)
         binary = work / ("fixture.exe" if os.name == "nt" else "fixture")
-        subprocess.run(go + ["build", "-o", str(binary), "./scripts/attachment-fixture"], cwd=ROOT, check=True)
+        source = ROOT
+        if args.authorization_history == "d670487":
+            source = work / "baseline"
+            archive = work / "baseline.zip"
+            subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), args.authorization_history,
+                "go.mod", "go.sum", "internal", "scripts/attachment-fixture"], cwd=ROOT, check=True)
+            with zipfile.ZipFile(archive) as baseline:
+                baseline.extractall(source)
+        subprocess.run(go + ["build", "-o", str(binary), "./scripts/attachment-fixture"], cwd=source, check=True)
         runs = [args.serial] if paired else [[serial] for serial in args.serial]
         for index, serials in enumerate(runs):
             print("Running Android fixture on " + ", ".join(serials), flush=True)
@@ -111,10 +124,11 @@ def main():
             directory.mkdir()
             with local_livekit(livekit, directory) as media_env:
                 devices = [[adb, "-s", serial] for serial in serials]
-                run_fixture(devices, binary, directory, media_env, args.production_only, paired, args.startup_repeats)
+                run_fixture(devices, binary, directory, media_env, args.production_only, paired, args.startup_repeats,
+                            args.authorization_history, args.upgrade_authorization_from)
 
 
-def run_fixture(devices, binary, work, media_env, production_only, paired, startup_repeats):
+def run_fixture(devices, binary, work, media_env, production_only, paired, startup_repeats, history_server=None, old_apks=None):
     # On Windows terminating the fixture skips its Go defers. Keep all its data inside this run.
     env = dict(os.environ, TMPDIR=str(work), TEMP=str(work), TMP=str(work))
     env.pop("CHIRP_FIXTURE_LIVEKIT_PORT", None)
@@ -143,7 +157,29 @@ def run_fixture(devices, binary, work, media_env, production_only, paired, start
         remote = PurePosixPath("/sdcard/Android/data/cn.youzifeile.chirp.android/files") / path.name
         for device in devices:
             prepare_device(device, ports, path, remote, cleanup)
-        if startup_repeats is not None:
+        if old_apks:
+            device, = devices
+            current = ROOT / "Client/android/app/build/outputs/apk"
+            names = ["app-debug.apk", "app-debug-androidTest.apk"]
+            earlier = [(old_apks / name).resolve(strict=True) for name in names]
+            updated = [(current / path / name).resolve(strict=True) for path, name in zip(["debug", "androidTest/debug"], names)]
+            try:
+                for apk in earlier:
+                    subprocess.run(device + ["install", "-r", "-t", "-d", str(apk)], check=True)
+                instrument(device, remote, "cn.youzifeile.chirp.media.GroupProtocolTest#realHttpCoordinatorAndNativeMlsRotateRepeatedlyWithoutReplacingMedia", 1)
+            finally:
+                for apk in updated:
+                    subprocess.run(device + ["install", "-r", "-t", str(apk)], check=True)
+            instrument(device, remote, "cn.youzifeile.chirp.data.AuthorizationHistoryInteropTest#opensPreviousClientVault",
+                       1, extra=["-e", "history_server", "current"])
+        elif history_server:
+            device, = devices
+            suite = "cn.youzifeile.chirp.data.AuthorizationHistoryInteropTest"
+            extra = ["-e", "history_server", history_server]
+            instrument(device, remote, suite + "#signedReadsAndRevocationSurviveStorageFailure", 1, extra=extra)
+            subprocess.run(device + ["shell", "am", "force-stop", "cn.youzifeile.chirp.android"], check=True)
+            instrument(device, remote, suite + "#deniesBeforeReadingOrEnrollingAfterProcessRestart", 1, extra=extra)
+        elif startup_repeats is not None:
             guest, resident = devices
             device_port = loopback_port(socket.SOCK_STREAM)
             endpoint = f"tcp:{device_port}"

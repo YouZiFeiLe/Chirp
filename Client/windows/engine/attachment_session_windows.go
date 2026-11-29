@@ -82,7 +82,7 @@ func (s *attachmentSession) register(t *transfer) error {
 	defer s.mu.Unlock()
 	id := t.d.Info.ID
 	if s.closed || s.ctx.Err() != nil {
-		return invalid
+		return errors.New("ATTACHMENT_UNAVAILABLE")
 	}
 	if s.registered[id] {
 		return errDuplicateFile

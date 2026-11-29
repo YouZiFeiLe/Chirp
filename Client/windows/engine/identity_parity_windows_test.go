@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -263,6 +264,91 @@ func TestDeviceListAndRevocationUseSignedHistory(t *testing.T) {
 	one.reset(f.ctx)
 	if len(one.savedIssuers()) != 0 {
 		t.Fatal("a revoked local identity was still offered for pairing")
+	}
+}
+
+func TestAuthorizationRevocationPersistsBeforeSignOut(t *testing.T) {
+	requireNative(t)
+	f := service(t, "ws://127.0.0.1:9000")
+	e, notices := f.client(t)
+	account := f.account(t, "Cypress")
+	f.enroll(t, e, account, false)
+	ok(t, e.social(f.ctx, "friend", "peer", b64(random(32)), "", "Private friend"))
+	owner, device := e.session, e.account.Active
+	root, leaf := device.Device.AccountKey, device.Device.LeafKey()
+	reads := observeHistory(t, f)
+	e.auth = authority{}
+	ok(t, e.refreshAuth(f.ctx, nil, false))
+	before := <-reads
+	pending := e.auth.states[root].Social[0]
+	e.account.Pending = &pending
+	e.account.PendingRevocation = b64(random(32))
+	otherTarget := e.account.PendingRevocation
+	ok(t, e.appendEvent(f.ctx, e.auth.states[root], "revoke", leaf, nil))
+
+	m := &mediaSession{until: ticks() + 4000}
+	e.room = &activeRoom{media: m}
+	ctx, cancel := context.WithCancel(t.Context())
+	files := &attachmentSession{ctx: ctx, cancel: cancel, media: m, notify: e.notify}
+	e.fileScope.Store(files)
+	t.Cleanup(func() { cancel(); e.fileScope.Store(nil); e.room = nil })
+	path := e.vault.path
+	e.vault.path = filepath.Join(t.TempDir(), "missing", "identities.v5")
+	err := e.refreshAuth(f.ctx, nil, true)
+	if !errors.Is(err, errRevocationSave) || signedOutError(err) || !e.vault.dirty || !e.account.Denied[leaf] ||
+		len(e.auth.states) != 0 || len(e.auth.friends) != 0 || len(e.account.Friends) != 0 || m.until != 0 || !m.muted || !files.revoked || ctx.Err() == nil {
+		t.Fatal("failed atomic save did not report an error and block media, attachments and private data", err)
+	}
+	var reported bool
+	for len(notices) > 0 {
+		n := <-notices
+		reported = reported || n.name == "authorizationError" && n.data == errRevocationSave.Error()
+	}
+	if !reported {
+		t.Fatal("background revocation save failure was not reported to the desktop")
+	}
+	onDisk, err := loadVault(filepath.Dir(path))
+	ok(t, err)
+	scope := f.origin + "|" + owner.Member.ID
+	if old := onDisk.Accounts[scope]; old.Denied[leaf] || old.Heads[root].Version != 2 {
+		t.Fatal("failed save partially replaced the old vault")
+	}
+	e.vault.path = path
+	err = e.refreshAuth(f.ctx, nil, true)
+	if !errors.Is(err, errDeviceRevoked) || e.vault.dirty || e.auth.until != 0 {
+		t.Fatal("did not retry persisting the denial before sign-out", err)
+	}
+	e.fileScope.Store(nil)
+	e.room = nil
+	if !e.endLogin(f.ctx, owner, signedOutReason(err)) {
+		t.Fatal("durable revocation did not end login")
+	}
+	e.vault, err = loadVault(filepath.Dir(path))
+	ok(t, err)
+	saved := e.vault.Accounts[scope]
+	head := saved.Heads[root]
+	if !saved.Denied[leaf] || head.Version != 3 || head.Receipt == "" || len(saved.Friends) != 0 ||
+		saved.Pending == nil || saved.Pending.Hash() != pending.Hash() || saved.PendingRevocation != otherTarget {
+		t.Fatal("DPAPI reload lost the revocation checkpoint, marker or offline work")
+	}
+	pins, err := e.vault.knownHead(f.origin, root)
+	ok(t, err)
+	a := before.accounts[0]
+	req := authorization.SnapshotRequest{Origin: f.origin, Roots: []string{root}, Device: &device.Device}
+	if _, err := verifyHistory(req, snapshotAccount{Root: root, Records: a.Records}, time.Now().Unix(), pins, nil, owner.Member.ID); err == nil {
+		t.Fatal("the shorter pre-revocation history was accepted after restart")
+	}
+	f.enroll(t, e, f.account(t, "Juniper"), false)
+	ok(t, e.refreshAuth(f.ctx, []string{root}, false))
+	if e.authorized(owner.Member.ID, device.Device) || e.savedIssuer(scope) != nil {
+		t.Fatal("account switch restored a revoked device")
+	}
+	e.reset(f.ctx)
+	if res := f.exchange(t, e, account, false); res["step"] != "recover" || e.session != nil || e.canResumeDevice(saved.Active, root) {
+		t.Fatal("sign-in offered to reuse the revoked device", res["step"])
+	}
+	if _, err := e.deviceChallenge(f.ctx, saved.Active); !errors.Is(err, errDeviceRevoked) {
+		t.Fatal("revoked device reached registration", err)
 	}
 }
 

@@ -120,6 +120,7 @@ func (s *Store) SetRoomPassword(ctx context.Context, roomID, password string) (R
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
+	s.changes.StateChanged()
 	return s.Room(ctx, roomID)
 }
 
@@ -131,5 +132,6 @@ func (s *Store) ClearRoomPassword(ctx context.Context, roomID string) (RoomConfi
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
+	s.changes.StateChanged()
 	return s.Room(ctx, roomID)
 }

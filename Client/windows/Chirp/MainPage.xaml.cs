@@ -240,7 +240,7 @@ public sealed partial class MainPage : Page
         syncingLanguage = true;
         try { LanguageChoice.SelectedIndex = choice; UpdateLanguage(); Owner?.RefreshMenuLanguage(); }
         finally { syncingLanguage = false; }
-        if (member is not null) { BuildNav(); Render(); DrawMessagesHere(); }
+        if (member is not null) { BuildNav(); Render(); DrawMessagesHere(languageChanged: true); }
     }
     private void LoginSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -778,6 +778,7 @@ public sealed partial class MainPage : Page
         "PAIRING_CODE_MISMATCH" => T("数字不匹配，请查看新设备后重试。", "The numbers differ. Check the new device and try again."),
         "PAIRING_ATTEMPTS_EXHAUSTED" => T("三次核验均未通过，请在新设备上重新发起配对。", "Three attempts failed. Start a new pairing on the new device."),
         "REVOCATION_PENDING" => T("本机已禁用该设备，联网后将自动同步撤销。", "This device is disabled locally. Revocation will sync when connected."),
+        "REVOCATION_SAVE_FAILED" => T("此设备已停用。无法保存撤销记录，请检查本机存储后重试。", "This device is blocked. The revocation could not be saved. Check local storage and try again."),
         "PEER_IDENTITY_BLOCKED" => T("此账号或设备已被禁用。", "This account or device has been blocked."),
         "INVALID_LOGIN_CALLBACK" or "LOGIN_EXPIRED" => T("登录请求已失效，请重新登录。", "This sign-in request expired. Start again."),
         "INVALID_RECOVERY_PASSWORD" => T("请输入两次相同的密码，至少 16 个字符，最长 1024 个 UTF-8 字节。", "Use the same password twice, with at least 16 characters and at most 1024 UTF-8 bytes."),
@@ -804,12 +805,15 @@ public sealed partial class MainPage : Page
         "ATTACHMENT_PAUSED" => T("传输已暂停", "Transfer paused"),
         "ATTACHMENT_PUBLICATION_UNKNOWN" => T("正在确认取消此附件。", "Confirming cancellation of this attachment."),
         "ATTACHMENT_NO_RECIPIENTS" => T("房间里需要至少一位其他成员才能发送附件。", "Another participant must be in the room to receive the attachment."),
+        "ATTACHMENT_TOO_LARGE" => T("所选文件超过 100 MiB。请选择 100 MiB 以内的文件。", "This file exceeds the 100 MiB limit. Choose a file of 100 MiB or less."),
+        "ATTACHMENT_SOURCE_UNAVAILABLE" => T("无法读取所选文件。请确认文件仍在原位置，并选择一个可以读取的文件。", "The selected file could not be read. Check its location and choose a readable file."),
         "AUDIO_DEVICE_UNAVAILABLE" => T("音频设备已断开或无法使用。请在声音设置中选择其他设备。", "The audio device is unavailable. Choose another device in Audio settings."),
         "AUDIO_TEST_BUSY" => T("正在通话或测试麦克风。结束后可重新测试。", "End the current call or microphone test before starting a new test."),
         "BROWSER_UNAVAILABLE" => T("无法打开默认浏览器。请在 Windows 设置中选择默认浏览器后重试。", "Choose a default browser in Windows Settings and try again."),
         "CAMERA_UNAVAILABLE" => T("无法打开摄像头。请检查摄像头连接和权限，或导入配对二维码图片。", "Check the camera connection and permissions, or import an image of the pairing QR code."),
         "FILE_TOO_LARGE" => T("所选文件过大，请重新选择符合大小限制的文件。", "This file is too large. Choose a file within the size limit."),
         "DEVICE_REVOKED" => T("此设备的授权已撤销，请使用其他已授权设备登录。", "This device’s authorization was revoked. Sign in on another authorized device."),
+        "IDENTITY_HISTORY_CHANGED" => T("服务器返回的授权历史与本机记录冲突，授权已暂停。", "The server’s authorization history conflicts with this device’s records. Authorization is paused."),
         "IDENTITY_KEY_CHANGED" => T("成员的身份密钥已变化。请通过可信渠道确认对方身份并重新核验。", "A participant’s identity key changed. Contact them through a trusted channel and verify their device again."),
         "INVALID_MESSAGE" => SharedCopy.Error("CLIENT_CHAT_PREPARATION_FAILED", english),
         "JOIN_CANCELLED" => T("已取消加入房间。", "Joining the room was cancelled."),

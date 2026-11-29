@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,6 +44,180 @@ func fixtureRemote(v *transfer, state string, revision uint64) remoteFile {
 		r.Completed = r.Updated
 	}
 	return r
+}
+
+func TestAttachmentSelectionErrors(t *testing.T) {
+	s := attachmentFixture(t)
+	e := engine{session: &session{}, room: &activeRoom{join: admission{Room: s.room, Identity: s.entry}, media: s.media}}
+	e.fileScope.Store(s)
+	selectFile := func(path string) error {
+		_, err := e.handle(t.Context(), command{Op: "upload", Args: args{
+			Path: path, Entry: s.entry, Revision: s.revision, Group: groupID(e.room.snap),
+		}})
+		return err
+	}
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		size int64
+		want string
+	}{
+		// At the file limit selection proceeds to the room's recipient check.
+		{"limit.mp4", 100 << 20, "ATTACHMENT_NO_RECIPIENTS"},
+		{"over.mp4", (100 << 20) + 1, "ATTACHMENT_TOO_LARGE"},
+		// At the preview limit the engine proceeds to validate the thumbnail.
+		{"limit.jpg", 20 << 20, "ATTACHMENT_INVALID"},
+		{"file-only.jpg", (20 << 20) + 1, "ATTACHMENT_NO_RECIPIENTS"},
+		{"over.jpg", (100 << 20) + 1, "ATTACHMENT_TOO_LARGE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name)
+			f, err := os.Create(path)
+			ok(t, err)
+			ok(t, f.Truncate(tc.size))
+			ok(t, f.Close())
+			if err = selectFile(path); err == nil || err.Error() != tc.want || safeLogError(err) != tc.want {
+				t.Fatalf("selection returned %v, want %s", err, tc.want)
+			}
+		})
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "missing.mp4")} {
+		if err := selectFile(path); !errors.Is(err, errAttachmentSourceUnavailable) || safeLogError(err) != err.Error() {
+			t.Fatalf("unreadable selection returned %v", err)
+		}
+	}
+	s.media.until = 0
+	if err := selectFile(filepath.Join(dir, "limit.mp4")); !errors.Is(err, errContentPaused) {
+		t.Fatalf("expired media lease returned %v", err)
+	}
+}
+
+func TestAttachmentLargeFilesBetweenWindowsClients(t *testing.T) {
+	if *startupProtocol == "" {
+		t.Skip("requires two Windows protocol processes")
+	}
+	_, signer, err := ed25519.GenerateKey(nil)
+	ok(t, err)
+	var link attachmentTestDownlink
+	f := serviceWithHTTP(t, startSFU(t), signer, link.wrap)
+	sender := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Sender"))
+	receiver := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Receiver"))
+	type joinedRoom struct{ Identity, CacheRevision string }
+	var host, guest joinedRoom
+	ok(t, json.Unmarshal(sender.join(t).Data, &host))
+	sender.room(t, time.Time{}, "first member ready", func(s startupState) bool { return s.Ready && len(s.Peers) == 1 })
+	joining := time.Now()
+	ok(t, json.Unmarshal(receiver.join(t).Data, &guest))
+	verifyStartupPeers(t, joining, receiver, sender, guest.Identity, host.Identity)
+	_, group := waitForStartupGroup(t, joining, []*startupClient{sender, receiver}, guest.Identity)
+
+	checkTransfer := func(t *testing.T, name string, size int64, inCall bool) {
+		dir := t.TempDir()
+		source := filepath.Join(dir, name)
+		file, err := os.Create(source)
+		ok(t, err)
+		defer file.Close()
+		want := sha256.New()
+		writer := io.MultiWriter(file, want)
+		block := random(fileChunk)
+		for written := int64(0); written < size; written += fileChunk {
+			block[0] = byte(written / fileChunk)
+			_, err = writer.Write(block[:min(int64(fileChunk), size-written)])
+			ok(t, err)
+		}
+		ok(t, file.Close())
+		start := time.Now()
+		var selected struct{ ID string }
+		ok(t, json.Unmarshal(sender.call(t, "upload", args{Path: source, Group: group, Entry: host.Identity, Revision: host.CacheRevision}).Data, &selected))
+		if selected.ID == "" {
+			t.Fatal("file selection returned no attachment ID")
+		}
+		waitDone := func(client *startupClient, since time.Time, operation string) {
+			t.Helper()
+			var started uint64
+			client.wait(t, since, operation, func(frame startupFrame) bool {
+				if frame.Event != "transfer" {
+					return false
+				}
+				var state struct {
+					ID, Error, Operation string
+					Done, Running        bool
+					Number               uint64
+				}
+				ok(t, json.Unmarshal(frame.Data, &state))
+				if state.ID != selected.ID {
+					return false
+				}
+				if state.Error != "" {
+					t.Fatalf("%s: %s", operation, state.Error)
+				}
+				if state.Running && state.Operation == operation {
+					started = state.Number
+				}
+				return started != 0 && state.Number > started && state.Done && !state.Running
+			})
+		}
+		waitDone(sender, start, "upload")
+		receiver.wait(t, start, "attachment announcement", func(frame startupFrame) bool {
+			if frame.Event != "chat" {
+				return false
+			}
+			var message struct{ File *fileInfo }
+			ok(t, json.Unmarshal(frame.Data, &message))
+			i := message.File
+			if i == nil || i.ID != selected.ID {
+				return false
+			}
+			if i.Name != name || i.Size != size || i.Thumbnail || i.isImage() || (filepath.Ext(name) == ".jpg" && i.MIME != "application/octet-stream") {
+				t.Fatalf("wrong file metadata: name=%q size=%d mime=%q thumbnail=%v", i.Name, i.Size, i.MIME, i.Thumbnail)
+			}
+			return true
+		})
+		waitDownload := func() { waitDone(receiver, start, "download") }
+		if inCall {
+			withAttachmentTestVoice(t, sender, receiver, group, waitDownload)
+		} else {
+			waitDownload()
+		}
+		dest := filepath.Join(dir, "received-"+name)
+		export := args{ID: selected.ID, Entry: guest.Identity, Revision: guest.CacheRevision, Path: dest}
+		receiver.call(t, "prepareExport", export)
+		saving := time.Now()
+		receiver.call(t, "download", export)
+		waitDone(receiver, saving, "export")
+		copyFile, err := os.Open(dest)
+		ok(t, err)
+		defer copyFile.Close()
+		got := sha256.New()
+		n, err := io.Copy(got, copyFile)
+		ok(t, err)
+		if n != size || !bytes.Equal(got.Sum(nil), want.Sum(nil)) {
+			t.Fatalf("exported file mismatch: %d bytes, SHA-256 %x", n, got.Sum(nil))
+		}
+		if inCall {
+			sent, err := os.ReadFile(source)
+			ok(t, err)
+			received, err := os.ReadFile(dest)
+			ok(t, err)
+			if !bytes.Equal(received, sent) {
+				t.Fatal("weak-link export differs from source")
+			}
+		}
+		t.Logf("verified %d bytes and matching SHA-256 in %s", n, time.Since(start).Round(time.Millisecond))
+	}
+	t.Run("100 MiB video", func(t *testing.T) { checkTransfer(t, "video.mp4", 100<<20, false) })
+	t.Run("image above preview limit", func(t *testing.T) { checkTransfer(t, "photo.jpg", 25<<20, false) })
+	t.Run("in-call slow receiver", func(t *testing.T) {
+		firstVoice(t, sender, receiver, host.Identity, guest.Identity, group)
+		firstVoice(t, receiver, sender, guest.Identity, host.Identity, group)
+		link.enabled.Store(true)
+		defer link.enabled.Store(false)
+		checkTransfer(t, "voice-call.bin", 4<<20+17, true)
+		// Drain both protocol streams up to a response after the export.
+		sender.call(t, "room", args{})
+		receiver.call(t, "room", args{})
+		link.check(t, sender, receiver, group)
+	})
 }
 
 // Read a real outgoing descriptor independently of the Windows thumbnail
@@ -176,7 +351,7 @@ func TestPrepareExportRestoresMissingCacheAndKeepsIncomingActionsLocal(t *testin
 		if strings.Contains(r.URL.Path, "/chunks/") {
 			reads.Add(1)
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(sealed.Bytes())
+			http.ServeContent(w, r, "chunk", time.Time{}, bytes.NewReader(sealed.Bytes()))
 			return
 		}
 		remote := fixtureRemote(transfer, "completed", 2)
@@ -676,46 +851,84 @@ func TestAttachmentIntegrityResponseClassification(t *testing.T) {
 	ok(t, s.register(v))
 	body := bytes.Repeat([]byte{1}, int(v.d.Info.cipherSize()))
 	v.d.Info.Digest = fmt.Sprintf("%x", sha256.Sum256(body))
+	revokedBlock := make([]byte, 128<<10+1)
+	var revokedReads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := strings.Split(r.URL.Path, "/")[1]
 		w.Header().Set("Content-Type", "application/octet-stream")
 		switch mode {
-		case "short":
-			_, _ = w.Write(body[:2])
-		case "long":
-			_, _ = w.Write(body)
-		case "body-ended":
-			w.Header().Set("Content-Length", "3")
-			_, _ = w.Write(body[:2])
-		case "wrong-type":
-			w.Header().Set("Content-Type", "text/plain")
+		case "ignored-range":
 			_, _ = w.Write(body[:3])
+			return
 		case "forbidden":
+			if revokedReads.Add(1) == 1 {
+				http.ServeContent(w, r, "chunk", time.Time{}, bytes.NewReader(revokedBlock))
+				return
+			}
 			w.WriteHeader(http.StatusForbidden)
+			return
 		case "wrong-key":
 			if strings.Contains(r.URL.Path, "/chunks/") {
-				_, _ = w.Write(body)
+				http.ServeContent(w, r, "chunk", time.Time{}, bytes.NewReader(body))
 				return
 			}
 			remote := fixtureRemote(v, "completed", 1)
 			remote.Hashes = []string{v.d.Info.Digest}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(remote)
+			return
 		}
+		w.Header().Set("Content-Range", "bytes 0-2/3")
+		payload := body[:3]
+		switch mode {
+		case "short", "stream-short":
+			payload = body[:2]
+		case "long", "stream-long":
+			payload = body
+		case "body-ended":
+			w.Header().Set("Content-Length", "3")
+			payload = body[:2]
+		case "wrong-type":
+			w.Header().Set("Content-Type", "text/plain")
+		case "missing-range":
+			w.Header().Del("Content-Range")
+		case "wrong-start":
+			w.Header().Set("Content-Range", "bytes 1-2/3")
+		case "wrong-end":
+			w.Header().Set("Content-Range", "bytes 0-1/3")
+		case "wrong-total":
+			w.Header().Set("Content-Range", "bytes 0-2/4")
+		case "duplicate-range":
+			w.Header().Add("Content-Range", "bytes 1-2/3")
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		if strings.HasPrefix(mode, "stream-") {
+			w.(http.Flusher).Flush()
+		}
+		_, _ = w.Write(payload)
 	}))
 	defer server.Close()
-	for path, want := range map[string]error{"short": errAttachmentIntegrity, "long": errAttachmentIntegrity, "body-ended": io.ErrUnexpectedEOF, "wrong-type": invalid} {
-		v.base = server.URL + "/" + path
-		_, err := v.chunk(t.Context(), 0, 3)
-		if !errors.Is(err, want) || retryableAttachment(err) != (path == "body-ended") {
-			t.Fatalf("%s: got %v, want %v", path, err, want)
-		}
+	for _, path := range []string{"short", "long", "stream-short", "stream-long", "body-ended", "wrong-type", "ignored-range", "missing-range", "wrong-start", "wrong-end", "wrong-total", "duplicate-range"} {
+		t.Run(path, func(t *testing.T) {
+			v.base = server.URL + "/" + path
+			want := errAttachmentIntegrity
+			switch path {
+			case "body-ended":
+				want = io.ErrUnexpectedEOF
+			case "wrong-type":
+				want = invalid
+			}
+			err := v.chunkRange(t.Context(), 0, 0, 3, make([]byte, 3))
+			if !errors.Is(err, want) || retryableAttachment(err) != (path == "body-ended") {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+		})
 	}
 	v.base = server.URL + "/forbidden"
-	_, err := v.chunk(t.Context(), 0, 3)
+	err := v.chunk(t.Context(), 0, make([]byte, len(revokedBlock)))
 	var status *apiError
-	if !errors.As(err, &status) || status.status != 403 {
-		t.Fatal("lost authorization failure", err)
+	if !errors.As(err, &status) || status.status != 403 || revokedReads.Load() != 2 {
+		t.Fatalf("mid-block revocation made %d requests and returned %v", revokedReads.Load(), err)
 	}
 	v.base = server.URL + "/wrong-key"
 	e := engine{session: &session{}}

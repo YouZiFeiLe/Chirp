@@ -23,7 +23,12 @@ type Backend interface {
 	EnsureRoom(context.Context, string) error
 }
 
+type RoomLister interface {
+	ListRooms(context.Context) ([]string, error)
+}
+
 type AdminBackend interface {
+	RoomLister
 	Participants(context.Context, string) ([]Participant, error)
 	RemoveParticipant(context.Context, string, string) error
 	EndRoom(context.Context, string) error
@@ -33,6 +38,18 @@ type Service struct{ client *lksdk.RoomServiceClient }
 
 func New(url, key, secret string) *Service {
 	return &Service{client: lksdk.NewRoomServiceClient(url, key, secret)}
+}
+
+func (s *Service) ListRooms(ctx context.Context) ([]string, error) {
+	response, err := s.client.ListRooms(ctx, &livekit.ListRoomsRequest{})
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(response.Rooms))
+	for _, r := range response.Rooms {
+		names = append(names, r.Name)
+	}
+	return names, nil
 }
 
 func (s *Service) Participants(ctx context.Context, name string) ([]Participant, error) {

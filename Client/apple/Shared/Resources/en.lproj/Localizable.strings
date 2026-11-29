@@ -41,6 +41,7 @@
 "原生 SwiftUI 组件 · 离线示例" = "Native SwiftUI components · Offline samples";
 "发条消息…" = "Write a message…";
 "发送" = "Send";
+"收起键盘" = "Hide Keyboard";
 "取消" = "Cancel";
 "取消连接" = "Cancel connection";
 "端到端加密·唯有听筒两端知晓" = "End-to-end encrypted · Just between you";

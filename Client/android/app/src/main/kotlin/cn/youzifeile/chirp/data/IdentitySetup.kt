@@ -254,6 +254,7 @@ internal class IdentitySetup(
         val local = record.candidate?.takeIf { grant.root.isEmpty() || it.device.accountKey == grant.root }
             ?: requireNotNull(record.active)
         local.validate()
+        OriginHistoryStore(vault, grant.origin).requireAllowed(local.device)
         verify(grant.root.isNotEmpty() || (record.confirmed && record.exported && record.backup != null &&
             record.confirmedDigest == digest(backupBytes())), "RECOVERY_SAVE_REQUIRED")
         val body = buildJsonObject {
@@ -289,6 +290,8 @@ internal class IdentitySetup(
         fun scope(origin: String, account: String) = "device|$origin|$account"
         suspend fun loadRecord(vault: IdentityVault, scope: String): SetupRecord =
             vault.read(scope)?.let { wireJson.decodeFromString<SetupRecord>(it) } ?: SetupRecord()
+        suspend fun activeForLogin(vault: IdentityVault, origin: String, account: String): LocalDevice? =
+            loadRecord(vault, scope(origin, account)).active?.also { OriginHistoryStore(vault, origin).requireAllowed(it.device) }
     }
 }
 

@@ -158,7 +158,7 @@ func (s *Store) ApproveRegistration(ctx context.Context, requestID string) (Memb
 	if err != nil {
 		return Member{}, err
 	}
-	return member, tx.Commit()
+	return member, s.commitChange(tx, "")
 }
 
 func approveRegistration(ctx context.Context, tx *sql.Tx, requestID string) (Member, error) {

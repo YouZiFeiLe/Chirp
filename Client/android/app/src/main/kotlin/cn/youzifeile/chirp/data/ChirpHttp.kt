@@ -46,6 +46,12 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
     // The registration tab can outlive a pooled connection. Allow OkHttp to reconnect for reads.
     private val getClient = client.newBuilder().retryOnConnectionFailure(true).build()
 
+    // Keep bulk HTTP/2 streams on a separate connection from heartbeats and media leases.
+    private val attachmentDownloads = client.newBuilder()
+        .connectionPool(ConnectionPool())
+        .dispatcher(Dispatcher())
+        .build()
+
     suspend fun json(
         request: Request,
         expected: Set<Int> = setOf(200),
@@ -66,6 +72,21 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
             if (contentType != null) verify(response.body.contentType()?.let { "${it.type}/${it.subtype}" } == contentType, "INVALID_RESPONSE")
             response.body.boundedBytes(limit)
         }
+
+    suspend fun downloadChunkPart(request: Request, offset: Int, count: Int, chunkSize: Int): ByteArray {
+        val last = offset + count - 1
+        val ranged = count != chunkSize
+        val get = if (ranged) request.newBuilder().header("Range", "bytes=$offset-$last").build() else request
+        return execute(LogEvent.downloadChunk, get, 30_000, attachmentDownloads) { response ->
+            response.requireStatus(setOf(200, 206))
+            val expected = if (response.code == 206) {
+                verify(ranged && response.header("Content-Range") == "bytes $offset-$last/$chunkSize", "ATTACHMENT_INTEGRITY")
+                count
+            } else chunkSize
+            response.body.boundedBytes(expected.toLong(), "ATTACHMENT_INTEGRITY")
+                .also { verify(it.size == expected, "ATTACHMENT_INTEGRITY") }
+        }
+    }
 
     fun events(request: Request, operation: LogEvent): Flow<ChirpEvent> = callbackFlow {
         val span = log?.begin(operation)
@@ -118,11 +139,12 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
         awaitClose { call.cancel() }
     }
 
-    private suspend fun <T> execute(operation: LogEvent, request: Request, timeout: Long, parse: (Response) -> T): T {
+    private suspend fun <T> execute(operation: LogEvent, request: Request, timeout: Long,
+        transport: OkHttpClient? = null, parse: (Response) -> T): T {
         val span = log?.begin(operation)
         try {
             val result = suspendCancellableCoroutine<T> { continuation ->
-                val requestClient = when {
+                val requestClient = transport ?: when {
                     // A browser round trip can leave a stale socket. Give just this exchange its own pool.
                     request.body is LoginCodeBody -> client.newBuilder()
                         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
@@ -185,10 +207,10 @@ internal fun parseObject(bytes: ByteArray): JsonObject = try {
     throw ChirpException("INVALID_RESPONSE")
 }
 
-private fun ResponseBody.boundedBytes(limit: Long): ByteArray {
-    verify(contentLength() <= limit)
+private fun ResponseBody.boundedBytes(limit: Long, error: String = "INVALID_RESPONSE"): ByteArray {
+    verify(contentLength() <= limit, error)
     val source = source()
-    verify(!source.request(limit + 1))
+    verify(!source.request(limit + 1), error)
     return source.readByteArray()
 }
 

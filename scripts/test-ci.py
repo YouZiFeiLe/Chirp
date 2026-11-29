@@ -187,7 +187,10 @@ elif name in ('mkdir', 'install'):
     def test_deployment_hostname_does_not_require_changing_client_public_key(self):
         pin = self.pin.read_bytes()
         config = self.work / "deploy/.env"
-        config.write_text(config.read_text().replace("https://chirp.youzifeile.cn", "https://new-deployment.test/"))
+        config.write_text(re.sub(
+            r"^CHIRP_PUBLIC_ORIGIN=.*$", "CHIRP_PUBLIC_ORIGIN=https://new-deployment.test/",
+            config.read_text(), flags=re.MULTILINE,
+        ))
         result, deploy = self.apply()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.pin.read_bytes(), pin)

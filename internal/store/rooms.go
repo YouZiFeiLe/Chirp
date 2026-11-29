@@ -64,6 +64,7 @@ func (s *Store) RenameRoom(ctx context.Context, id, name string) (RoomConfig, er
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
+	s.changes.StateChanged()
 	return s.Room(ctx, id)
 }
 
@@ -79,6 +80,7 @@ func (s *Store) CreateRoom(ctx context.Context, name string) (RoomConfig, error)
 	if _, err = s.write(ctx, "INSERT INTO room_settings(room_id,display_name) VALUES(?,?)", id, name); err != nil {
 		return RoomConfig{}, err
 	}
+	s.changes.StateChanged()
 	return s.Room(ctx, id)
 }
 
@@ -98,6 +100,7 @@ func (s *Store) SetRoomDescription(ctx context.Context, id, description string) 
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
+	s.changes.StateChanged()
 	return s.Room(ctx, id)
 }
 
@@ -120,26 +123,15 @@ func (s *Store) DeleteRoom(ctx context.Context, id string) error {
 	if _, err = tx.ExecContext(ctx, "DELETE FROM room_admissions WHERE room_id = ?", id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitChange(tx, "room/"+id)
 }
 
-// Deleted IDs remain as revocation tombstones, so cached media JWTs cannot
-// recreate a room that escapes the continuous admission cleanup.
-func (s *Store) AllRoomIDs(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT room_id FROM room_settings ORDER BY sort_order")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+// KnownRoom includes tombstones. Only rooms owned by this Chirp database may
+// have their participants removed from the media server.
+func (s *Store) KnownRoom(ctx context.Context, id string) (bool, error) {
+	var known bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM room_settings WHERE room_id=?)", id).Scan(&known)
+	return known, err
 }
 
 type RoomAdmission struct {
@@ -231,8 +223,10 @@ func (s *Store) JoinRoom(ctx context.Context, m Member, roomID string, sequence,
 	if err != nil {
 		return a, err
 	}
-	return a, tx.Commit()
+	return a, s.commitChange(tx, "member/"+m.ID)
 }
+
+const currentAdmission = " FROM room_admissions a JOIN members m ON m.id=a.member_id WHERE a.member_id=? AND a.login_id=? AND a.entry_id=? AND a.room_id=? AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>?"
 
 func (s *Store) AdmissionAllowed(ctx context.Context, roomID, identity string) (bool, error) {
 	memberID, loginID, entryID, ok := SplitAdmissionIdentity(identity)
@@ -240,8 +234,22 @@ func (s *Store) AdmissionAllowed(ctx context.Context, roomID, identity string) (
 		return false, nil
 	}
 	var allowed bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM room_admissions a JOIN members m ON m.id=a.member_id WHERE a.member_id=? AND a.login_id=? AND a.entry_id=? AND a.room_id=? AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>?)", memberID, loginID, entryID, roomID, time.Now().Unix(), time.Now().Unix()).Scan(&allowed)
+	now := time.Now().Unix()
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+currentAdmission+")", memberID, loginID, entryID, roomID, now, now).Scan(&allowed)
 	return allowed, err
+}
+
+// StreamAdmission checks the original bearer as well as the entry. A device
+// resumption can replace a bearer without changing the entry or its deadline.
+func (s *Store) StreamAdmission(ctx context.Context, token string, m Member, roomID, entryID string) (time.Time, error) {
+	now := time.Now().Unix()
+	var deadline int64
+	err := s.db.QueryRowContext(ctx, "SELECT MIN(a.expires_at, m.credential_expires_at)"+currentAdmission+" AND m.credential_hash=?",
+		m.ID, m.LoginID, entryID, roomID, now, now, tokenHash(token)).Scan(&deadline)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrAdmissionChanged
+	}
+	return time.Unix(deadline, 0), err
 }
 
 // Renew only in the final twenty seconds of a thirty-second admission. Every
@@ -252,9 +260,8 @@ func (s *Store) TouchAdmission(ctx context.Context, roomID, identity string) err
 		return ErrAdmissionChanged
 	}
 	now := time.Now().Unix()
-	const valid = " FROM room_admissions a JOIN members m ON m.id=a.member_id WHERE a.member_id=? AND a.login_id=? AND a.entry_id=? AND a.room_id=? AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>?"
 	var expires int64
-	err := s.db.QueryRowContext(ctx, "SELECT a.expires_at"+valid, memberID, loginID, entryID, roomID, now, now).Scan(&expires)
+	err := s.db.QueryRowContext(ctx, "SELECT a.expires_at"+currentAdmission, memberID, loginID, entryID, roomID, now, now).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAdmissionChanged
 	}
@@ -287,7 +294,7 @@ func (s *Store) TouchAdmission(ctx context.Context, roomID, identity string) err
 	}
 	// Another writer may already have renewed. Distinguish that from a revoke
 	// or expiry racing the conditional UPDATE; never resurrect an old entry.
-	err = tx.QueryRowContext(ctx, "SELECT a.expires_at"+valid, memberID, loginID, entryID, roomID, now, now).Scan(&expires)
+	err = tx.QueryRowContext(ctx, "SELECT a.expires_at"+currentAdmission, memberID, loginID, entryID, roomID, now, now).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAdmissionChanged
 	}
@@ -319,23 +326,23 @@ func (s *Store) LeaveRoom(ctx context.Context, m Member, roomID, entryID string)
 	if !ValidRoomID(roomID) || !ValidEntryID(entryID) {
 		return ErrAdmissionChanged
 	}
-	_, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", m.ID, m.LoginID, roomID, entryID)
-	return err
+	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", m.ID, m.LoginID, roomID, entryID)
+	return s.notifyAccessRows(result, err, "member/"+m.ID)
 }
 func (s *Store) RemoveAdmission(ctx context.Context, roomID, identity string) error {
 	memberID, loginID, entryID, ok := SplitAdmissionIdentity(identity)
 	if !ok || !ValidRoomID(roomID) {
 		return ErrAdmissionChanged
 	}
-	_, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", memberID, loginID, roomID, entryID)
-	return err
+	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", memberID, loginID, roomID, entryID)
+	return s.notifyAccessRows(result, err, "member/"+memberID)
 }
 func (s *Store) EndRoom(ctx context.Context, roomID string) error {
 	if _, err := s.Room(ctx, roomID); err != nil {
 		return err
 	}
-	_, err := s.write(ctx, "DELETE FROM room_admissions WHERE room_id=?", roomID)
-	return err
+	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE room_id=?", roomID)
+	return s.notifyAccessRows(result, err, "room/"+roomID)
 }
 
 type RoomMember struct {

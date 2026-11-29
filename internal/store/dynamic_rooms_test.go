@@ -117,15 +117,9 @@ func TestRoomDeletionSerializesWithJoinsAndRevokesEveryAdmission(t *testing.T) {
 	if _, err := db.RenameRoom(ctx, r.RoomID, "revive"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("rename revived deleted room", err)
 	}
-	ids, err := db.AllRoomIDs(ctx)
+	found, err := db.KnownRoom(ctx, r.RoomID)
 	if err != nil {
 		t.Fatal(err)
-	}
-	found := false
-	for _, id := range ids {
-		if id == r.RoomID {
-			found = true
-		}
 	}
 	if !found {
 		t.Fatal("deleted ID missing from media revocation monitor")

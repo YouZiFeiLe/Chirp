@@ -3,7 +3,9 @@
 package authorization
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"time"
 
@@ -16,6 +18,14 @@ const MaxDevices = 128
 
 var ErrInvalid = errors.New("invalid authorization transition")
 var ErrConflict = errors.New("authorization head changed")
+
+// Decode exactly one V5 value. Unknown fields in a stored record must not be
+// silently discarded when converting its database representation.
+func decodeJSON(r io.Reader, value any) bool {
+	decoder := json.NewDecoder(r)
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(value) == nil && decoder.Decode(new(any)) == io.EOF
+}
 
 // Event is signed by the acting device. Enrollment additionally requires an
 // existing active issuer, or a direct root certificate (bootstrap/recovery).
@@ -63,22 +73,36 @@ type State struct {
 	Social  []identity.SocialEvent
 }
 
-func Replay(origin string, account Account) (*State, error) {
-	if _, ok := identity.Bytes(account.Root, 32); !ok || len(account.Records) > MaxRecords {
+func newState(root string) (*State, error) {
+	if _, ok := identity.Bytes(root, 32); !ok {
 		return nil, ErrInvalid
 	}
-	s := &State{Root: account.Root, Devices: map[string]identity.Device{}, Revoked: map[string]bool{}}
+	return &State{Root: root, Devices: map[string]identity.Device{}, Revoked: map[string]bool{}}, nil
+}
+
+func Replay(origin string, account Account) (*State, error) {
+	if len(account.Records) > MaxRecords {
+		return nil, ErrInvalid
+	}
+	s, err := newState(account.Root)
+	if err != nil {
+		return nil, err
+	}
 	var previousTime int64
 	for _, record := range account.Records {
-		if record.AcceptedAt < previousTime || record.Event.Origin != origin {
-			return nil, ErrInvalid
-		}
-		if err := s.Apply(record.Event, time.Unix(record.AcceptedAt, 0)); err != nil {
+		if err = s.applyRecord(origin, record, previousTime); err != nil {
 			return nil, err
 		}
 		previousTime = record.AcceptedAt
 	}
 	return s, nil
+}
+
+func (s *State) applyRecord(origin string, record Record, previousTime int64) error {
+	if record.AcceptedAt <= 0 || record.AcceptedAt < previousTime || record.Event.Origin != origin {
+		return ErrInvalid
+	}
+	return s.Apply(record.Event, time.Unix(record.AcceptedAt, 0))
 }
 
 func (s *State) Active(device identity.Device, now time.Time) bool {

@@ -15,6 +15,8 @@ import cn.youzifeile.chirp.data.AttachmentInfo
 import cn.youzifeile.chirp.data.AttachmentTransport
 import cn.youzifeile.chirp.data.AttachmentBandwidth
 import cn.youzifeile.chirp.data.ChirpException
+import cn.youzifeile.chirp.data.MAX_ATTACHMENT
+import cn.youzifeile.chirp.data.MAX_PREVIEW_IMAGE_BYTES
 import cn.youzifeile.chirp.data.NETWORK_CHUNK
 import cn.youzifeile.chirp.data.RemoteAttachment
 import cn.youzifeile.chirp.data.SessionRepository
@@ -731,8 +733,6 @@ internal class RoomAttachments private constructor(
             bytes <= 512L * NETWORK_CHUNK
 
     private fun documentInfo(uri: Uri, check: () -> Unit): AttachmentInfo = LogEvent.prepareAttachment.measure(started = true) {
-        val mimeType = resolver.getType(uri)?.takeIf { it.length <= 100 && it.none(Char::isISOControl) }
-            ?: "application/octet-stream"
         var name = "attachment"
         var size = -1L
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
@@ -746,7 +746,6 @@ internal class RoomAttachments private constructor(
             }
         }
         while (name.encodeToByteArray().size > 255) name = name.dropLast(1)
-        val maximum = AttachmentInfo.maxSize(mimeType)
         if (size < 0) {
             val source = resolver.openInputStream(uri) ?: throw ChirpException("ATTACHMENT_INVALID")
             source.use { input ->
@@ -758,14 +757,17 @@ internal class RoomAttachments private constructor(
                         val count = input.read(buffer)
                         if (count == -1) break
                         size += count
-                        verify(size <= maximum, "ATTACHMENT_TOO_LARGE")
+                        verify(size <= MAX_ATTACHMENT, "ATTACHMENT_TOO_LARGE")
                     }
                 } finally {
                     buffer.fill(0)
                 }
             }
         }
-        verify(size <= maximum, "ATTACHMENT_TOO_LARGE")
+        verify(size <= MAX_ATTACHMENT, "ATTACHMENT_TOO_LARGE")
+        val mimeType = resolver.getType(uri)?.takeIf { it.length <= 100 && it.none(Char::isISOControl) }
+            ?.takeUnless { size > MAX_PREVIEW_IMAGE_BYTES && it.startsWith("image/", ignoreCase = true) }
+            ?: "application/octet-stream"
         return@measure AttachmentInfo(id = randomBytes(16).toHexString(), roomID = entry.room.id, sender = entry.identity,
             name = name, mimeType = mimeType, size = size, digest = "0".repeat(64)).also { it.validate() }
     }

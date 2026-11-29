@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,11 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request, member st
 	httpresponse.JSON(w, 200, p)
 }
 
+func avatarBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	httpresponse.Error(w, 429, "AVATAR_BUSY", "头像处理繁忙，请稍后重试")
+}
+
 func (s *Server) putAvatar(w http.ResponseWriter, r *http.Request, member store.Member) {
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(time.Minute))
@@ -55,13 +61,12 @@ func (s *Server) putAvatar(w http.ResponseWriter, r *http.Request, member store.
 		httpresponse.Error(w, 415, "AVATAR_FORMAT_UNSUPPORTED", "请上传静态 JPEG 或 PNG 图片")
 		return
 	}
-	// Bound concurrent full image decodes independently of the SQL write lock.
+	// Bound buffered uploads, including slow bodies and pending database writes.
 	select {
-	case s.avatarProcessing <- struct{}{}:
-		defer func() { <-s.avatarProcessing }()
+	case s.avatarUploads <- struct{}{}:
+		defer func() { <-s.avatarUploads }()
 	default:
-		w.Header().Set("Retry-After", "1")
-		httpresponse.Error(w, 429, "AVATAR_BUSY", "头像处理繁忙，请稍后重试")
+		avatarBusy(w)
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, store.MaxAvatarBytes))
@@ -74,7 +79,11 @@ func (s *Server) putAvatar(w http.ResponseWriter, r *http.Request, member store.
 		httpresponse.Error(w, 400, "AVATAR_INVALID", "无法读取头像图片")
 		return
 	}
-	normalized, err := normalizeAvatar(data)
+	normalized, err := s.processAvatar(r.Context(), data)
+	if errors.Is(err, errAvatarBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		avatarBusy(w)
+		return
+	}
 	if errors.Is(err, errAvatarDimensions) {
 		httpresponse.Error(w, 400, "AVATAR_DIMENSIONS_EXCEEDED", "图片尺寸过大，请缩小后重试")
 		return

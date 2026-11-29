@@ -69,7 +69,7 @@ internal class RoomMedia(
     private val onDiagnostics: (List<TrackDiagnostic>, Long) -> Unit,
     private val onStage: (CallStage) -> Unit,
 ) : GroupMedia, AttachmentAccess {
-    override val gate = MediaGate(group.position.groupID)
+    override val gate = MediaGate(group.position.groupID, authorizationDeadline = { session.accountIdentity.deadline })
     private val denoiser = RNNoiseProcessor(gate, audio.settings)
     val roster = group.members.associate { it.identity to it.name }
     override val recipients = roster.keys.filter { it != admission.identity }

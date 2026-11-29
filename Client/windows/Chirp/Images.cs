@@ -6,12 +6,14 @@ namespace Chirp;
 
 internal static class Images
 {
+    private const int MaxPreviewBytes = 20 * 1024 * 1024;
+
     internal static async Task<byte[]?> Thumbnail(string path, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!new[] { ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".pjpeg", ".pjp", ".webp", ".heic", ".heif", ".hif", ".gif" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)) return null;
         using var file = File.OpenRead(path);
-        if (file.Length > 20 * 1024 * 1024) throw new IOException("ATTACHMENT_QUOTA");
+        if (file.Length > MaxPreviewBytes) return null;
         using var stream = file.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellation);
         foreach (var side in new[] { 256, 192, 128, 96 })
@@ -46,7 +48,7 @@ internal static class Images
 
     internal static async Task<SoftwareBitmap> AttachmentImage(byte[] bytes, int side)
     {
-        if (bytes.Length > 20 * 1024 * 1024) throw new IOException("ATTACHMENT_INVALID");
+        if (bytes.Length > MaxPreviewBytes) throw new IOException("ATTACHMENT_INVALID");
         using var stream = new InMemoryRandomAccessStream();
         await stream.WriteAsync(bytes.AsBuffer());
         stream.Seek(0);

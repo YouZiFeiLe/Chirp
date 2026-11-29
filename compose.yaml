@@ -49,6 +49,12 @@ services:
         port: 7880
         bind_addresses: ["0.0.0.0"]
         key_file: /var/lib/chirp-media/keys.json
+        webhook:
+          api_key: chirp
+          filter_params:
+            include_events: [room_started, room_finished, participant_joined, participant_left]
+          urls:
+            - http://app:18115/internal/livekit/webhook
         rtc:
           udp_port: 7882
           port_range_start: 0

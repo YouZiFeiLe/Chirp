@@ -122,6 +122,64 @@ import Testing
         #expect(!state.active(fixture.device, now: account.records[0].acceptedAt))
     }
 
+    @Test func changesRequireTheVerifiedPrefixEveryEventAndTheSignedFinalHead() throws {
+        let fixture = try V5TestIdentity("delta-verifier")
+        let original = try enrollment(fixture), root = original.root
+        let now = original.records[0].acceptedAt, nonce = V5Crypto.random().base64EncodedString()
+        let key = Data(repeating: 9, count: 32)
+        let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: key).publicKey.rawRepresentation.base64EncodedString()
+        let configuration = try AuthorizationTrust(publicKey: publicKey).configuration(origin: origin)
+        func envelope(_ payload: some Encodable, changes: Bool) throws -> AuthorizationEnvelope {
+            let data = try JSONEncoder().encode(payload)
+            let domain = changes ? "Chirp authorization changes v5" : "Chirp authorization snapshot v5"
+            return try AuthorizationEnvelope(payload: data.base64EncodedString(),
+                signature: V5Crypto.sign(key, V5Crypto.message(domain, [origin, nonce, V5Crypto.hash(data)])), kind: changes ? "changes" : nil)
+        }
+        func full(_ accounts: [AuthorizationAccount], at issuedAt: Int64) throws -> AuthorizationEnvelope {
+            try envelope(AuthorizationSnapshot(protocol: 5, origin: origin, nonce: nonce, issuedAt: issuedAt, accounts: accounts), changes: false)
+        }
+        let prior = try full([original], at: now).verify(configuration: configuration, nonce: nonce, roots: [root], checkpoints: [:])
+        let base = try #require(prior[root]), checkpoints = [root: base.checkpoint]
+        var revoke = AuthorizationEvent(origin: origin, version: 2, previousHash: base.checkpoint.hash, operation: "revoke",
+            signer: fixture.device, targetKey: fixture.device.leafKey)
+        revoke.signature = try V5Crypto.sign(fixture.key, revoke.message)
+        let record = AuthorizationRecord(event: revoke, acceptedAt: now + 1)
+        let actual = try AuthorizedAccount.verify(AuthorizationAccount(root: root, records: original.records + [record]),
+            origin: origin, issuedAt: now + 2, previous: base.checkpoint)
+        func delta(_ records: [AuthorizationRecord], from cursor: AuthorizationCursor, to head: AuthorizationCursor,
+                   at issuedAt: Int64) throws -> AuthorizationEnvelope {
+            try envelope(AuthorizationSnapshotBody(protocol: 5, origin: origin, nonce: nonce, issuedAt: issuedAt,
+                accounts: [AuthorizationChanges(root: root, base: cursor, head: head, records: records)]), changes: true)
+        }
+        func verify(_ env: AuthorizationEnvelope) throws -> AuthorizedAccount? {
+            try env.verify(configuration: configuration, nonce: nonce, roots: [root], checkpoints: checkpoints, prior: prior)[root]
+        }
+        let accepted = try delta([record], from: base.cursor, to: actual.cursor, at: now + 2)
+        #expect(try verify(accepted)?.revoked.contains(fixture.device.leafKey) == true)
+        #expect(throws: (any Error).self) { try accepted.verify(configuration: configuration, nonce: nonce, roots: [root], checkpoints: checkpoints) }
+        #expect(throws: (any Error).self) { try accepted.verify(configuration: configuration, nonce: V5Crypto.hash(Data()), roots: [root], checkpoints: checkpoints, prior: prior) }
+        let wrongReceipt = AuthorizationCursor(version: 2, receipt: base.cursor.receipt, privateView: false)
+        let wrongView = AuthorizationCursor(version: 2, receipt: actual.cursor.receipt, privateView: true)
+        for bad in [
+            try delta([], from: base.cursor, to: actual.cursor, at: now + 2),
+            try delta([record], from: actual.cursor, to: actual.cursor, at: now + 2),
+            try delta([record], from: base.cursor, to: wrongReceipt, at: now + 2),
+            try delta([record], from: base.cursor, to: wrongView, at: now + 2),
+            try delta([record], from: base.cursor, to: actual.cursor, at: now),
+            try delta([], from: base.cursor, to: base.cursor, at: now - 1)
+        ] {
+            #expect(throws: (any Error).self) { try verify(bad) }
+        }
+        // The persisted receipt pins acceptance times even after a restart.
+        let retimed = AuthorizationAccount(root: root, records: [AuthorizationRecord(event: original.records[0].event, acceptedAt: now + 1)])
+        let differentPrefix = try full([retimed], at: now + 2)
+        #expect(throws: (any Error).self) { try differentPrefix.verify(configuration: configuration, nonce: nonce, roots: [root], checkpoints: checkpoints) }
+        let oldCheckpoint = try JSONDecoder().decode(AuthorizationCheckpoint.self, from: JSONSerialization.data(withJSONObject: ["version": 1, "hash": base.checkpoint.hash]))
+        #expect(oldCheckpoint.receipt == nil)
+        #expect(try full([original], at: now).verify(configuration: configuration, nonce: nonce, roots: [root],
+            checkpoints: [root: oldCheckpoint])[root]?.checkpoint == base.checkpoint)
+    }
+
     @Test func keyAgeCannotBeRenewedByAnotherBeginOrByServerLeases() throws {
         let start = ContinuousClock.now
         var key = KeyLifetime(); key.begin(now: start)
@@ -246,7 +304,7 @@ func swiftClientVerifiesApplicationAuthorizationEnrollmentRevocationAndChallenge
     var enrollment = AuthorizationEvent(origin: configuration.origin, version: 1, previousHash: "", operation: "enroll", signer: fixture.device)
     enrollment.signature = try V5Crypto.sign(fixture.key, enrollment.message)
     try await api.append(enrollment)
-    let enrolled = try await api.snapshot(roots: [root], checkpoints: [:])
+    let enrolled = try await api.snapshot(roots: [root], checkpoints: empty.accounts.mapValues(\.checkpoint), prior: empty.accounts)
     let state = try #require(enrolled.accounts[root])
     #expect(state.active(fixture.device))
     var social = SocialIdentityEvent(origin: configuration.origin, accountID: "member", version: 1, previousHash: "", operation: "trust",
@@ -256,6 +314,8 @@ func swiftClientVerifiesApplicationAuthorizationEnrollmentRevocationAndChallenge
         operation: "social", signer: fixture.device, social: social)
     socialEvent.signature = try V5Crypto.sign(fixture.key, socialEvent.message)
     try await api.append(socialEvent)
+    let changed = try await api.snapshot(roots: [root], checkpoints: [root: state.checkpoint], prior: enrolled.accounts)
+    #expect(changed.accounts[root]?.social.first?.digest == social.digest)
     let otherRoot = V5Crypto.hash(Data("unregistered peer root".utf8))
     let trusted = try await api.snapshot(roots: [otherRoot, root], checkpoints: [root: state.checkpoint])
     #expect(trusted.accounts[root]?.social.first?.digest == social.digest)
@@ -269,14 +329,15 @@ func swiftClientVerifiesApplicationAuthorizationEnrollmentRevocationAndChallenge
         operation: "revoke", signer: fixture.device, targetKey: fixture.device.leafKey)
     revoke.signature = try V5Crypto.sign(fixture.key, revoke.message)
     try await api.append(revoke)
-    let revoked = try await api.snapshot(roots: [root], checkpoints: [root: state.checkpoint])
+    let revoked = try await api.snapshot(roots: [root], checkpoints: changed.accounts.mapValues(\.checkpoint), prior: changed.accounts)
+    #expect(revoked.accounts[root]?.social.isEmpty == true)
     #expect(revoked.accounts[root]?.active(fixture.device) == false)
     var invalid = AuthorizationEvent(origin: configuration.origin, version: 4, previousHash: revoke.digest,
         operation: "enroll", signer: fixture.device)
     invalid.signature = try V5Crypto.sign(fixture.key, invalid.message)
     await #expect(throws: (any Error).self) { try await api.append(invalid) }
     try await api.append(enrollment) // Idempotence does not undo revocation.
-    let final = try await api.snapshot(roots: [root], checkpoints: [root: try #require(revoked.accounts[root]).checkpoint])
+    let final = try await api.snapshot(roots: [root], checkpoints: revoked.accounts.mapValues(\.checkpoint), prior: revoked.accounts)
     #expect(final.accounts[root]?.checkpoint.version == 3)
     #expect(final.accounts[root]?.active(fixture.device) == false)
 }

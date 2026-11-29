@@ -2,12 +2,16 @@ package room
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -24,6 +28,8 @@ type Overview struct {
 type Directory struct {
 	mu      sync.Mutex
 	fetched time.Time
+	loading chan struct{}
+	dirty   map[string]bool
 	media   interface {
 		Participants(context.Context, string) ([]Participant, error)
 	}
@@ -43,61 +49,120 @@ func NewDirectory(media interface {
 	return &Directory{media: media, liveGroupIdentities: liveGroupIdentities, health: logging.FailureTracker{Logger: logger, Event: "media.directory"}}
 }
 
-func (d *Directory) mediaSnapshot(ctx context.Context, configs []store.RoomConfig) map[string][]Participant {
+// Invalidate marks a room for an authoritative reread. Duplicate or out-of-order
+// webhooks never install a roster. Readers already rebuilding retain a new hint.
+func (d *Directory) Invalidate(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if _, tracked := d.cached[id]; !tracked && d.loading == nil {
+		return
+	}
+	if d.dirty == nil {
+		d.dirty = make(map[string]bool)
+	}
+	d.dirty[id] = true
+}
+
+func (d *Directory) mediaSnapshot(ctx context.Context, configs []store.RoomConfig) map[string][]Participant {
 	ids := make([]string, len(configs))
 	for i, cfg := range configs {
 		ids[i] = cfg.RoomID
 	}
 	key := strings.Join(ids, ",")
-	if d.cached != nil && d.cacheKey == key && time.Since(d.fetched) < time.Second {
-		return d.cached
-	}
-	values := make([][]Participant, len(ids))
-	failures := make([]error, len(ids))
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, 8)
-	for i, id := range ids {
-		wg.Add(1)
-		go func(i int, id string) {
-			defer wg.Done()
+	for {
+		d.mu.Lock()
+		if done := d.loading; done != nil {
+			d.mu.Unlock()
 			select {
-			case workers <- struct{}{}:
-				defer func() { <-workers }()
+			case <-done:
+				continue
 			case <-ctx.Done():
-				return
-			}
-			list, err := d.media.Participants(ctx, id)
-			failures[i] = err
-			if err == nil {
-				if list == nil {
-					list = []Participant{}
-				}
-				values[i] = list
-			}
-		}(i, id)
-	}
-	wg.Wait()
-	var firstError error
-	failedRooms := 0
-	for i, err := range failures {
-		if err != nil {
-			failedRooms++
-			if firstError == nil {
-				firstError = fmt.Errorf("list media participants in room %s: %w", ids[i], err)
+				return nil
 			}
 		}
+		full := d.cached == nil || d.cacheKey != key || time.Since(d.fetched) >= store.RecheckInterval
+		if !full && len(d.dirty) == 0 {
+			cached := d.cached
+			d.mu.Unlock()
+			return cached
+		}
+		previous, dirty := d.cached, d.dirty
+		d.dirty = nil
+		d.loading = make(chan struct{})
+		d.mu.Unlock()
+
+		snapshot, err := d.refresh(ctx, ids, full, previous, dirty)
+		d.health.Observe(ctx, err)
+		d.mu.Lock()
+		if ctx.Err() == nil {
+			d.cached, d.cacheKey = snapshot, key
+			if full {
+				d.fetched = time.Now()
+			}
+		} else {
+			// A cancelled reader must not poison the shared cache or lose a hint.
+			d.fetched = time.Time{}
+		}
+		close(d.loading)
+		d.loading = nil
+		d.mu.Unlock()
+		return snapshot
 	}
-	d.health.Observe(ctx, firstError, "failed_rooms", failedRooms)
-	snapshot := make(map[string][]Participant, len(ids))
-	for i, id := range ids {
-		snapshot[id] = values[i]
+}
+
+func (d *Directory) refresh(ctx context.Context, ids []string, full bool, previous map[string][]Participant, dirty map[string]bool) (map[string][]Participant, error) {
+	var snapshot map[string][]Participant
+	var open map[string]bool
+	if full {
+		snapshot = make(map[string][]Participant, len(ids))
+		// The application requires ListRooms. Standalone directory adapters
+		// that only implement Participants retain their per-config lookup.
+		if lister, ok := d.media.(RoomLister); ok {
+			names, err := lister.ListRooms(ctx)
+			if err != nil {
+				for _, id := range ids {
+					snapshot[id] = nil
+				}
+				return snapshot, fmt.Errorf("list open media rooms: %w", err)
+			}
+			open = make(map[string]bool, len(names))
+			for _, id := range names {
+				open[id] = true
+			}
+		}
+	} else {
+		snapshot = maps.Clone(previous)
 	}
-	d.cached = snapshot
-	d.fetched = time.Now()
-	d.cacheKey = key
-	return snapshot
+	var group errgroup.Group
+	group.SetLimit(8)
+	var mu sync.Mutex
+	for _, id := range ids {
+		if !full && !dirty[id] {
+			continue
+		}
+		if full && open != nil && !open[id] {
+			mu.Lock()
+			snapshot[id] = []Participant{}
+			mu.Unlock()
+			continue
+		}
+		group.Go(func() error {
+			if d.media == nil {
+				return errors.New("media directory unavailable")
+			}
+			list, err := d.media.Participants(ctx, id)
+			if err != nil {
+				list = nil
+			} else if list == nil {
+				list = []Participant{}
+			}
+			mu.Lock()
+			snapshot[id] = list
+			mu.Unlock()
+			return err
+		})
+	}
+	return snapshot, group.Wait()
 }
 
 // Only metadata is exposed. Reading this directory neither admits a participant

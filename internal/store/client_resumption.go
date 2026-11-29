@@ -131,8 +131,14 @@ func (s *Store) CompleteClientResumption(ctx context.Context, token, origin, sig
 	if _, err = tx.ExecContext(ctx, "UPDATE client_login_resumptions SET challenge='', challenge_expires_at=0 WHERE member_id=?", m.ID); err != nil {
 		return ClientLogin{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return ClientLogin{}, err
+	}
+	// Only the old bearer became invalid. The same admission and SFU
+	// identity are still current, so just wake this member's streams.
+	s.changes.bearerChanged(m.ID)
 	a.login.Credential = bearer
-	return a.login, tx.Commit()
+	return a.login, nil
 }
 
 // Migrate only grants that were still valid. Discard outstanding challenges so

@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
+	"net/http"
 	"reflect"
 	"slices"
 	"strconv"
@@ -21,51 +24,19 @@ type friend struct {
 	Name    string   `json:"name"`
 	Devices []string `json:"devices"`
 }
-type verified struct {
-	*authorization.State
-	issued int64
-	full   bool
+type verificationScope struct {
+	origin, key, device string
 }
+
 type authority struct {
+	scope          verificationScope
 	states         map[string]*verified
 	until, updated int64
 	friends        []friend
 }
 
-func verifyHistory(origin string, a authorization.Account, issued int64, previous checkpoint) (*verified, error) {
-	// A peer's private social records are redacted. The outer device signature
-	// still authenticates the social digest and the complete prefix.
-	if _, ok := identity.Bytes(a.Root, 32); !ok || len(a.Records) > authorization.MaxRecords || int64(len(a.Records)) < previous.Version || issued <= 0 {
-		return nil, invalid
-	}
-	st := &authorization.State{Root: a.Root, Devices: map[string]identity.Device{}, Revoked: map[string]bool{}}
-	v := &verified{st, issued, true}
-	var last int64
-	for _, record := range a.Records {
-		ev := record.Event
-		at := time.Unix(record.AcceptedAt, 0)
-		if ev.Origin != origin || record.AcceptedAt < last || record.AcceptedAt > issued {
-			return nil, invalid
-		}
-		if ev.Operation == "social" && ev.Social == nil {
-			_, ok := identity.Bytes(ev.SocialHash, 32)
-			if !ok || ev.TargetKey != "" || ev.Version != st.Version+1 || ev.Version > authorization.MaxOrdinaryRecords || ev.PreviousHash != st.Head || !st.Active(ev.Signer, at) || !identity.Verify(ev.Signer.LeafKey(), ev.Signature, ev.Message()) {
-				return nil, invalid
-			}
-			st.Version, st.Head = ev.Version, ev.Hash()
-			v.full = false
-		} else if err := st.Apply(ev, at); err != nil {
-			return nil, err
-		}
-		if st.Version == previous.Version && st.Head != previous.Hash {
-			return nil, invalid
-		}
-		last = record.AcceptedAt
-	}
-	return v, nil
-}
 func (e *engine) refreshAuth(ctx context.Context, roots []string, enroll bool) error {
-	err := e.refreshAuthSnapshot(ctx, roots, enroll)
+	err := e.refreshAuthSnapshot(ctx, roots, enroll, ticks())
 	if r := e.room; r != nil && r.media != nil {
 		switch {
 		case signedOutError(err):
@@ -80,180 +51,275 @@ func (e *engine) refreshAuth(ctx context.Context, roots []string, enroll bool) e
 	}
 	return err
 }
-func (e *engine) refreshAuthSnapshot(ctx context.Context, roots []string, enroll bool) error {
+
+func (e *engine) readAuthBatch(ctx context.Context, roots []string, states map[string]*verified) error {
+	d := e.account.Active
+	req := authorization.SnapshotRequest{Origin: e.conn.origin, Nonce: b64(random(32)), Roots: roots, Device: &d.Device, SignedAt: time.Now().Unix()}
+	req.Signature = d.sign(req.Message())
+	pins := make(map[string]historyPins, len(roots))
+	cursors := make(map[string]historyCursor, len(roots))
+	for _, root := range roots {
+		p, err := e.vault.knownHead(req.Origin, root)
+		if err != nil {
+			return err
+		}
+		pins[root] = p
+		if v := e.auth.states[root]; v != nil && v.Root == root && v.canResume(p) {
+			cursors[root] = v.cursor()
+		}
+	}
+	var headers http.Header
+	if len(cursors) == len(roots) && !e.vault.dirty {
+		data, err := json.Marshal(cursors)
+		if err != nil {
+			return err
+		}
+		value := b64(data)
+		if len(value) > 2048 {
+			return invalid
+		}
+		headers = http.Header{cursorHeader: {value}}
+	}
+	var envelope snapshotEnvelope
+	status, err := request(ctx, "authorizationSnapshot", http.MethodPost, e.conn.authorizationEndpoint("snapshot"), req, "", headers, &envelope, 9<<20)
+	if status == http.StatusConflict {
+		return errHistoryChanged
+	}
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return invalid
+	}
+	snap, err := verifiedSnapshot(envelope, e.trustKey, req, headers != nil)
+	if err != nil {
+		return err
+	}
+	for _, a := range snap.Accounts {
+		v, err := verifyHistory(req, a, snap.IssuedAt, pins[a.Root], e.auth.states[a.Root], e.session.Member.ID)
+		if err != nil {
+			return err
+		}
+		if a.Root == d.Device.AccountKey && v.Revoked[d.Device.LeafKey()] {
+			return e.denyLocalDevice(v)
+		}
+		states[a.Root] = v
+	}
+	return nil
+}
+
+var errHistoryChanged = errors.New("IDENTITY_HISTORY_CHANGED")
+var errRevocationSave = errors.New("REVOCATION_SAVE_FAILED")
+
+func (a *storedAccount) pin(root string, next checkpoint) bool {
+	if current, exists := a.Heads[root]; exists && current == next {
+		return false
+	}
+	if a.Heads == nil {
+		a.Heads = make(map[string]checkpoint)
+	}
+	a.Heads[root] = next
+	return true
+}
+
+// Keep the denial effective in memory if the atomic DPAPI write needs a retry.
+// The caller can finish sign-out only once the checkpoint and marker are durable.
+func (e *engine) denyLocalDevice(own *verified) error {
+	e.auth = authority{}
+	if r := e.room; r != nil && r.media != nil {
+		r.media.pause()
+		r.media.forceMute()
+	}
+	if files := e.fileScope.Load(); files != nil {
+		files.revoke()
+	}
+	changed := e.account.Friends != nil
+	e.account.Friends = nil
+	if own != nil {
+		key := e.account.Active.Device.LeafKey()
+		if e.account.Denied == nil {
+			e.account.Denied = make(map[string]bool)
+		}
+		e.account.Denied[key] = true
+		e.account.pin(own.Root, own.checkpoint())
+		e.account.SocialHead = own.socialHead
+		changed = true
+	}
+	if changed || e.vault.dirty {
+		if err := e.vault.save(); err != nil {
+			if own != nil && e.notify != nil {
+				e.notify("authorizationError", errRevocationSave.Error())
+			}
+			return errRevocationSave
+		}
+	}
+	return errDeviceRevoked
+}
+
+func (e *engine) refreshAuthSnapshot(ctx context.Context, roots []string, enroll bool, start int64) error {
 	e.auth.until = 0
 	if e.account == nil || e.session == nil || e.account.Active == nil {
 		return errSessionExpired
 	}
-	d := e.account.Active
-	if p := e.account.Pending; p != nil {
-		roots = append(slices.Clone(roots), p.FriendKey)
+	d := e.account.Active.Device
+	if e.account.Denied[d.LeafKey()] {
+		return e.denyLocalDevice(nil)
 	}
-	roots = append(slices.Clone(roots), d.Device.AccountKey)
+	scope := verificationScope{e.conn.origin, e.trustKey, d.Hash()}
+	if scope.device != e.session.Device.Hash() {
+		e.auth = authority{}
+		return invalid
+	}
+	if e.auth.scope != scope {
+		e.auth = authority{scope: scope}
+	}
+	roots = append(slices.Clone(roots), d.AccountKey)
+	if p := e.account.Pending; p != nil {
+		roots = append(roots, p.FriendKey)
+	}
 	slices.Sort(roots)
 	roots = slices.Compact(roots)
-	start := ticks()
-	states := map[string]*verified{}
-	if e.account.Heads == nil {
-		e.account.Heads = map[string]checkpoint{}
-	}
-	for batch := range slices.Chunk(roots, 2) {
-		req := authorization.SnapshotRequest{Origin: e.conn.origin, Nonce: b64(random(32)), Roots: batch, Device: &d.Device, SignedAt: time.Now().Unix()}
-		req.Signature = d.sign(req.Message())
-		var envelope authorization.Envelope
-		status, err := request(ctx, "authorizationSnapshot", "POST", e.conn.authorizationEndpoint("snapshot"), req, "", nil, &envelope, 9<<20)
-		if err != nil {
-			return err
-		}
-		if status != 200 {
-			return invalid
-		}
-		snap, err := verifiedSnapshot(envelope, e.trustKey, req)
-		if err != nil {
-			return err
-		}
-		for _, a := range snap.Accounts {
-			if !slices.Contains(batch, a.Root) || states[a.Root] != nil {
+	deadline := start + 60000
+	for {
+		states := make(map[string]*verified, len(roots))
+		for batch := range slices.Chunk(roots, 2) {
+			if ticks() >= deadline {
 				return invalid
 			}
-			head, err := e.vault.knownHead(req.Origin, a.Root)
-			if err != nil {
+			if err := e.readAuthBatch(ctx, batch, states); err != nil {
 				return err
 			}
-			v, err := verifyHistory(req.Origin, a, snap.IssuedAt, head)
-			if err != nil {
-				return err
-			}
-			states[a.Root] = v
 		}
-	}
-	own := states[d.Device.AccountKey]
-	if own == nil || ticks() >= start+60000 {
-		return invalid
-	}
-	if !own.Active(d.Device, time.Now()) || !own.Active(d.Device, time.Unix(own.issued, 0)) {
-		if key := d.Device.LeafKey(); own.Revoked[key] && !e.account.Denied[key] {
-			if e.account.Denied == nil {
-				e.account.Denied = map[string]bool{}
-			}
-			e.account.Denied[key] = true
-			_ = e.vault.save()
-		}
-		if !enroll || own.Revoked[d.Device.LeafKey()] || e.account.Denied[d.Device.LeafKey()] || own.Devices[d.Device.LeafKey()].LeafKey() != "" {
-			return errDeviceRevoked
-		}
-		if err := e.appendEvent(ctx, own, "enroll", "", nil); err != nil {
-			return err
-		}
-		return e.refreshAuthSnapshot(ctx, roots, false)
-	}
-	if !own.full {
-		return invalid
-	}
-	var blocked []store.BlacklistEntry
-	changed := false
-	if err := e.api(ctx, "GET", "v1/identity/blacklist", nil, &blocked); err == nil {
-		changed = e.vault.acceptBlacklist(e.conn.origin, blocked)
-	} else if signedOutError(err) {
-		return err
-	}
-	for root, v := range states {
-		next := checkpoint{v.Version, v.Head}
-		if next != e.account.Heads[root] {
-			e.account.Heads[root] = next
-			changed = true
-		}
-	}
-	for _, social := range own.Social {
-		if social.AccountID != e.session.Member.ID {
+		own := states[d.AccountKey]
+		if own == nil || ticks() >= deadline {
 			return invalid
 		}
+		now := time.Unix(max(own.issued, time.Now().Unix()), 0)
+		active := own.Active(d, now)
+		if !active && (!enroll || own.Devices[d.LeafKey()].LeafKey() != "" || d.Validate(now) != nil) {
+			e.auth = authority{}
+			return errDeviceRevoked
+		}
+		confirmedRevoke, err := e.saveAuthHistory(ctx, states, own, active)
+		if err != nil {
+			return err
+		}
+		// These verified prefixes can be used to confirm an append. No lease is
+		// published until the last required read and save have both succeeded.
+		e.auth = authority{scope: scope, states: states}
+		if ticks() >= deadline {
+			return invalid
+		}
+		if !active {
+			enroll = false
+			if err := e.appendEvent(ctx, own, "enroll", "", nil); err != nil {
+				return err
+			}
+			continue
+		}
+		if e.blocked(e.session.Member.ID, d.AccountKey, d.LeafKey()) {
+			return errDeviceRevoked
+		}
+		e.auth.friends = e.account.Friends
+		if confirmedRevoke != "" {
+			if key, err := routeKey(confirmedRevoke); err == nil {
+				_ = e.api(ctx, "DELETE", "v1/identity/devices/"+key, nil, nil)
+			}
+		}
+		if target := e.account.PendingRevocation; target != "" {
+			if err := e.appendEvent(ctx, own, "revoke", target, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		if p := e.account.Pending; p != nil {
+			p.Version, p.PreviousHash, p.Signer = own.socialHead.Version+1, own.socialHead.Hash, d
+			p.Signature = e.account.Active.sign(p.Message())
+			if err := e.vault.save(); err != nil {
+				return err
+			}
+			if err := e.appendEvent(ctx, own, "social", "", p); err != nil {
+				return err
+			}
+			continue
+		}
+		if ticks() >= deadline || !own.Active(d, time.Unix(max(own.issued, time.Now().Unix()), 0)) {
+			return invalid
+		}
+		e.auth.until, e.auth.updated = deadline, start
+		return nil
 	}
-	if p := e.account.Pending; p != nil {
-		if slices.ContainsFunc(own.Social, func(ev identity.SocialEvent) bool { return ev.Hash() == p.Hash() }) {
-			e.account.Pending = nil
+}
+
+// Store the accepted heads together with the private view and offline intents
+// derived from them. An unenrolled reader only pins its public history.
+func (e *engine) saveAuthHistory(ctx context.Context, states map[string]*verified, own *verified, active bool) (string, error) {
+	before := *e.account
+	next := before
+	var changed bool
+	var confirmedRevoke string
+	if active {
+		if !own.private {
+			return "", invalid
+		}
+		var blocked []store.BlacklistEntry
+		if err := e.api(ctx, "GET", "v1/identity/blacklist", nil, &blocked); err != nil {
+			return "", err
+		}
+		changed = e.vault.acceptBlacklist(e.conn.origin, blocked)
+		if p := next.Pending; p != nil && slices.ContainsFunc(own.Social, func(ev identity.SocialEvent) bool { return ev.Hash() == p.Hash() }) {
+			next.Pending = nil
+			changed = true
+		}
+		friends := own.friends
+		if p := next.Pending; p != nil && (p.Operation == "untrust" || p.Operation == "remove_friend") {
+			friends = applySocial(cloneFriends(friends), *p)
+		}
+		if own.socialHead != next.SocialHead || !reflect.DeepEqual(friends, next.Friends) {
+			next.SocialHead, next.Friends = own.socialHead, friends
+			changed = true
+		}
+		if target := next.PendingRevocation; target != "" && own.Revoked[target] {
+			confirmedRevoke, next.PendingRevocation = target, ""
 			changed = true
 		}
 	}
-	head := checkpoint{Version: int64(len(own.Social))}
-	if head.Version != 0 {
-		head.Hash = own.Social[head.Version-1].Hash()
-	}
-	friends := friendsOf(own.Social, e.account.Pending)
-	if head != e.account.SocialHead || !reflect.DeepEqual(friends, e.account.Friends) {
-		e.account.SocialHead, e.account.Friends = head, friends
-		changed = true
-	}
-	confirmedRevoke := e.account.PendingRevocation
-	if confirmedRevoke != "" && own.Revoked[confirmedRevoke] {
-		e.account.PendingRevocation = ""
-		changed = true
-	} else {
-		confirmedRevoke = ""
+	next.Heads = maps.Clone(before.Heads)
+	for root, v := range states {
+		if next.pin(root, v.checkpoint()) {
+			changed = true
+		}
 	}
 	if changed || e.vault.dirty {
+		*e.account = next
 		if err := e.vault.save(); err != nil {
-			return err
+			*e.account = before
+			return "", err
 		}
 	}
-	e.auth = authority{states: states, until: start + 60000, updated: start, friends: friends}
-	if !e.authorized(e.session.Member.ID, d.Device) {
-		e.auth.until = 0
-		return errDeviceRevoked
-	}
-	if confirmedRevoke != "" {
-		if key, err := routeKey(confirmedRevoke); err == nil {
-			_ = e.api(ctx, "DELETE", "v1/identity/devices/"+key, nil, nil)
-		}
-	}
-	if target := e.account.PendingRevocation; target != "" {
-		if err := e.appendEvent(ctx, own, "revoke", target, nil); err != nil {
-			return err
-		}
-		return e.refreshAuthSnapshot(ctx, roots, false)
-	}
-	if p := e.account.Pending; p != nil {
-		p.Version, p.PreviousHash, p.Signer = head.Version+1, head.Hash, d.Device
-		p.Signature = d.sign(p.Message())
-		if err := e.vault.save(); err != nil {
-			return err
-		}
-		if err := e.appendEvent(ctx, own, "social", "", p); err != nil {
-			return err
-		}
-		return e.refreshAuthSnapshot(ctx, roots, false)
-	}
-	return nil
+	return confirmedRevoke, nil
 }
-func friendsOf(events []identity.SocialEvent, pending *identity.SocialEvent) []friend {
-	result := []friend{}
-	if pending != nil && (pending.Operation == "untrust" || pending.Operation == "remove_friend") {
-		events = append(slices.Clone(events), *pending)
-	}
-	return applySocial(result, events)
-}
-func applySocial(result []friend, events []identity.SocialEvent) []friend {
-	for _, v := range events {
-		i := slices.IndexFunc(result, func(f friend) bool { return f.ID == v.FriendID && f.Root == v.FriendKey })
-		switch v.Operation {
-		case "remove_friend":
-			if i >= 0 {
-				result = slices.Delete(result, i, i+1)
-			}
-		case "untrust":
-			if i >= 0 {
-				result[i].Devices = slices.DeleteFunc(result[i].Devices, func(s string) bool { return s == v.DeviceKey })
-			}
-		case "friend", "trust":
-			if i < 0 {
-				result = append(result, friend{v.FriendID, v.FriendKey, v.Name, []string{}})
-				i = len(result) - 1
-			} else if v.Operation == "friend" {
-				result[i].Name = v.Name
-			}
-			if v.Operation == "trust" && !slices.Contains(result[i].Devices, v.DeviceKey) {
-				result[i].Devices = append(result[i].Devices, v.DeviceKey)
-			}
+
+func applySocial(result []friend, v identity.SocialEvent) []friend {
+	i := slices.IndexFunc(result, func(f friend) bool { return f.ID == v.FriendID && f.Root == v.FriendKey })
+	switch v.Operation {
+	case "remove_friend":
+		if i >= 0 {
+			result = slices.Delete(result, i, i+1)
+		}
+	case "untrust":
+		if i >= 0 {
+			result[i].Devices = slices.DeleteFunc(result[i].Devices, func(s string) bool { return s == v.DeviceKey })
+		}
+	case "friend", "trust":
+		if i < 0 {
+			result = append(result, friend{v.FriendID, v.FriendKey, v.Name, []string{}})
+			i = len(result) - 1
+		} else if v.Operation == "friend" {
+			result[i].Name = v.Name
+		}
+		if v.Operation == "trust" && !slices.Contains(result[i].Devices, v.DeviceKey) {
+			result[i].Devices = append(result[i].Devices, v.DeviceKey)
 		}
 	}
 	return result
@@ -326,7 +392,7 @@ func (e *engine) social(ctx context.Context, op, id, root, key, name string) err
 	e.account.Pending = &ev
 	removal := op == "untrust" || op == "remove_friend"
 	if removal {
-		e.account.Friends = applySocial(e.account.Friends, []identity.SocialEvent{ev})
+		e.account.Friends = applySocial(cloneFriends(e.account.Friends), ev)
 		e.auth.friends = e.account.Friends
 	}
 	if e.room != nil {

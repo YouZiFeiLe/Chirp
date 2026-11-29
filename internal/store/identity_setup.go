@@ -206,5 +206,5 @@ func (s *Store) CompleteIdentitySetup(ctx context.Context, token, verifier, orig
 	if _, err = tx.ExecContext(ctx, "UPDATE identity_setups SET completed = 1 WHERE token_hash = ?", tokenHash(token)); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commitChange(tx, "member/"+state.memberID)
 }
