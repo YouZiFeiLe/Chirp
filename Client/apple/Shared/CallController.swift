@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import ChirpMLS
+#if os(iOS)
+import UIKit
+#endif
 
 @MainActor
 private final class ActiveCall {
@@ -23,9 +26,7 @@ private final class ActiveCall {
     var roster: [MLSPeer] = []
     var presence = RoomPresenceTracker()
     var participants: [CallMediaParticipant] = []
-    var audioInterrupted = false
     var audioGeneration: UInt64 = 0
-    var audioResumeID: UUID?
     var audioResumeTask: Task<Void, Never>?
     var decryptionIssues: [String: (since: ContinuousClock.Instant, packets: UInt64)] = [:]
     var decryptionAttempts = 0
@@ -43,7 +44,9 @@ final class CallController: ObservableObject {
     @Published private(set) var phase: CallPhase = .idle
     @Published private(set) var roomDisplayName = "公开大厅"
     @Published private(set) var preparingRoomID: String?
-    @Published private(set) var status: LocalizedMessage = "尚未加入"
+    @Published private var connectionStatus: LocalizedMessage = "尚未加入"
+    @Published private(set) var audioInterruption: CallAudioInterruption?
+    var status: LocalizedMessage { audioInterruption?.status ?? connectionStatus }
     @Published private(set) var encryptionStatus: LocalizedMessage = "尚未建立安全群组"
     @Published private(set) var members: [CallMember] = []
     @Published private(set) var errorMessage: ClientFailure?
@@ -126,7 +129,7 @@ final class CallController: ObservableObject {
 
     private func owns(_ call: ActiveCall) -> Bool { current === call }
     private func maySend(_ call: ActiveCall, allowRebuilding: Bool = false) -> Bool {
-        owns(call) && (identityAllowsSending || (allowRebuilding && roomIdentity?.social.voiceAllowed == true && roomIdentity?.trust == .rebuilding)) && !call.reconnecting && !call.audioInterrupted && call.keysReady && call.media?.isConnected == true
+        owns(call) && (identityAllowsSending || (allowRebuilding && roomIdentity?.social.voiceAllowed == true && roomIdentity?.trust == .rebuilding)) && !call.reconnecting && audioInterruption == nil && call.keysReady && call.media?.isConnected == true
             && call.group?.maySend == true && call.login.expiresAt > Date()
             && call.installedTransport == call.transportGeneration && call.installedGroupID == call.group?.groupID
     }
@@ -141,7 +144,7 @@ final class CallController: ObservableObject {
             audio: .init(microphoneMuted: isMuted, listening: isListening, preset: audioPreset, route: audio.devices.route), into: log)
     }
     private func transition(_ next: CallPhase, message: LocalizedMessage) {
-        phase = next; status = message
+        phase = next; connectionStatus = message
         updateAttachmentPolicy()
     }
 
@@ -233,7 +236,7 @@ final class CallController: ObservableObject {
             try require(call)
             let media = try makeMedia(call)
             call.media = media
-            if call.audioInterrupted { try await media.setAudioSuspended(true); try require(call) }
+            if audioInterruption != nil { media.suspendAudio() }
             chat.begin(call.admission)
             let entryID = call.admission.entryID
             attachments.begin(login: call.login, admission: call.admission, authorize: { [weak self, weak call] in
@@ -261,6 +264,7 @@ final class CallController: ObservableObject {
             })
             callbacks.authorizeMedia = { [weak self, weak call] deadline, voiceKeyIndex in
                 guard let self, let call, self.owns(call) else { return }
+                guard deadline == nil || (self.audioInterruption == nil && !call.reconnecting) else { return }
                 call.media?.authorizeMedia(until: deadline, voiceKeyIndex: voiceKeyIndex)
             }
             callbacks.roomInformation = { [weak self, weak call] information in
@@ -310,7 +314,7 @@ final class CallController: ObservableObject {
             }
             let group = try dependencies.makeGroup(call.login, call.admission, callbacks)
             async let configuration: Void = group.prepareConfiguration()
-            status = "正在建立语音连接"; encryptionStatus = "端到端加密已配置，等待音频验证"
+            connectionStatus = "正在建立语音连接"; encryptionStatus = "端到端加密已配置，等待音频验证"
             record(.mediaConnectStarted)
             try await media.connect(url: ServerAddress.validate(call.response.livekitURL, websocket: true), token: call.response.token)
             try require(call)
@@ -319,7 +323,7 @@ final class CallController: ObservableObject {
             await configuration
             try require(call)
             call.group = group
-            if call.reconnecting || call.audioInterrupted {
+            if call.reconnecting || audioInterruption != nil {
                 try await group.suspend()
                 try require(call)
             }
@@ -330,11 +334,13 @@ final class CallController: ObservableObject {
         }
     }
 
-    func leave() {
+    func leave() { leave(releaseAdmissionImmediately: false) }
+
+    private func leave(releaseAdmissionImmediately: Bool) {
         let pending = preparation
         preparationID = nil; preparingRoomID = nil; preparation = nil
         pending?.cancel()
-        detachCurrentCall(authorization: pending, audioCleanup: audio.cancelTest())
+        detachCurrentCall(authorization: pending, audioCleanup: audio.cancelTest(), releaseAdmissionImmediately: releaseAdmissionImmediately)
     }
 
     func shutdown() async {
@@ -343,12 +349,14 @@ final class CallController: ObservableObject {
         try? await audio.prepareForCall()
     }
 
-    private func detachCurrentCall(authorization: Task<Void, Error>? = nil, audioCleanup: Task<Void, Never>? = nil) {
+    private func detachCurrentCall(authorization: Task<Void, Error>? = nil, audioCleanup: Task<Void, Never>? = nil,
+                                   releaseAdmissionImmediately: Bool = false) {
         let call = current
         guard call != nil || authorization != nil || audioPresetTask != nil || audioCleanup != nil else { return }
         audio.stopRoomSounds()
         roomIdentity?.end()
         current = nil
+        audioInterruption = nil
         // Revoke data queues and attachment leases before the first await.
         call?.media?.invalidate(); call?.keysReady = false; call?.group?.cancel()
         call?.connectTask?.cancel(); call?.microphoneTask?.cancel(); call?.recoveryTask?.cancel(); call?.presetTask?.cancel()
@@ -365,6 +373,11 @@ final class CallController: ObservableObject {
         cleanupID = id
         transition(.leaving, message: "正在离开")
         record(.leaving, call: call)
+        // Losing the last background audio can suspend iOS before the SDK finishes disconnecting.
+        let earlyRelease: Task<Void, Never>?
+        if releaseAdmissionImmediately, let call {
+            earlyRelease = Task.immediate { await release(call.admission, login: call.login) }
+        } else { earlyRelease = nil }
         leaving = Task { @MainActor [self] in
             await previous?.value
             await audioCleanup?.value
@@ -378,7 +391,8 @@ final class CallController: ObservableObject {
             _ = try? await pendingPreset?.value
             await pendingChat?.value
             await call?.group?.stop()
-            if let call { await release(call.admission, login: call.login) }
+            if let earlyRelease { await earlyRelease.value }
+            else if let call { await release(call.admission, login: call.login) }
             guard cleanupID == id else { return }
             cleanupID = nil; leaving = nil
             if current == nil {
@@ -391,6 +405,19 @@ final class CallController: ObservableObject {
     private func release(_ admission: RoomAdmission, login: ClientSession) async {
         let api = dependencies.makeAPI(login)
         defer { api.close() }
+        #if os(iOS)
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        func finishBackgroundTask() {
+            guard backgroundTask != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Leave Chirp room") {
+            api.close()
+            finishBackgroundTask()
+        }
+        defer { finishBackgroundTask() }
+        #endif
         // The cleanup task is independent of a cancelled UI or admission task.
         await Task.detached { try? await api.leave(admission) }.value
     }
@@ -430,11 +457,11 @@ final class CallController: ObservableObject {
 
     private func activate(_ call: ActiveCall) async throws {
         try require(call)
+        guard audioInterruption == nil else { return }
         guard call.group?.maySend == true else { throw CancellationError() }
         record(.mediaLeaseGranted)
         try roomIdentity?.keysReady()
         guard let media = call.media else { throw CancellationError() }
-        guard !call.audioInterrupted else { return }
         call.keysReady = call.installedTransport == call.transportGeneration && call.installedGroupID == call.group?.groupID
         guard call.keysReady, !call.reconnecting, media.isConnected else { return }
         let epoch = call.transportGeneration, groupID = call.group?.groupID
@@ -445,16 +472,18 @@ final class CallController: ObservableObject {
         do {
             try await media.activate(authorized: authorized)
             try require(call)
+            guard audioInterruption == nil else { return }
             try await media.setMicrophone(enabled: !isMuted, authorized: { [weak self] in authorized() && self?.isMuted == false })
         } catch is CancellationError {
             try require(call)
-            if call.audioInterrupted { return }
+            if audioInterruption != nil { return }
             // Muting while the device starts is a new user intent, not a failed
             // group. The adapter has already muted the interrupted publication.
             guard authorized(), isMuted else { throw CancellationError() }
             try await media.setMicrophone(enabled: false, authorized: authorized)
         }
         try require(call)
+        guard audioInterruption == nil else { return }
         guard authorized() else { throw CancellationError() }
         transition(.active, message: "已加入语音")
         encryptionStatus = "安全群组已就绪，等待音频验证"
@@ -487,7 +516,8 @@ final class CallController: ObservableObject {
         case let .data(data, sender, encrypted):
             guard isConnected, chat.groupID == call.group?.groupID else { return }
             chat.receive(data, sender: sender, encrypted: encrypted, onAttachment: { [attachments] in attachments.receive($0) })
-        case let .audioStatus(message): if !isChangingAudioPreset && !isChangingMicrophone { audioProcessingStatus = message }
+        case let .audioSystem(event): handleAudioEvent(event)
+        case let .audioStatus(message): if audioInterruption == nil && !isChangingAudioPreset && !isChangingMicrophone { audioProcessingStatus = message }
         case let .trackDiagnostics(tracks):
             let previous = trackDiagnostics
             trackDiagnostics = tracks.filter { track in call.roster.contains { $0.identity == track.identity } }
@@ -512,6 +542,8 @@ final class CallController: ObservableObject {
     }
 
     private func recoverTransport(_ call: ActiveCall, finished: Bool) {
+        // Resume the group once both the network and local audio are available.
+        guard audioInterruption == nil else { return }
         call.media?.suspendSending()
         call.keysReady = false; pauseChat()
         transition(.recovering, message: "正在恢复语音"); record(.recoveryStarted)
@@ -520,8 +552,10 @@ final class CallController: ObservableObject {
             await previous?.value
             guard let self, let call, owns(call), !Task.isCancelled else { return }
             do {
-                if finished { try await call.group?.refresh() }
-                else { try await call.group?.suspend() }
+                if finished {
+                    guard audioInterruption == nil, !call.reconnecting else { return }
+                    try await call.group?.refresh()
+                } else { try await call.group?.suspend() }
             } catch {
                 if !(error is CancellationError) { fail(ClientFailure(.secureConnectionRecoveryFailed), call: call) }
             }
@@ -757,7 +791,7 @@ extension CallController {
     var canStartMicrophoneTest: Bool {
         current == nil && preparationID == nil && cleanupID == nil && !isChangingAudioPreset && audio.isAvailable
     }
-    var canResumeAudio: Bool { current?.audioInterrupted == true && current?.audioResumeID == nil }
+    var canResumeAudio: Bool { audioInterruption == .waitingForSystem || audioInterruption == .needsUser }
 
     func startMicrophoneTest(owner: UUID? = nil) async throws {
         guard canStartMicrophoneTest else { throw ClientFailure(.audioControlBusy) }
@@ -812,6 +846,13 @@ extension CallController {
 
     private func handleAudioEvent(_ event: CallAudioSystemEvent) {
         switch event {
+        case .takenOverByAnotherApp:
+            guard current != nil || preparationID != nil else { return }
+            let failure = ClientFailure(.audioTakenOver)
+            isMuted = true
+            errorMessage = failure
+            record(.audioInterrupted, failure: failure)
+            leave(releaseAdmissionImmediately: true)
         case .routeChanged:
             audio.stopRoomSounds()
             record(.audioRouteChanged)
@@ -819,27 +860,50 @@ extension CallController {
                 do { try call.media?.setOutputDeviceID(audio.devices.outputID == "system" ? nil : audio.devices.outputID) }
                 catch { fail(ClientFailure(.audioDeviceChangeFailed), call: call); return }
             }
-            if let call = current, phase == .active, !call.audioInterrupted { queueAudioRecovery(call, resume: false) }
-        case .interrupted:
+            if let call = current, phase == .active, audioInterruption == nil { queueAudioRecovery(call, resume: false) }
+        case .interrupted, .systemSleep:
+            guard let call = current, audioInterruption == nil || audioInterruption == .resuming else { return }
+            if case .interrupted = event {
+                isMuted = true
+                audioProcessingStatus = "已选：\(audioPreset.title)；麦克风已静音"
+            }
+            let microphone = call.microphoneTask
+            microphone?.cancel()
+            audioInterruption = .waitingForSystem
             record(.audioInterrupted)
-            guard let call = current else { return }
             audio.stopRoomSounds(); call.presence.resynchronize()
-            call.media?.suspendSending()
+            call.media?.suspendAudio()
             call.presetTask?.cancel()
-            call.audioGeneration &+= 1; call.audioResumeTask?.cancel(); call.audioResumeID = nil
-            call.audioInterrupted = true; call.keysReady = false; pauseChat()
+            call.audioGeneration &+= 1; call.audioResumeTask?.cancel(); call.audioResumeTask = nil
+            call.keysReady = false; pauseChat()
             transition(.recovering, message: "系统音频已中断")
             let previous = call.recoveryTask
-            call.recoveryTask = Task { @MainActor [weak self, weak call] in
-                await previous?.value
+            // Retire the group's lease and any in-flight rotation in this actor turn.
+            call.recoveryTask = Task.immediate { @MainActor [weak self, weak call] in
                 guard let self, let call, owns(call), !Task.isCancelled else { return }
-                do { try await call.media?.setAudioSuspended(true) }
-                catch { if !(error is CancellationError) { fail(ClientFailure(.voiceDisconnected), call: call) } }
+                do {
+                    try await call.group?.suspend()
+                    await previous?.value
+                    // A publish already inside the SDK can finish after cancellation.
+                    await microphone?.value
+                    try require(call)
+                    if case .interrupted = event { try await call.media?.releaseMicrophone() }
+                } catch {
+                    if !(error is CancellationError) { fail(ClientFailure(.voiceDisconnected), call: call) }
+                }
             }
+        case let .becameActive(otherAudioPlaying):
+            if !otherAudioPlaying, audioInterruption == .waitingForSystem { resumeAudio() }
         case .resumeRecommended: resumeAudio()
         case .resumeDeclined:
+            guard let call = current, audioInterruption != nil else { return }
+            if audioInterruption == .resuming {
+                call.audioResumeTask?.cancel()
+                call.audioResumeTask = nil
+                call.media?.suspendAudio()
+            }
+            audioInterruption = .needsUser
             record(.audioResumeDeclined)
-            if current?.audioInterrupted == true { status = "系统尚未建议恢复，请手动恢复音频" }
         case .servicesReset:
             record(.audioServicesReset)
             if let call = current { fail(ClientFailure(.audioServicesReset), call: call) }
@@ -847,7 +911,7 @@ extension CallController {
     }
 
     func resumeAudio() {
-        guard let call = current, call.audioInterrupted, call.audioResumeID == nil else { return }
+        guard let call = current, canResumeAudio else { return }
         queueAudioRecovery(call, resume: true)
     }
 
@@ -858,21 +922,29 @@ extension CallController {
         let previous = call.recoveryTask
         let pendingPreset = call.presetTask
         pendingPreset?.cancel()
-        let generation = call.audioGeneration, resumeID = resume ? UUID() : nil
-        if resume { call.audioResumeID = resumeID }
+        let generation = call.audioGeneration
+        if resume { audioInterruption = .resuming }
         let task = Task { @MainActor [weak self, weak call] in
             await previous?.value
             _ = try? await pendingPreset?.value
             guard let self, let call, owns(call), !Task.isCancelled else { return }
-            defer { if resume, call.audioResumeID == resumeID { call.audioResumeID = nil; call.audioResumeTask = nil } }
-            guard call.audioGeneration == generation, resume || !call.audioInterrupted else { return }
-            do {
-                if resume {
-                    try await call.media?.setAudioSuspended(false)
+            guard call.audioGeneration == generation, resume || audioInterruption == nil else { return }
+            if resume {
+                do {
+                    try await call.media?.resumeAudio()
                     try require(call)
-                    guard call.audioGeneration == generation else { return }
-                    call.audioInterrupted = false; record(.audioResumed)
+                } catch {
+                    guard owns(call), !Task.isCancelled, call.audioGeneration == generation else { return }
+                    audioInterruption = .waitingForSystem
+                    call.audioResumeTask = nil
+                    return
                 }
+                guard call.audioGeneration == generation else { return }
+                audioInterruption = nil; call.audioResumeTask = nil
+                record(.audioResumed)
+            }
+            guard !call.reconnecting else { return }
+            do {
                 try await call.group?.refresh()
             } catch {
                 if !(error is CancellationError) { fail(ClientFailure(.secureConnectionRecoveryFailed), call: call) }
@@ -920,7 +992,7 @@ extension CallController {
                 jitterMS: CallDiagnosticSample.boundedMetric(track.jitterMS), roundTripMS: CallDiagnosticSample.boundedMetric(track.roundTripMS))
         }
         return CallDiagnosticSample(phase: phase, microphoneMuted: isMuted, listening: isListening,
-            audioInterrupted: current?.audioInterrupted == true, route: audio.devices.route, preset: audioPreset,
+            audioInterrupted: audioInterruption != nil, route: audio.devices.route, preset: audioPreset,
             mediaLeaseValid: current?.group?.maySend == true,
             mediaLeaseRemainingMS: current?.group?.sendingDeadline.map { milliseconds(now.duration(to: $0)) },
             tracks: tracks)

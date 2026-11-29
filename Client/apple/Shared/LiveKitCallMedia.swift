@@ -54,7 +54,17 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     func connect(url: URL, token: String) async throws {
         try check()
         configureCaptureProcessing(preset)
-        if !audioSuspended { try startPlaybackIfNeeded() }
+        if !audioSuspended {
+            #if os(iOS)
+            do { try startPlaybackIfNeeded() }
+            catch {
+                emit(.audioSystem(Self.audioInterruption(for: error) ?? .interrupted))
+                try check()
+            }
+            #else
+            try startPlaybackIfNeeded()
+            #endif
+        }
         do {
             try await room.connect(url: url.absoluteString, token: token,
                 connectOptions: ConnectOptions(autoSubscribe: false, enableMicrophone: false))
@@ -86,6 +96,7 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         closed = true; mediaReady = false; identities = []
         captureProcessor?.resetGate()
         gate.revoke(); monitor?.cancel(); monitor = nil
+        playback?.suspend()
         listeningUpdate?.cancel()
         mixing?.cancel(); encryption = [:]; failedSubscriptions = []
     }
@@ -234,6 +245,22 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             return
         }
         guard mediaReady, !audioSuspended, authorized() else { throw ClientFailure(.secureConnectionNotReady) }
+        do {
+            try await enableMicrophone(authorized: authorized)
+        } catch {
+            microphoneRequested = false
+            contentGate.microphone(false)
+            #if os(iOS)
+            if let interruption = Self.audioInterruption(for: error) {
+                emit(.audioSystem(interruption))
+                throw CancellationError()
+            }
+            #endif
+            throw error
+        }
+    }
+
+    private func enableMicrophone(authorized: @MainActor () -> Bool) async throws {
         microphoneRequested = true
         contentGate.microphone(true)
         changingAudio = true
@@ -275,6 +302,15 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 
+    func releaseMicrophone() async throws {
+        try check()
+        // Muting alone retains the input track. Unpublishing also stops local capture.
+        if let publication = try await room.localParticipant.setMicrophone(enabled: false) {
+            try await room.localParticipant.unpublish(publication: publication)
+        }
+        publishParticipants()
+    }
+
     func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws {
         try check()
         changingAudio = true
@@ -307,21 +343,55 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             deadline: deadline, loginExpiresAt: loginExpiresAt)
     }
 
-    func setAudioSuspended(_ suspended: Bool) async throws {
+    func suspendAudio() {
+        audioSuspended = true
+        microphoneRequested = false
+        suspendSending()
+        captureProcessor?.resetGate()
+        playback?.suspend()
+    }
+
+    func resumeAudio() async throws {
         try check()
-        if suspended {
-            audioSuspended = true; playback?.suspend()
-            suspendSending()
-            if isConnected { try await pause() }
-        } else {
+        do {
             #if os(iOS)
-            try AVAudioSession.sharedInstance().setActive(true)
+            guard try await AVAudioSession.sharedInstance().activate() else { throw ClientFailure(.voiceConnectionFailed) }
+            try check()
             #endif
             try startPlaybackIfNeeded()
             try playback?.resume()
             audioSuspended = false
+        } catch {
+            #if os(iOS)
+            if case .takenOverByAnotherApp = Self.audioInterruption(for: error) {
+                emit(.audioSystem(.takenOverByAnotherApp))
+            }
+            #endif
+            throw error
         }
     }
+
+    #if os(iOS)
+    static func audioInterruption(for error: Error,
+                                  otherAudioHasPriority: Bool = AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint) -> CallAudioSystemEvent? {
+        if (error as? ClientFailure) == ClientFailure(.audioTakenOver) { return .takenOverByAnotherApp }
+        let status = error as NSError
+        let underlying = status.userInfo[NSUnderlyingErrorKey] as? NSError
+        for candidate in [underlying, status].compactMap({ $0 }) where candidate.domain == NSOSStatusErrorDomain {
+            switch AVAudioSession.ErrorCode(rawValue: candidate.code) {
+            case .insufficientPriority, .siriIsRecording: return .takenOverByAnotherApp
+            case .cannotInterruptOthers: return otherAudioHasPriority ? .takenOverByAnotherApp : .interrupted
+            case .cannotStartRecording, .resourceNotAvailable, .isBusy: return .interrupted
+            default: break
+            }
+        }
+        // LiveKit can report a session configuration failure without retaining the OSStatus.
+        if (error as? LiveKitError)?.type == .audioSession || (error as? ClientFailure) == ClientFailure(.voiceConnectionFailed) {
+            return otherAudioHasPriority ? .takenOverByAnotherApp : .interrupted
+        }
+        return nil
+    }
+    #endif
 
     private func startPlaybackIfNeeded() throws {
         guard playback == nil else { return }
@@ -460,8 +530,20 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         monitor = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, !closed else { return }
-                do { try playback?.ensurePlaying() }
-                catch { emit(.failed(ClientFailure(.voiceDisconnected))); return }
+                do {
+                    #if os(iOS)
+                    try playback?.ensurePlaying(otherAudioHasPriority: AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint)
+                    #else
+                    try playback?.ensurePlaying()
+                    #endif
+                } catch {
+                    #if os(iOS)
+                    emit(.audioSystem(Self.audioInterruption(for: error) ?? .interrupted))
+                    if closed { return }
+                    #else
+                    emit(.failed(ClientFailure(.voiceDisconnected))); return
+                    #endif
+                }
                 publishListeningIfNeeded()
                 collectVoiceTiming()
                 publishTrackDiagnostics()

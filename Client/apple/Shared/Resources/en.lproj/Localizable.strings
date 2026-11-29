@@ -288,6 +288,9 @@
 "有 %lld 个音轨等待恢复解密" = "%lld audio tracks are waiting for decryption recovery";
 "已验证所有活跃音轨的解密" = "Decryption verified for all active audio tracks";
 "系统音频已中断" = "System audio was interrupted";
+"系统音频暂不可用" = "System audio is temporarily unavailable";
+"正在恢复音频" = "Resuming audio";
+"收听恢复后，可手动打开麦克风。" = "Once listening resumes, you can turn your microphone on manually.";
 "系统尚未建议恢复，请手动恢复音频" = "The system has not recommended resuming. Resume audio manually.";
 "正在恢复音频与安全连接" = "Restoring audio and the secure connection";
 "语音连接尚未建立" = "Voice connection not established";

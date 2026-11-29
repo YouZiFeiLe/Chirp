@@ -62,7 +62,7 @@ struct IOSRoomView: View {
 
     @ViewBuilder
     private var identityStatus: some View {
-        if isCurrent, let roomIdentity, roomIdentity.trust != .pending {
+        if isCurrent, call.audioInterruption == nil, let roomIdentity, roomIdentity.trust != .pending {
             RoomIdentityStatusCard(trust: roomIdentity.trust)
         }
     }
@@ -113,7 +113,8 @@ struct IOSRoomView: View {
                              action: showAudioSettings)
                 .fixedSize(horizontal: false, vertical: true)
             if isCurrent && call.hasSession && roomIdentity?.trust != .pending {
-                MessageLabel(call.encryptionStatus, systemImage: "lock.shield")
+                MessageLabel(call.audioInterruption == nil ? call.encryptionStatus : "收听恢复后，可手动打开麦克风。",
+                             systemImage: call.audioInterruption == nil ? "lock.shield" : "mic.slash")
                     .font(.caption).foregroundStyle(ChirpTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -23,6 +23,7 @@ enum CallMediaEvent: Sendable {
     case participants([CallMediaParticipant])
     case data(Data, sender: String?, encrypted: Bool)
     case audioStatus(LocalizedMessage)
+    case audioSystem(CallAudioSystemEvent)
     case trackDiagnostics([CallTrackDiagnostic])
     case failed(ClientFailure)
 }
@@ -50,8 +51,10 @@ protocol CallMedia: AnyObject {
     func retireKeys(index: Int32) throws
     func activate(authorized: @escaping @MainActor () -> Bool) async throws
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws
+    func releaseMicrophone() async throws
     func applyAudioPreset(_ preset: AudioPreset, microphoneEnabled: Bool) async throws
-    func setAudioSuspended(_ suspended: Bool) async throws
+    func suspendAudio()
+    func resumeAudio() async throws
     func setOutputDeviceID(_ id: String?) throws
     func setPlayback(listening: Bool, volumes: [String: Double])
     func encryptedSender(deadline: ContinuousClock.Instant, loginExpiresAt: Date) throws -> any CallEncryptedSender

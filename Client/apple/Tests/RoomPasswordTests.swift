@@ -183,4 +183,5 @@ func roomPasswordAdmissionIntegration() async throws {
     let retry = try await api.authorizeRoom(roomID: roomID, sequence: 2, login: login, password: password)
     #expect(retry.entryID == second.entryID)
     try await api.leave(second.admission)
+    try await verifyAudioTakeoverRevokesAdmission(login: login)
 }

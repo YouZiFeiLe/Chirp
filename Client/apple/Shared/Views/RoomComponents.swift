@@ -231,7 +231,9 @@ struct ConnectionStatusLabel: View {
         Label {
             MessageText(call.preparingRoomID != nil ? "正在验证入房" : call.status)
         } icon: {
-            if call.phase == .verifying {
+            if call.canResumeAudio {
+                Image(systemName: "pause.circle")
+            } else if call.phase == .verifying {
                 Image(systemName: "exclamationmark.shield")
             } else if call.preparingRoomID != nil || call.isBusy || (call.hasSession && !call.isConnected) {
                 ProgressView().controlSize(.mini)
@@ -281,7 +283,7 @@ struct CallControlsView: View {
 
     var body: some View {
         Group {
-            if call.currentRoomID == room.roomID && call.preparingRoomID == nil && !call.isBusy {
+            if call.currentRoomID == room.roomID && call.preparingRoomID == nil && (!call.isBusy || call.audioInterruption != nil) {
                 #if os(macOS)
                 MacRoomCallActions(call: call, showAudioSettings: showAudioSettings)
                 #else
@@ -346,15 +348,24 @@ struct CallControlsView: View {
     }
 
     @ViewBuilder private var sessionButtons: some View {
-        Button(action: call.toggleMute) {
-            MessageLabel(call.isMuted ? "打开麦克风" : "关闭麦克风",
-                  systemImage: call.isMuted ? "mic.slash.fill" : "mic.fill")
+        if call.audioInterruption != nil {
+            Button(action: call.resumeAudio) {
+                MessageLabel("恢复音频", systemImage: "speaker.wave.2")
+            }
+            .buttonStyle(.glass)
+            .disabled(!call.canResumeAudio)
+            .accessibilityIdentifier("resume-call-audio")
+        } else {
+            Button(action: call.toggleMute) {
+                MessageLabel(call.isMuted ? "打开麦克风" : "关闭麦克风",
+                             systemImage: call.isMuted ? "mic.slash.fill" : "mic.fill")
+            }
+            .buttonStyle(.glass)
+            .disabled(!call.canToggleMicrophone)
+            .accessibilityIdentifier("toggle-microphone")
+            .messageAccessibilityValue(call.microphoneSummary)
+            .keyboardShortcut("m", modifiers: [.command, .shift])
         }
-        .buttonStyle(.glass)
-        .disabled(!call.canToggleMicrophone)
-        .accessibilityIdentifier("toggle-microphone")
-        .messageAccessibilityValue(call.microphoneSummary)
-        .keyboardShortcut("m", modifiers: [.command, .shift])
 
         RoomAudioOutputButton(audio: call.audio)
             .disabled(call.isChangingMicrophone || call.isChangingAudioPreset)

@@ -2,6 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 export GIT_TERMINAL_PROMPT=0 LC_ALL=C
+signing_dir=Client/android/signing
+exclude_signing=":(top,exclude,literal)$signing_dir"
 
 require_current_tag() {
     git fetch --quiet --no-tags --depth=1 origin refs/heads/push-to-github
@@ -23,7 +25,6 @@ fetch_gitlab_history() {
 
 find_sync_base() {
     github_tip=$1
-    github_tree=$2
     found=''
 
     # 1. Prefer an explicit GitLab-Commit marker recorded in recent GitHub main commits.
@@ -36,10 +37,14 @@ find_sync_base() {
         fi
     done
 
-    # 2. Match GitHub main's current tree against push-to-github commit history.
+    # 2. Match published files, including snapshots made before signing was excluded.
     if [ -z "$found" ] && git rev-parse --verify "${CI_COMMIT_SHA}^" >/dev/null 2>&1; then
-        found=$(git log --format='%H %T' "${CI_COMMIT_SHA}^" 2>/dev/null |
-            awk -v target="$github_tree" '$2 == target { print $1; exit }')
+        for candidate in $(git rev-list "${CI_COMMIT_SHA}^"); do
+            if git diff --quiet --ignore-submodules=none "$github_tip" "$candidate" -- . "$exclude_signing"; then
+                found=$candidate
+                break
+            fi
+        done
     fi
 
     # 3. Fallback to the nearest previous tag reachable from this commit.
@@ -56,26 +61,20 @@ find_sync_base() {
 collect_commits() {
     base_sha=$1
     fmt=$2
-    if [ -n "$base_sha" ]; then
-        range="${base_sha}..${CI_COMMIT_SHA}"
-        count=$(git rev-list --no-merges --count "$range" 2>/dev/null || echo 0)
-        if [ "$count" -gt 0 ]; then
-            git log --no-merges --reverse --max-count=100 --format="$fmt" "$range"
-            if [ "$count" -gt 100 ]; then
-                printf '... (%s more commits omitted)\n' "$((count - 100))"
-            fi
-            return
-        fi
-        count=$(git rev-list --count "$range" 2>/dev/null || echo 0)
-        if [ "$count" -gt 0 ]; then
-            git log --reverse --max-count=100 --format="$fmt" "$range"
-            if [ "$count" -gt 100 ]; then
-                printf '... (%s more commits omitted)\n' "$((count - 100))"
-            fi
-            return
-        fi
+    if [ -z "$base_sha" ]; then
+        git log --no-merges --reverse --max-count=30 --format="$fmt" "$CI_COMMIT_SHA" -- . "$exclude_signing"
+        return
     fi
-    git log --no-merges --reverse --max-count=30 --format="$fmt" "$CI_COMMIT_SHA"
+    set -- --no-merges "${base_sha}..${CI_COMMIT_SHA}" -- . "$exclude_signing"
+    count=$(git rev-list --count "$@")
+    if [ "$count" -eq 0 ]; then
+        shift  # Include merges if they are the only commits affecting published files.
+        count=$(git rev-list --count "$@")
+    fi
+    git log --reverse --max-count=100 --format="$fmt" "$@"
+    if [ "$count" -gt 100 ]; then
+        printf '... (%s more commits omitted)\n' "$((count - 100))"
+    fi
 }
 
 json_escape_string() {
@@ -196,9 +195,15 @@ sh scripts/test-open-source-compose.sh "$local_image"
 require_current_tag
 git fetch --quiet --no-tags --depth=20 "$github_url" refs/heads/main
 github_tip=$(git rev-parse --verify FETCH_HEAD)
-tree=$(git rev-parse --verify "${CI_COMMIT_SHA}^{tree}")
+# Build the GitHub snapshot from the tagged commit in a separate index.
+public_tree=$(
+    export GIT_INDEX_FILE="$work/github.index"
+    git read-tree "$CI_COMMIT_SHA" &&
+        git rm -r --cached --force --quiet --ignore-unmatch -- "$signing_dir" &&
+        git write-tree
+)
 github_tree=$(git rev-parse --verify "${github_tip}^{tree}")
-if [ "$tree" != "$github_tree" ]; then
+if [ "$public_tree" != "$github_tree" ]; then
     : "${GITHUB_PUSH_TOKEN:?configure GITHUB_PUSH_TOKEN (with Contents & Pull requests read/write) in GitLab}"
 fi
 
@@ -210,14 +215,14 @@ docker tag "$local_image" "$repo:$version"
 docker --config "$work/docker" push "$repo:$version"
 
 require_current_tag
-if [ "$tree" != "$github_tree" ]; then
+if [ "$public_tree" != "$github_tree" ]; then
     fetch_gitlab_history
-    base_sha=$(find_sync_base "$github_tip" "$github_tree")
+    base_sha=$(find_sync_base "$github_tip")
     commits_plain=$(collect_commits "$base_sha" '- %h %s (%cs)')
     commits_md=$(collect_commits "$base_sha" '- `%h` %s (%cs)')
     if [ -z "$commits_plain" ]; then
-        commits_plain=$(git log -1 --format='- %h %s (%cs)' "$CI_COMMIT_SHA")
-        commits_md=$(git log -1 --format='- `%h` %s (%cs)' "$CI_COMMIT_SHA")
+        commits_plain='No GitLab commits changed the published files in this range.'
+        commits_md=$commits_plain
     fi
 
     publish_time=$(TZ=Asia/Hong_Kong date '+%Y-%m-%d %H:%M:%S %z')
@@ -236,7 +241,12 @@ GitLab-Commit: ${CI_COMMIT_SHA}
 EOF
 
     snapshot=$(git -c user.name='Chirp Release' -c user.email='release@chirp.invalid' \
-        commit-tree "$tree" -p "$github_tip" -F "$work/commit-msg.txt")
+        commit-tree "$public_tree" -p "$github_tip" -F "$work/commit-msg.txt")
+    signing_entry=$(git ls-tree "$snapshot" -- "$signing_dir")
+    if [ -n "$signing_entry" ]; then
+        echo "Refusing to publish a snapshot containing $signing_dir." >&2
+        exit 1
+    fi
     github_credential='!credentials() {
         if [ "$1" = get ]; then
             printf "username=x-access-token\npassword=%s\n" "$GITHUB_PUSH_TOKEN"
