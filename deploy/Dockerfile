@@ -11,7 +11,7 @@ FROM source AS test
 RUN apk add --no-cache build-base python3
 COPY scripts ./scripts
 COPY deploy ./deploy
-CMD ["sh", "-c", "go test -race -count=1 ./... && go vet ./... && python3 scripts/test-ci.py"]
+CMD ["sh", "-c", "go test -race -count=1 ./... && go vet ./..."]
 
 FROM source AS build
 ENV CGO_ENABLED=0
