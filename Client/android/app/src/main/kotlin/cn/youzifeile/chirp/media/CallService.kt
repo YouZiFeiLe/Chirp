@@ -16,6 +16,7 @@ import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
+import androidx.core.telecom.CallException
 import androidx.core.telecom.CallsManager
 import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.MainActivity
@@ -67,9 +68,16 @@ class CallService : Service() {
         val job = jobs.launch(start = CoroutineStart.LAZY) {
             var error: ClientFailure? = null
             try {
-                openCall(join)
+                val audio = RoomAudioMonitor(this@CallService,
+                    playbackInterrupted = { calls.setHeld(true) },
+                    takenOver = { calls.audioTakenOver(join) })
+                audio.duringCall { openCall(join, audio) }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: CallException) {
+                if (e.code == CallException.ERROR_CANNOT_HOLD_CURRENT_ACTIVE_CALL) {
+                    calls.audioTakenOver(join)
+                } else error = ClientFailure("CALL_SERVICE_UNAVAILABLE")
             } catch (e: Exception) {
                 error = e.clientFailure("CALL_SERVICE_UNAVAILABLE")
             } finally {
@@ -89,7 +97,7 @@ class CallService : Service() {
         return START_NOT_STICKY
     }
 
-    private suspend fun openCall(join: JoinRequest): Unit = coroutineScope {
+    private suspend fun openCall(join: JoinRequest, audio: RoomAudioMonitor): Unit = coroutineScope {
         val manager = CallsManager(applicationContext)
         manager.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE)
         val attributes = CallAttributesCompat(
@@ -116,7 +124,9 @@ class CallService : Service() {
                     if (currentEntry == join.admission.entryID) calls.setHeld(false)
                 } },
                 onSetInactive = { withContext(Dispatchers.Main.immediate) {
-                    if (currentEntry == join.admission.entryID) calls.setHeld(true)
+                    // Revoke media immediately. Core-Telecom must acknowledge the hold before
+                    // disconnecting cancels the scope that delivers that acknowledgement.
+                    calls.audioTakenOver(join) { worker -> mainExecutor.execute { worker.cancel() } }
                 } },
             ) { opened.complete(this) }
             // Telecom owns the call lifetime. A closed system session must not leave MLS running.
@@ -128,11 +138,12 @@ class CallService : Service() {
             control = active
             startCallForeground(microphone = false)
             foreground = true
-            if (active.setActive() !is CallControlResult.Success) throw ChirpException("CALL_SERVICE_UNAVAILABLE")
+            val activation = active.setActive()
+            if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
             launch { active.availableEndpoints.collect(calls::setEndpoints) }
             launch { active.currentCallEndpoint.collect(calls::setEndpoint) }
             launch { active.isMuted.collect(calls::setSystemMute) }
-            calls.run(join)
+            calls.run(join, audio)
         } finally {
             val active = control
             control = null

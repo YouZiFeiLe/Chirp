@@ -25,11 +25,15 @@ import cn.youzifeile.chirp.data.verify
 import cn.youzifeile.chirp.data.nowSeconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -97,6 +101,9 @@ internal fun CallState.editDraft(text: String): CallState {
 internal class JoinRequest(val session: SessionRepository, val admission: Admission) {
     val room get() = admission.room
     var releasing = false
+    var releaseJob: Job? = null
+    var leaveFailure: ClientFailure? = null
+    var roomSwitch: Job? = null
 }
 
 internal class CallController(
@@ -200,17 +207,51 @@ internal class CallController(
         if (entryID != null && request?.admission?.entryID == entryID) leave()
     }
 
-    fun leave() {
+    suspend fun prepareRoomSwitch(prepare: suspend () -> Unit) {
+        val previous = request ?: return prepare()
+        try {
+            coroutineScope {
+                val switching = coroutineContext.job
+                previous.roomSwitch = switching
+                try { prepare() } finally {
+                    if (previous.roomSwitch === switching) previous.roomSwitch = null
+                }
+            }
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (previous.leaveFailure?.code == AUDIO_TAKEN_OVER) throw ChirpException(AUDIO_TAKEN_OVER)
+            throw e
+        }
+    }
+
+    fun audioTakenOver(join: JoinRequest, stopWorker: (Job) -> Unit = { it.cancel() }) {
+        if (request !== join || join.leaveFailure != null) return
+        val switching = join.roomSwitch
+        if (state.value.phase == CallPhase.Leaving && switching == null) return
+        join.leaveFailure = ClientFailure(AUDIO_TAKEN_OVER)
+        callStage(CallStage.audioInterrupted, AUDIO_TAKEN_OVER)
+        leave(stopWorker)
+        // The switch may already be waiting for the old media to stop. Release its entry
+        // independently of that cleanup and cancel the pending destination as well.
+        releaseAdmission(join)
+        switching?.cancel()
+    }
+
+    fun leave() = leave { it.cancel() }
+
+    private fun leave(stopWorker: (Job) -> Unit) {
         val pending = request ?: return
+        if (pending.releasing || state.value.phase == CallPhase.Leaving) return
         micRequested = false
         LogEvent.leave.record()
         callStage(CallStage.leaving, phase = DiagnosticPhase.leaving)
         sounds.stop()
         media?.gate?.revoke()
         files?.revoke()
-        mutableState.update { it.copy(phase = CallPhase.Leaving, micOn = false, chatVisible = false,
+        mutableState.update { it.copy(phase = CallPhase.Leaving, micOn = false, micChanging = false, chatVisible = false,
+            failure = pending.leaveFailure ?: it.failure, errorRoom = pending.room.id,
             messages = emptyList(), attachments = emptyMap(), unpublished = emptyList(), draft = "") }
-        if (claimed) work?.cancel() else finish(pending, null)
+        if (claimed) work?.let(stopWorker) else finish(pending, null)
     }
 
     suspend fun leaveAndWait() {
@@ -218,13 +259,17 @@ internal class CallController(
         state.first { it.phase == CallPhase.Idle }
     }
 
+    private fun releaseAdmission(join: JoinRequest): Job = join.releaseJob ?: CoroutineScope(Dispatchers.Main.immediate).launch {
+        runCatching { join.session.leave(join.admission) }
+    }.also { join.releaseJob = it }
+
     fun finish(join: JoinRequest, error: ClientFailure?) {
         if (request !== join || join.releasing) return
         join.releasing = true
         mutableState.update { it.copy(phase = CallPhase.Leaving) }
-        CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
-            try { runCatching { join.session.leave(join.admission) } }
-            finally { finishReleased(join, error) }
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            try { releaseAdmission(join).join() }
+            finally { finishReleased(join, join.leaveFailure ?: error) }
         }
     }
 
@@ -266,7 +311,7 @@ internal class CallController(
         mutableState.update { it.copy(failure = null) }
     }
 
-    suspend fun run(join: JoinRequest): Nothing = coroutineScope {
+    suspend fun run(join: JoinRequest, audioMonitor: RoomAudioMonitor): Nothing = coroutineScope {
         scope = this
         val recovery = DecryptionRecovery()
         var firstAccess = true
@@ -339,6 +384,7 @@ internal class CallController(
                             }
                         },
                         audio = audio,
+                        audioMonitor = audioMonitor,
                         onStage = { stage ->
                             if (media === current) {
                                 if (stage == CallStage.keysInstalled) diagnostics.keyRevision++

@@ -1,5 +1,9 @@
 package cn.youzifeile.chirp.media
 
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.core.app.ActivityScenario
 import cn.youzifeile.chirp.ChirpApplication
@@ -100,6 +104,97 @@ class CallParityTest {
         withTimeout(3000) { controller.state.first { it.phase == CallPhase.Idle } }
         assertEquals(1, leaves.get())
         assertEquals("CALL_SERVICE_UNAVAILABLE", controller.state.value.error)
+    }
+
+    @Test fun takeoverReleasesAdmissionOnceEvenWhileServiceCleanupIsBlocked() =
+        verifyTakeover(switchIsLeaving = false)
+
+    @Test fun takeoverCancelsTheDestinationWhileTheSwitchIsLeavingTheOldRoom() =
+        verifyTakeover(switchIsLeaving = true)
+
+    private fun verifyTakeover(switchIsLeaving: Boolean) = runBlocking(Dispatchers.Main) {
+        val leaves = AtomicInteger()
+        val released = CompletableDeferred<Unit>()
+        val session = session { path ->
+            assertTrue(path.endsWith("/leave"))
+            leaves.incrementAndGet()
+            released.complete(Unit)
+            204 to ""
+        }
+        val controller = CallController(context) {}
+        val service = CallService()
+        assertTrue(controller.join(session, entry))
+        val join = requireNotNull(controller.claim(service, entry.entryID))
+        val stop = CompletableDeferred<Unit>()
+        controller.bind(launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally {
+                withContext(NonCancellable) { stop.await() }
+                controller.finish(join, null)
+            }
+        })
+        val switching = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching {
+                controller.prepareRoomSwitch {
+                    if (switchIsLeaving) controller.leaveAndWait() else awaitCancellation()
+                }
+            }.exceptionOrNull()
+        }
+        try {
+            controller.audioTakenOver(join)
+            controller.audioTakenOver(join)
+            controller.leaveEntry(entry.entryID)
+            controller.setHeld(false)
+            withTimeout(3_000) { released.await() }
+            assertEquals(CallPhase.Leaving, controller.state.value.phase)
+            assertFalse(controller.state.value.micOn)
+            assertFalse(controller.state.value.chatVisible)
+            assertEquals(1, leaves.get())
+            assertEquals(AUDIO_TAKEN_OVER, (withTimeout(3_000) { switching.await() } as? ChirpException)?.code)
+        } finally { stop.complete(Unit) }
+        val idle = withTimeout(3_000) { controller.state.first { it.phase == CallPhase.Idle } }
+        assertEquals(AUDIO_TAKEN_OVER, idle.error)
+        assertEquals(room.id, idle.errorRoom)
+        assertNull(idle.room)
+        val next = entry.copy(entryID = "next-entry")
+        assertTrue(controller.join(session, next))
+        controller.audioTakenOver(join)
+        assertEquals(CallPhase.Joining, controller.state.value.phase)
+        assertNull(controller.state.value.error)
+        assertEquals(1, leaves.get())
+        controller.leaveAndWait()
+    }
+
+    @Test fun mixableMediaOnlySignalsTakeoverWhenRoomPlayoutFails() = runBlocking(Dispatchers.Main) {
+        val manager = context.getSystemService(AudioManager::class.java)
+        var takeovers = 0
+        var interruptions = 0
+        val monitor = RoomAudioMonitor(context, playbackInterrupted = { interruptions++ }, takenOver = { takeovers++ })
+        val silence = ShortArray(8_000)
+        val player = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(8_000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(silence.size * 2).build()
+        try {
+            monitor.duringCall {
+                monitor.onModeChanged(AudioManager.MODE_NORMAL)
+                monitor.onModeChanged(AudioManager.MODE_IN_COMMUNICATION)
+                monitor.onModeChanged(AudioManager.MODE_COMMUNICATION_REDIRECT)
+                monitor.playoutFailed()
+                assertEquals(1, interruptions)
+                assertEquals(0, takeovers)
+                assertEquals(silence.size, player.write(silence, 0, silence.size))
+                assertEquals(AudioTrack.SUCCESS, player.setLoopPoints(0, silence.size, -1))
+                player.play()
+                withTimeout(3_000) {
+                    while (manager.activePlaybackConfigurations.none { it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA })
+                        delay(20)
+                }
+                assertEquals(0, takeovers)
+                monitor.playoutFailed()
+                assertEquals(1, takeovers)
+            }
+        } finally { player.release() }
     }
 
     @Test fun freshRoomDirectoryRenamesThenEndsTheCorrectCall() = runBlocking(Dispatchers.Main) {
