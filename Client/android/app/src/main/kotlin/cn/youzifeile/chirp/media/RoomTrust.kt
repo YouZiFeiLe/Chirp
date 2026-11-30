@@ -36,7 +36,7 @@ internal data class VerificationNotice(val id: String, val peer: String, val pha
 internal data class RoomTrustView(val peers: List<GroupMember> = emptyList(), val trusted: Set<String> = emptySet(),
     val verification: Verification? = null, val pending: Boolean = false, val failure: String? = null,
     val expires: Long = 0, val notice: VerificationNotice? = null, val friends: Set<String> = emptySet(),
-    val localMember: GroupMember? = null)
+    val localMember: GroupMember? = null, val mutualTrustDenied: Boolean = false)
 
 internal class RoomTrust(private val account: AccountIdentity, private val entry: Admission,
     private val changed: (RoomTrustView) -> Unit) : Closeable {
@@ -72,10 +72,20 @@ internal class RoomTrust(private val account: AccountIdentity, private val entry
     private fun publish() {
         if (closed) return
         val peers = roster.filter { it.identity != entry.identity }
+        val trusted = peers.filter(::trusted).map { it.identity }.toSet()
+        val keys = roster.map { it.requireBinding().device.leaf }.toSet()
+        val now = SystemClock.elapsedRealtime()
+        val denied = peers.any { m ->
+            val device = m.requireBinding().device
+            val declaration = statements[m.identity]
+            account.blocked(id(m), device) || (account.deadline > now && device.accountKey in roots && m.identity !in trusted) ||
+                (declaration != null && declaration.second > now && declaration.first.roster == rosterId &&
+                    !declaration.first.trustedKeys.containsAll(keys))
+        }
         mutualTrust.value = remaining(roster) > 0
-        changed(RoomTrustView(peers, peers.filter(::trusted).map { it.identity }.toSet(), verification,
+        changed(RoomTrustView(peers, trusted, verification,
             roster.isNotEmpty() && !ready.value, actionFailure ?: syncFailure, expires, notice, peers.filter(::isFriend).map { it.identity }.toSet(),
-            localMember = roster.find { it.identity == entry.identity }))
+            localMember = roster.find { it.identity == entry.identity }, mutualTrustDenied = denied))
     }
 
     // Identity signals use an inbox. Poll briefly after an exchange, then return to the normal cadence.
@@ -160,7 +170,8 @@ internal class RoomTrust(private val account: AccountIdentity, private val entry
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (e is ChirpException && (e.sessionFailure != null || e.code == "ROOM_IDENTITY_REVOKED")) throw e
+                if (e is ChirpException && (e.sessionFailure != null || e.code in setOf("ROOM_IDENTITY_REVOKED",
+                        "IDENTITY_HISTORY_CHANGED", "IDENTITY_CONFLICT"))) throw e
                 val code = when (e) {
                     is ChirpException -> if (e.status == 408 || e.status in 500..599) TRUST_SYNC_UNAVAILABLE else e.code
                     is IOException -> TRUST_SYNC_UNAVAILABLE
@@ -301,12 +312,14 @@ internal class RoomTrust(private val account: AccountIdentity, private val entry
             val previous = statements[s.from]
             if (t.roster == rosterId && t.version >= (previous?.first?.version ?: 0L)) {
                 statements[s.from] = t to (SystemClock.elapsedRealtime() + (s.expires - now)*1000)
+                publish()
                 // The peer may have read our first declaration before installing this roster.
                 if (previous == null && trusted(m) && broadcastAt != 0L) {
                     try { send(m, "trust", trustPayload()) }
                     catch (e: Exception) { broadcastAt = 0; throw e }
                 }
             }
+            return
         } else if (s.kind == "sas") {
             val envelope = parseObject(s.payload.encodeToByteArray())
             val tx = envelope.text("transaction")

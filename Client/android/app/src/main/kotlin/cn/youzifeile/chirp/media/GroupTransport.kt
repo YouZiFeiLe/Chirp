@@ -67,6 +67,26 @@ internal data class GroupSnapshot(
     val rotation: GroupRotation? = null,
 ) {
     val position: GroupPosition get() = status.position
+
+    fun validateSuccessorOf(previous: GroupSnapshot) {
+        if (position.server != previous.position.server || position.session != previous.position.session) return
+        val generation = position.generation
+        val oldGeneration = previous.position.generation
+        if (generation == oldGeneration) {
+            verify(leader == previous.leader && members.associate { it.identity to it.binding } ==
+                previous.members.associate { it.identity to it.binding }, "IDENTITY_CONFLICT")
+            if (status.revision == previous.status.revision) {
+                verify(status.phase == previous.status.phase && status.suspended == previous.status.suspended, "IDENTITY_CONFLICT")
+            }
+            if (status.revision >= previous.status.revision && previous.confirmation.isNotEmpty()) {
+                verify(confirmation == previous.confirmation, "MLS_CONFIRMATION_MISMATCH")
+            }
+        } else {
+            verify((generation > oldGeneration) == (status.revision > previous.status.revision) &&
+                status.revision != previous.status.revision, "IDENTITY_CONFLICT")
+        }
+        verify(generation >= oldGeneration && status.revision >= previous.status.revision, "GROUP_CHANGED")
+    }
 }
 
 internal data class GroupPulse(val status: GroupStatus, val leaseMillis: Int)
@@ -145,7 +165,8 @@ internal class GroupTransport(
         val welcome = value.text("welcome")
         val confirmation = value.text("confirmation")
         verify(members.any { it.identity == leader } && members.any { it.identity == admission.identity && it.publicKey == publicKey } &&
-            members.map { it.identity }.toSet().size == members.size && members.map { it.publicKey }.toSet().size == members.size)
+            members.map { it.identity }.toSet().size == members.size && members.map { it.publicKey }.toSet().size == members.size,
+            "IDENTITY_CONFLICT")
         if (welcome.isNotEmpty()) welcome.base64Bytes(32, 131_072)
         if (status.phase in setOf("ready", "confirming")) confirmation.base64Bytes(32)
         else verify(confirmation.isEmpty())
@@ -155,9 +176,9 @@ internal class GroupTransport(
             val peers = members(candidate, phase)
             val stagedWelcome = candidate.text("welcome")
             val stagedConfirmation = candidate.text("confirmation")
-            verify(smoothRotation && epoch > 0UL && phase in setOf("collecting", "welcoming", "confirming", "ready", "switching") &&
-                peers.size == members.size && peers.map { it.identity }.toSet().size == peers.size &&
-                peers.associate { it.identity to it.publicKey } == members.associate { it.identity to it.publicKey }, "INVALID_GROUP")
+            verify(smoothRotation && epoch > 0UL && phase in setOf("collecting", "welcoming", "confirming", "ready", "switching"), "INVALID_GROUP")
+            verify(peers.size == members.size && peers.map { it.identity }.toSet().size == peers.size &&
+                peers.associate { it.identity to it.publicKey } == members.associate { it.identity to it.publicKey }, "IDENTITY_CONFLICT")
             if (stagedWelcome.isNotEmpty()) stagedWelcome.base64Bytes(32, 131_072)
             if (phase in setOf("confirming", "ready", "switching")) stagedConfirmation.base64Bytes(32)
             else verify(stagedConfirmation.isEmpty())
@@ -168,14 +189,15 @@ internal class GroupTransport(
             members.single { it.identity == admission.identity }.binding == localBinding, "IDENTITY_INVALID")
         validateRoster(context, status.position.groupID, 0UL, members, confirmation.takeIf { status.phase == "ready" })
         rotation?.let { r ->
-            verify(r.members.associate { it.identity to it.binding } == members.associate { it.identity to it.binding })
+            verify(r.members.associate { it.identity to it.binding } == members.associate { it.identity to it.binding }, "IDENTITY_CONFLICT")
             validateRoster(context, "${status.position.groupID}/key/${r.epoch}", r.epoch, r.members,
                 r.confirmation.takeIf { r.phase in setOf("ready","switching") })
         }
-        return GroupSnapshot(status, leader, members, welcome, confirmation, rotation).also {
-            current = it
-            onInformation(RoomPublicInformation.read(value, it, started))
-        }
+        val snapshot = GroupSnapshot(status, leader, members, welcome, confirmation, rotation)
+        current?.let(snapshot::validateSuccessorOf)
+        current = snapshot
+        onInformation(RoomPublicInformation.read(value, snapshot, started))
+        return snapshot
     }
 
     override suspend fun pulse(state: GroupSnapshot, action: String, epoch: ULong): GroupPulse {

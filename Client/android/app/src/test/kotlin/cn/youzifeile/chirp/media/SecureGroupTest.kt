@@ -21,6 +21,18 @@ class SecureGroupTest {
     }
 
     @Test fun delayedActivationKeepsRenewingTheAcknowledgedEpochWithoutReinstallingMedia() = delayedActivation(true)
+    @Test fun aChangedAudienceRequiresANewGenerationAndRevision() {
+        val original = GroupSnapshot(GroupStatus(position, 2UL, "ready", false), "self",
+            listOf(GroupMember("self", "Self", "public", "package")), "", "confirmation")
+        val larger = original.copy(members = original.members + GroupMember("peer", "Peer", "next", ""))
+        fun error(snapshot: GroupSnapshot) =
+            (runCatching { snapshot.validateSuccessorOf(original) }.exceptionOrNull() as? ChirpException)?.code
+        assertEquals("IDENTITY_CONFLICT", error(larger))
+        val next = larger.copy(status = original.status.copy(position = position.copy(generation = 2UL), revision = 3UL))
+        assertNull(error(next))
+        assertEquals("IDENTITY_CONFLICT", error(next.copy(status = next.status.copy(revision = 2UL))))
+        assertEquals("GROUP_CHANGED", (runCatching { original.validateSuccessorOf(next) }.exceptionOrNull() as ChirpException).code)
+    }
     @Test fun anUnacknowledgedCutoverCannotRenewOrResurrectAnExpiredLease() = delayedActivation(false)
 
     private fun delayedActivation(confirmedBeforeExpiry: Boolean) = runTest {
@@ -130,18 +142,36 @@ class SecureGroupTest {
         worker.cancelAndJoin()
     }
 
-    @Test fun anAuthorityRevisionRevokesMediaBeforeRecoveryCanInstallAnything() = runTest {
+    @Test fun aLateLeaseReplyCannotReopenMediaAfterTheRosterChanges() = runTest {
         val service = FakeService(position)
+        val requested = CompletableDeferred<Unit>()
+        val replyAllowed = CompletableDeferred<Unit>()
+        val transport = object : GroupServing by service {
+            override suspend fun pulse(state: GroupSnapshot, action: String, epoch: ULong): GroupPulse {
+                val reply = service.pulse(state, action, epoch)
+                if (action == "lease" && service.leases.size == 2) {
+                    requested.complete(Unit)
+                    withContext(NonCancellable) { replyAllowed.await() }
+                }
+                return reply
+            }
+        }
         val dispatcher = StandardTestDispatcher(testScheduler)
         val media = TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
         var installations = 0
         val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> installations++; media }, {}, { FakeNative() }, { _, _, _ -> service },
+            SecureGroup(session(), entry, { _, _ -> installations++; media }, {}, { FakeNative() }, { _, _, _ -> transport },
                 { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
         }
         runCurrent(); assertTrue(media.gate.remaining() > 0)
-        service.state = service.state.copy(status = service.state.status.copy(revision = 2UL))
-        service.hints.value = 2UL to 0UL
+        try {
+            advanceTimeBy(1_001); runCurrent()
+            assertTrue(requested.isCompleted)
+            service.state = service.state.copy(status = service.state.status.copy(position = position.copy(generation = 2UL), revision = 2UL))
+            service.hints.value = 2UL to 0UL
+            runCurrent()
+            assertEquals(0L, media.gate.remaining())
+        } finally { replyAllowed.complete(Unit) }
         runCurrent()
         assertEquals(0L, media.gate.remaining()); assertTrue(media.paused > 0); assertEquals(1, installations)
         worker.cancelAndJoin()

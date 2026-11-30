@@ -38,6 +38,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -336,39 +338,42 @@ internal class RoomMedia(
     }
 
     fun setSystemMuted(muted: Boolean) {
+        val wasMuted = gate.systemMuted
         gate.systemMuted = muted
+        if (muted && !wasMuted && gate.micAllowed) denoiser.resetCapture()
         if (!retired && (muted || gate.micAllowed)) {
             room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.muted = muted
         }
         publishMembers()
     }
 
-    suspend fun setMic(enabled: Boolean) {
+    fun stopMicrophone() {
+        gate.micAllowed = false
         val participant = room.localParticipant
-        if (!enabled) {
-            gate.micAllowed = false
-            participant.getTrackPublication(Track.Source.MICROPHONE)?.track?.let { participant.unpublishTrack(it) }
-            denoiser.resetCapture()
-            publishMembers()
-            return
-        }
-        verify(!retired && gate.remaining() > 0, "GROUP_LEASE_LOST")
+        participant.getTrackPublication(Track.Source.MICROPHONE)?.track?.let { participant.unpublishTrack(it) }
+        denoiser.resetCapture()
+        publishMembers()
+    }
+
+    suspend fun startMicrophone(stillRequested: () -> Boolean) {
+        val participant = room.localParticipant
+        fun permitted() = !retired && !gate.systemMuted && gate.remaining() > 0 && stillRequested()
+        verify(permitted(), "GROUP_LEASE_LOST")
         denoiser.resetCapture()
         val changed = participant.setMicrophoneEnabled(true)
+        currentCoroutineContext().ensureActive()
         val publication = participant.getTrackPublication(Track.Source.MICROPHONE)
         val identity = participant.identity
-        if (!changed || gate.systemMuted || publication?.encryptionType != Encryption.Type.GCM || identity == null ||
-            room.e2eeManager?.chirpSenderReady(publication.sid, identity) != true || gate.remaining() <= 0 || retired) {
-            publication?.track?.let { participant.unpublishTrack(it) }
-            throw ChirpException("MICROPHONE_UNAVAILABLE")
-        }
+        verify(changed && permitted() && publication?.encryptionType == Encryption.Type.GCM && identity != null &&
+            room.e2eeManager?.chirpSenderReady(publication.sid, identity) == true, "MICROPHONE_UNAVAILABLE")
         gate.micAllowed = true
         try {
             kotlinx.coroutines.withTimeout(3_000) {
                 while (!denoiser.reading.processing) {
-                    verify(!denoiser.reading.failed && !retired && gate.remaining() > 0 && !gate.systemMuted, "MICROPHONE_UNAVAILABLE")
+                    verify(!denoiser.reading.failed && permitted(), "MICROPHONE_UNAVAILABLE")
                     kotlinx.coroutines.delay(25)
                 }
+                verify(permitted(), "GROUP_LEASE_LOST")
             }
         } catch (failure: Exception) {
             gate.micAllowed = false
@@ -466,7 +471,9 @@ internal class RoomMedia(
         gate.revoke()
         active = false
         retired = true
-        try { keyProvider.stop() } finally {
+        try {
+            try { keyProvider.stop() } finally { stopMicrophone() }
+        } finally {
             events?.cancel()
             statistics?.cancel()
             audio.detach(denoiser)

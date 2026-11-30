@@ -25,6 +25,7 @@ import cn.youzifeile.chirp.data.verify
 import cn.youzifeile.chirp.data.nowSeconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -54,6 +55,8 @@ internal data class CallState(
     val phase: CallPhase = CallPhase.Idle,
     val members: List<RoomMember> = emptyList(),
     val micOn: Boolean = false,
+    val micRequested: Boolean = false,
+    val micGroupID: String? = null,
     val micChanging: Boolean = false,
     val listening: Boolean = true,
     val messages: List<ChatMessage> = emptyList(),
@@ -131,7 +134,6 @@ internal class CallController(
     private var files: RoomAttachments? = null
     private var service: CallService? = null
     private var systemMuted = false
-    private var micRequested = false
     private var sendJob: Job? = null
     private var micJob: Job? = null
     private var fileJob: Job? = null
@@ -242,13 +244,13 @@ internal class CallController(
     private fun leave(stopWorker: (Job) -> Unit) {
         val pending = request ?: return
         if (pending.releasing || state.value.phase == CallPhase.Leaving) return
-        micRequested = false
         LogEvent.leave.record()
         callStage(CallStage.leaving, phase = DiagnosticPhase.leaving)
         sounds.stop()
         media?.gate?.revoke()
         files?.revoke()
-        mutableState.update { it.copy(phase = CallPhase.Leaving, micOn = false, micChanging = false, chatVisible = false,
+        mutableState.update { it.copy(phase = CallPhase.Leaving, micOn = false, micRequested = false, micGroupID = null,
+            micChanging = false, chatVisible = false,
             failure = pending.leaveFailure ?: it.failure, errorRoom = pending.room.id,
             messages = emptyList(), attachments = emptyMap(), unpublished = emptyList(), draft = "") }
         if (claimed) work?.let(stopWorker) else finish(pending, null)
@@ -291,7 +293,6 @@ internal class CallController(
         fileJob = null
         micJob = null
         systemMuted = false
-        micRequested = false
         mutableState.value = CallState(failure = error, errorRoom = join.room.id, leftRoom = join.room.id.takeIf { error == null })
         audio.resumeSettingsIfIdle()
     }
@@ -330,7 +331,7 @@ internal class CallController(
                     if (!rawTrust.pending && value.pending) callStage(CallStage.verificationPending, phase = DiagnosticPhase.verifying)
                     rawTrust = value
                     refreshDisplayNames()
-                    if (value.pending) { micRequested = false; pauseMedia() }
+                    if (value.pending) pauseMedia(clearMicIntent = value.mutualTrustDenied)
                 }
             }
             roomTrust = trust
@@ -339,7 +340,6 @@ internal class CallController(
                 join.session.accountIdentity.view.collect { view ->
                     if (activeEntry === entry) {
                         if (!view.synced && state.value.phase == CallPhase.Connected) {
-                            micRequested = false
                             pauseMedia()
                         }
                         refreshDisplayNames()
@@ -369,18 +369,19 @@ internal class CallController(
                             if (media === current) {
                                 presence.resynchronize(); sounds.stop()
                                 callStage(CallStage.recoveryStarted)
-                                micRequested = false
                                 pauseMedia()
                             }
                         },
                         onReady = {
-                            if (media === current && !held.value) {
+                            if (media === current && activeEntry === entry && !held.value && !rawTrust.pending &&
+                                state.value.phase != CallPhase.Leaving) {
                                 files?.setMedia(current)
-                                mutableState.update { it.copy(phase = CallPhase.Connected, chatVisible = true, connectingMedia = false) }
+                                mutableState.update { it.copy(phase = CallPhase.Connected, chatVisible = true, connectingMedia = false,
+                                    micGroupID = current.gate.groupID) }
                                 callStage(CallStage.activated)
                                 val cues = presence.confirm(current.roster.keys, entry.identity)
                                 if (state.value.listening && !state.value.held) sounds.play(cues)
-                                if (micRequested) changeMic(true, restoring = true)
+                                if (state.value.micRequested) changeMic(true, restoring = true)
                             }
                         },
                         audio = audio,
@@ -403,7 +404,6 @@ internal class CallController(
                                     when (recovery.observe(tracks, android.os.SystemClock.elapsedRealtime())) {
                                         DecryptionRecovery.Action.Recover -> {
                                             callStage(CallStage.decryptionRecovery)
-                                            micRequested = false
                                             pauseMedia()
                                             return@RoomMedia
                                         }
@@ -438,7 +438,7 @@ internal class CallController(
         } finally {
             roomTrust?.close()
             roomTrust = null
-            pauseMedia()
+            pauseMedia(clearMicIntent = true)
             files?.revoke()
             withContext(NonCancellable) {
                 sendJob?.cancelAndJoin()
@@ -451,16 +451,21 @@ internal class CallController(
         }
     }
 
-    private fun pauseMedia() {
-        val current = media ?: return
-        current.pause()
+    private fun pauseMedia(clearMicIntent: Boolean = false) {
+        val current = media
+        if (clearMicIntent && state.value.micRequested) {
+            current?.gate?.revoke()
+            mutableState.update { it.copy(micRequested = false, micOn = false) }
+            service?.demoteMicrophone()
+        }
+        current?.pause() ?: return
         sounds.stop()
         files?.bandwidth?.policy = cn.youzifeile.chirp.data.AttachmentPolicy.Paused
         files?.setMedia(null)
         sendJob?.cancel()
         micJob?.cancel()
         if (state.value.phase != CallPhase.Leaving) {
-            mutableState.update { it.copy(phase = CallPhase.Securing, connectingMedia = false, micOn = false, micChanging = false,
+            mutableState.update { it.copy(phase = CallPhase.Securing, connectingMedia = false, micOn = false, micGroupID = null, micChanging = false,
                 members = emptyList(), diagnostics = emptyList()) }
         }
     }
@@ -471,7 +476,7 @@ internal class CallController(
         media = null
         sendJob?.cancelAndJoin()
         micJob?.cancelAndJoin()
-        if (!micRequested) service?.demoteMicrophone()
+        if (!state.value.micRequested) service?.demoteMicrophone()
         current.close()
     }
 
@@ -491,7 +496,7 @@ internal class CallController(
             pauseMedia()
             sendJob?.cancel()
             fileJob?.cancel()
-            if (!micRequested) service?.demoteMicrophone()
+            if (!state.value.micRequested) service?.demoteMicrophone()
         }
         mutableState.update { it.copy(held = held, phase = CallPhase.Securing, micOn = false) }
         this.held.value = held
@@ -518,9 +523,10 @@ internal class CallController(
         systemMuted = muted
         val current = media ?: return
         current.setSystemMuted(muted)
+        if (muted && state.value.micChanging && state.value.micRequested) micJob?.cancel()
         mutableState.update { it.copy(micOn = current.gate.micAllowed && !muted) }
         callStage(CallStage.microphoneChanged)
-        if (!muted && micRequested && !current.gate.micAllowed) changeMic(true, restoring = true)
+        if (!muted && state.value.micRequested && !current.gate.micAllowed) changeMic(true, restoring = true)
     }
 
     fun setEndpoints(endpoints: List<CallEndpointCompat>) {
@@ -541,60 +547,77 @@ internal class CallController(
         service?.route(endpoint)
     }
 
-    fun setMic(enabled: Boolean) = changeMic(enabled, restoring = false)
+    fun setMic(enabled: Boolean, entryID: String? = state.value.entryID, groupID: String? = state.value.micGroupID) {
+        if (entryID == null || entryID != activeEntry?.entryID || state.value.phase == CallPhase.Leaving) return
+        // A mute from the previous roster still belongs to this admission.
+        if (enabled && (groupID == null || groupID != state.value.micGroupID)) return
+        changeMic(enabled, restoring = false)
+    }
 
     private fun changeMic(enabled: Boolean, restoring: Boolean) {
-        callStage(CallStage.microphoneRequested)
-        if (!enabled) micRequested = false
         val owner = service ?: return
-        val current = media
-        if (current == null) {
-            if (!enabled) owner.demoteMicrophone()
-            return
-        }
-        if (!enabled) current.gate.micAllowed = false
-        if (enabled && (state.value.phase != CallPhase.Connected || state.value.held || systemMuted ||
-                current.gate.remaining() <= 0 || micJob?.isActive == true)
-        ) return
-        if (enabled && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            micRequested = false
+        val entry = activeEntry ?: return
+        val callScope = scope ?: return
+        callStage(CallStage.microphoneRequested)
+        if (!enabled) {
+            media?.gate?.micAllowed = false
+            mutableState.update { it.copy(micRequested = false, micOn = false) }
             owner.demoteMicrophone()
-            showError("MICROPHONE_PERMISSION_REQUIRED")
-            return
+        }
+        val current = media ?: return
+        fun authorized(): Boolean {
+            val call = state.value
+            return activeEntry === entry && media === current && call.micGroupID == current.gate.groupID &&
+                call.phase == CallPhase.Connected && !call.held && !systemMuted && !rawTrust.pending &&
+                roomTrust?.ready?.value == true && current.gate.remaining() > 0
+        }
+        fun hasPermission() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        fun failed(code: String) {
+            current.gate.micAllowed = false
+            mutableState.update { it.copy(micRequested = false, micOn = false) }
+            owner.demoteMicrophone()
+            showError(code)
+        }
+        if (enabled) {
+            if (!authorized() || micJob?.isActive == true || state.value.micRequested != restoring) return
+            if (!hasPermission()) return failed("MICROPHONE_PERMISSION_REQUIRED")
+            if (!restoring) {
+                try { owner.promoteMicrophone() } catch (_: RuntimeException) { return failed("MICROPHONE_UNAVAILABLE") }
+            }
+            mutableState.update { it.copy(micRequested = true) }
         }
         val previous = micJob
         previous?.cancel()
-        micJob = scope?.launch {
-            previous?.join()
-            mutableState.update { it.copy(micChanging = true) }
+        mutableState.update { it.copy(micChanging = true) }
+        val change = callScope.launch(start = CoroutineStart.LAZY) {
+            fun stillRequested() = state.value.micRequested && authorized() && hasPermission()
             try {
-                if (enabled && !restoring) {
-                    owner.promoteMicrophone()
-                    micRequested = true
+                previous?.join()
+                withTimeout(5_000) {
+                    if (!enabled) current.stopMicrophone()
+                    else if (state.value.micRequested && authorized()) {
+                        if (hasPermission()) current.startMicrophone(::stillRequested)
+                        else failed("MICROPHONE_PERMISSION_REQUIRED")
+                    }
                 }
-                withTimeout(5_000) { current.setMic(enabled) }
             } catch (_: TimeoutCancellationException) {
-                micRequested = false
-                current.gate.micAllowed = false
-                showError("MICROPHONE_UNAVAILABLE")
+                if (micJob === coroutineContext.job && authorized() && state.value.micRequested) failed("MICROPHONE_UNAVAILABLE")
             } catch (e: CancellationException) {
                 current.gate.micAllowed = false
                 throw e
             } catch (_: Exception) {
-                micRequested = false
-                current.gate.micAllowed = false
-                showError("MICROPHONE_UNAVAILABLE")
+                if (micJob === coroutineContext.job && authorized() && (state.value.micRequested || !enabled))
+                    failed(if (hasPermission()) "MICROPHONE_UNAVAILABLE" else "MICROPHONE_PERMISSION_REQUIRED")
             } finally {
-                if (!current.gate.micAllowed) {
-                    if (enabled) withContext(NonCancellable) { runCatching { current.setMic(false) } }
-                    if (!micRequested) owner.demoteMicrophone()
-                }
-                if (media === current) {
+                if (enabled && !current.gate.micAllowed) runCatching { current.stopMicrophone() }
+                if (micJob === coroutineContext.job && media === current) {
                     mutableState.update { it.copy(micChanging = false, micOn = current.gate.micAllowed && !systemMuted) }
                     callStage(CallStage.microphoneChanged)
                 }
             }
         }
+        micJob = change
+        change.start()
     }
 
     fun updateDraft(text: String, entryID: String?): String? {

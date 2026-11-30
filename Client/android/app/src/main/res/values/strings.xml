@@ -33,6 +33,7 @@
     <string name="join_status">Checking room access…</string>
     <string name="leaving">Leaving the room…</string>
     <string name="call_held">Call on hold</string>
+    <string name="microphone_sending_paused">Microphone transmission paused</string>
     <string name="call_channel">Chirp voice calls</string>
     <string name="call_notification">Chirp call in progress</string>
     <string name="listen_off">Stop listening</string>

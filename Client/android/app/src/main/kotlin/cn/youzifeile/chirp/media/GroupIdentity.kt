@@ -50,7 +50,7 @@ internal fun roundProof(ready: Boolean, group: String, epoch: ULong, policy: Str
 internal fun validateRoster(context: MutualRoom, group: String, epoch: ULong, members: List<GroupMember>, confirmation: String?) {
     val now = nowSeconds()
     val hash = rosterHash(members)
-    verify(members.map { it.requireBinding().device.leaf }.distinct().size == members.size)
+    verify(members.map { it.requireBinding().device.leaf }.distinct().size == members.size, "IDENTITY_CONFLICT")
     for (peer in members) {
         peer.requireBinding().validate(context,peer,now)
         fun check(proof: JsonObject?, ready: Boolean, value: String) {

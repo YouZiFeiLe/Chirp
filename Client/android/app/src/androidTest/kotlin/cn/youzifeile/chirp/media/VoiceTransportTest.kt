@@ -13,11 +13,38 @@ import livekit.org.webrtc.audio.AudioProcessingOptions
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
 class VoiceTransportTest {
+    @Test fun closedCaptureDropsSamplesAndLateCallbacksCannotReviveARetiredPermit() {
+        val gate = MediaGate("room/first", { 0 }, { 0 })
+        val buffer = ByteBuffer.allocateDirect(480 * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+        RNNoiseProcessor(gate).use { processor ->
+            processor.enabled = false
+            processor.initializeAudioProcessing(48_000, 1)
+            fun frame(input: Float, expected: Float) {
+                val samples = buffer.asFloatBuffer()
+                for (i in 0 until 480) samples.put(i, input)
+                processor.processAudio(1, 480, buffer)
+                for (i in 0 until 480) assertEquals(expected, samples.get(i), 0f)
+            }
+            frame(7_000f, 0f)
+            gate.grant(MediaPermit(gate.groupID, 2_000, 2_000))
+            frame(8_000f, 0f)
+            processor.resetCapture()
+            gate.micAllowed = true
+            frame(0f, 0f)
+            frame(1_000f, 1_000f)
+            gate.revoke()
+            gate.micAllowed = true
+            frame(9_000f, 0f)
+        }
+    }
+
     @Test fun webRtcSenderAndAndroidReceiverExchangeEncryptedOpusAcrossRekey() = runBlocking {
         val instrument = InstrumentationRegistry.getInstrumentation()
         val context = instrument.targetContext
