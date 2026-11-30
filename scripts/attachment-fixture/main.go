@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -208,7 +209,8 @@ func main() {
 	issuer := room.Issuer{APIKey: "fixture", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}
 	var media room.Backend = fixtureMedia{}
 	signaling := "wss://unused.example"
-	var flow, peer map[string]any
+	var flow, peer, guest map[string]any
+	microphoneSteps := http.NewServeMux()
 	var comparison *peerSAS
 	var comparisonKey [32]byte
 	if mediaPort != "" {
@@ -227,6 +229,30 @@ func main() {
 		peerLogin, peerDevice := fixtureLogin(ctx, db, origin, "FlowPeer")
 		flow = productionClient(ownerLogin, ownerDevice, open, locked, password)
 		peer = productionClient(peerLogin, peerDevice, open, locked, password)
+		if os.Getenv("CHIRP_FIXTURE_MICROPHONE_INTENT") == "1" {
+			guestLogin, guestDevice := fixtureLogin(ctx, db, origin, "FlowGuest")
+			guest = productionClient(guestLogin, guestDevice, open, locked, password)
+			for step, credential := range map[string]string{
+				"solo": ownerLogin.Credential, "pair": ownerLogin.Credential, "leave": ownerLogin.Credential,
+				"heard": guestLogin.Credential, "resumed": peerLogin.Credential, "untrusted": ownerLogin.Credential,
+				"denied": peerLogin.Credential, "done": peerLogin.Credential,
+			} {
+				var reached atomic.Bool
+				microphoneSteps.HandleFunc("/test/microphone/"+step, func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.Header.Get("Authorization") == "Bearer "+credential:
+						reached.Store(true)
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodGet && reached.Load():
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodGet:
+						w.WriteHeader(http.StatusAccepted)
+					default:
+						w.WriteHeader(http.StatusForbidden)
+					}
+				})
+			}
+		}
 		comparison = &peerSAS{credentials: map[string]string{"sender": ownerLogin.Credential, "receiver": peerLogin.Credential}, commitments: map[string]string{}}
 		must(rand.Read(comparisonKey[:]))
 	}
@@ -237,6 +263,10 @@ func main() {
 	go groups.Monitor(ctx)
 	account := registeredAccount(ctx, db, "identityprobe")
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if guest != nil && strings.HasPrefix(r.URL.Path, "/test/microphone/") {
+			microphoneSteps.ServeHTTP(w, r)
+			return
+		}
 		if comparison != nil && r.URL.Path == "/test/peer-sas" {
 			comparison.ServeHTTP(w, r)
 			return
@@ -286,6 +316,9 @@ func main() {
 	if flow != nil {
 		result["production_flow"] = flow
 		result["production_peer"] = peer
+		if guest != nil {
+			result["production_guest"] = guest
+		}
 		result["peer_comparison_key"] = base64.StdEncoding.EncodeToString(comparisonKey[:])
 		clear(comparisonKey[:])
 	} else if flowSkip != "" {

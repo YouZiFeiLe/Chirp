@@ -32,6 +32,7 @@
     <string name="join_status">正在验证入房…</string>
     <string name="leaving">正在离开房间…</string>
     <string name="call_held">通话已暂停</string>
+    <string name="microphone_sending_paused">麦克风暂停发送</string>
     <string name="call_channel">Chirp 语音通话</string>
     <string name="call_notification">Chirp 通话正在进行</string>
     <string name="listen_off">停止收听</string>

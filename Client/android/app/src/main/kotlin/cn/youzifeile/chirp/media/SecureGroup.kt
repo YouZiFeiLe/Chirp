@@ -77,7 +77,8 @@ internal class SecureGroup(
                 } catch (e: IOException) {
                     if (e is ChirpException && (e.status in setOf(401, 403, 404) ||
                             e.code in setOf("ADMISSION_EXPIRED", "IDENTITY_KEY_CHANGED", "ROOM_IDENTITY_REVOKED",
-                                "IDENTITY_BLACKLISTED"))) throw e
+                                "IDENTITY_BLACKLISTED", "IDENTITY_INVALID", "IDENTITY_CONFLICT", "IDENTITY_HISTORY_CHANGED",
+                                "MLS_CONFIRMATION_MISMATCH"))) throw e
                     if (++failures >= 8) throw e
                     delay((200L shl (failures - 1)).coerceAtMost(2000))
                 }

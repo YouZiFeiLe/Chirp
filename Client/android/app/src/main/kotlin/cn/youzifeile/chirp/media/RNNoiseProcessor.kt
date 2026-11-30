@@ -58,8 +58,18 @@ internal class RNNoiseProcessor(private val gate: MediaGate, private val setting
         if (rate > 0 && !closed) initializeAudioProcessing(rate, channels)
     }
 
+    private fun captureAllowed() = testing || gate.micAllowed && !gate.systemMuted && gate.remaining() > 0
+    private fun silence(buffer: ByteBuffer) {
+        for (i in 0 until buffer.limit()) buffer.put(i, 0)
+    }
+
     @Synchronized
     override fun processAudio(numBands: Int, numFrames: Int, buffer: ByteBuffer) {
+        if (!captureAllowed()) {
+            frameAt = 0
+            silence(buffer)
+            return
+        }
         val valid = !closed && numBands in 1..3 && numFrames == rate / 100 && channels == 1 &&
             buffer.isDirect && buffer.capacity() >= numFrames * Float.SIZE_BYTES
         buffer.order(ByteOrder.nativeOrder())
@@ -70,7 +80,7 @@ internal class RNNoiseProcessor(private val gate: MediaGate, private val setting
         if (processed) {
             processedPreset = preset
             inputDB = voice.db; activated = voice.open
-            frameAt = if (testing || gate.micAllowed && !gate.systemMuted && gate.remaining() > 0) System.nanoTime() else 0
+            frameAt = if (captureAllowed()) System.nanoTime() else 0
             if (testing) sample?.append(buffer, numFrames)
         } else if (!failed) {
             failed = true
@@ -78,9 +88,7 @@ internal class RNNoiseProcessor(private val gate: MediaGate, private val setting
         }
         // RNNoise keeps a frame of history. Gate after processing as well so a
         // muted or expired capture cannot release that history into an encoder.
-        if (!processed || !testing && (!gate.micAllowed || gate.systemMuted || gate.remaining() == 0L)) {
-            for (i in 0 until buffer.limit()) buffer.put(i, 0)
-        }
+        if (!processed || !captureAllowed()) silence(buffer)
     }
 
     @Synchronized fun sampleCopy(): Pair<Int, ShortArray> = rate to (sample?.copy() ?: shortArrayOf())

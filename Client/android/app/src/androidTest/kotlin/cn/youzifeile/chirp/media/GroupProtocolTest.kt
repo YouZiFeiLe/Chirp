@@ -476,10 +476,13 @@ class GroupProtocolTest {
         }
         val media = arrayOfNulls<ProtocolMedia>(clients.size)
         val views = Array(clients.size) { RoomTrustView() }
+        val awaitingTwoMemberDeclarations = mutableSetOf<Int>()
         val reportedErrors = mutableSetOf<String>()
         val trusts = sessions.mapIndexed { index, session ->
             RoomTrust(session.accountIdentity, entries[index]) { view ->
                 views[index] = view
+                if (view.peers.size == 1 && view.trusted.size == 1 && view.pending && !view.mutualTrustDenied)
+                    awaitingTwoMemberDeclarations += index
                 if (index == 0) view.failure?.let(reportedErrors::add)
             }
         }
@@ -506,6 +509,7 @@ class GroupProtocolTest {
         }
         try {
             withTimeout(20_000) { while (!views.all { it.peers.size == 2 && it.pending }) delay(25) }
+            assertTrue(views.all { it.mutualTrustDenied })
             verifyThreeMembers(trusts, views, sessions, entries)
             resumePolling.complete(Unit)
             awaitSecureRoom(entries)
@@ -517,6 +521,7 @@ class GroupProtocolTest {
             release.countDown()
             assertEquals(403, withTimeout(5_000) { response.await() })
             awaitSecureRoom(entries.dropLast(1))
+            assertEquals(setOf(0, 1), awaitingTwoMemberDeclarations)
             assertTrue("Departed recipient produced room errors: $reportedErrors", reportedErrors.isEmpty())
         } finally {
             release.countDown()
@@ -672,8 +677,9 @@ class GroupProtocolTest {
                 sessions[0].accountIdentity.change(SocialChange("untrust", peer.identity.substringBefore('.'),
                     device.accountKey, device.leaf, peer.name))
                 awaitCondition("withdrawn trust stops both leases") {
-                    views.all { it.pending } && media.all { (it?.gate?.remaining() ?: 0) == 0L }
+                    views.all { it.pending && it.mutualTrustDenied } && media.all { (it?.gate?.remaining() ?: 0) == 0L }
                 }
+                assertTrue("The second device still trusts its peer locally", views[1].peers.single().identity in views[1].trusted)
             } finally {
                 workers.forEach { it.cancel() }; workers.forEach { it.join() }; jobs.cancel()
             }

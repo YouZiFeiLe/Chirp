@@ -60,6 +60,18 @@ class RootNavigationParityTest {
     private fun openTab(label: Int) =
         compose.onNode(hasText(text(label)) and hasClickAction()).performClick()
 
+    @Test fun pausedSpeakerCanMuteWhileAMutedMemberCannotQueueTheMicrophone() {
+        val call = show()
+        compose.onAllNodes(hasText(room.name) and hasClickAction()).onFirst().performClick()
+        compose.runOnIdle {
+            call.value = call.value.copy(phase = CallPhase.Securing, micRequested = true, trust = RoomTrustView(pending = true))
+        }
+        compose.onNodeWithText(text(R.string.microphone_sending_paused)).assertIsDisplayed()
+        compose.onNode(hasText(text(R.string.mute_mic)) and hasClickAction()).assertIsEnabled()
+        compose.runOnIdle { call.value = call.value.copy(micRequested = false) }
+        compose.onNode(hasText(text(R.string.enable_mic)) and hasClickAction()).assertIsNotEnabled()
+    }
+
     private fun returnFromPage() {
         val target = hasContentDescription(compose.activity.getString(R.string.return_room_status, room.name, text(R.string.connected)))
         compose.onAllNodes(target).assertCountEquals(1)

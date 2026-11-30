@@ -168,9 +168,10 @@ internal fun RoomScreen(
     LaunchedEffect(chat, call.messages.lastOrNull()?.id) { if (chat) lastRead = call.messages.lastOrNull()?.id }
     val membersScroll = rememberLazyGridState()
     val scrolledPastHeader by remember { derivedStateOf { membersScroll.firstVisibleItemIndex > 0 } }
-    var microphoneEntry by remember(call.entryID) { mutableStateOf<String?>(null) }
+    var microphoneGroup by remember(call.entryID) { mutableStateOf<String?>(null) }
     val requestMic = rememberPermission(activity, ChirpPermission.Microphone) {
-        if (microphoneEntry != null && microphoneEntry == controller.state.value.entryID) controller.setMic(true)
+        controller.setMic(true, call.entryID, microphoneGroup)
+        microphoneGroup = null
     }
     val join = {
         controller.clearError()
@@ -203,7 +204,10 @@ internal fun RoomScreen(
         containerColor = canvas, contentColor = colors.onSurface,
         bottomBar = {
             if (!typing) RoomActions(room, here, state.directory?.fresh == true, call, join,
-                controller::leave, { if (call.micOn) controller.setMic(false) else { microphoneEntry = call.entryID; requestMic() } },
+                controller::leave, {
+                    if (call.micRequested) controller.setMic(false, call.entryID)
+                    else { microphoneGroup = call.micGroupID; requestMic() }
+                },
                 { controller.setListening(!call.listening) }, state.preparingRoom, model::cancelJoin)
         },
     ) { insets ->
@@ -543,13 +547,17 @@ private fun RoomActions(
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     }
                     val ready = call.phase == CallPhase.Connected && !call.held && !call.trust.pending
+                    val micPaused = call.micRequested && !call.micOn
+                    if (micPaused && !call.micChanging) {
+                        Text(stringResource(R.string.microphone_sending_paused), style = MaterialTheme.typography.bodyMedium)
+                    }
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CallControl(Modifier.weight(1f), if (call.micOn) R.drawable.ic_mic else R.drawable.ic_mic_off,
-                            stringResource(when { call.micChanging -> R.string.mic_changing; call.micOn -> R.string.mute_mic; else -> R.string.enable_mic }),
-                            ready && !call.micChanging,
+                            stringResource(when { call.micRequested -> R.string.mute_mic; call.micChanging -> R.string.mic_changing; else -> R.string.enable_mic }),
+                            call.micRequested || (ready && !call.micChanging),
                             if (call.micOn) colors.tertiaryContainer else colors.primary,
                             if (call.micOn) colors.onTertiaryContainer else colors.onPrimary, mic,
-                            state = stringResource(if (call.micOn) R.string.microphone_on else R.string.microphone_off),
+                            state = stringResource(when { call.micOn -> R.string.microphone_on; micPaused -> R.string.microphone_sending_paused; else -> R.string.microphone_off }),
                             active = call.micOn)
                         CallControl(Modifier.weight(1f), if (call.listening) R.drawable.ic_speaker else R.drawable.ic_speaker_off,
                             stringResource(if (call.listening) R.string.listen_off else R.string.resume_listening),

@@ -82,11 +82,13 @@ def local_livekit(executable, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--serial", required=True, action="append", help="Device serial; in paired mode list sender first, receiver second")
+    parser.add_argument("--serial", required=True, action="append",
+        help="List the sender and receiver for paired tests. For --microphone-intent list the resident, speaker, and listener.")
     parser.add_argument("--livekit-server", type=Path, help="LiveKit server executable for the production Activity flow on Android Emulator")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--production-only", action="store_true", help="Run only the Activity flow against the local SFU")
     mode.add_argument("--paired", action="store_true", help="Run the two-emulator peer flow in the same room on a local SFU")
+    mode.add_argument("--microphone-intent", action="store_true", help="Verify microphone intent and encrypted audio on three emulators")
     mode.add_argument("--authorization-history", choices=["current", "d670487"],
         help="Verify incremental reads, encrypted checkpoints and denial after a process restart against this Go service")
     mode.add_argument("--upgrade-authorization-from", type=Path, metavar="APK_DIR",
@@ -96,11 +98,12 @@ def main():
     args = parser.parse_args()
     if args.startup_repeats is not None and not 0 <= args.startup_repeats <= 20:
         parser.error("--startup-repeats must be between 0 and 20")
-    paired = args.paired or args.startup_repeats is not None
+    paired = args.paired or args.startup_repeats is not None or args.microphone_intent
     if args.production_only and not args.livekit_server:
         parser.error("--production-only requires --livekit-server")
-    if paired and (not args.livekit_server or len(args.serial) != 2 or len(set(args.serial)) != 2):
-        parser.error("Paired tests require --livekit-server and two distinct --serial devices (sender, receiver)")
+    peer_count = 3 if args.microphone_intent else 2
+    if paired and (not args.livekit_server or len(args.serial) != peer_count or len(set(args.serial)) != peer_count):
+        parser.error(f"Peer tests require --livekit-server and {peer_count} distinct --serial devices")
     livekit = args.livekit_server.resolve(strict=True) if args.livekit_server else None
     sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Library/Android/sdk")))
     adb = shutil.which("adb") or str(sdk / "platform-tools/adb")
@@ -123,6 +126,8 @@ def main():
             directory = work / str(index)
             directory.mkdir()
             with local_livekit(livekit, directory) as media_env:
+                if args.microphone_intent:
+                    media_env["CHIRP_FIXTURE_MICROPHONE_INTENT"] = "1"
                 devices = [[adb, "-s", serial] for serial in serials]
                 run_fixture(devices, binary, directory, media_env, args.production_only, paired, args.startup_repeats,
                             args.authorization_history, args.upgrade_authorization_from)
@@ -142,8 +147,8 @@ def run_fixture(devices, binary, work, media_env, production_only, paired, start
             if not reason:
                 raise RuntimeError("The fixture did not initialize the requested Activity flow")
             print(f"Skipping the default-key Activity flow. {reason}", flush=True)
-            if startup_repeats is not None:
-                raise RuntimeError("Startup timing requires the production Activity flow")
+            if startup_repeats is not None or len(devices) == 3:
+                raise RuntimeError("This test requires the production Activity flow")
             if production_only or paired:
                 return
         if paired and ("production_peer" not in fixture or "peer_comparison_key" not in fixture):
@@ -189,6 +194,8 @@ def run_fixture(devices, binary, work, media_env, production_only, paired, start
             cleanup.callback(subprocess.run, guest + ["reverse", "--remove", endpoint], check=False)
             run_peers(devices, remote, "RoomStartupLatencyTest",
                       ["-e", "timing_port", str(device_port), "-e", "startup_repeats", str(startup_repeats)])
+        elif paired and len(devices) == 3:
+            run_peers(devices, remote, "RoomMicrophoneIntentTest", roles=("resident", "speaker", "listener"))
         elif paired:
             run_peers(devices, remote)
         else:
@@ -210,18 +217,18 @@ def prepare_device(device, ports, path, remote, cleanup):
     subprocess.run(device + ["push", str(path), str(remote)], check=True, stdout=subprocess.DEVNULL)
 
 
-def run_peers(devices, remote, test="PeerFlowTest", extra=()):
+def run_peers(devices, remote, test="PeerFlowTest", extra=(), roles=("sender", "receiver")):
     failures = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
         by_role = {pool.submit(instrument, device, remote, "cn.youzifeile.chirp.ui." + test, 1, role, extra): role
-                   for device, role in zip(devices, ("sender", "receiver"))}
+                   for device, role in zip(devices, roles)}
         for future in as_completed(by_role):
             try:
                 future.result()
             except (OSError, subprocess.SubprocessError, RuntimeError) as error:
                 failures.append(f"{by_role[future]}: {error}")
     if failures:
-        raise RuntimeError("Paired Android fixture failed. " + " | ".join(failures))
+        raise RuntimeError("Android peer fixture failed. " + " | ".join(failures))
 
 
 def instrument(device, remote, classes, expected=None, role=None, extra=()):

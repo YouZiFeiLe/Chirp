@@ -329,15 +329,29 @@ class PeerFlowTest {
                     calls.setMic(false)
                 }
                 sendChat("Transfer receipt received")
+                receiveChat(peer, "The microphone is muted")
+                compose.runOnUiThread { calls.setMic(true) }
+                awaitCall("speaker before the trusted peer leaves") { it.micOn && it.micRequested }
+                sendChat("Ready for trusted rejoin")
                 val reunited = awaitCall("trusted receiver rejoined") { state ->
-                    state.phase == CallPhase.Connected && state.members.any { member ->
+                    state.phase == CallPhase.Connected && state.micOn && state.micRequested && state.members.any { member ->
                         member.identity != peer && member.identity.substringBefore('.') == memberID &&
                             member.identity in state.trust.trusted
                     }
                 }
-                // A membership change can mute the publisher while it renews its media permit.
-                if (!reunited.micOn) compose.runOnUiThread { calls.setMic(true) }
-                awaitCall("receiver finished checking audio and left", 75_000) { it.trust.peers.isEmpty() }
+                val newPeer = reunited.trust.peers.single().identity
+                receiveChat(newPeer, "Heard the restored microphone")
+                sendChat("Leave during the next roster change")
+                runBlocking(Dispatchers.Main) {
+                    val paused = withTimeout(45_000) { calls.state.first { it.phase == CallPhase.Securing && !it.micOn } }
+                    assertTrue(paused.micRequested)
+                    calls.setMic(false, reunited.entryID, reunited.micGroupID)
+                }
+                val alone = awaitCall("manual mute survives the new permit") { it.phase == CallPhase.Connected && it.trust.peers.isEmpty() }
+                assertFalse(alone.micRequested)
+                assertFalse(alone.micOn)
+                compose.runOnUiThread { calls.setMic(true, reunited.entryID, reunited.micGroupID) }
+                assertFalse(calls.state.value.micRequested)
             } else {
                 sendChat("Your microphone arrived")
                 receiveChat(peer, "Hello from the sender")
@@ -359,16 +373,27 @@ class PeerFlowTest {
                 awaitCall("peer muted and paused playback") { state ->
                     state.members.any { it.identity == peer && it.microphoneEnabled == false && it.listening == false }
                 }
+                sendChat("The microphone is muted")
+                receiveChat(peer, "Ready for trusted rejoin")
+                val previousAdmission = calls.state.value
                 compose.runOnUiThread { calls.leave() }
                 awaitCall("left before trusted rejoin") { it.phase == CallPhase.Idle }
                 compose.runOnUiThread {
                     compose.activity.model.join(requireNotNull(entered.room), "")
                 }
-                awaitCall("rejoined without verification") { state ->
+                val rejoined = awaitCall("rejoined without verification") { state ->
                     state.phase == CallPhase.Connected && state.entryID != entered.entryID && peer in state.trust.trusted &&
                         state.members.any { it.identity == peer && it.listening == false }
                 }
+                assertFalse(rejoined.micRequested)
+                assertFalse(rejoined.micOn)
+                compose.runOnUiThread { calls.setMic(true, previousAdmission.entryID, previousAdmission.micGroupID) }
+                assertFalse(calls.state.value.micRequested)
                 verifyIncomingMicrophone(peer)
+                openChat()
+                sendChat("Heard the restored microphone")
+                receiveChat(peer, "Leave during the next roster change")
+                compose.runOnUiThread { calls.leave() }
             }
             verifyCallLog(directory, peer, fileName)
         } finally { directory.deleteRecursively() }
