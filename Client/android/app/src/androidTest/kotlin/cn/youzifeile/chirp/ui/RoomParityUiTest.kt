@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.hardware.camera2.CameraManager
 import android.os.SystemClock
+import android.os.ParcelUuid
 import android.view.View
 import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
@@ -20,6 +21,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.Modifier
+import androidx.core.telecom.CallEndpointCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.ChirpApplication
@@ -30,6 +33,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
+import java.util.UUID
 
 class RoomParityUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
@@ -537,6 +541,48 @@ class RoomParityUiTest {
         compose.onNodeWithText(text(R.string.audio_resume_call)).performScrollTo().performClick()
         compose.runOnIdle { assertFalse(held) }
         compose.onNodeWithText(text(R.string.audio_resume_call)).assertDoesNotExist()
+    }
+
+    @Test fun roomOutputSwitchesBuiltInsAndListsConnectedHeadsets() {
+        fun endpoint(name: String, type: Int) = CallEndpointCompat(name, type, ParcelUuid(UUID.randomUUID()))
+        val speaker = endpoint("speaker", CallEndpointCompat.TYPE_SPEAKER)
+        val receiver = endpoint("receiver", CallEndpointCompat.TYPE_EARPIECE)
+        val headset = endpoint("USB headset", CallEndpointCompat.TYPE_WIRED_HEADSET)
+        val bluetooth = endpoint("Bluetooth headset", CallEndpointCompat.TYPE_BLUETOOTH)
+        var call by mutableStateOf(CallState(entryID = "entry", phase = CallPhase.Connected,
+            endpoints = listOf(speaker, receiver), endpoint = speaker))
+        val requests = mutableListOf<CallEndpointCompat>()
+        compose.setContent { ChirpTheme { RoomAudioOutputButton(call, Modifier) {
+            requests += it
+            call = call.copy(routeChanging = true)
+        } } }
+        val useReceiver = compose.onNodeWithContentDescription(text(R.string.audio_use_earpiece))
+        useReceiver.performClick().assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(listOf(receiver), requests)
+            call = call.copy(endpoint = receiver, routeChanging = false)
+        }
+        val useSpeaker = compose.onNodeWithContentDescription(text(R.string.audio_use_speaker))
+        useSpeaker.performTouchInput { longClick() }
+        inDialog(text(R.string.audio_earpiece)).assertIsSelected()
+        compose.runOnIdle { call = call.copy(endpoints = listOf(speaker, receiver, headset, bluetooth)) }
+        inDialog(headset.name.toString()).assertIsDisplayed()
+        inDialog(bluetooth.name.toString()).performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(receiver, bluetooth), requests)
+            call = call.copy(endpoint = bluetooth, routeChanging = false)
+        }
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithContentDescription(text(R.string.audio_output_device)).performClick()
+        inDialog(bluetooth.name.toString()).assertIsSelected()
+        compose.runOnIdle { call = call.copy(endpoints = listOf(speaker, receiver), endpoint = receiver) }
+        inDialog(bluetooth.name.toString()).assertDoesNotExist()
+        inDialog(text(R.string.audio_earpiece)).assertIsSelected().performClick()
+        compose.onNode(isDialog()).assertDoesNotExist()
+        useSpeaker.performClick()
+        compose.runOnIdle { call = call.copy(routeChanging = false, failure = ClientFailure("AUDIO_ROUTE_UNAVAILABLE")) }
+        inDialog(text(R.string.audio_earpiece)).assertIsSelected()
+        inDialog(text(R.string.audio_speaker)).assertIsNotSelected()
     }
 
     @Test fun audioRoutesShowCurrentChoicesAndOpenIndependently() {

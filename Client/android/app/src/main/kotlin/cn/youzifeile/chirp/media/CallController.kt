@@ -84,6 +84,7 @@ internal data class CallState(
     val attachmentPolicy: cn.youzifeile.chirp.data.AttachmentPolicy = cn.youzifeile.chirp.data.AttachmentPolicy.Normal,
 ) {
     val error: String? get() = failure?.code
+    val canChangeOutput: Boolean get() = entryID != null && phase != CallPhase.Leaving && !held && !routeChanging
 }
 
 internal fun CallState.withMemberVolume(identity: String, volume: Float): CallState {
@@ -542,9 +543,18 @@ internal class CallController(
         mutableState.update { if (it.entryID == entryID) it.copy(routeChanging = changing) else it }
     }
 
-    fun chooseEndpoint(endpoint: CallEndpointCompat) {
+    fun chooseEndpoint(endpoint: CallEndpointCompat, entryID: String?) {
+        val current = state.value
+        if (entryID != current.entryID || !current.canChangeOutput) return
+        val available = current.endpoints.firstOrNull { it.identifier == endpoint.identifier }
+        if (available == null) {
+            showError("AUDIO_ROUTE_UNAVAILABLE")
+            return
+        }
+        if (current.endpoint?.identifier == available.identifier) return
+        if (current.error == "AUDIO_ROUTE_UNAVAILABLE") clearError()
         LogEvent.preferOutput.record()
-        service?.route(endpoint)
+        service?.route(available)
     }
 
     fun setMic(enabled: Boolean, entryID: String? = state.value.entryID, groupID: String? = state.value.micGroupID) {

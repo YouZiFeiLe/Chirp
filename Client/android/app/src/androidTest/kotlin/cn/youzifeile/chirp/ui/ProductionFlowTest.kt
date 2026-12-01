@@ -20,6 +20,7 @@ import androidx.core.content.FileProvider
 import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.MainActivity
@@ -194,6 +195,24 @@ class ProductionFlowTest {
         click(text(R.string.join_room))
         awaitState("first secure call") { calls.state.value.let { it.room?.id == data.text("room_id") && it.phase == CallPhase.Connected } }
         val first = requireNotNull(calls.state.value.entryID)
+        awaitState("new calls play through the speaker") { calls.state.value.endpoint?.type == CallEndpointCompat.TYPE_SPEAKER }
+        val receiver = calls.state.value.endpoints.firstOrNull { it.type == CallEndpointCompat.TYPE_EARPIECE }
+        if (receiver != null) {
+            val quickSwitch = calls.state.value.endpoints.size == 2
+            fun chooseOutput(quickLabel: Int, deviceLabel: Int) {
+                if (quickSwitch) click(text(quickLabel)) else {
+                    compose.onNodeWithContentDescription(text(R.string.audio_output_device)).performClick()
+                    compose.onNode(hasText(text(deviceLabel)) and hasAnyAncestor(isDialog())).performClick()
+                }
+            }
+            chooseOutput(R.string.audio_use_earpiece, R.string.audio_earpiece)
+            awaitState("earpiece selected") { calls.state.value.let { it.endpoint?.identifier == receiver.identifier && !it.routeChanging } }
+            assertTrue(calls.state.value.listening)
+            assertFalse(calls.state.value.micRequested)
+            chooseOutput(R.string.audio_use_speaker, R.string.audio_speaker)
+            awaitState("speaker selected") { calls.state.value.let { it.endpoint?.type == CallEndpointCompat.TYPE_SPEAKER && !it.routeChanging } }
+            assertTrue(calls.state.value.listening)
+        }
         click(text(R.string.enable_mic))
         awaitState("publish encrypted microphone") { calls.state.value.micOn && calls.audio.state.value.applied }
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation

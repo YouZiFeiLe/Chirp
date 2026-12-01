@@ -34,6 +34,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -100,11 +102,17 @@ class CallService : Service() {
     private suspend fun openCall(join: JoinRequest, audio: RoomAudioMonitor): Unit = coroutineScope {
         val manager = CallsManager(applicationContext)
         manager.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE)
+        // A missing starting route must not hold up admission. Telecom owns subsequent route changes.
+        val speaker = withTimeoutOrNull(500) {
+            manager.getAvailableStartingCallEndpoints().catch { emit(emptyList()) }.first()
+                .firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }
+        }
         val attributes = CallAttributesCompat(
             getString(R.string.app_name),
             Uri.fromParts("chirp", join.room.id, null),
             CallAttributesCompat.DIRECTION_OUTGOING,
             callCapabilities = CallAttributesCompat.SUPPORTS_SET_INACTIVE,
+            preferredStartingCallEndpoint = speaker,
             isLogExcluded = true,
         )
         val opened = CompletableDeferred<CallControlScope>()
@@ -140,7 +148,16 @@ class CallService : Service() {
             foreground = true
             val activation = active.setActive()
             if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
-            launch { active.availableEndpoints.collect(calls::setEndpoints) }
+            launch {
+                var needsStartingRoute = speaker == null
+                active.availableEndpoints.collect { endpoints ->
+                    if (needsStartingRoute && endpoints.isNotEmpty()) {
+                        needsStartingRoute = false
+                        endpoints.firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }?.let(::route)
+                    }
+                    calls.setEndpoints(endpoints)
+                }
+            }
             launch { active.currentCallEndpoint.collect(calls::setEndpoint) }
             launch { active.isMuted.collect(calls::setSystemMute) }
             calls.run(join, audio)
