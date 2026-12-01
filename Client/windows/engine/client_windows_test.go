@@ -585,7 +585,10 @@ func TestTrustedRoomMicrophoneIntent(t *testing.T) {
 	if _, ok := any(lk.NewRoom(nil)).(channels); !ok {
 		t.Skip("Run Build-Native.ps1 -Test for the pinned LiveKit media build")
 	}
-	f := service(t, startSFU(t))
+	// The original join path must still close the media gate on a roster change.
+	_, signer, err := ed25519.GenerateKey(nil)
+	ok(t, err)
+	f := serviceWithHTTP(t, startSFU(t), signer, withoutSmoothJoin)
 	a, _ := f.client(t)
 	b, _ := f.client(t)
 	c, incoming := f.client(t)
@@ -746,7 +749,7 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 	if err == nil || err.Error() != "GROUP_CHANGED" {
 		t.Fatalf("stale initial round returned %v", err)
 	}
-	ok(t, left.resyncRound(f.ctx, left.room, err))
+	ok(t, left.resyncRound(f.ctx, left.room, err, false))
 	if left.room.snap.Generation <= oldGeneration || len(left.room.snap.Members) != 2 || left.room.current.ack || left.room.media.ready() {
 		t.Fatal("resynchronization retained the obsolete round or granted early media")
 	}

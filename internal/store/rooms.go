@@ -120,6 +120,9 @@ func (s *Store) DeleteRoom(ctx context.Context, id string) error {
 	if err = changed(result, err); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM room_join_reservations WHERE room_id=?", id); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM room_admissions WHERE room_id = ?", id); err != nil {
 		return err
 	}
@@ -204,6 +207,13 @@ func (s *Store) JoinRoom(ctx context.Context, m Member, roomID string, sequence,
 	}
 	// Recheck under the same write lock as password changes. Previously admitted
 	// exact retries above remain valid; an unused old proof cannot admit anyone.
+	var newer bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM room_join_reservations WHERE member_id=? AND login_id=? AND join_sequence>? AND expires_at>unixepoch())", m.ID, m.LoginID, sequence).Scan(&newer); err != nil {
+		return a, err
+	}
+	if newer {
+		return a, ErrAdmissionChanged
+	}
 	var revision int64
 	if err := tx.QueryRowContext(ctx, "SELECT password_revision FROM room_settings WHERE room_id = ? AND deleted = 0", roomID).Scan(&revision); err != nil {
 		return a, err
@@ -216,14 +226,22 @@ func (s *Store) JoinRoom(ctx context.Context, m Member, roomID string, sequence,
 		return a, err
 	}
 	a = RoomAdmission{m.ID, m.LoginID, roomID, entry, sequence, min(m.CredentialExpiresAt, time.Now().Add(AdmissionTTL).Unix())}
-	if _, err = tx.ExecContext(ctx, "UPDATE members SET room_join_sequence = ? WHERE id = ?", sequence, m.ID); err != nil {
-		return a, err
-	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO room_admissions(member_id,login_id,room_id,entry_id,join_sequence,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET login_id=excluded.login_id,room_id=excluded.room_id,entry_id=excluded.entry_id,join_sequence=excluded.join_sequence,expires_at=excluded.expires_at", a.MemberID, a.LoginID, a.RoomID, a.EntryID, a.JoinSequence, a.ExpiresAt)
-	if err != nil {
+	if err = activateAdmission(ctx, tx, a); err != nil {
 		return a, err
 	}
 	return a, s.commitChange(tx, "member/"+m.ID)
+}
+
+func activateAdmission(ctx context.Context, tx *sql.Tx, a RoomAdmission) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE members SET room_join_sequence=? WHERE id=?", a.JoinSequence, a.MemberID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO room_admissions(member_id,login_id,room_id,entry_id,join_sequence,expires_at) VALUES(?,?,?,?,?,?)
+ON CONFLICT(member_id) DO UPDATE SET login_id=excluded.login_id,room_id=excluded.room_id,entry_id=excluded.entry_id,join_sequence=excluded.join_sequence,expires_at=excluded.expires_at`, a.MemberID, a.LoginID, a.RoomID, a.EntryID, a.JoinSequence, a.ExpiresAt); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM room_join_reservations WHERE member_id=? AND login_id=? AND join_sequence<=?", a.MemberID, a.LoginID, a.JoinSequence)
+	return err
 }
 
 const currentAdmission = " FROM room_admissions a JOIN members m ON m.id=a.member_id WHERE a.member_id=? AND a.login_id=? AND a.entry_id=? AND a.room_id=? AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>?"
@@ -341,8 +359,18 @@ func (s *Store) EndRoom(ctx context.Context, roomID string) error {
 	if _, err := s.Room(ctx, roomID); err != nil {
 		return err
 	}
-	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE room_id=?", roomID)
-	return s.notifyAccessRows(result, err, "room/"+roomID)
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "DELETE FROM room_join_reservations WHERE room_id=?", roomID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM room_admissions WHERE room_id=?", roomID); err != nil {
+		return err
+	}
+	return s.commitChange(tx, "room/"+roomID)
 }
 
 type RoomMember struct {

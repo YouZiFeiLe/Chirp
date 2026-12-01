@@ -37,6 +37,7 @@ internal sealed class AudioService : IDisposable
     private int filled;
     private long lease, leaseRevision, captureVersion, testUntil;
     private string entry = "", group = "", captureGroup = "";
+    private long captureAfterQpc;
     private MicrophoneClip? test;
     private bool testing;
     private Guid? testOwner;
@@ -133,11 +134,31 @@ internal sealed class AudioService : IDisposable
     {
         if (OwnsTest(owner) && (IsTesting(owner) ? Now >= testUntil : !mixer.HasLocalPlayback)) CancelTest();
     }
-    internal bool Renew(string identity, string id, long deadline, long revision)
+    internal bool Renew(string identity, string id, long deadline, long revision, string previousGroup = "")
     {
         lock (sync)
         {
             if (identity == "" || identity != entry || revision < leaseRevision) return false;
+            if (group != id && previousGroup.Length != 0 && group == previousGroup && lease > Now && deadline > Now && id.Length != 0)
+            {
+                // Rebind the live recorder only across an authenticated addition.
+                // Drop partial and in-flight audio from before the new audience.
+                if (input is not null && !testing && captureGroup == previousGroup)
+                {
+                    captureGroup = "";
+                    filled = 0;
+                    Array.Clear(frame);
+                    gate.Reset();
+                    captureAfterQpc = System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks;
+                    try
+                    {
+                        ResetCaptureProcessors(false);
+                        captureGroup = id;
+                    }
+                    catch (Exception ex) { InputFailed(input, ex.Message); }
+                }
+                group = id;
+            }
             InstallLease(deadline > Now ? id : "", deadline, revision);
             return true;
         }
@@ -178,20 +199,13 @@ internal sealed class AudioService : IDisposable
                 if (!probe && (id.Length == 0 || group != id || Now >= lease)) return;
                 captureGroup = id; testing = probe;
                 if (probe) { test = new MicrophoneClip(); testUntil = Now + 10_000; }
-                if (!Communications)
-                {
-                    echo = chirp_aec_new();
-                    if (echo == IntPtr.Zero) throw new IOException("AEC_UNAVAILABLE");
-                    mixer.EnableReference(true);
-                }
-                if (Denoise) { noise = rnnoise_create(IntPtr.Zero); if (noise == IntPtr.Zero) throw new IOException("RNNOISE_UNAVAILABLE"); }
-                if (!probe) encoder = OpusCodecFactory.CreateEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+                ResetCaptureProcessors(probe);
                 captureDevice = Device(true, InputId);
                 var builder = new WasapiRecorderBuilder().WithDevice(captureDevice).WithSharedMode().WithEventSync().WithBufferLength(20).WithFormat(Format);
                 if (Communications) builder.WithCommunicationsMode(); else builder.WithRawMode();
                 input = builder.Build();
                 var owner = input;
-                input.DataAvailable += (buffer, flags, position, timestamp) => Capture(owner, buffer);
+                input.DataAvailable += (buffer, flags, position, timestamp) => Capture(owner, buffer, flags, (long)timestamp);
                 input.RecordingStopped += (_, args) => { if (args.Exception is not null) InputFailed(owner, args.Exception.Message); };
             }
             input.StartRecording();
@@ -199,13 +213,38 @@ internal sealed class AudioService : IDisposable
         }
         catch { StopCapture(); throw; }
     }
-    private void Capture(WasapiRecorder sender, ReadOnlySpan<byte> buffer)
+    // AEC, denoiser and encoder retain samples from preceding frames.
+    private void ResetCaptureProcessors(bool probe)
+    {
+        if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
+        if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
+        encoder?.Dispose();
+        encoder = null;
+        if (!Communications)
+        {
+            echo = chirp_aec_new();
+            if (echo == IntPtr.Zero) throw new IOException("AEC_UNAVAILABLE");
+            mixer.EnableReference(true);
+        }
+        if (Denoise)
+        {
+            noise = rnnoise_create(IntPtr.Zero);
+            if (noise == IntPtr.Zero) throw new IOException("RNNOISE_UNAVAILABLE");
+        }
+        if (!probe) encoder = OpusCodecFactory.CreateEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+    }
+    private void Capture(WasapiRecorder sender, ReadOnlySpan<byte> buffer, AudioClientBufferFlags flags, long packetQpc)
     {
         try
         {
             lock (sync)
             {
                 if (input != sender || (testing ? Now >= testUntil : captureGroup != group || Now >= lease)) { filled = 0; return; }
+                if (captureAfterQpc != 0)
+                {
+                    if (flags.HasFlag(AudioClientBufferFlags.TimestampError) || packetQpc < captureAfterQpc) return;
+                    captureAfterQpc = 0;
+                }
                 foreach (var sample in MemoryMarshal.Cast<byte, short>(buffer))
                 {
                     frame[filled++] = sample;
@@ -254,7 +293,7 @@ internal sealed class AudioService : IDisposable
         lock (sync)
         {
             rec = input; input = null; captureVersion++; device = captureDevice; captureDevice = null;
-            testing = false; filled = 0; captureGroup = ""; gate.Reset(); Array.Clear(frame);
+            testing = false; captureAfterQpc = 0; filled = 0; captureGroup = ""; gate.Reset(); Array.Clear(frame);
             mixer.EnableReference(false);
             if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
             encoder?.Dispose(); encoder = null;

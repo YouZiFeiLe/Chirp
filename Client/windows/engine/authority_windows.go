@@ -352,6 +352,13 @@ func (v *vault) blacklisted(origin, id, root, key string) bool {
 	})
 }
 func (e *engine) trusted(p group.Member) bool {
+	self := ""
+	if e.room != nil {
+		self = e.room.join.Identity
+	}
+	return e.trustedFor(p, self)
+}
+func (e *engine) trustedFor(p group.Member, self string) bool {
 	if p.Binding == nil {
 		return false
 	}
@@ -360,7 +367,7 @@ func (e *engine) trusted(p group.Member) bool {
 	if !e.authorized(id, d) {
 		return false
 	}
-	if p.Identity == e.room.join.Identity {
+	if p.Identity == self {
 		return true
 	}
 	return slices.ContainsFunc(e.auth.friends, func(f friend) bool {

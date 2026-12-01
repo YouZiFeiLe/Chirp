@@ -19,6 +19,16 @@ CREATE TABLE IF NOT EXISTS client_login_resumptions (
     challenge_expires_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS room_join_reservations (
+    member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    login_id TEXT NOT NULL,
+    room_id TEXT NOT NULL REFERENCES room_settings(room_id),
+    entry_id TEXT NOT NULL UNIQUE,
+    join_sequence INTEGER NOT NULL,
+    password_revision INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+
 -- Fresh databases only
 
 CREATE TABLE IF NOT EXISTS members (

@@ -52,6 +52,7 @@ type participant struct {
 	Member
 	lastSeen       time.Time
 	confirmation   string
+	smoothJoin     bool
 	smoothRotation bool
 	keyEpoch       uint64
 }
@@ -67,6 +68,9 @@ type Request struct {
 	Welcome        string           `json:"welcome,omitempty"`
 	Confirmation   string           `json:"confirmation,omitempty"`
 	Revision       uint64           `json:"revision,omitempty"`
+	SmoothJoin     bool             `json:"smooth_join,omitempty"`
+	JoinGeneration uint64           `json:"join_generation,omitempty"`
+	Consent        *JoinConsent     `json:"join_consent,omitempty"`
 	SmoothRotation bool             `json:"smooth_rotation,omitempty"`
 	KeyEpoch       uint64           `json:"key_epoch,omitempty"`
 	Binding        *v5.EntryBinding `json:"binding,omitempty"`
@@ -92,44 +96,52 @@ type Snapshot struct {
 	Rotation         *RotationSnapshot `json:"rotation,omitempty"`
 	IdentityPolicy   *v5.RoomPolicy    `json:"identity_policy,omitempty"`
 	RoomInformation  *RoomInformation  `json:"room_information,omitempty"`
+	Join             *JoinCandidate    `json:"join_candidate,omitempty"`
+	JoinStatus       string            `json:"join_status,omitempty"`
+	JoinSource       uint64            `json:"join_source,omitempty"`
+	FirstSlot        byte              `json:"first_slot,omitempty"`
 	// Internal barrier result only. Full snapshots never issue a media lease.
 	LeaseMS int64 `json:"-"`
 }
 
 type Hub struct {
 	// Server.mu protects request references across config, actions and SSE.
-	requests         int
-	lastRequest      time.Time
-	presenceChanged  func()
-	mu               sync.Mutex
-	roomID           string
-	serverID         string
-	sessionID        string
-	generation       uint64
-	phase            string
-	leader           string
-	members          map[string]*participant
-	used             map[string]map[string]time.Time
-	usedCount        int
-	lastPruned       time.Time
-	revision         uint64
-	changed          chan struct{}
-	streams          map[string]chan struct{}
-	welcome          string
-	confirmation     string
-	started          time.Time
-	readyAt          time.Time
-	establishedAt    time.Time
-	lastRotationAt   time.Time
-	updateReason     string
-	keyEpoch         uint64
-	rotationRevision uint64
-	rotation         *rotationRound
-	policy           Policy
-	identityPolicy   *v5.RoomPolicy
-	now              func() time.Time
-	suspended        bool
-	logger           *slog.Logger
+	requests          int
+	lastRequest       time.Time
+	presenceChanged   func()
+	mu                sync.Mutex
+	roomID            string
+	serverID          string
+	sessionID         string
+	generation        uint64
+	generationCounter uint64
+	pending           *pendingJoin
+	joinSource        uint64
+	firstSlot         byte
+	phase             string
+	leader            string
+	members           map[string]*participant
+	used              map[string]map[string]time.Time
+	usedCount         int
+	lastPruned        time.Time
+	revision          uint64
+	changed           chan struct{}
+	streams           map[string]chan struct{}
+	welcome           string
+	confirmation      string
+	started           time.Time
+	readyAt           time.Time
+	establishedAt     time.Time
+	lastRotationAt    time.Time
+	updateReason      string
+	keyEpoch          uint64
+	rotationRevision  uint64
+	rotation          *rotationRound
+	policy            Policy
+	identityPolicy    *v5.RoomPolicy
+	now               func() time.Time
+	suspended         bool
+	logger            *slog.Logger
 }
 
 func randomID() string {
@@ -181,7 +193,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 			if h.sessionID == "" {
 				h.sessionID = randomID()
 			}
-			p = &participant{Member: Member{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding}, lastSeen: now, smoothRotation: r.SmoothRotation}
+			p = &participant{Member: Member{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding}, lastSeen: now, smoothRotation: r.SmoothRotation, smoothJoin: r.SmoothJoin}
 			h.members[identity] = p
 			h.rosterChangedLocked(now, "member_joined")
 		}
@@ -202,6 +214,11 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 	if r.Operation == "snapshot" || r.Operation == "heartbeat" || r.Operation == "watch" {
 		return h.snapshotLocked(identity, now), nil
 	}
+	if r.Operation == "lease" && h.joinSource != 0 && r.Generation == h.joinSource {
+		s := h.snapshotLocked(identity, now)
+		s.LeaseMS = 0
+		return s, nil
+	}
 	if r.Generation != h.generation {
 		return Snapshot{}, ErrStale
 	}
@@ -221,12 +238,22 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 		}
 	case "refresh":
 		h.restartLocked(now, "client_refresh")
+	default:
+		if err := h.applyMLSLocked(identity, p, r, now); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	return h.snapshotLocked(identity, now), nil
+}
+
+func (h *Hub) applyMLSLocked(identity string, p *participant, r Request, now time.Time) error {
+	switch r.Operation {
 	case "package":
 		if h.phase != "collecting" || !validBase64(r.KeyPackage, 32, 16384) {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		if p.KeyPackage != "" && p.KeyPackage != r.KeyPackage {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		changed := p.KeyPackage != r.KeyPackage
 		p.KeyPackage = r.KeyPackage
@@ -251,13 +278,13 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 		}
 	case "publish":
 		if identity != h.leader || h.phase != "welcoming" || !validBase64(r.Confirmation, 32, 32) {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		if len(h.members) > 1 && !validBase64(r.Welcome, 32, 131072) {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		if len(h.members) == 1 && r.Welcome != "" {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		h.welcome, h.confirmation = r.Welcome, r.Confirmation
 		h.phase = "confirming"
@@ -265,7 +292,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 		h.logState("welcome_published")
 	case "ack":
 		if (h.phase != "confirming" && h.phase != "ready") || r.Confirmation != h.confirmation {
-			return Snapshot{}, ErrConflict
+			return ErrConflict
 		}
 		changed := p.confirmation != r.Confirmation
 		p.confirmation = r.Confirmation
@@ -275,9 +302,9 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 		}
 		h.maybeReadyLocked(now)
 	default:
-		return Snapshot{}, ErrConflict
+		return ErrConflict
 	}
-	return h.snapshotLocked(identity, now), nil
+	return nil
 }
 
 func memberID(identity string) string {
@@ -312,7 +339,10 @@ func (h *Hub) restartLocked(now time.Time, reason string) {
 	h.rotation = nil
 	h.keyEpoch = 0
 	h.rotationRevision++
-	h.generation++
+	h.pending = nil
+	h.joinSource = 0
+	h.firstSlot = 0
+	h.generation = h.allocateGeneration()
 	h.welcome, h.confirmation, h.leader = "", "", ""
 	h.started, h.readyAt = now, time.Time{}
 	if len(h.members) == 0 {
@@ -347,6 +377,13 @@ func (h *Hub) maybeReadyLocked(now time.Time) {
 func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
 	s := Snapshot{RoomID: h.roomID, Protocol: Protocol, ServerID: h.serverID, SessionID: h.sessionID, Generation: h.generation, Revision: h.revision, Suspended: h.suspended, Phase: h.phase, Leader: h.leader, Members: []Member{}}
 	s.KeyEpoch = h.keyEpoch
+	s.JoinSource, s.FirstSlot = h.joinSource, h.firstSlot
+	if p := h.members[identity]; p != nil && p.smoothJoin && h.pending != nil {
+		s.Join = h.pending.view(identity)
+		if h.rotation != nil && s.Join.Phase == "collecting" {
+			s.Join.Phase = "finishing_rotation"
+		}
+	}
 	s.IdentityPolicy = h.identityPolicy
 	s.RoomInformation = h.roomInformationLocked(now)
 	if p := h.members[identity]; p != nil && p.smoothRotation {
@@ -368,16 +405,20 @@ func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
 	if p := h.members[identity]; p != nil && h.phase == "ready" && p.confirmation == h.confirmation && !h.suspended {
 		s.LeaseMS = h.policy.Lease.Milliseconds()
 		if h.rotation != nil {
-			remaining := h.rotation.deadline.Sub(now).Milliseconds()
-			if remaining < s.LeaseMS {
-				s.LeaseMS = max(0, remaining)
-			}
+			s.LeaseMS = min(s.LeaseMS, max(0, h.rotation.deadline.Sub(now).Milliseconds()))
+		} else if h.pending != nil {
+			deadline := h.readyAt.Add(h.policy.Rotation + h.policy.Lease)
+			s.LeaseMS = min(s.LeaseMS, max(0, deadline.Sub(now).Milliseconds()))
 		}
 	}
 	return s
 }
 
 func (h *Hub) expireLocked(now time.Time) {
+	if h.pending != nil && !now.Before(h.pending.deadline) {
+		h.pending = nil
+		h.rotationChangedLocked()
+	}
 	changed := false
 	for id, p := range h.members {
 		if now.Sub(p.lastSeen) >= h.policy.HeartbeatTimeout {
@@ -393,6 +434,9 @@ func (h *Hub) expireLocked(now time.Time) {
 		return
 	}
 	if h.phase == "ready" {
+		if h.pending != nil && h.rotation == nil && !h.suspended {
+			return
+		}
 		if !h.suspended && h.smoothRotationLocked(now) {
 			return
 		}
@@ -437,6 +481,7 @@ func (h *Hub) Reconcile(allowed map[string]bool, authorityAvailable bool) {
 	// may already have been retired by paused clients.
 	changed := h.suspended && authorityAvailable && len(h.members) > 0
 	if h.suspended != !authorityAvailable {
+		h.pending = nil
 		h.suspended = !authorityAvailable
 		h.changedLocked()
 		h.logState("authority_changed")
@@ -465,6 +510,10 @@ func (h *Hub) End() {
 func (h *Hub) Remove(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.pending != nil && h.pending.entrant == identity {
+		h.pending = nil
+		h.rotationChangedLocked()
+	}
 	if _, ok := h.members[identity]; ok {
 		delete(h.members, identity)
 		h.rosterChangedLocked(h.now(), "admission_removed")
@@ -475,6 +524,10 @@ func (h *Hub) Remove(identity string) {
 func (h *Hub) RemoveLogin(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.pending != nil && strings.HasPrefix(h.pending.entrant, identity+".") {
+		h.pending = nil
+		h.rotationChangedLocked()
+	}
 	changed := false
 	for id := range h.members {
 		if id == identity || strings.HasPrefix(id, identity+".") {
@@ -493,6 +546,7 @@ func (h *Hub) suspendSnapshot(identity string) (Snapshot, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.suspended {
+		h.pending = nil
 		h.suspended = true
 		h.changedLocked()
 		h.logState("authority_unavailable")

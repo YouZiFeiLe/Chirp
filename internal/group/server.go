@@ -111,6 +111,7 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hub.setIdentityPolicy(identityPolicy)
+	_, smoothJoin := s.db.(reservationStore)
 	httpresponse.JSON(w, 200, struct {
 		RoomID         string `json:"room_id"`
 		Protocol       string `json:"protocol"`
@@ -118,9 +119,10 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		HeartbeatMS    int    `json:"heartbeat_ms"`
 		MaxLeaseMS     int64  `json:"max_lease_ms"`
 		LeaseRefreshMS int    `json:"lease_refresh_ms"`
+		SmoothJoin     bool   `json:"smooth_join,omitempty"`
 		SmoothRotation bool   `json:"smooth_rotation"`
 		IdentityPolicy any    `json:"identity_policy"`
-	}{hub.roomID, Protocol, hub.ServerID(), 2000, hub.policy.Lease.Milliseconds(), 1000, true, identityPolicy})
+	}{hub.roomID, Protocol, hub.ServerID(), 2000, hub.policy.Lease.Milliseconds(), 1000, smoothJoin && identityPolicy.IsMutual(), true, identityPolicy})
 }
 
 // Control is implemented in process. No administrative group routes are exposed.
@@ -193,6 +195,9 @@ func (s *Server) Monitor(ctx context.Context) {
 				}
 			}
 			hub.Reconcile(allowed, err == nil)
+			if reservations, ok := s.db.(reservationStore); ok && err == nil {
+				hub.checkReservation(ctx, reservations)
+			}
 		}
 	}
 }

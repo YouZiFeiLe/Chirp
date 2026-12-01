@@ -67,6 +67,8 @@ type mediaSession struct {
 	pub                                                      *lk.LocalTrackPublication
 	entry, group                                             string
 	loginExpires                                             int64
+	nextGroup                                                keySlot
+	handoffFrom                                              string
 	slots                                                    [2]keySlot
 	members                                                  map[string]bool
 	index                                                    byte
@@ -271,6 +273,8 @@ func (m *mediaSession) retireLocked() {
 	}
 	m.expiryAt = 0
 	m.switching = false
+	m.nextGroup = keySlot{}
+	m.handoffFrom = ""
 	m.slots = [2]keySlot{}
 	m.members = nil
 	signalWorker(m.subscriptionWake)
@@ -365,23 +369,31 @@ func (m *mediaSession) setAudioSuspended(value bool) {
 	}
 }
 func (m *mediaSession) install(n *native, group, roster string, index byte, ids []string, staged bool) error {
-	keys := map[string]*senderKey{}
-	for _, id := range ids {
-		key, err := n.key(id, staged)
-		if err != nil {
-			return err
-		}
-		sender, err := newSenderKey(key)
-		clear(key)
-		if err != nil {
-			return err
-		}
-		keys[id] = sender
+	keys, err := readSenderKeys(n, ids, staged)
+	if err != nil {
+		return err
 	}
 	if !m.stage(group, roster, index, keys) {
 		return errContentPaused
 	}
 	return nil
+}
+
+func readSenderKeys(n *native, ids []string, staged bool) (map[string]*senderKey, error) {
+	keys := map[string]*senderKey{}
+	for _, id := range ids {
+		key, err := n.key(id, staged)
+		if err != nil {
+			return nil, err
+		}
+		sender, err := newSenderKey(key)
+		clear(key)
+		if err != nil {
+			return nil, err
+		}
+		keys[id] = sender
+	}
+	return keys, nil
 }
 
 func newSenderKey(key []byte) (*senderKey, error) {
@@ -435,19 +447,41 @@ func (m *mediaSession) stage(group, roster string, index byte, keys map[string]*
 	return true
 }
 func (m *mediaSession) grantLocked(group, roster string, index byte, until int64) bool {
-	previousDuringSwitch := m.switching && index != m.index
+	if m.expireLocked() {
+		return false
+	}
+	promote := m.nextGroup.keys != nil && m.nextGroup.group == group && m.nextGroup.roster == roster
+	previousDuringSwitch := !promote && m.switching && index != m.index
 	// The server can still acknowledge the previous epoch after its voice
 	// overlap ended. It may extend membership, never reopen that receiver.
 	slot := m.slots[index]
 	if previousDuringSwitch {
 		slot = m.slots[m.index]
 	}
-	keyAvailable := roster != "" && slot.roster == roster && slot.keys != nil
+	keyAvailable := promote || roster != "" && slot.roster == roster && slot.keys != nil
 	if m.expireLocked() || m.closed || m.audioSuspended || m.transport != transportConnected || m.subscriptionFailure != nil || ticks() >= until || !keyAvailable || group == m.blockedGroup {
 		return false
 	}
+	if promote {
+		m.handoffFrom = ""
+		if m.group != "" && ticks() < m.until {
+			m.handoffFrom = m.group
+		}
+		m.slots[index] = m.nextGroup
+		m.nextGroup = keySlot{}
+		m.members = make(map[string]bool, len(m.slots[index].keys))
+		for id := range m.slots[index].keys {
+			m.members[id] = true
+		}
+		m.switching = false
+		m.version++
+		signalWorker(m.subscriptionWake)
+	}
 	if m.index != index && !previousDuringSwitch {
 		m.switchLocked(index)
+	}
+	if promote && m.handoffFrom != "" {
+		m.retirePreviousLocked()
 	}
 	if m.until == 0 {
 		m.recordLocked("activated")
@@ -495,6 +529,17 @@ func (m *mediaSession) switchLocked(index byte) {
 func (m *mediaSession) retirePrevious() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.retirePreviousLocked()
+}
+func (m *mediaSession) forgetStaged(group string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	other := m.index ^ 1
+	if group != "" && m.slots[other].group == group {
+		m.slots[other] = keySlot{}
+	}
+}
+func (m *mediaSession) retirePreviousLocked() {
 	old := m.index ^ 1
 	oldGroup := m.slots[old].group
 	if m.retirement != nil {
