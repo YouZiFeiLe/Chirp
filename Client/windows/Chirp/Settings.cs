@@ -123,14 +123,17 @@ public sealed partial class MainPage
             SettingsRow(T("管理设备", "Manage devices"), T("查看、重命名和撤销已授权设备", "View, rename and revoke authorized devices"), "\uE772", Devices),
             approveDeviceButton,
             SettingsRow(T("黑名单", "Blacklist"), T("查看已禁用的账号和设备", "Review blocked accounts and devices"), "\uE8F8", Blacklist));
-        if (resumption is "available" or "enabled")
+        if (CanClearHello || resumption is "available" or "cleared")
         {
-            var enabled = resumption == "enabled";
-            var hello = SettingsRow(enabled ? T("Windows Hello 已启用", "Windows Hello is enabled") : T("启用 Windows Hello", "Enable Windows Hello"),
-                T("在登录有效期内使用 Windows Hello 解锁", "Unlock with Windows Hello when reopening Chirp while your sign-in is valid."),
-                "\uE72E", EnableLoginResumption);
-            AutomationProperties.SetAutomationId(hello, "EnableLoginResumption");
-            hello.IsEnabled = !enabled;
+            var cleared = resumption == "cleared";
+            var title = CanClearHello ? T("清除WindowsHello状态", "Clear Windows Hello") :
+                cleared ? T("重新登录后可启用 Windows Hello", "Sign in again to enable Windows Hello") : T("启用 Windows Hello", "Enable Windows Hello");
+            var detail = CanClearHello ? T("清除后，下次登录将使用通行密钥", "After clearing, your next sign-in will use a passkey.") :
+                cleared ? T("下次登录使用通行密钥", "Use a passkey for your next sign-in.") :
+                T("在登录有效期内使用 Windows Hello 解锁", "Unlock with Windows Hello when reopening Chirp while your sign-in is valid.");
+            var hello = SettingsRow(title, detail, "\uE72E", CanClearHello ? ClearLoginResumption : EnableLoginResumption);
+            AutomationProperties.SetAutomationId(hello, CanClearHello ? "ClearLoginResumption" : "EnableLoginResumption");
+            hello.IsEnabled = !cleared && helloChanges.CurrentCount != 0;
             account.Children.Add(hello);
         }
 

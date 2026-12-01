@@ -96,7 +96,7 @@ public sealed partial class MainPage : Page
             audio.CaptureInitialized += denoise => LogUI("captureInitialized", enabled: denoise, outcome: "succeeded");
             audio.Encoded += (group, packet, level) => protocol?.Voice(group, packet, level);
             audio.Failed += (version, message) => DispatcherQueue.TryEnqueue(() => { if (audio.IsCurrentInput(version)) AudioFailed(message); });
-            WatchAudioRoutes();
+            audioRouteMonitor = Run(WatchAudioRoutesAsync);
             _ = Run(async () =>
             {
                 try
@@ -316,13 +316,19 @@ public sealed partial class MainPage : Page
             T("此电脑上的所有 Chirp 设备密钥、待确认的恢复文件、好友信任记录、附件缓存、日志和偏好设置将被删除。下次登录需要重新授权此设备或导入已保存的恢复文件。服务器账号和你自行导出的文件会保留。",
               "This removes all Chirp device keys, pending recovery exports, local trust records, attachment cache, logs and preferences on this PC. You will need another authorized device or your saved recovery file to sign in again. Your server account and exported files are kept."),
             T("清空本地数据", "Clear local data"))) return;
-        await Rpc("clearLocalData");
-        DeleteHelloKey();
-        ApplyLogState(await Rpc("logState"));
-        settings.Values.Clear(); SignedOut();
-        foreach (var page in App.Pages) { page.SetAddressText(""); page.ApplyLanguage(1); page.ApplyTheme(); }
-        LoadAudio();
-        Show(() => T("本地数据已清空", "Local data cleared"), InfoBarSeverity.Success);
+        await helloChanges.WaitAsync();
+        try
+        {
+            await Rpc("clearLocalData");
+            helloClearPending = true;
+            ApplyLogState(await Rpc("logState"));
+            settings.Values.Clear(); SignedOut();
+            foreach (var page in App.Pages) { page.SetAddressText(""); page.ApplyLanguage(1); page.ApplyTheme(); }
+            LoadAudio();
+            await FinishHelloClear(WinRT.Interop.WindowNative.GetWindowHandle(Owner));
+            Show(() => T("本地数据已清空", "Local data cleared"), InfoBarSeverity.Success);
+        }
+        finally { helloChanges.Release(); }
     }
     private async Task Discover()
     {
@@ -768,6 +774,7 @@ public sealed partial class MainPage : Page
     private string ErrorText(string code) => code switch
     {
         "HELLO_KEY_UNAVAILABLE" => T("Windows Hello 无法解锁这次登录。请重试，或使用通行密钥重新登录。", "Windows Hello could not unlock this sign-in. Try again or sign in with a passkey."),
+        "LOGIN_CLEAR_PENDING" => T("Windows Hello 状态未完全清除，请重试。", "Windows Hello was not fully cleared. Please try again."),
         "RESUMPTION_PROOF_INVALID" => T("解锁请求已失效，请再次解锁。", "The unlock challenge expired. Unlock again to retry."),
         "LOGIN_STORAGE_UNAVAILABLE" => T("无法访问保存的登录。请检查本机存储，然后重试。", "Could not access the saved sign-in. Check local storage and try again."),
         "INVALID_RESPONSE" when member is null && connection is null => T("请检查服务器地址，确认它指向你的 Chirp 服务。", "Check that the server address points to your Chirp service."),
@@ -849,5 +856,5 @@ public sealed partial class MainPage : Page
         refresh.Stop();
         Dialogs.Dismiss(XamlRoot);
     }
-    internal void Shutdown() { clockTimer?.Stop(); UnwatchAudioRoutes(); StopCues(); audio.Dispose(); }
+    internal void Shutdown() { clockTimer?.Stop(); StopCues(); audio.Dispose(); }
 }

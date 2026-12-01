@@ -13,8 +13,10 @@ if (args.Contains("--hello-probe") || args.Contains("--hello-unlock"))
     return;
 }
 LoginResumptionChecks.CheckLock();
+LoginResumptionChecks.CheckKeyDeletion();
 await FollowupChecks.Run();
 await NetworkClockChecks.Run();
+await DefaultAudioDeviceChecks.Run();
 
 static void Check(bool pass, string reason)
 {

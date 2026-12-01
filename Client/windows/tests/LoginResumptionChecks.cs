@@ -30,6 +30,39 @@ internal static class LoginResumptionChecks
         Console.WriteLine("PASS cold launch, concurrent windows, manual retry, late response and absolute expiry");
     }
 
+    public static void CheckKeyDeletion()
+    {
+        var storage = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var other = storage + "-other";
+        var provider = CngProvider.MicrosoftSoftwareKeyStorageProvider;
+        var parameters = new CngKeyCreationParameters { Provider = provider };
+        var name = WindowsHelloLoginKey.KeyName(storage);
+        var otherName = WindowsHelloLoginKey.KeyName(other);
+        var target = new WindowsHelloLoginKey(storage);
+        using (CngKey.Create(CngAlgorithm.Rsa, name, parameters)) { }
+        try
+        {
+            using var neighbor = CngKey.Create(CngAlgorithm.Rsa, otherName, parameters);
+            try
+            {
+                target.Delete(provider);
+                target.Delete(provider);
+                if (CngKey.Exists(name, provider) || !CngKey.Exists(otherName, provider))
+                    throw new Exception("named key deletion affected the wrong installation");
+            }
+            finally { neighbor.Delete(); }
+        }
+        finally
+        {
+            if (CngKey.Exists(name, provider))
+            {
+                using var remaining = CngKey.Open(name, provider);
+                remaining.Delete();
+            }
+        }
+        Console.WriteLine("PASS CNG deleted only the named test key and accepted repeated cleanup");
+    }
+
     // Use a unique container and public test data, independent of any installed Chirp login.
     public static async Task CheckProvider(bool interactive)
     {
@@ -64,5 +97,8 @@ internal static class LoginResumptionChecks
             Console.WriteLine("PASS two interactive unlocks, with silent reads denied before and after each");
         }
         finally { key.Delete(); }
+        if (key.ExistingPublicKey() is not null) throw new Exception("the cleared Hello key can still be opened");
+        key.Delete();
+        Console.WriteLine("PASS cleared Windows Hello key is absent and repeated cleanup succeeds");
     }
 }

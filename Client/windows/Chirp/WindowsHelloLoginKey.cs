@@ -15,11 +15,11 @@ internal sealed class WindowsHelloLoginKey(string storage)
     private const int AuthMandatory = 1, Pkcs1 = 2, Silent = 0x40;
     private const int SilentContext = unchecked((int)0x80090022), UiRequired = unchecked((int)0x8009002E);
     private const int UserCancelled = unchecked((int)0x80090036), Cancelled = unchecked((int)0x800704C7);
-    private static bool Missing(CryptographicException error) =>
-        error.HResult is unchecked((int)0x8009000D) or unchecked((int)0x80090016) or unchecked((int)0x80090011);
+    private static bool Missing(int status) =>
+        status is unchecked((int)0x8009000D) or unchecked((int)0x80090016) or unchecked((int)0x80090011);
     private readonly string name = KeyName(storage);
 
-    private static string KeyName(string storage)
+    internal static string KeyName(string storage)
     {
         using var user = WindowsIdentity.GetCurrent();
         var installation = SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(storage).ToUpperInvariant()));
@@ -33,6 +33,13 @@ internal sealed class WindowsHelloLoginKey(string storage)
     [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
     private static extern int NCryptExportKey(SafeNCryptKeyHandle key, nint target, string format, nint parameters,
         [Out] byte[]? output, int outputSize, out int written, int flags);
+
+    [DllImport("ncrypt.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int NCryptOpenStorageProvider(out SafeNCryptProviderHandle provider, string name, int flags);
+    [DllImport("ncrypt.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int NCryptOpenKey(SafeNCryptProviderHandle provider, out SafeNCryptKeyHandle key, string name, int legacySpec, int flags);
+    [DllImport("ncrypt.dll")]
+    private static extern int NCryptDeleteKey(SafeNCryptKeyHandle key, int flags);
 
     private static int Decrypt(CngKey key, byte[] wrapped, byte[] output, int flags, out int size)
     {
@@ -83,7 +90,7 @@ internal sealed class WindowsHelloLoginKey(string storage)
     {
         CngKey key;
         try { key = OpenChecked(CngKeyOpenOptions.Silent); }
-        catch (CryptographicException e) when (Missing(e)) { return null; }
+        catch (CryptographicException e) when (Missing(e.HResult)) { return null; }
         using (key)
         using (var handle = key.Handle)
         {
@@ -135,13 +142,47 @@ internal sealed class WindowsHelloLoginKey(string storage)
         finally { CryptographicOperations.ZeroMemory(output); }
     }
 
-    public void Delete()
+    private SafeNCryptKeyHandle? OpenForDeletion(SafeNCryptProviderHandle provider)
     {
-        try
+        var status = NCryptOpenKey(provider, out var key, name, 0, Silent);
+        if (status == 0) return key;
+        key.Dispose();
+        if (Missing(status)) return null;
+        throw new CryptographicException(status);
+    }
+
+    public void Delete(nint? promptOwner = null)
+    {
+        try { Delete(Provider); }
+        catch (CryptographicException e) when (promptOwner.HasValue &&
+            e.HResult is SilentContext or UiRequired or unchecked((int)0x80090009)) // NTE_BAD_FLAGS
         {
-            using var key = CngKey.Open(name, Provider, CngKeyOpenOptions.Silent);
-            key.Delete();
+            // Some providers require UI or do not support silent deletion.
+            // Only a user-confirmed operation may fall back to that path.
+            try
+            {
+                using var key = CngKey.Open(name, Provider);
+                if (promptOwner.Value != 0) key.ParentWindowHandle = promptOwner.Value;
+                key.Delete();
+            }
+            catch (CryptographicException missing) when (Missing(missing.HResult)) { return; }
+            Delete(Provider);
         }
-        catch (CryptographicException e) when (Missing(e)) { }
+    }
+
+    internal void Delete(CngProvider keyProvider)
+    {
+        var status = NCryptOpenStorageProvider(out var provider, keyProvider.Provider, 0);
+        using (provider)
+        {
+            if (status != 0) throw new CryptographicException(status);
+            using var key = OpenForDeletion(provider);
+            if (key is null) return;
+            status = NCryptDeleteKey(key, Silent);
+            if (status == 0) key.SetHandleAsInvalid(); // NCryptDeleteKey consumed the handle.
+            else if (!Missing(status)) throw new CryptographicException(status);
+            using var remaining = OpenForDeletion(provider);
+            if (remaining is not null) throw new CryptographicException("HELLO_KEY_DELETE_FAILED");
+        }
     }
 }

@@ -145,6 +145,7 @@ internal fun RoomScreen(
     val canvas = if (pending) lerp(colors.surface, colors.errorContainer, .55f) else colors.surface
     val chatVisible = here && call.chatVisible
     var chat by rememberSaveable(room.id) { mutableStateOf(false) }
+    val showingChat = chatVisible && chat
     var password by remember(room.id) { mutableStateOf(false) }
     val joinError = state.joinFailure?.takeIf { it.roomId == room.id }?.reason
     LaunchedEffect(room.id, joinError) {
@@ -154,7 +155,7 @@ internal fun RoomScreen(
         }
     }
     var menu by remember { mutableStateOf(false) }
-    LogScreen(if (chatVisible && chat) LogEvent.roomChat else LogEvent.roomMembers, room.id)
+    LogScreen(if (showingChat) LogEvent.roomChat else LogEvent.roomMembers, room.id)
     var showInformation by rememberSaveable(room.id) { mutableStateOf(false) }
     if (showInformation) RoomInformationSheet(room, call.takeIf { here }) { showInformation = false }
     var lastRead by rememberSaveable(call.entryID) { mutableStateOf<String?>(null) }
@@ -179,13 +180,12 @@ internal fun RoomScreen(
         if (room.passwordRequired) password = true else model.join(room, "")
     }
     LaunchedEffect(chatVisible) { if (!chatVisible) chat = false }
-    val typing = chat && WindowInsets.isImeVisible
-    val compactTyping = compactWindowHeight() && typing
+    val compactTyping = compactWindowHeight() && showingChat && WindowInsets.isImeVisible
     Scaffold(
         modifier = Modifier.imePadding(),
         topBar = {
             if (!compactTyping) {
-                val title = if (chat || scrolledPastHeader) room.title() else if (back != null) stringResource(R.string.rooms) else ""
+                val title = if (showingChat || scrolledPastHeader) room.title() else if (back != null) stringResource(R.string.rooms) else ""
                 ScreenBar(title, back, containerColor = canvas) {
                     Box {
                         IconButton(onClick = { menu = true }) {
@@ -203,7 +203,7 @@ internal fun RoomScreen(
         },
         containerColor = canvas, contentColor = colors.onSurface,
         bottomBar = {
-            if (!typing) RoomActions(room, here, state.directory?.fresh == true, call, join,
+            if (!showingChat) RoomActions(room, here, state.directory?.fresh == true, call, join,
                 controller::leave, {
                     if (call.micRequested) controller.setMic(false, call.entryID)
                     else { microphoneGroup = call.micGroupID; requestMic() }

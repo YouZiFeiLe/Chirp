@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 )
 
 var errSavedLoginInvalid = errors.New("CLIENT_INVALID_LOGIN_SESSION")
+var errLoginClearPending = errors.New("LOGIN_CLEAR_PENDING")
+var errLoginStorage = errors.New("LOGIN_STORAGE_UNAVAILABLE")
 
 // The index exposes only a deadline and ciphertext, including the data key
 // wrapped for Windows Hello. The bearer is never part of either disk format.
@@ -110,8 +113,63 @@ func (s sealedLogin) open(key []byte) (savedLogin, error) {
 func (e *engine) forgetSavedLogin() error {
 	if e.loginPath != "" {
 		if err := os.Remove(e.loginPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.New("LOGIN_STORAGE_UNAVAILABLE")
+			return errLoginStorage
 		}
+	}
+	return nil
+}
+
+// The marker survives either process exiting between the user's confirmation
+// and deletion of the Passport key. It takes precedence over the saved record.
+func (e *engine) checkLoginClear() error {
+	if e.loginPath == "" {
+		return nil
+	}
+	_, err := os.Stat(e.loginPath + ".clear")
+	switch {
+	case err == nil:
+		return errLoginClearPending
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	default:
+		return errLoginStorage
+	}
+}
+
+func (e *engine) markLoginClear() error {
+	if e.loginPath == "" {
+		return errLoginStorage
+	}
+	if err := writePrivateFile(e.loginPath+".clear", ".login-*", nil); err != nil {
+		return errLoginStorage
+	}
+	e.pendingLoginGrant = ""
+	return nil
+}
+
+// WinUI calls this only after deleting the named key. Keep the marker until
+// every ciphertext (including an interrupted atomic write) has been removed.
+func (e *engine) finishLoginClear() error {
+	if err := e.checkLoginClear(); err != errLoginClearPending {
+		return err
+	}
+	if err := e.forgetSavedLogin(); err != nil {
+		return err
+	}
+	dir := filepath.Dir(e.loginPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return errLoginStorage
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), ".login-") {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return errLoginStorage
+			}
+		}
+	}
+	if err := os.Remove(e.loginPath + ".clear"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errLoginStorage
 	}
 	return nil
 }
@@ -125,6 +183,11 @@ func (f *loginFlow) setResumption(a args) {
 // the optional grant stays in the engine, and a restart still requires Passkey.
 func (e *engine) receiveLoginGrant(f *loginFlow, raw json.RawMessage) string {
 	e.pendingLoginGrant = ""
+	if err := e.checkLoginClear(); err == errLoginClearPending {
+		return "clearPending"
+	} else if err != nil {
+		return "unavailable"
+	}
 	_ = e.forgetSavedLogin()
 	if !f.offerResumption || e.loginPath == "" {
 		return "unavailable"
@@ -145,6 +208,9 @@ func (e *engine) saveLoginForRelaunch(id string, key *rsa.PublicKey) error {
 	s := e.session
 	if s == nil || s.Identity != id || e.pendingLoginGrant == "" {
 		return errors.New("LOGIN_REQUIRED")
+	}
+	if err := e.checkLoginClear(); err != nil {
+		return err
 	}
 	if s.Expires <= time.Now().Unix() {
 		e.pendingLoginGrant = ""
@@ -170,6 +236,9 @@ func (e *engine) saveLoginForRelaunch(id string, key *rsa.PublicKey) error {
 }
 
 func (e *engine) readSavedLogin() (*sealedLogin, error) {
+	if err := e.checkLoginClear(); err != nil {
+		return nil, err
+	}
 	file, err := os.Open(e.loginPath)
 	if errors.Is(err, os.ErrNotExist) || e.loginPath == "" {
 		return nil, nil

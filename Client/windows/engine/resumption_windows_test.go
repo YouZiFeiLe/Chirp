@@ -298,6 +298,15 @@ func TestWindowsColdLogin(t *testing.T) {
 	if cold.session != accepted || challenges.Load() != 4 {
 		t.Fatal("foreground check replaced an in-memory session")
 	}
+	_, err = cold.handle(f.ctx, command{Op: "clearLoginResumption", Args: args{ID: accepted.Identity}})
+	ok(t, err)
+	_, err = cold.handle(f.ctx, command{Op: "finishClearLoginResumption"})
+	ok(t, err)
+	if hint, err := cold.readSavedLogin(); err != nil || hint != nil || cold.session != accepted {
+		t.Fatal("clearing Hello did not preserve the resumed online session")
+	}
+	_, err = f.db.MemberByCredential(f.ctx, accepted.Credential)
+	ok(t, err)
 	_, err = cold.handle(f.ctx, command{Op: "logout"})
 	ok(t, err)
 	if hint, err := cold.readSavedLogin(); err != nil || hint != nil || cold.session != nil {
@@ -311,6 +320,11 @@ func TestWindowsColdLogin(t *testing.T) {
 	if hint, err := cold.readSavedLogin(); err != nil || hint != nil {
 		t.Fatal("revoked record was retained")
 	}
+	step = signIn(nil)
+	if hint, err := client.readSavedLogin(); err != nil || hint != nil || step["resumption"] != "available" {
+		t.Fatal("new Passkey login after clearing did not require manual enrollment")
+	}
+	ok(t, enable(client.session.Identity, public))
 	for _, field := range []string{"expires_at", "participant_identity", "member", "device_identity"} {
 		mode.Store("")
 		passkey()
@@ -335,6 +349,54 @@ func TestWindowsColdLogin(t *testing.T) {
 	step = signIn(public)
 	if client.session == nil || step["resumption"] != "available" || client.pendingLoginGrant == "" {
 		t.Fatal("local save failure prevented retry from the current login")
+	}
+}
+
+func TestInterruptedWindowsHelloClear(t *testing.T) {
+	cache := t.TempDir()
+	path := filepath.Join(cache, "saved-login.v1")
+	e := &engine{loginPath: path, session: &session{Identity: "current", Expires: time.Now().Add(time.Hour).Unix()}, pendingLoginGrant: "grant"}
+	ctx := t.Context()
+	begin := func(login string) error {
+		_, err := e.handle(ctx, command{Op: "clearLoginResumption", Args: args{ID: login}})
+		return err
+	}
+	ok(t, os.WriteFile(path, []byte("sealed"), 0600))
+	if begin("old") == nil || e.pendingLoginGrant == "" || e.checkLoginClear() != nil {
+		t.Fatal("stale confirmation affected a different login")
+	}
+	ok(t, begin("current"))
+	if e.pendingLoginGrant != "" {
+		t.Fatal("clear retained the current login's pending grant")
+	}
+	// Restart before key deletion, then try a new Passkey login with a legacy
+	// public key. Neither a cold unlock nor an automatic save is permitted.
+	cold := &engine{loginPath: path}
+	hint, err := cold.handle(ctx, command{Op: "savedLogin"})
+	ok(t, err)
+	if hint.(obj)["clearPending"] != true || cold.receiveLoginGrant(&loginFlow{offerResumption: true}, nil) != "clearPending" {
+		t.Fatal("restart bypassed the pending clear")
+	}
+	ok(t, os.WriteFile(filepath.Join(cache, ".login-stale"), []byte("partial"), 0600))
+	ok(t, os.WriteFile(filepath.Join(cache, "identity"), []byte("keep"), 0600))
+	// Turn the record path into a nonempty directory to force a deletion error.
+	ok(t, os.Remove(path))
+	ok(t, os.Mkdir(path, 0700))
+	blocker := filepath.Join(path, "locked")
+	ok(t, os.WriteFile(blocker, nil, 0600))
+	if cold.finishLoginClear() != errLoginStorage || cold.checkLoginClear() != errLoginClearPending {
+		t.Fatal("a failed clear removed the retry marker")
+	}
+	ok(t, os.Remove(blocker))
+	ok(t, cold.finishLoginClear())
+	ok(t, cold.finishLoginClear())
+	files, err := os.ReadDir(cache)
+	ok(t, err)
+	if len(files) != 1 || files[0].Name() != "identity" {
+		t.Fatal("clear left recovery material or removed unrelated data", files)
+	}
+	if _, err := e.handle(ctx, command{Op: "enableLoginResumption", Args: args{ID: "current"}}); err == nil {
+		t.Fatal("the same login could re-enable Hello")
 	}
 }
 

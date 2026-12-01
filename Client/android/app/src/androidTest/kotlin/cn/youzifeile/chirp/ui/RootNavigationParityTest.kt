@@ -60,6 +60,22 @@ class RootNavigationParityTest {
     private fun openTab(label: Int) =
         compose.onNode(hasText(text(label)) and hasClickAction()).performClick()
 
+    @Test fun voiceControlsOnlyAppearOnTheMembersTab() {
+        show()
+        compose.onAllNodes(hasText(room.name) and hasClickAction()).onFirst().performClick()
+        val controls = listOf(R.string.enable_mic, R.string.listen_off, R.string.leave_room).map {
+            compose.onNodeWithText(text(it))
+        }
+        controls.forEach { it.assertIsDisplayed() }
+
+        openTab(R.string.chat)
+        compose.onNodeWithContentDescription(text(R.string.chat_hint)).assertIsDisplayed()
+        controls.forEach { it.assertDoesNotExist() }
+
+        openTab(R.string.members)
+        controls.forEach { it.assertIsDisplayed() }
+    }
+
     @Test fun pausedSpeakerCanMuteWhileAMutedMemberCannotQueueTheMicrophone() {
         val call = show()
         compose.onAllNodes(hasText(room.name) and hasClickAction()).onFirst().performClick()
