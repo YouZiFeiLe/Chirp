@@ -18,7 +18,9 @@ public sealed partial class MainPage
     private static DispatcherTimer? unlockMonitor, loginDeadline;
     private static long onlineExpires;
     private static string onlineLogin = "", resumption = "";
-    private static bool enrollingHello;
+    private static readonly SemaphoreSlim helloChanges = new(1, 1);
+    private static bool helloClearPending, hasHelloKey;
+    private static bool CanClearHello => resumption is "enabled" or "clearPending" || (resumption == "unavailable" && hasHelloKey);
     private static int helloKeyGeneration;
     private static long NowSeconds => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private static MainPage? ForegroundPage => sessionLocked ? null :
@@ -26,36 +28,51 @@ public sealed partial class MainPage
 
     private async Task<JsonNode?> CompletePasskey(string op, string? url = null, string? id = null)
     {
-        byte[]? publicKey = null;
-        var available = false;
+        await helloChanges.WaitAsync();
         try
         {
-            publicKey = await Task.Run(HelloKey.ExistingPublicKey);
-            available = publicKey is not null || await UserConsentVerifier.CheckAvailabilityAsync() == UserConsentVerifierAvailability.Available;
+            byte[]? publicKey = null;
+            var available = false;
+            if (!helloClearPending)
+            {
+                try
+                {
+                    publicKey = await Task.Run(HelloKey.ExistingPublicKey);
+                    available = publicKey is not null || await UserConsentVerifier.CheckAvailabilityAsync() == UserConsentVerifierAvailability.Available;
+                }
+                catch (UnprotectedLoginKeyException) { DeleteHelloKey(); available = true; }
+                catch (Exception e) when (e is CryptographicException or UnauthorizedAccessException or COMException or PlatformNotSupportedException) { }
+            }
+            hasHelloKey = publicKey is not null;
+            return await Rpc(op, new { url, id, enabled = available, file = publicKey });
         }
-        catch (UnprotectedLoginKeyException) { DeleteHelloKey(); available = true; }
-        catch (Exception e) when (e is CryptographicException or UnauthorizedAccessException or COMException or PlatformNotSupportedException) { }
-        return await Rpc(op, new { url, id, enabled = available, file = publicKey });
+        finally { helloChanges.Release(); }
+    }
+
+    private static void RefreshHelloSettings()
+    {
+        if (App.Exiting || member is null) return;
+        foreach (var page in App.Pages)
+            if (page.selectionType == "settings") page.Render();
     }
 
     private async Task EnableLoginResumption()
     {
         var login = onlineLogin;
-        if (enrollingHello || resumption != "available" || !Online()) return;
+        if (resumption != "available" || !Online() || !helloChanges.Wait(0)) return;
         bool Online() => !App.Exiting && !closed && member is not null && login == onlineLogin && onlineExpires > NowSeconds;
         var generation = helloKeyGeneration;
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(Owner);
-        enrollingHello = true;
         try
         {
+            RefreshHelloSettings();
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(Owner);
             var publicKey = await Task.Run(() => HelloKey.Enroll(hwnd));
             if (generation != helloKeyGeneration) { DeleteHelloKey(); return; }
             if (!Online()) return;
             await Rpc("enableLoginResumption", new { id = login, file = publicKey });
             if (!Online()) return;
+            hasHelloKey = true;
             resumption = "enabled";
-            foreach (var page in App.Pages)
-                if (page.selectionType == "settings") page.Render();
             Show(() => T("已启用 Windows Hello，下次打开 Chirp 时可用它解锁。", "Windows Hello is enabled for the next time you open Chirp."), InfoBarSeverity.Success);
         }
         catch (OperationCanceledException) { }
@@ -65,13 +82,68 @@ public sealed partial class MainPage
             if (Online()) Show(() => T("未能启用 Windows Hello。可以继续使用 Chirp，稍后在设置中重试。",
                 "Windows Hello could not be enabled. You can keep using Chirp and try again in Settings."), InfoBarSeverity.Error);
         }
-        finally { enrollingHello = false; }
+        finally { helloChanges.Release(); RefreshHelloSettings(); }
+    }
+
+    private async Task FinishHelloClear(nint? promptOwner = null)
+    {
+        var key = HelloKey;
+        try { await Task.Run(() => key.Delete(promptOwner)); }
+        catch (Exception e) when (e is CryptographicException or UnauthorizedAccessException or COMException or PlatformNotSupportedException)
+        {
+            throw new IOException("LOGIN_CLEAR_PENDING", e);
+        }
+        await Rpc("finishClearLoginResumption");
+        helloClearPending = hasHelloKey = false;
+    }
+
+    private async Task ClearLoginResumption()
+    {
+        var login = onlineLogin;
+        bool CurrentLogin() => !App.Exiting && !closed && member is not null && onlineLogin == login;
+        if (!CanClearHello || !CurrentLogin() || !helloChanges.Wait(0)) return;
+        try
+        {
+            RefreshHelloSettings();
+            var confirm = Dialogs.Box(XamlRoot, T("清除 Windows Hello 状态？", "Clear Windows Hello?"),
+                Text(T("清除后，下次登录 Chirp 需要使用通行密钥（Passkey）。你可以继续当前会话和通话。",
+                    "Your next sign-in to Chirp will require a passkey. You can continue your current session and call.")),
+                T("取消", "Cancel"), T("确认清除", "Clear"));
+            confirm.DefaultButton = ContentDialogButton.Close;
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary || !CurrentLogin()) return;
+            var owner = WinRT.Interop.WindowNative.GetWindowHandle(Owner);
+            try
+            {
+                await Rpc("clearLoginResumption", new { id = login });
+                helloClearPending = true;
+                if (onlineLogin == login) resumption = "clearPending";
+                await FinishHelloClear(owner);
+            }
+            catch (IOException)
+            {
+                if (CurrentLogin()) ShowError("LOGIN_CLEAR_PENDING");
+                return;
+            }
+            if (!CurrentLogin()) return;
+            resumption = "cleared";
+            RefreshHelloSettings();
+            string Message() => T("下次登录 Chirp 时将使用通行密钥（Passkey）认证。如需再次启用 Windows Hello，请重新登录后在设置中手动启用。",
+                "Your next sign-in to Chirp will use a passkey. To enable Windows Hello again, sign in again and turn it on in Settings.");
+            if (Dialogs.NoticeFor(XamlRoot) is not null)
+            {
+                Show(() => T("Windows Hello 状态已清除。", "Windows Hello cleared. ") + Message(), InfoBarSeverity.Success);
+                return;
+            }
+            await Dialogs.Box(XamlRoot, T("Windows Hello 状态已清除", "Windows Hello cleared"),
+                Text(Message()), T("知道了", "OK")).ShowAsync();
+        }
+        finally { helloChanges.Release(); RefreshHelloSettings(); }
     }
 
     private static void DeleteHelloKey()
     {
         helloKeyGeneration++;
-        try { HelloKey.Delete(); }
+        try { HelloKey.Delete(); hasHelloKey = false; }
         catch (Exception e) when (e is CryptographicException or UnauthorizedAccessException or PlatformNotSupportedException) { }
     }
 
@@ -90,6 +162,16 @@ public sealed partial class MainPage
     {
         var hint = await Rpc("savedLogin");
         if (hint is null || closed) return;
+        if (hint.Bool("clearPending"))
+        {
+            helloClearPending = true;
+            try { await FinishHelloClear(); }
+            catch (IOException)
+            {
+                if (!closed) ShowError("LOGIN_CLEAR_PENDING");
+            }
+            return;
+        }
         loginLock.Load(hint.Num("expires"), Convert.FromBase64String(hint.Str("wrappedKey")), NowSeconds);
         SetLoginDeadline(loginLock.Expires);
         UpdateLockControls();

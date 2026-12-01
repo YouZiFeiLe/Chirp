@@ -24,6 +24,7 @@
     <PackageReference Include="ZXing.Net" />
     <PackageReference Include="QRCoder" />
     <Compile Include="../Chirp/AudioService.cs" Link="AudioService.cs" />
+    <Compile Include="../Chirp/DefaultAudioDevices.cs" Link="DefaultAudioDevices.cs" />
     <Compile Include="../Chirp/CaptureProcessing.cs" Link="CaptureProcessing.cs" />
     <Content Include="../../apple/Shared/Resources/Sounds/*.mp3" Link="Sounds/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="NAudio.Wasapi" />

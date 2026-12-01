@@ -6,10 +6,6 @@ namespace Chirp;
 
 public partial class App : Application
 {
-#if CHIRP_UNPACKAGED
-    // Setup and Uninstall wait for the application process to finish.
-    private readonly Mutex installerMutex = new(false, @"Local\cn.youzifeile.Chirp.Desktop.Running");
-#endif
     private static readonly List<MainWindow> windows = new();
     internal static readonly AudioService Audio = new();
     internal static ProtocolClient? Protocol { get; set; }
@@ -78,8 +74,10 @@ public partial class App : Application
         try
         {
             foreach (var window in windows) window.Page.Detach();
+            var routesStopped = Task.WhenAll(Pages.Select(page => page.StopAudioRoutesAsync()));
             Primary.Page.Shutdown();
             if (Protocol is not null) await Protocol.DisposeAsync();
+            await routesStopped;
         }
         finally
         {

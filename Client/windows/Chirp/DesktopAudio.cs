@@ -2,7 +2,6 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Windows.Devices.Enumeration;
-using Windows.Media.Devices;
 
 namespace Chirp;
 
@@ -18,6 +17,8 @@ public sealed partial class MainPage
     private static long nextPlaybackCheck;
     private DeviceWatcher? inputWatcher, outputWatcher;
     private DispatcherTimer? routeTimer;
+    private readonly TaskCompletionSource stopAudioRoutes = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task audioRouteMonitor = Task.CompletedTask;
     private PowerCallback? powerCallback;
     private nint powerRegistration;
     private delegate nint PowerCallback(nint hwnd, uint message, nuint wParam, nint lParam, nuint subclass, nuint data);
@@ -27,10 +28,20 @@ public sealed partial class MainPage
     [DllImport("user32.dll")] private static extern nint RegisterSuspendResumeNotification(nint recipient, uint flags);
     [DllImport("user32.dll")] private static extern bool UnregisterSuspendResumeNotification(nint registration);
 
-    private void WatchAudioRoutes()
+    private async Task WatchAudioRoutesAsync()
     {
+        // Let Loaded return before setting up the window's device watchers.
+        await Task.Yield();
+        if (stopAudioRoutes.Task.IsCompleted) return;
+        var dispatcher = DispatcherQueue;
         routeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         routeTimer.Tick += (_, _) => { routeTimer.Stop(); _ = Run(() => { RefreshRoutes(); return Task.CompletedTask; }); };
+        void QueueRouteRefresh() => dispatcher.TryEnqueue(() =>
+        {
+            if (closed) return;
+            routeTimer.Stop();
+            routeTimer.Start();
+        });
         DeviceWatcher Watch(DeviceClass kind)
         {
             var watcher = DeviceInformation.CreateWatcher(kind);
@@ -38,8 +49,6 @@ public sealed partial class MainPage
             watcher.Updated += (_, _) => QueueRouteRefresh(); watcher.Start(); return watcher;
         }
         inputWatcher = Watch(DeviceClass.AudioCapture); outputWatcher = Watch(DeviceClass.AudioRender);
-        MediaDevice.DefaultAudioCaptureDeviceChanged += DefaultInputChanged;
-        MediaDevice.DefaultAudioRenderDeviceChanged += DefaultOutputChanged;
         NetworkChange.NetworkAvailabilityChanged += NetworkChanged;
         powerCallback = (hwnd, message, wParam, lParam, _, _) =>
         {
@@ -53,6 +62,7 @@ public sealed partial class MainPage
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(Owner);
         if (SetWindowSubclass(hwnd, powerCallback, 1, 0)) powerRegistration = RegisterSuspendResumeNotification(hwnd, 0);
         QueueRouteRefresh();
+        await DefaultAudioDevices.WatchAsync(QueueRouteRefresh, stopAudioRoutes.Task);
     }
     private void NetworkChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
@@ -100,17 +110,22 @@ public sealed partial class MainPage
         catch (Exception ex) when (ex is COMException or IOException or InvalidOperationException)
         { nextPlaybackCheck += 4000; App.Shell.Page.ShowError(ex); }
     }
-    private void QueueRouteRefresh() => DispatcherQueue.TryEnqueue(() => { if (!closed) { routeTimer?.Stop(); routeTimer?.Start(); } });
-    private void DefaultInputChanged(object sender, DefaultAudioCaptureDeviceChangedEventArgs args) => QueueRouteRefresh();
-    private void DefaultOutputChanged(object sender, DefaultAudioRenderDeviceChangedEventArgs args) => QueueRouteRefresh();
-    private void UnwatchAudioRoutes()
+    internal async Task StopAudioRoutesAsync()
     {
-        routeTimer?.Stop(); inputWatcher?.Stop(); outputWatcher?.Stop();
-        MediaDevice.DefaultAudioCaptureDeviceChanged -= DefaultInputChanged;
-        MediaDevice.DefaultAudioRenderDeviceChanged -= DefaultOutputChanged;
+        var firstStop = stopAudioRoutes.TrySetResult();
+        await audioRouteMonitor;
+        if (!firstStop || routeTimer is null) return;
+        routeTimer.Stop();
+        StopWatcher(inputWatcher);
+        StopWatcher(outputWatcher);
         NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
         if (powerRegistration != 0) UnregisterSuspendResumeNotification(powerRegistration);
         if (powerCallback is not null) RemoveWindowSubclass(WinRT.Interop.WindowNative.GetWindowHandle(Owner), powerCallback, 1);
+
+        static void StopWatcher(DeviceWatcher? watcher)
+        {
+            if (watcher?.Status is DeviceWatcherStatus.Started or DeviceWatcherStatus.EnumerationCompleted) watcher.Stop();
+        }
     }
     private void RefreshRoutes()
     {

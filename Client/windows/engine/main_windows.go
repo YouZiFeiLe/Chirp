@@ -75,7 +75,10 @@ type engine struct {
 
 func (e *engine) handle(ctx context.Context, c command) (any, error) {
 	a := c.Args
-	if e.vault != nil && e.vault.unavailable && c.Op != "clearLocalData" && c.Op != "logout" {
+	if e.vault != nil && e.vault.unavailable && c.Op != "clearLocalData" && c.Op != "logout" && c.Op != "finishClearLoginResumption" {
+		if c.Op == "savedLogin" && e.checkLoginClear() == errLoginClearPending {
+			return obj{"clearPending": true}, nil
+		}
 		return nil, errors.New("IDENTITY_STORE_UNAVAILABLE")
 	}
 	switch c.Op {
@@ -86,10 +89,15 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		return nil, nil
 	case "savedLogin":
 		sealed, err := e.readSavedLogin()
+		if err == errLoginClearPending {
+			return obj{"clearPending": true}, nil
+		}
 		if err != nil || sealed == nil {
 			return nil, err
 		}
 		return obj{"expires": sealed.Expires, "wrappedKey": sealed.WrappedKey}, nil
+	case "finishClearLoginResumption":
+		return nil, e.finishLoginClear()
 	case "resumeLogin":
 		return nil, e.prepareResume(c.resume, a.File)
 	case "commitResume":
@@ -105,6 +113,11 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 	case "logout":
 		return nil, e.logout(ctx)
 	case "clearLocalData":
+		if e.loginPath != "" {
+			if err := e.markLoginClear(); err != nil {
+				return nil, err
+			}
+		}
 		err := e.logout(ctx)
 		if err != nil && err.Error() == "LOGIN_STORAGE_UNAVAILABLE" {
 			return nil, err
@@ -225,6 +238,11 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 	switch c.Op {
 	case "enableLoginResumption":
 		return nil, e.saveLoginForRelaunch(a.ID, loginWrappingKey(a.File))
+	case "clearLoginResumption":
+		if a.ID == "" || a.ID != e.session.Identity {
+			return nil, errors.New("LOGIN_REQUIRED")
+		}
+		return nil, e.markLoginClear()
 	case "watchDirectory":
 		if e.stopDirectory == nil {
 			watchCtx, cancel := context.WithCancel(ctx)
