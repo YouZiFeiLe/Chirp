@@ -70,7 +70,15 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		httpresponse.Error(w, 403, "INVALID_PROOF", "客户端签名或请求时效无效")
 		return
 	}
+	if request.Operation == "admit_status" && request.Revision != 0 {
+		hub.waitAdmission(r.Context(), identity, base64.StdEncoding.EncodeToString(key), request)
+	}
+	reservedOp := strings.HasPrefix(request.Operation, "admit_")
+	reservations, canReserve := s.db.(reservationStore)
 	allowed, err := s.db.AdmissionAllowed(r.Context(), hub.roomID, identity)
+	if err == nil && !allowed && reservedOp && canReserve {
+		allowed, err = reservations.ReservationAllowed(r.Context(), hub.roomID, m, request.EntryID)
+	}
 	if err != nil {
 		logging.Request(r, s.logger).Warn("Admission authority unavailable", "event", "group.admission_failed", "error", err)
 		hub.Reconcile(nil, false)
@@ -93,8 +101,19 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 	if !s.verifyIdentity(w, r, hub, m, base64.StdEncoding.EncodeToString(key), request) {
 		return
 	}
-	state, err := hub.Apply(m, key, identity+"|"+nonce, request)
+	var state Snapshot
+	if reservedOp && canReserve {
+		state, err = hub.applyAdmission(m, key, identity+"|"+nonce, request, func(residents []string) error {
+			return reservations.CommitReservation(r.Context(), hub.roomID, m, request.EntryID, residents)
+		})
+	} else {
+		state, err = hub.Apply(m, key, identity+"|"+nonce, request)
+	}
 	if err != nil {
+		if errors.Is(err, store.ErrAdmissionChanged) {
+			httpresponse.Error(w, 409, "ADMISSION_EXPIRED", "本次入房已失效")
+			return
+		}
 		if errors.Is(err, ErrBudget) {
 			w.Header().Set("Retry-After", "1")
 			httpresponse.Error(w, 429, "GROUP_BUDGET", "成员请求过于频繁")
@@ -146,6 +165,7 @@ type pulse struct {
 	LeaseMS          int64            `json:"lease_ms"`
 	KeyEpoch         uint64           `json:"key_epoch,omitempty"`
 	RotationRevision uint64           `json:"rotation_revision,omitempty"`
+	JoinSource       uint64           `json:"join_source,omitempty"`
 	RoomInformation  *RoomInformation `json:"room_information,omitempty"`
 }
 
@@ -161,7 +181,7 @@ func (s *Server) reply(w http.ResponseWriter, operation string, state Snapshot, 
 		}
 		httpresponse.JSON(w, 200, pulse{RoomID: state.RoomID, Protocol: Protocol, ServerID: state.ServerID, SessionID: state.SessionID,
 			Generation: state.Generation, Revision: state.Revision, Phase: state.Phase, Suspended: state.Suspended,
-			LeaseMS: lease, KeyEpoch: epoch, RotationRevision: state.RotationRevision, RoomInformation: state.RoomInformation})
+			LeaseMS: lease, JoinSource: state.JoinSource, KeyEpoch: epoch, RotationRevision: state.RotationRevision, RoomInformation: state.RoomInformation})
 		return
 	}
 	httpresponse.JSON(w, 200, state)
@@ -200,12 +220,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *Hub, m stor
 			return
 		}
 		if sent != state.Revision || sentRotation != state.RotationRevision {
+			var promoted, source uint64
+			if state.JoinSource != 0 && !state.Suspended && state.Phase == "ready" {
+				promoted, source = state.Generation, state.JoinSource
+			}
 			if err := httpstream.Write(w, "state", state.Revision, struct {
 				RoomID           string `json:"room_id"`
 				ServerID         string `json:"server_id"`
 				Revision         uint64 `json:"revision"`
 				RotationRevision uint64 `json:"rotation_revision,omitempty"`
-			}{state.RoomID, state.ServerID, state.Revision, state.RotationRevision}); err != nil {
+				Generation       uint64 `json:"generation,omitempty"`
+				JoinSource       uint64 `json:"join_source,omitempty"`
+			}{state.RoomID, state.ServerID, state.Revision, state.RotationRevision, promoted, source}); err != nil {
 				return
 			}
 			sent = state.Revision

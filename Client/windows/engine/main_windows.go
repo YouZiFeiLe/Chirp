@@ -487,8 +487,25 @@ func (e *engine) roomView() any {
 	if r == nil {
 		return nil
 	}
+	m := r.media
+	m.mu.Lock()
+	muted := m.muted
+	ready := !m.closed && ticks() < m.until
+	deadline := m.until
+	leaseRevision := m.leaseRevision
+	group := m.group
+	previousGroup := m.handoffFrom
+	m.mu.Unlock()
+	members := r.snap.Members
+	if r.previousMembers != nil {
+		if ready && group != groupID(r.snap) {
+			members = r.previousMembers
+		} else if group == groupID(r.snap) {
+			r.previousMembers = nil
+		}
+	}
 	peers := []obj{}
-	for _, p := range r.snap.Members {
+	for _, p := range members {
 		self := p.Identity == r.join.Identity
 		mic, listening, speaking := r.peerAudio(p.Identity)
 		r.media.mu.Lock()
@@ -505,21 +522,13 @@ func (e *engine) roomView() any {
 			"quality": quality, "packets": packets, "diagnostic": r.media.peerDiagnostic(p.Identity),
 		})
 	}
-	m := r.media
-	m.mu.Lock()
-	muted := m.muted
-	ready := !m.closed && ticks() < m.until
-	deadline := m.until
-	leaseRevision := m.leaseRevision
-	group := m.group
-	m.mu.Unlock()
 	var cacheRevision string
 	if s := e.fileScope.Load(); s != nil && s.ctx.Err() == nil {
 		cacheRevision = s.revision
 	}
 	info, observed, unavailable := r.information.view()
 	unavailable = unavailable || r.status == "paused" || r.status == "reconnecting" || r.status == "audioInterrupted"
-	return obj{"entry": r.join.Identity, "informationObservedAt": observed, "informationUnavailable": unavailable, "cacheRevision": cacheRevision, "room": r.join.Room, "group": group, "status": r.status, "ready": ready, "deadline": deadline, "leaseRevision": leaseRevision, "muted": muted, "peers": peers, "verification": r.verification, "canRetryVerification": e.canRetryVerification(r), "information": info}
+	return obj{"entry": r.join.Identity, "informationObservedAt": observed, "informationUnavailable": unavailable, "cacheRevision": cacheRevision, "room": r.join.Room, "group": group, "previousGroup": previousGroup, "status": r.status, "ready": ready, "deadline": deadline, "leaseRevision": leaseRevision, "muted": muted, "peers": peers, "verification": r.verification, "canRetryVerification": e.canRetryVerification(r), "information": info}
 }
 func (e *engine) reset(ctx context.Context) {
 	e.stopResume("")

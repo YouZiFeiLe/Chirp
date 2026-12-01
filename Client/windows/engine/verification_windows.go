@@ -131,13 +131,16 @@ func (e *engine) trustStatement(r *activeRoom) trustStatement {
 	return trustStatement{Roster: r.roster, Version: version, Keys: keys}
 }
 
-func (e *engine) signals(ctx context.Context, r *activeRoom) error {
+func trustRoster(members []group.Member) string {
 	var hashes []string
-	for _, p := range r.snap.Members {
+	for _, p := range members {
 		hashes = append(hashes, p.Binding.Hash())
 	}
 	slices.Sort(hashes)
-	digest := identity.Hash(identity.Message("Chirp mutual trust roster v5", hashes...))
+	return identity.Hash(identity.Message("Chirp mutual trust roster v5", hashes...))
+}
+func (e *engine) signals(ctx context.Context, r *activeRoom) error {
+	digest := trustRoster(r.snap.Members)
 	if r.roster != digest {
 		r.roster = digest
 		r.statements = map[string]trustStatement{}

@@ -414,7 +414,7 @@ public sealed partial class MainPage
                     return;
                 }
                 dialog.IsPrimaryButtonEnabled = input.IsEnabled = false;
-                SetFeedback(T("正在验证入房…", "Verifying access…"), InfoBarSeverity.Informational);
+                SetFeedback(T("密钥协调中，即将进入房间", "Coordinating keys before joining"), InfoBarSeverity.Informational);
                 try { if (await Submit(input.Password) && !dismissed) dialog.Hide(); }
                 catch (Exception ex) { if (!dismissed) SetFeedback(ErrorText(ex), InfoBarSeverity.Error); }
                 finally
@@ -613,7 +613,7 @@ public sealed partial class MainPage
         if (kind == "mediaLease")
         {
             var entry = data.Str("entry"); var group = data.Str("group"); var deadline = data.Num("deadline");
-            if (!routeSuspended && audio.Renew(entry, group, deadline, data.Num("revision")) && deadline <= AudioService.Now)
+            if (!routeSuspended && audio.Renew(entry, group, deadline, data.Num("revision"), data.Str("previousGroup")) && deadline <= AudioService.Now)
                 DispatcherQueue.TryEnqueue(() => { if (ownEntry == entry && !audio.Permitted(entry, call.Str("group"))) audio.StopCapture(); });
             return;
         }
@@ -678,7 +678,7 @@ public sealed partial class MainPage
         KeepRoomOutput();
         ApplyAttachmentScope(next);
         var ready = !routeSuspended && next.Bool("ready") && next.Num("deadline") > AudioService.Now;
-        var currentMedia = !routeSuspended && audio.Renew(ownEntry, ready ? next.Str("group") : "", ready ? next.Num("deadline") : 0, next.Num("leaseRevision"));
+        var currentMedia = !routeSuspended && audio.Renew(ownEntry, ready ? next.Str("group") : "", ready ? next.Num("deadline") : 0, next.Num("leaseRevision"), next.Str("previousGroup"));
         if (currentMedia && !ready && transcript.Pending is { } sending && transcript.Finish(sending, false)) DrawMessages();
         if (ready && audio.Permitted(ownEntry, next.Str("group")))
         {

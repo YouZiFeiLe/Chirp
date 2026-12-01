@@ -7,6 +7,12 @@ using Concentus.Enums;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 
+if (args.Contains("--smooth-join-capture"))
+{
+    await CaptureHandoffChecks.Run();
+    return;
+}
+
 if (args.Contains("--hello-probe") || args.Contains("--hello-unlock"))
 {
     await LoginResumptionChecks.CheckProvider(args.Contains("--hello-unlock"));
@@ -98,6 +104,10 @@ using (var service = new AudioService())
     Check(service.Renew("entry-A", "new-group", until, 4), "fresh verified group");
     service.StartCapture("group");
     Check(!service.HasInput && service.Permitted("entry-A", "new-group"), "a delayed start cannot capture for a previous roster");
+    Check(service.Renew("entry-A", "trio", until, 5, "new-group") && service.Permitted("entry-A", "trio")
+        && !service.Permitted("entry-A", "new-group"), "prepared admission switches the exact media permit");
+    Check(!service.Renew("entry-A", "new-group", until, 4) && service.Permitted("entry-A", "trio"),
+        "a delayed old grant cannot reopen the previous audience");
     service.BeginEntry("entry-B");
     Check(!service.Renew("entry-A", "group", until, 4), "previous admission cannot renew");
 }

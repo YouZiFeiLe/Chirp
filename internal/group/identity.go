@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
@@ -42,13 +43,19 @@ func (h *Hub) validateIdentityRequest(m store.Member, device v5.Device, key stri
 	}
 	policy := *h.identityPolicy
 	identity := store.AdmissionIdentity(m, r.EntryID)
-	if r.Operation == "join" {
+	if r.Operation == "join" || r.Operation == "admit_prepare" {
 		return r.Binding != nil && r.Binding.Identity == identity && r.Binding.MLSKey == key && r.Binding.Device.Hash() == device.Hash() && r.Binding.Validate(policy, time.Now()) == nil
 	}
 	if r.ServerID != h.serverID {
 		return true // Apply returns GROUP_CHANGED, including after a server restart.
 	}
 	p := h.members[identity]
+	if p == nil && h.pending != nil && strings.HasPrefix(r.Operation, "admit_") {
+		p = h.pending.target.members[identity]
+	}
+	if p == nil && (r.Operation == "admit_status" || r.Operation == "admit_cancel") {
+		return true
+	}
 	if p == nil || p.Binding == nil || p.Binding.Device.Hash() != device.Hash() || p.Binding.Validate(policy, time.Now()) != nil {
 		return false
 	}

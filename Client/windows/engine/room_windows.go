@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lk "github.com/livekit/server-sdk-go/v2"
@@ -56,6 +57,9 @@ type activeRoom struct {
 	snap                    group.Snapshot
 	generationRoster        string // hash of signed entry bindings, fixed for this generation
 	information             roomInformation
+	previousMembers         []group.Member
+	prepared                *preparedJoin
+	expectedJoin            atomic.Uint64
 	current, candidate      round
 	epoch                   uint64
 	installed               string
@@ -205,6 +209,7 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 		Lease          int                 `json:"max_lease_ms"`
 		Heartbeat      int                 `json:"heartbeat_ms"`
 		Refresh        int                 `json:"lease_refresh_ms"`
+		SmoothJoin     bool                `json:"smooth_join"`
 		SmoothRotation bool                `json:"smooth_rotation"`
 	}
 	if _, err = request(ctx, "groupConfig", "GET", r.base+"/config", nil, r.credential, nil, &cfg, 65536); err != nil {
@@ -221,7 +226,15 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	if ctx.Err() != nil {
 		return errJoinCancelled
 	}
-	j, err := claimAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, pre.Proof)
+	var j admission
+	var committed bool
+	if cfg.SmoothJoin && cfg.SmoothRotation {
+		r.snap.ServerID = cfg.Server
+		j, committed, err = e.tryPreparedJoin(ctx, lifetime, r, path, seq, pre.Proof)
+	}
+	if err == nil && !committed {
+		j, err = claimAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, pre.Proof)
+	}
 	if err != nil {
 		return err
 	}
@@ -231,6 +244,7 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	success := false
 	defer func() {
 		if !success {
+			r.stop()
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(lifetime), 3*time.Second)
 			defer cancel()
 			_ = e.api(cleanup, "POST", path+"leave", obj{"entry_id": j.Entry}, nil)
@@ -255,26 +269,11 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	e.leaveRoom(lifetime)
 	r.join = j
 	installationLog.lifecycle(epoch, "admissionAccepted", "connecting", nil, nil)
-	if r.n, err = newNative(j.Identity); err != nil {
-		return err
-	}
-	defer func() {
-		if !success {
-			r.stop()
+	if !committed {
+		if err = e.bindRoom(r, id); err != nil {
+			return err
 		}
-	}()
-	if err = r.n.request(obj{"operation": "authorize", "policy": r.policy, "origin": e.conn.origin, "room_id": id}, nil); err != nil {
-		return err
 	}
-	var public struct {
-		Key string `json:"public_key"`
-	}
-	if err = r.n.request(obj{"operation": "identity"}, &public); err != nil {
-		return err
-	}
-	r.public = public.Key
-	r.binding = identity.EntryBinding{Device: d.Device, Origin: e.conn.origin, RoomID: id, TrustID: r.policy.TrustID, PolicyHash: r.policy.Hash(), Identity: j.Identity, MLSKey: r.public, Nonce: b64(random(32)), NotBefore: time.Now().Unix(), NotAfter: min(e.session.Expires, d.Device.Certificates[len(d.Device.Certificates)-1].NotAfter)}
-	r.binding.Signature = d.sign(r.binding.Message())
 	r.snap.ServerID = cfg.Server
 	// The group considers an entry live as soon as it accepts join. Finish
 	// RTC negotiation before starting that heartbeat obligation.
@@ -287,6 +286,10 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	first := r.action("join")
 	first.Binding = &r.binding
 	first.SmoothRotation = cfg.SmoothRotation
+	first.SmoothJoin = cfg.SmoothJoin
+	if committed {
+		first = r.action("snapshot")
+	}
 	previousDeadline := ticks() + 8000
 	for {
 		err = e.fetchSnapshot(ctx, r, first)
@@ -467,8 +470,11 @@ func (r *activeRoom) applySnapshot(s group.Snapshot, started int64) error {
 	if err != nil {
 		return r.rejectSnapshot(err)
 	}
+	if s.FirstSlot > 1 {
+		return r.rejectSnapshot(invalid)
+	}
 	if s.Generation == r.snap.Generation {
-		if roster != r.generationRoster || s.Leader != r.snap.Leader {
+		if s.FirstSlot != r.snap.FirstSlot || roster != r.generationRoster || s.Leader != r.snap.Leader {
 			return r.rejectSnapshot(invalid)
 		}
 		sameRevisionConflict := s.Revision == r.snap.Revision && (s.Phase != r.snap.Phase || s.Suspended != r.snap.Suspended)
@@ -477,7 +483,11 @@ func (r *activeRoom) applySnapshot(s group.Snapshot, started int64) error {
 			return r.rejectSnapshot(invalid)
 		}
 	} else {
-		if err := r.retireRound(roster != r.generationRoster); err != nil {
+		if r.prepared != nil && r.prepared.generation == s.Generation && s.JoinSource == r.prepared.base && s.Phase == "ready" && !s.Suspended {
+			if err := r.acceptPrepared(s, roster); err != nil {
+				return r.rejectSnapshot(err)
+			}
+		} else if err := r.retireRound(roster != r.generationRoster); err != nil {
 			return err
 		}
 	}
@@ -514,6 +524,9 @@ func (r *activeRoom) rejectSnapshot(reason error) error {
 // exposing a different roster or touching the native MLS state. A valid
 // generation change pauses transmission without changing local mic intent.
 func (r *activeRoom) retireRound(rosterChanged bool) error {
+	r.prepared = nil
+	r.previousMembers = nil
+	r.expectedJoin.Store(0)
 	m := r.media
 	r.pulses.mu.Lock()
 	m.mu.Lock()
@@ -608,6 +621,8 @@ func (e *engine) watch(ctx context.Context, r *activeRoom) error {
 					Server           string `json:"server_id"`
 					Revision         uint64
 					RotationRevision uint64 `json:"rotation_revision"`
+					Generation       uint64
+					JoinSource       uint64 `json:"join_source"`
 				}
 				if json.Unmarshal([]byte(line[5:]), &v) != nil || v.Room != roomID || v.Server != server || v.Revision == 0 {
 					return
@@ -618,7 +633,8 @@ func (e *engine) watch(ctx context.Context, r *activeRoom) error {
 					return
 				}
 				changed := !r.watchLive || v.Revision > r.watchRev || v.RotationRevision > r.watchRotationRev
-				if v.Revision > r.watchRev {
+				preparedAddition := v.JoinSource != 0 && v.Generation > v.JoinSource && r.expectedJoin.Load() == v.Generation
+				if v.Revision > r.watchRev && !preparedAddition {
 					r.media.pause()
 				}
 				r.watchRev = max(r.watchRev, v.Revision)
@@ -701,6 +717,9 @@ func (e *engine) tickRoom(ctx context.Context) error {
 			return err
 		}
 	}
+	if p := r.prepared; p != nil && (r.snap.Join == nil || r.snap.Join.Generation != p.generation || r.snap.Join.Phase == "fallback") {
+		r.discardAdmission()
+	}
 	if r.snap.Suspended {
 		if r.authorityPaused == 0 {
 			r.authorityPaused = ticks()
@@ -742,7 +761,7 @@ func (e *engine) tickRoom(ctx context.Context) error {
 	}
 	if !r.current.activated {
 		if err := e.advance(ctx, r, &r.current, r.snap.Members, r.snap.Phase, r.snap.Welcome, r.snap.Confirmation, 0); err != nil {
-			return e.resyncRound(ctx, r, err)
+			return e.resyncRound(ctx, r, err, false)
 		}
 		if !r.current.activated {
 			r.status = "securing"
@@ -767,9 +786,12 @@ func (e *engine) tickRoom(ctx context.Context) error {
 		}
 		if !r.candidate.activated {
 			if err := e.advance(ctx, r, &r.candidate, rot.Members, rot.Phase, rot.Welcome, rot.Confirmation, rot.Epoch); err != nil {
-				return e.resyncRound(ctx, r, err)
+				return e.resyncRound(ctx, r, err, true)
 			}
 		}
+	}
+	if err := e.prepareResident(ctx, r); err != nil {
+		return err
 	}
 	if r.snap.Suspended || r.snap.Phase != "ready" {
 		return nil
@@ -799,7 +821,7 @@ func (e *engine) tickRoom(ctx context.Context) error {
 	r.media.mu.Lock()
 	version := r.media.version
 	r.media.mu.Unlock()
-	r.pulses.setLease(leasePlan{request: q, group: groupID(r.snap), roster: r.generationRoster, version: version, hard: deadline})
+	r.pulses.setLease(leasePlan{request: q, group: groupID(r.snap), roster: r.generationRoster, version: version, hard: deadline, firstSlot: r.snap.FirstSlot})
 	if r.media.ready() {
 		r.previouslyReady = true
 		r.status = "ready"
@@ -811,16 +833,24 @@ func (e *engine) tickRoom(ctx context.Context) error {
 
 // A member can join or leave between our verified snapshot and a round write.
 // Discard that write and let the next turn evaluate the complete new roster.
-func (e *engine) resyncRound(ctx context.Context, r *activeRoom, err error) error {
+func (e *engine) resyncRound(ctx context.Context, r *activeRoom, err error, scheduled bool) error {
 	var remote *apiError
-	if !errors.As(err, &remote) || remote.status != http.StatusConflict || remote.code != "GROUP_CHANGED" {
+	if !errors.As(err, &remote) || remote.status != http.StatusConflict || remote.code != "GROUP_CHANGED" && !(scheduled && remote.code == "GROUP_CONFLICT") {
 		return err
+	}
+	base, revision, rotation := r.snap.Generation, r.snap.Revision, r.snap.RotationRevision
+	if !scheduled {
+		r.media.pause()
+	}
+	if fetchErr := e.fetchSnapshot(ctx, r, r.action("snapshot")); fetchErr != nil {
+		r.media.pause()
+		return fetchErr
+	}
+	if scheduled && r.snap.Generation == base && r.snap.Phase == "ready" && !r.snap.Suspended && r.snap.Join != nil && r.snap.Rotation == nil {
+		signalWorker(r.progress)
+		return nil
 	}
 	r.media.pause()
-	revision, rotation := r.snap.Revision, r.snap.RotationRevision
-	if err := e.fetchSnapshot(ctx, r, r.action("snapshot")); err != nil {
-		return err
-	}
 	if r.snap.Revision == revision && r.snap.RotationRevision == rotation {
 		return err
 	}
@@ -849,6 +879,7 @@ func (e *engine) identityMuteNeeded(r *activeRoom) bool {
 }
 
 type pulse struct {
+	JoinSource           uint64 `json:"join_source,omitempty"`
 	Room                 string `json:"room_id"`
 	Server               string `json:"server_id"`
 	Session              string `json:"session_id"`
@@ -962,7 +993,7 @@ func (e *engine) advance(ctx context.Context, r *activeRoom, v *round, members [
 		if v.nativeDeadline, err = r.n.keyDeadline(epoch > 0); err != nil {
 			return err
 		}
-		if err = r.media.install(r.n, id, roster, byte(epoch%2), memberIDs(members), epoch > 0); err != nil {
+		if err = r.media.install(r.n, id, roster, r.snap.FirstSlot^byte(epoch%2), memberIDs(members), epoch > 0); err != nil {
 			return err
 		}
 		v.staged = true
@@ -990,7 +1021,7 @@ func (e *engine) advance(ctx context.Context, r *activeRoom, v *round, members [
 		return nil
 	}
 	if epoch > 0 && r.installed != id {
-		if err = r.media.beginSwitch(byte(epoch % 2)); err != nil {
+		if err = r.media.beginSwitch(r.snap.FirstSlot ^ byte(epoch%2)); err != nil {
 			return err
 		}
 		if err = r.n.request(obj{"operation": "activate_staged", "group_id": id}, nil); err != nil {

@@ -88,6 +88,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/state", s.authorized(s.getState))
 	mux.HandleFunc("GET /v1/events", s.authorized(s.events))
 	mux.HandleFunc("POST /v1/rooms/{room}/preflight", s.authorized(s.preflight))
+	mux.HandleFunc("POST /v1/rooms/{room}/reserve", s.authorized(s.join))
 	mux.HandleFunc("POST /v1/rooms/{room}/join", s.authorized(s.join))
 	mux.HandleFunc("POST /v1/rooms/{room}/media-token", s.authorized(s.refreshMediaToken))
 	mux.HandleFunc("POST /v1/rooms/{room}/leave", s.authorized(s.leave))
@@ -207,6 +208,20 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request, m store.Member) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	if strings.HasSuffix(r.URL.Path, "/reserve") {
+		a, err := s.store.ReserveRoom(ctx, m, cfg.RoomID, request.Sequence, revision)
+		if err != nil {
+			s.roomError(w, r, err)
+			return
+		}
+		httpresponse.JSON(w, 200, struct {
+			store.RoomAdmission
+			Identity string `json:"participant_identity"`
+			Name     string `json:"display_name"`
+			URL      string `json:"livekit_url"`
+		}{a, a.Identity(), cfg.DisplayName, s.wsURL})
+		return
+	}
 	if err = s.media.EnsureRoom(ctx, cfg.RoomID); err != nil {
 		logging.Annotate(r.Context(), "stage", "media.ensure_room")
 		s.mediaError(w, r, err)
@@ -243,6 +258,10 @@ func (s *Server) leave(w http.ResponseWriter, r *http.Request, m store.Member) {
 		EntryID string `json:"entry_id"`
 	}
 	if !readRoomJSON(w, r, &request) {
+		return
+	}
+	if err := s.store.CancelReservation(r.Context(), m, r.PathValue("room"), request.EntryID); err != nil {
+		s.internalError(w, r, err)
 		return
 	}
 	if err := s.store.LeaveRoom(r.Context(), m, r.PathValue("room"), request.EntryID); err != nil {

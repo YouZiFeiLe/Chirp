@@ -157,7 +157,7 @@ public sealed partial class MainPage
             switchRoom.KeyboardAccelerators.Add(new KeyboardAccelerator { Key = VirtualKey.Enter, Modifiers = VirtualKeyModifiers.Control });
             switchRoom.IsEnabled = joiningKey.Length == 0;
             Stage.Children.Add(Card(Heading(T("切换房间", "Switch rooms"), 17),
-                Secondary(T("新房间通过入房检查后会接替当前通话，麦克风默认静音。",
+                Secondary(joiningRoom == room.Str("room_id") && joiningKey.Length != 0 ? T("密钥协调中，即将进入房间", "Coordinating keys before joining") : T("新房间通过入房检查后会接替当前通话，麦克风默认静音。",
                     "After access is verified, you’ll move to the new room with your microphone muted.")), switchRoom));
         }
 
@@ -283,8 +283,7 @@ public sealed partial class MainPage
         }
         else
         {
-            DockTitle.Text = joining && room.Str("room_id") == joiningRoom
-                ? T("正在加入房间…", "Joining the room…") : T("加入语音通话", "Join voice");
+            DockTitle.Text = T("加入语音通话", "Join voice");
             DockDetail.Text = T("入房麦克风默认静音", "Your microphone starts muted");
         }
         var pendingMic = pendingDockActions.Contains(DockMic);
@@ -292,6 +291,7 @@ public sealed partial class MainPage
         var resuming = resumingAudio || pendingDockActions.Contains(DockResume);
         var pending = joining || pendingMic || leaving || resuming || joined && !routeSuspended &&
             call.Str("status") is "connecting" or "reconnecting" or "securing";
+        if (joining && room.Str("room_id") == joiningRoom) DockTitle.Text = T("密钥协调中，即将进入房间", "Coordinating keys before joining");
         DockProgress.IsActive = pending;
         DockProgress.Visibility = Visible(pending);
         DockStatusIcon.Visibility = Visible(!pending);
@@ -300,7 +300,7 @@ public sealed partial class MainPage
         else if (pendingMic) DockDetail.Text = L("正在更新麦克风");
         DockResume.Content = T("恢复音频", "Resume audio");
         DockCancel.Content = T("取消加入", "Cancel joining");
-        ButtonLabel(DockJoin, T("加入房间", "Join room"), "\uE717");
+        ButtonLabel(DockJoin, T("加入语音", "Join voice"), "\uE717");
         ButtonLabel(DockMic, muted ? T("开启麦克风", "Unmute") : T("静音", "Mute"), muted ? "\uE720" : "\uEC54");
         ButtonLabel(DockLeave, T("离开房间", "Leave room"), "\uE778");
         void Present(Button button, bool visible, bool enabled = true)
