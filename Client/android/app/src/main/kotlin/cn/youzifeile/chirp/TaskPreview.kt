@@ -24,7 +24,9 @@ internal class TaskPreview(private val decor: View, private val focusChanged: (B
         val windows = WindowInspector.getGlobalWindowViews().filter {
             it === decor || (it.layoutParams as? WindowManager.LayoutParams)?.token in tokens
         }
-        val focused = windows.any { it.hasWindowFocus() }
+        // The old window can receive focus loss before the new popup receives focus gain.
+        // Ask WindowManager which of our windows owns focus during that handoff.
+        val focused = windows.any { it.windowId?.isFocused == true }
         for (view in windows) {
             if (watched.add(view)) view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
             if (focused) hidden.remove(view)?.visibility = View.VISIBLE

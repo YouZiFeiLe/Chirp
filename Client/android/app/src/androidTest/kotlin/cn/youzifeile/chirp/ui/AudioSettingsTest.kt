@@ -1,5 +1,7 @@
 package cn.youzifeile.chirp.ui
 
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +23,8 @@ class AudioSettingsTest {
         val instrument = InstrumentationRegistry.getInstrumentation()
         instrument.uiAutomation.executeShellCommand("pm grant ${instrument.targetContext.packageName} android.permission.RECORD_AUDIO").close()
         val audio = (compose.activity.application as ChirpApplication).calls.audio
+        val manager = compose.activity.getSystemService(AudioManager::class.java)
+        val speaker = manager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
         for (preset in AudioPreset.entries) {
             compose.runOnUiThread { audio.configure(preset, false, -45f) }
             compose.onNodeWithText(compose.activity.getString(R.string.microphone_test_start)).performScrollTo().performClick()
@@ -30,6 +34,7 @@ class AudioSettingsTest {
             compose.onNodeWithText(compose.activity.getString(R.string.microphone_test_listen)).performScrollTo().performClick()
             compose.waitUntil(3000) { audio.state.value.test == MicrophoneTestPhase.Playing || audio.state.value.error != null }
             assertEquals(audio.state.value.toString(), MicrophoneTestPhase.Playing, audio.state.value.test)
+            if (speaker != null) assertEquals(speaker.id, manager.communicationDevice?.id)
             compose.waitUntil(5000) { audio.state.value.test == MicrophoneTestPhase.Idle }
             assertNull(audio.state.value.error)
         }

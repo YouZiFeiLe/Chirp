@@ -68,6 +68,7 @@ internal class AudioControl(private val context: Context, private val busy: () -
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
     }
+    private val outputChanged = AudioManager.OnCommunicationDeviceChangedListener { refreshDevices() }
 
     init {
         manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
@@ -112,7 +113,13 @@ internal class AudioControl(private val context: Context, private val busy: () -
 
     fun openSettings(owner: String) {
         settingsOwner = owner
-        if (!busy() && modeBefore == null) { modeBefore = manager.mode; manager.mode = AudioManager.MODE_IN_COMMUNICATION }
+        if (!busy() && modeBefore == null) {
+            modeBefore = manager.mode
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, outputChanged)
+            manager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                ?.let(::setIdleOutput)
+        }
         refreshDevices()
     }
 
@@ -139,6 +146,7 @@ internal class AudioControl(private val context: Context, private val busy: () -
     private fun releaseIdleRoute() {
         val previous = modeBefore ?: return
         modeBefore = null
+        manager.removeOnCommunicationDeviceChangedListener(outputChanged)
         manager.clearCommunicationDevice()
         manager.mode = previous
     }
@@ -151,10 +159,14 @@ internal class AudioControl(private val context: Context, private val busy: () -
         mutable.update { it.copy(input = id, error = null, fellBack = false) }
     }
 
+    private fun setIdleOutput(device: AudioDeviceInfo): Boolean = try {
+        manager.setCommunicationDevice(device)
+    } catch (_: IllegalArgumentException) { false } // The device disconnected after enumeration.
+
     fun chooseIdleOutput(id: Int) {
         if (busy()) return
         val ok = if (id == 0) { manager.clearCommunicationDevice(); true }
-            else manager.availableCommunicationDevices.find { it.id == id }?.let(manager::setCommunicationDevice) == true
+            else manager.availableCommunicationDevices.find { it.id == id }?.let(::setIdleOutput) == true
         LogEvent.preferOutput.record(if (ok) LogOutcome.succeeded else LogOutcome.failed, if (ok) null else "AUDIO_ROUTE_UNAVAILABLE")
         mutable.update { it.copy(error = if (ok) null else "AUDIO_ROUTE_UNAVAILABLE") }
         refreshDevices()

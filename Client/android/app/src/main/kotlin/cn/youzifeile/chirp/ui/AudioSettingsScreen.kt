@@ -37,7 +37,7 @@ internal fun AudioSettings(activity: ComponentActivity, call: CallState, model: 
         onDispose { activity.lifecycle.removeObserver(observer); control.closeSettings(owner) }
     }
     AudioSettingsForm(audio, call, back, model::configureAudio, control::chooseInput, control::chooseIdleOutput,
-        model.calls::chooseEndpoint, requestMic, { control.stopTest(play = it, owner = owner) }, model.calls::resumeAudio)
+        { model.calls.chooseEndpoint(it, call.entryID) }, requestMic, { control.stopTest(play = it, owner = owner) }, model.calls::resumeAudio)
 }
 
 @Composable
@@ -106,15 +106,11 @@ internal fun AudioSettingsForm(audio: AudioState, call: CallState, back: () -> U
             }
             SettingsDivider()
             SettingsDisclosure(R.drawable.ic_speaker, stringResource(R.string.audio_output), outputName ?: defaultRoute) {
-                SettingsDescription(stringResource(R.string.audio_listening_help))
-                Column(Modifier.selectableGroup()) {
-                    if (call.room != null) call.endpoints.forEach { endpoint ->
-                        RadioSetting(endpoint.outputLabel(), call.endpoint?.identifier == endpoint.identifier, { chooseEndpoint(endpoint) })
-                    } else {
-                        RadioSetting(defaultRoute, audio.output == 0, { chooseOutput(0) })
-                        audio.outputs.forEach { device ->
-                            RadioSetting(device.outputLabel(), audio.output == device.id, { chooseOutput(device.id) })
-                        }
+                if (call.room != null) CallOutputOptions(call, chooseEndpoint)
+                else Column(Modifier.selectableGroup()) {
+                    RadioSetting(defaultRoute, audio.output == 0, { chooseOutput(0) })
+                    audio.outputs.forEach { device ->
+                        RadioSetting(device.outputLabel(), audio.output == device.id, { chooseOutput(device.id) })
                     }
                 }
             }
@@ -178,7 +174,7 @@ private fun AudioDevice.outputLabel() = when (type) {
 }
 
 @Composable
-private fun CallEndpointCompat.outputLabel() = when (type) {
+internal fun CallEndpointCompat.outputLabel() = when (type) {
     CallEndpointCompat.TYPE_EARPIECE -> stringResource(R.string.audio_earpiece)
     CallEndpointCompat.TYPE_SPEAKER -> stringResource(R.string.audio_speaker)
     else -> name.toString()

@@ -63,7 +63,7 @@ class RootNavigationParityTest {
     @Test fun voiceControlsOnlyAppearOnTheMembersTab() {
         show()
         compose.onAllNodes(hasText(room.name) and hasClickAction()).onFirst().performClick()
-        val controls = listOf(R.string.enable_mic, R.string.listen_off, R.string.leave_room).map {
+        val controls = listOf(R.string.enable_mic, R.string.audio_output_device, R.string.leave_room).map {
             compose.onNodeWithText(text(it))
         }
         controls.forEach { it.assertIsDisplayed() }

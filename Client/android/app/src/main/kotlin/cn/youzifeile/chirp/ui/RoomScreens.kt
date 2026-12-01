@@ -114,6 +114,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.telecom.CallEndpointCompat
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.AttachmentInfo
 import cn.youzifeile.chirp.data.Profile
@@ -208,7 +209,7 @@ internal fun RoomScreen(
                     if (call.micRequested) controller.setMic(false, call.entryID)
                     else { microphoneGroup = call.micGroupID; requestMic() }
                 },
-                { controller.setListening(!call.listening) }, state.preparingRoom, model::cancelJoin)
+                { controller.chooseEndpoint(it, call.entryID) }, state.preparingRoom, model::cancelJoin)
         },
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
@@ -505,7 +506,7 @@ private fun MemberAudioIndicator(enabled: Boolean?, onIcon: Int, offIcon: Int, l
 @Composable
 private fun RoomActions(
     room: RoomInfo, here: Boolean, fresh: Boolean, call: CallState, join: () -> Unit,
-    leave: () -> Unit, mic: () -> Unit, listen: () -> Unit,
+    leave: () -> Unit, mic: () -> Unit, chooseOutput: (CallEndpointCompat) -> Unit,
     preparingRoom: String?, cancelJoin: () -> Unit,
 ) {
     val compact = compactWindowHeight()
@@ -559,13 +560,7 @@ private fun RoomActions(
                             if (call.micOn) colors.onTertiaryContainer else colors.onPrimary, mic,
                             state = stringResource(when { call.micOn -> R.string.microphone_on; micPaused -> R.string.microphone_sending_paused; else -> R.string.microphone_off }),
                             active = call.micOn)
-                        CallControl(Modifier.weight(1f), if (call.listening) R.drawable.ic_speaker else R.drawable.ic_speaker_off,
-                            stringResource(if (call.listening) R.string.listen_off else R.string.resume_listening),
-                            ready,
-                            if (call.listening) colors.secondaryContainer else colors.surfaceContainerHighest,
-                            if (call.listening) colors.onSecondaryContainer else colors.onSurface, listen,
-                            state = stringResource(if (call.listening) R.string.room_listening_active else R.string.listening_paused),
-                            active = call.listening)
+                        RoomAudioOutputButton(call, Modifier.weight(1f), chooseOutput)
                         CallControl(Modifier.weight(1f), R.drawable.ic_call_end, stringResource(R.string.leave_room),
                             call.phase != CallPhase.Leaving, colors.errorContainer, colors.onErrorContainer, leave)
                     }
