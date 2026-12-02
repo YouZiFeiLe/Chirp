@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestChat26MailboxBurst(t *testing.T) {
+func TestChatMailboxBurst(t *testing.T) {
 	b := newActorMailbox[chatDelivery]()
 	var producers sync.WaitGroup
 	for k := 0; k < 4; k++ {
@@ -34,7 +34,7 @@ func TestChat26MailboxBurst(t *testing.T) {
 	}
 }
 
-func TestJoin15CancellationBehindQueuedUICommands(t *testing.T) {
+func TestJoinCancellationBehindQueuedUICommands(t *testing.T) {
 	e := engine{}
 	mailbox := newActorMailbox[command]()
 	e.enqueueCommand(t.Context(), mailbox, command{Op: "join", Args: args{Key: "attempt"}})
@@ -53,7 +53,23 @@ func TestJoin15CancellationBehindQueuedUICommands(t *testing.T) {
 	}
 }
 
-func TestChat26ClearingFilesPreservesText(t *testing.T) {
+func TestUnboundCommandsLeaveActiveAttemptsAlone(t *testing.T) {
+	e := engine{}
+	mailbox := newActorMailbox[command]()
+	ctx := t.Context()
+	e.enqueueCommand(ctx, mailbox, command{Op: "join", Args: args{Key: "room-attempt"}})
+	e.enqueueCommand(ctx, mailbox, command{Op: "resumeLogin", Args: args{ID: "login-attempt"}})
+	for _, op := range []string{"join", "cancelJoin", "resumeLogin", "cancelResume"} {
+		e.enqueueCommand(ctx, mailbox, command{Op: op})
+	}
+	all := mailbox.take(6)
+	if len(all) != 6 || all[0].join.ctx.Err() != nil || all[1].resume.ctx.Err() != nil ||
+		all[2].join != nil || all[4].resume != nil || e.runJoin(ctx, all[2]) != invalid {
+		t.Fatal("unknown command attempt replaced or cancelled the current one")
+	}
+}
+
+func TestChatClearingFilesPreservesText(t *testing.T) {
 	e := engine{room: &activeRoom{join: admission{Identity: "current"}}}
 	count := 0
 	send := func(name string, data any) {

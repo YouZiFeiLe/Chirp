@@ -64,13 +64,13 @@ class AuthorizationTrustTest {
         fun check(key: String = pin, service: String = origin, challenge: String = nonce, roots: List<String> = listOf(root),
             known: Map<String, Checkpoint> = emptyMap()) = AuthorizationBatch(roots, AuthorizationReader(service, key, device, "me"),
                 known, emptyMap()).verifySnapshot(response, challenge)
-        assertEquals(Checkpoint(receipt = ""), check().getValue(root).checkpoint)
+        assertEquals(Checkpoint(0, "", ""), check().getValue(root).checkpoint)
         assertThrows(ChirpException::class.java) { check(key = publicKey(ByteArray(32) { 8 })) }
         assertThrows(ChirpException::class.java) { check(service = "https://second.test:443") }
         assertThrows(ChirpException::class.java) { check(challenge = base64(randomBytes(32))) }
         assertThrows(ChirpException::class.java) { check(roots = emptyList()) }
         assertEquals("IDENTITY_HISTORY_CHANGED", assertThrows(ChirpException::class.java) {
-            check(known = mapOf(root to Checkpoint(1, base64(ByteArray(32)))))
+            check(known = mapOf(root to Checkpoint(1, base64(ByteArray(32)), base64(ByteArray(32)))))
         }.code)
     }
 }

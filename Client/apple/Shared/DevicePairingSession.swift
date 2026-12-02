@@ -94,7 +94,7 @@ final class DevicePairingSession: Identifiable {
         let request = try DevicePairingRequest.parse(code), issuer = try identity.requireDevice()
         guard request.origin == ServerAddress.identityOrigin(connection.passkeyOrigin),
               identity.currentScope == request.origin + "|" + request.accountID,
-              issuer.accountKey == request.accountKey, issuer.certificates.last?.canEnroll == true,
+              issuer.accountKey == request.accountKey, identity.canEnroll,
               issuer.certificates.count < V5Crypto.maxChain, issuer.leafKey != request.deviceKey else { throw V5IdentityError.untrusted }
         let native = try MLSClient(identity: "device-pairing-" + UUID().uuidString)
         let result = try await security(native, ["action": "sas_accept", "id": request.nonce, "context": request.context, "commitment": request.commitment])

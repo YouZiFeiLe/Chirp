@@ -28,9 +28,7 @@ func Session(t *testing.T, db *store.Store) *http.Cookie {
 		t.Fatal(err)
 	}
 	var data [32]byte
-	if _, err := rand.Read(data[:]); err != nil {
-		t.Fatal(err)
-	}
+	rand.Read(data[:])
 	token := base64.RawURLEncoding.EncodeToString(data[:])
 	if _, err := db.FinishPasskeyLogin(ctx, account, account.CredentialJSON, token, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)

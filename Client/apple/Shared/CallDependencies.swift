@@ -3,19 +3,21 @@ import ChirpMLS
 
 protocol CallRoomAPI: Sendable {
     func joinSequence(for login: ClientSession) async throws -> Int64
-    func authorizeRoom(roomID: String, sequence: Int64, login: ClientSession, password: String?) async throws -> JoinResponse
+    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
+                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?)
     func freshMediaToken(_ admission: RoomAdmission) async throws -> String
     func leave(_ admission: RoomAdmission) async throws
     func close()
 }
 
-protocol SmoothAdmissionAPI: CallRoomAPI {
-    func groupConfiguration(roomID: String, login: ClientSession) async throws -> GroupConfiguration
-    func preflight(roomID: String, sequence: Int64, password: String?) async throws -> RoomPreflight
-    func reserve(roomID: String, sequence: Int64, proof: String) async throws -> RoomReservation
-    func join(roomID: String, sequence: Int64, proof: String) async throws -> JoinResponse
+extension APIClient: CallRoomAPI {
+    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
+                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
+        guard let identity else { throw V5IdentityError.notEnrolled }
+        return try await identity.coordinateAdmission(api: self, login: login, roomID: roomID, sequence: sequence,
+                                                       password: password, progress: progress)
+    }
 }
-extension APIClient: SmoothAdmissionAPI {}
 
 struct CallMediaParticipant: Sendable {
     let identity: String
@@ -41,7 +43,6 @@ protocol CallEncryptedSender {
 
 @MainActor
 protocol CallMedia: AnyObject {
-    var supportsSmoothRotation: Bool { get }
     var isConnected: Bool { get }
     var hasMicrophone: Bool { get }
     func setVoiceActivation(_ control: VoiceActivationControl)
@@ -51,7 +52,6 @@ protocol CallMedia: AnyObject {
     func suspendSending()
     func stop() async
     func pause() async throws
-    func installKeys(_ native: MLSClient, members: [MLSPeer]) async throws
     func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws
     func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws
     func prepareKeys(_ native: MLSClient, members: [MLSPeer], index: Int32) async throws
@@ -69,20 +69,6 @@ protocol CallMedia: AnyObject {
     func encryptedSender(deadline: ContinuousClock.Instant, loginExpiresAt: Date) throws -> any CallEncryptedSender
 }
 
-extension CallMedia {
-    var supportsSmoothRotation: Bool { false }
-    func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws {
-        guard firstSlot == 0 else { throw ClientFailure(.secureTransportMissing) }
-        try await installKeys(native, members: members)
-    }
-    func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws {
-        throw ClientFailure(.secureTransportMissing)
-    }
-    func prepareKeys(_ native: MLSClient, members: [MLSPeer], index: Int32) async throws { throw ClientFailure(.secureTransportMissing) }
-    func switchKeys(index: Int32) async throws { throw ClientFailure(.secureTransportMissing) }
-    func retireKeys(index: Int32) throws { throw ClientFailure(.secureTransportMissing) }
-}
-
 @MainActor
 protocol CallGroupCoordinating: AnyObject {
     var maySend: Bool { get }
@@ -98,15 +84,18 @@ protocol CallGroupCoordinating: AnyObject {
     func invalidateRosterApproval() async throws
 }
 
-extension CallGroupCoordinating { var firstSlot: Int32 { 0 } }
-
 extension GroupSession: CallGroupCoordinating {
     convenience init(login: ClientSession, admission: RoomAdmission, identity: DeviceIdentityStore, callbacks: CallGroupCallbacks) throws {
+        guard let prepare = callbacks.prepare, let switchKeys = callbacks.switchKeys, let retireKeys = callbacks.retireKeys,
+              let approveRoster = callbacks.approveRoster, let authorizationDeadline = callbacks.authorizationDeadline,
+              let authorizeMedia = callbacks.authorizeMedia, let smoothJoin = callbacks.smoothJoin else {
+            throw ClientFailure(.secureTransportMissing)
+        }
         try self.init(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission, identity: identity,
                       onPause: callbacks.pause, onInstall: callbacks.install, onReady: callbacks.ready, onFailure: callbacks.failed,
-                      onPrepare: callbacks.prepare, onSwitch: callbacks.switchKeys, onRetire: callbacks.retireKeys, onReconnect: callbacks.reconnected,
-                      approveRoster: callbacks.approveRoster, authorizationDeadline: callbacks.authorizationDeadline,
-                      authorizeMedia: callbacks.authorizeMedia, onRoomInformation: callbacks.roomInformation, smoothJoin: callbacks.smoothJoin)
+                      onPrepare: prepare, onSwitch: switchKeys, onRetire: retireKeys, onReconnect: callbacks.reconnected,
+                      approveRoster: approveRoster, authorizationDeadline: authorizationDeadline,
+                      authorizeMedia: authorizeMedia, onRoomInformation: callbacks.roomInformation, smoothJoin: smoothJoin)
     }
 }
 
@@ -130,7 +119,6 @@ struct CallGroupCallbacks {
 @MainActor
 struct CallDependencies {
     var identity: DeviceIdentityStore? = nil
-    var supportsSmoothJoin = false
     // Dependency for isolated coordinators; the shipping app uses RoomIdentity.
     var authorizeIdentity: @MainActor () -> Bool = { false }
     var validateRoomIdentity: (ClientSession, String) async throws -> Void = { _, _ in }

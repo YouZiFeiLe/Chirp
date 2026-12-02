@@ -142,20 +142,15 @@ internal class MainViewModel(
                 val expires = if (restoreOnStart) app.savedLogin.expiration() else null
                 if (expires != null) lockSavedLogin(expires)
                 mutableState.update { it.copy(readingSavedLogin = false) }
-                val saved = if (restoreOnStart) app.settings.server() else ""
-                if (restoreOnStart) {
-                    app.settings.discardPersistedLogin()
-                    if (expires == null) refreshLocalIdentities()
-                }
+                if (restoreOnStart && expires == null) refreshLocalIdentities()
                 val audio = app.settings.audioSettings()
                 calls.audio.configure(audio.first, audio.second, audio.third)
-                mutableState.update { it.copy(address = saved) }
-                if (saved.isNotBlank()) {
-                    val previous = app.settings.savedConnection(saved)
-                    if (previous != null && session == null) mutableState.update { it.copy(connection = previous) }
+                val previous = if (restoreOnStart) app.settings.savedConnection() else null
+                if (previous != null) {
+                    if (session == null) mutableState.update { it.copy(address = previous.origin.toString(), connection = previous) }
                     // Unlock rediscovers and pins the protected connection after user verification.
                     if (expires != null) return@launch
-                    val connection = if (previous == null) app.server.discover(saved) else app.server.refresh(previous)
+                    val connection = app.server.refresh(previous)
                     app.settings.saveServer(connection)
                     mutableState.update { it.copy(connection = connection) }
                 }
@@ -340,7 +335,7 @@ internal class MainViewModel(
                     val connection = app.server.refresh(current)
                     requireClock()
                     mutableState.update { it.copy(connection = connection) }
-                    if (!showQr && connection.nativeLogin) {
+                    if (!showQr) {
                         val native = NativeLogin.create(connection, taskId)
                         val callback = CompletableDeferred<String>()
                         pendingCallback = native to callback
@@ -362,7 +357,7 @@ internal class MainViewModel(
                     var claimed = false
                     try {
                         requireClock()
-                        mutableState.update { it.copy(browser = url.takeUnless { showQr }, loginQr = url.takeIf { showQr }) }
+                        mutableState.update { it.copy(loginQr = url) }
                         while (nowSeconds() < device.expiresAt) {
                             delay(device.interval * 1000)
                             requireClock()

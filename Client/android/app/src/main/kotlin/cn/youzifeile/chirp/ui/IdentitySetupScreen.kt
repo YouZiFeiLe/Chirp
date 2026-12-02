@@ -11,6 +11,7 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -240,19 +241,22 @@ private fun BackupFileSummary(name: String?) {
 
 @Composable
 private fun UnlockBackupForm(enabled: Boolean, @StringRes action: Int, unlock: (String) -> Unit) {
-    var password by remember { mutableStateOf("") }
+    val field = remember { TextFieldState() }
+    val password = field.text.toString()
     val focus = LocalFocusManager.current
     val submit = { if (enabled && password.isNotEmpty()) { focus.clearFocus(); unlock(password) } }
-    PasswordField(password, { password = it }, R.string.recovery_password, enabled = enabled, onDone = submit)
+    PasswordField(field, R.string.recovery_password, enabled = enabled, onDone = submit)
     IdentityActionButton(stringResource(action), R.drawable.ic_key, enabled && password.isNotEmpty(), submit)
 }
 
 @Composable
 internal fun CreateBackupForm(enabled: Boolean, create: (String, String) -> Unit) {
-    var password by remember { mutableStateOf("") }
-    var repeated by remember { mutableStateOf("") }
+    val passwordField = remember { TextFieldState() }
+    val repeatField = remember { TextFieldState() }
+    val password = passwordField.text.toString()
+    val repeated = repeatField.text.toString()
     var ask by remember { mutableStateOf(false) }
-    var finishedTyping by remember { mutableStateOf(false) }
+    var finishedTyping by remember(repeated) { mutableStateOf(false) }
     val valid = validRecoveryPassword(password)
     val matches = repeated.isNotEmpty() && repeated == password
     val mismatch = repeated.isNotEmpty() && !matches && (finishedTyping || !password.startsWith(repeated))
@@ -261,11 +265,11 @@ internal fun CreateBackupForm(enabled: Boolean, create: (String, String) -> Unit
     val repeatFocus = remember { FocusRequester() }
     val reviewPassword = { if (ready) { focus.clearFocus(); ask = true } }
     SettingsGroup(inset = true) {
-        PasswordField(password, { password = it }, R.string.recovery_password, enabled = enabled, imeAction = ImeAction.Next,
+        PasswordField(passwordField, R.string.recovery_password, enabled = enabled, imeAction = ImeAction.Next,
             modifier = Modifier.focusProperties { next = repeatFocus },
             supportingText = { Text(stringResource(if (valid) R.string.backup_length_ok else R.string.backup_length_hint),
                 color = if (valid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) })
-        PasswordField(repeated, { repeated = it; finishedTyping = false }, R.string.recovery_repeat, enabled = enabled,
+        PasswordField(repeatField, R.string.recovery_repeat, enabled = enabled,
             onDone = { finishedTyping = true; reviewPassword() },
             modifier = Modifier.focusRequester(repeatFocus),
             isError = mismatch, supportingText = {

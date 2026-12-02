@@ -1,7 +1,7 @@
 [package]
 name = "chirp-mls-native"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [lib]
@@ -18,7 +18,7 @@ serde_json = "1.0.154"
 base64 = "0.23.1"
 zeroize = "1.9.2"
 ed25519-dalek = "3.0.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }

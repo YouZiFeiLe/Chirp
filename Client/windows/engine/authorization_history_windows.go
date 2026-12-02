@@ -28,16 +28,12 @@ func (v *verified) cursor() historyCursor {
 	return historyCursor{Version: v.Version, Receipt: v.receipt, Private: v.private}
 }
 
-func (p checkpoint) accepts(actual checkpoint) bool {
-	return p.Version == actual.Version && p.Hash == actual.Hash && (p.Receipt == "" || p.Receipt == actual.Receipt)
-}
-
 func (v *verified) canResume(pins historyPins) bool {
 	if v == nil || len(pins.versions) == 0 || pins.head != v.checkpoint() || v.private && !v.full || !v.private && len(v.Social) != 0 {
 		return false
 	}
 	for version, pin := range pins.versions {
-		if version < v.Version && !pin.accepts(v.checked[version]) {
+		if version < v.Version && pin != v.checked[version] {
 			return false
 		}
 	}
@@ -129,7 +125,7 @@ func verifyHistory(req authorization.SnapshotRequest, a snapshotAccount, issued 
 		if err := v.apply(req.Origin, accountID, record, issued); err != nil {
 			return nil, err
 		}
-		if pin, ok := pins.versions[v.Version]; ok && !pin.accepts(v.checkpoint()) {
+		if pin, ok := pins.versions[v.Version]; ok && pin != v.checkpoint() {
 			return nil, invalid
 		}
 		if prior != nil && prior.Version == v.Version && prior.checkpoint() != v.checkpoint() {

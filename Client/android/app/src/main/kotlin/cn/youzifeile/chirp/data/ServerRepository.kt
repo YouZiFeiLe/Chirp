@@ -3,6 +3,7 @@
 package cn.youzifeile.chirp.data
 
 import cn.youzifeile.chirp.BuildConfig
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -27,13 +28,12 @@ internal data class ServerConnection(
     val deviceCancel: HttpUrl,
     val deviceVerify: HttpUrl,
     val defaultRoom: String,
-    val availableUpdate: String?,
-    val passkeyOrigin: HttpUrl = origin,
-    val authorize: HttpUrl = passkeyOrigin.path("client", "login"),
-    val exchange: HttpUrl = passkeyOrigin.path("api", "client", "exchange"),
-    val deviceLogin: Boolean = true,
-    val nativeLogin: Boolean = false,
-    val updatePolicy: VersionPolicy? = null,
+    val updatePolicy: VersionPolicy?,
+    @Required val passkeyOrigin: HttpUrl = origin,
+    @Required val authorize: HttpUrl = passkeyOrigin.path("client", "login"),
+    @Required val exchange: HttpUrl = passkeyOrigin.path("api", "client", "exchange"),
+    @Required val deviceLogin: Boolean = true,
+    @Required val nativeLogin: Boolean = true,
 ) {
     val authorizationBase: HttpUrl get() {
         val service = validatedHttpUrl(passkeyOrigin.toString(), BuildConfig.DEBUG)
@@ -42,7 +42,7 @@ internal data class ServerConnection(
     }
 
     fun validateSaved(discovery: String) {
-        verify(origin == parseServerAddress(discovery, BuildConfig.DEBUG) &&
+        verify(nativeLogin && origin == parseServerAddress(discovery, BuildConfig.DEBUG) &&
             roomIDPattern.matches(defaultRoom) && passkeyOrigin.encodedPath == "/" &&
             (!origin.isHttps || (api.isHttps && group.isHttps && passkeyOrigin.isHttps)) &&
             listOfNotNull(authorize, exchange, deviceStart, devicePoll, deviceCancel, deviceVerify, register).all { it.sameOrigin(passkeyOrigin) })
@@ -105,7 +105,7 @@ internal data class DeviceLogin(
 internal data class NativeLogin(
     val discovery: String, val passkeyOrigin: String, val exchange: String, val state: String, val verifier: String,
     val expires: Long, val apiOrigin: String, val groupOrigin: String,
-    val taskId: Int? = null,
+    val taskId: Int?,
 ) {
     fun matches(connection: ServerConnection) = connection.nativeLogin && expires > nowSeconds() &&
         discovery == connection.origin.toString() && passkeyOrigin == connection.passkeyOrigin.toString() &&
@@ -151,26 +151,20 @@ internal class ServerRepository(private val http: ChirpHttp) {
         verify(roomIDPattern.matches(defaultRoom))
         val caps = config.obj("capabilities")
         val deviceLogin = caps.bool("device_login")
-        verify(caps.bool("dynamic_rooms") && caps.bool("state_events") &&
+        verify(caps.bool("android_native_login") && caps.bool("dynamic_rooms") && caps.bool("state_events") &&
             caps.int("attachment_protocol") == 3 && caps.int("max_members") == 0 && caps.int("max_room_participants") == 0)
         val endpoints = config.obj("endpoints")
         fun endpoint(key: String, auth: Boolean = false) =
             discoveryEndpoint(origin, endpoints.text(key), BuildConfig.DEBUG, passkeyOrigin.takeIf { auth })
 
-        fun deviceEndpoint(key: String): HttpUrl =
-            if (deviceLogin || key in endpoints) endpoint(key, true) else passkeyOrigin
-
-        val registration = caps.bool("registration")
-        val register = if (registration || "registration_url" in endpoints) endpoint("registration_url", true) else null
+        val register = if (caps.bool("registration")) endpoint("registration_url", true) else null
         val connection = ServerConnection(
             origin, endpoint("api_base_url").directory(), endpoint("group_base_url").directory(),
-            register.takeIf { registration },
-            deviceEndpoint("device_start_url"), deviceEndpoint("device_poll_url"),
-            deviceEndpoint("device_cancel_url"), deviceEndpoint("device_verification_url"),
-            defaultRoom, policy.latest.version.takeIf { current < policy.latest }, passkeyOrigin,
+            register,
+            endpoint("device_start_url", true), endpoint("device_poll_url", true),
+            endpoint("device_cancel_url", true), endpoint("device_verification_url", true),
+            defaultRoom, policy.takeIf { current < it.latest }, passkeyOrigin,
             endpoint("authorization_url", true), endpoint("token_url", true), deviceLogin,
-            !deviceLogin || (caps.containsKey("android_native_login") && caps.bool("android_native_login")),
-            updatePolicy = policy.takeIf { current < it.latest },
         )
         val (_, health) = http.json(endpoint("health_url").request().build(), operation = LogEvent.health)
         verify(health.text("service") == "chirp" && health.text("status") == "ok")

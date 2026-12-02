@@ -20,9 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -52,7 +51,7 @@ func newAttachmentAPIFixture(t testing.TB) *attachmentAPIFixture {
 	}
 	t.Cleanup(func() { f.files.Close() })
 	for _, name := range []string{"owner", "peer", "late"} {
-		m, token, err := db.AddMember(ctx, name)
+		m, token, err := testclient.AddMember(ctx, db, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,11 +62,14 @@ func newAttachmentAPIFixture(t testing.TB) *attachmentAPIFixture {
 		f.members = append(f.members, m)
 		f.entries = append(f.entries, a)
 		f.tokens = append(f.tokens, token)
-		_, disconnect := f.files.feed.register(a.Identity())
+		_, disconnect, err := f.files.connect(ctx, a.Identity())
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.disconnects = append(f.disconnects, disconnect)
 		t.Cleanup(disconnect)
 	}
-	f.handler = NewWithAttachments(db, nil, room.Issuer{}, "wss://example.test", "https://example.test", slog.New(slog.NewTextHandler(io.Discard, nil)), config.DefaultClientEndpoints("https://example.test"), f.files, nil)
+	f.handler = New(db, &fakeMedia{}, Services{Attachments: f.files}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return f
 }
 func (f *attachmentAPIFixture) base(id string) string {
@@ -270,7 +272,7 @@ func TestAttachmentChunkProgressCoalescesCatalogNotifications(t *testing.T) {
 	data := bytes.Repeat([]byte{0xab}, int(store.AttachmentChunkBytes*4+16))
 	f.create(t, id, data)
 	reserved, _ := f.files.feed.snapshot(store.DefaultRoomID)
-	for index := 0; index < 5; index++ {
+	for index := range 5 {
 		start := int64(index) * store.AttachmentChunkBytes
 		end := min(start+store.AttachmentChunkBytes, int64(len(data)))
 		f.request(t, 0, "PUT", f.base(id)+"/chunks/"+string('0'+rune(index)), data[start:end], 204)
@@ -284,7 +286,7 @@ func TestAttachmentChunkProgressCoalescesCatalogNotifications(t *testing.T) {
 	if completed != reserved+2 {
 		t.Fatal("completion did not notify receivers", completed, reserved)
 	}
-	if err := f.files.Reap(context.Background()); err != nil {
+	if err := f.files.reap(t.Context(), slog.Default()); err != nil {
 		t.Fatal(err)
 	}
 	afterGC, _ := f.files.feed.snapshot(store.DefaultRoomID)

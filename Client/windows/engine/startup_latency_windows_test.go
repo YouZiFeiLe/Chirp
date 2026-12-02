@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -22,10 +21,8 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-// Opt-in process-to-process timing. Use the same fixture and command stream
-// with either release binary; neither binary needs benchmark instrumentation.
-var startupProtocol = flag.String("chirp-startup-protocol", "", "Windows protocol executable for the joining client")
-var startupPeer = flag.String("chirp-startup-peer", "", "optional different executable for the client already in the room")
+// Opt-in process-to-process timing uses an uninstrumented client.
+var startupProtocol = flag.String("chirp-startup-protocol", "", "Windows protocol executable for all clients")
 var startupRepeats = flag.Int("chirp-startup-repeats", 3, "number of previously verified rejoins")
 var startupHTTPDelay = flag.Duration("chirp-startup-http-delay", 0, "added response time per control HTTP request")
 
@@ -74,17 +71,17 @@ func enrollStartupDevice(t *testing.T, f fixture, name string) startupDevice {
 	return startupDevice{enrolled: enrolled, account: account}
 }
 
-func startProtocol(t *testing.T, f fixture, executable string, device startupDevice) *startupClient {
+func startProtocol(t *testing.T, f fixture, device startupDevice) *startupClient {
 	t.Helper()
-	client := launchProtocol(t, f, executable, device)
+	client := launchProtocol(t, f, device)
 	client.login(t, f, device.account)
 	return client
 }
 
-func launchProtocol(t *testing.T, f fixture, executable string, device startupDevice) *startupClient {
+func launchProtocol(t *testing.T, f fixture, device startupDevice) *startupClient {
 	t.Helper()
 	dir := t.TempDir()
-	for source, filename := range map[string]string{executable: "Chirp.Protocol.exe", filepath.Join(".build", "winui-native", "chirp_mls_native.dll"): "chirp_mls_native.dll"} {
+	for source, filename := range map[string]string{*startupProtocol: "Chirp.Protocol.exe", filepath.Join(".build", "winui-native", "chirp_mls_native.dll"): "chirp_mls_native.dll"} {
 		data, err := os.ReadFile(source)
 		ok(t, err)
 		ok(t, os.WriteFile(filepath.Join(dir, filename), data, 0700))
@@ -92,7 +89,8 @@ func launchProtocol(t *testing.T, f fixture, executable string, device startupDe
 	pin, err := json.Marshal(obj{"public_key": f.trust})
 	ok(t, err)
 	ok(t, os.WriteFile(filepath.Join(dir, "AuthorizationTrust.json"), pin, 0600))
-	cmd := exec.CommandContext(t.Context(), filepath.Join(dir, "Chirp.Protocol.exe"), "-loopback", "-data", filepath.Dir(device.enrolled.vault.path))
+	cmd := exec.CommandContext(t.Context(), filepath.Join(dir, "Chirp.Protocol.exe"),
+		"-loopback", "-data", filepath.Dir(device.enrolled.vault.path), "-log-cache", t.TempDir())
 	input, err := cmd.StdinPipe()
 	ok(t, err)
 	output, err := cmd.StdoutPipe()
@@ -121,7 +119,8 @@ func launchProtocol(t *testing.T, f fixture, executable string, device startupDe
 
 func (client *startupClient) login(t *testing.T, f fixture, account store.PasskeyAccount) {
 	t.Helper()
-	client.call(t, "discover", args{Address: f.origin})
+	client.call(t, "discover", args{Address: f.origin, ID: "connect"})
+	client.call(t, "confirmConnection", args{ID: "connect"})
 	authURL, err := url.Parse(client.call(t, "browser", args{}).state().URL)
 	ok(t, err)
 	q := authURL.Query()
@@ -306,8 +305,8 @@ func TestRoomStartupLatency(t *testing.T) {
 	ok(t, err)
 	var requests atomic.Int64
 	f := startupService(t, startSFU(t), signer, &requests)
-	host := startProtocol(t, f, cmp.Or(*startupPeer, *startupProtocol), enrollStartupDevice(t, f, "Listener"))
-	guest := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Talker"))
+	host := startProtocol(t, f, enrollStartupDevice(t, f, "Listener"))
+	guest := startProtocol(t, f, enrollStartupDevice(t, f, "Talker"))
 	hostEntry := host.join(t).state().Identity
 	alone := func(s startupState) bool { return s.Ready && len(s.Peers) == 1 }
 	host.room(t, time.Time{}, "single member ready", alone)
@@ -352,9 +351,9 @@ func TestFourPartyRoomStartupLatency(t *testing.T) {
 	}
 	var residents []*startupClient
 	for _, device := range devices[:3] {
-		residents = append(residents, startProtocol(t, f, cmp.Or(*startupPeer, *startupProtocol), device))
+		residents = append(residents, startProtocol(t, f, device))
 	}
-	guest := startProtocol(t, f, *startupProtocol, devices[3])
+	guest := startProtocol(t, f, devices[3])
 	members := append(slices.Clone(residents), guest)
 	var hostEntry string
 	for i, client := range residents {

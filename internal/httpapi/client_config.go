@@ -24,7 +24,7 @@ func (s *Server) clientConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	origin, err := config.PublicPasskeyOrigin(s.passkeyOrigin)
-	if err != nil || s.clientEndpoints.Validate(origin) != nil {
+	if err != nil {
 		httpresponse.Error(w, http.StatusServiceUnavailable, "CLIENT_CONFIG_UNAVAILABLE", "认证服务地址尚未正确配置")
 		return
 	}
@@ -41,7 +41,7 @@ func (s *Server) clientConfig(w http.ResponseWriter, r *http.Request) {
 		Endpoints       config.ClientEndpoints    `json:"endpoints"`
 		Capabilities    map[string]any            `json:"capabilities"`
 		ClientPolicy    store.ClientVersionPolicy `json:"client_policy"`
-	}{"chirp", 5, origin, store.DefaultRoomID, s.clientEndpoints, map[string]any{
+	}{"chirp", 5, origin, store.DefaultRoomID, config.Endpoints(origin), map[string]any{
 		"registration": !registrationClosed, "device_login": true, "android_native_login": true, "dynamic_rooms": true, "state_events": true, "attachment_protocol": store.AttachmentProtocol,
 		"max_members": 0, "max_room_participants": 0,
 	}, policy})

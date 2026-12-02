@@ -169,13 +169,13 @@ func checkSlowRoomCommand(t *testing.T, f fixture, left, right *engine) {
 	}
 }
 
-func checkQueuedRTCWrite(t *testing.T, m *mediaSession) {
+func checkQueuedRTCWrite(t *testing.T, m *mediaSession, group string) {
 	t.Helper()
 	release, err := m.outbox.acquire(t.Context(), ticks()+3000)
 	ok(t, err)
 	defer release()
 	done := make(chan error, 1)
-	go func() { done <- m.send("stale queued payload", nil) }()
+	go func() { done <- m.sendTo(t.Context(), group, "stale queued payload", nil) }()
 	for limit := time.Now().Add(time.Second); ; {
 		m.outbox.mu.Lock()
 		waiting := len(m.outbox.waiters)
@@ -266,7 +266,7 @@ func TestStagedVoiceSlotAndTimedRetirement(t *testing.T) {
 		b := k.aead.Seal([]byte{0xf8}, iv, []byte{0xff, 0xfe}, []byte{0xf8})
 		return append(append(b, iv...), 12, index)
 	}
-	if out, _ := m.openVoice("speaker", frame(next, 1)); out != nil {
+	if out, _, _ := m.decryptVoice("speaker", frame(next, 1), nil); out != nil {
 		t.Fatal("staged receiver authorized before epoch lease")
 	}
 	ok(t, m.beginSwitch(1))
@@ -280,7 +280,7 @@ func TestStagedVoiceSlotAndTimedRetirement(t *testing.T) {
 	m.grant("generation", 1, ticks()+3000)
 	m.retirePrevious()
 	for i, k := range []*senderKey{old, next} {
-		if out, _ := m.openVoice("speaker", frame(k, byte(i))); out == nil {
+		if out, _, _ := m.decryptVoice("speaker", frame(k, byte(i)), nil); out == nil {
 			t.Fatal("missing overlap", i)
 		}
 	}

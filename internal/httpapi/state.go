@@ -42,9 +42,7 @@ type stateFeed struct {
 
 func newStateFeed() *stateFeed {
 	var id [24]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		panic("system random source unavailable")
-	}
+	rand.Read(id[:])
 	return &stateFeed{current: clientState{ServerID: hex.EncodeToString(id[:])}, streams: make(map[string]chan struct{})}
 }
 

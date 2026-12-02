@@ -6,6 +6,7 @@ import java.io.Closeable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -16,7 +17,7 @@ internal fun String.pairingInputDigits(): String? {
 
 internal fun String.pairingCodeDigits(): String? = pairingInputDigits()?.takeIf { it.length == 12 }
 
-@Serializable internal data class PairRequest(val version: Int = 1, val origin: String,
+@Serializable internal data class PairRequest(@Required val version: Int = 1, val origin: String,
     @SerialName("account_id") val account: String, @SerialName("account_key") val root: String,
     @SerialName("device_key") val key: String, val nonce: String, @SerialName("expires_at") val expires: Long,
     val commitment: String = "", val signature: String = "") {

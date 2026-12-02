@@ -38,12 +38,12 @@ class AccountContinuityTest {
         assertEquals("MEMBER_DISABLED", session(nowSeconds() + 60) { 403 to "MEMBER_DISABLED" }.awaitSessionFailure())
     }
 
-    @Test fun learnedBanTimestampsUpgradeOlderRecordsAndCannotBeRolledBack() {
-        val prior = Ban(1, "account", "Alice", "Alice", "root", "Alice")
-        val dated = prior.copy(createdAt = 100)
-        assertTrue(dated.preserves(prior))
-        assertFalse(prior.preserves(dated))
-        assertFalse(dated.copy(username = "replacement").preserves(prior))
+    @Test fun bansRequireAnImmutableTimestampAndBlockMatchingIdentities() {
+        val dated = Ban(1, "account", "Alice", "Alice", "root", "Alice", 100)
+        val undated = kotlinx.serialization.json.JsonObject(dated.toWire() - "created_at")
+        assertTrue(runCatching { undated.decode<Ban>() }.isFailure)
+        assertTrue(runCatching { dated.copy(createdAt = 0) }.isFailure)
+        assertFalse(dated == dated.copy(createdAt = 101))
         assertTrue(dated.blocks("Alice", "other", "any-device"))
         assertTrue(dated.blocks("other", "root"))
         assertFalse(dated.blocks("other", "another-root"))

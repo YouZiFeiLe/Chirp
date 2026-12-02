@@ -95,6 +95,8 @@ func (e *engine) readAuthBatch(ctx context.Context, roots []string, states map[s
 	if err != nil {
 		return err
 	}
+	// With cursors, the service sends a full batch only if a reader's view changed.
+	viewChanged := false
 	for _, a := range snap.Accounts {
 		v, err := verifyHistory(req, a, snap.IssuedAt, pins[a.Root], e.auth.states[a.Root], e.session.Member.ID)
 		if err != nil {
@@ -103,7 +105,13 @@ func (e *engine) readAuthBatch(ctx context.Context, roots []string, states map[s
 		if a.Root == d.Device.AccountKey && v.Revoked[d.Device.LeafKey()] {
 			return e.denyLocalDevice(v)
 		}
+		if cursors[a.Root].Private != v.private {
+			viewChanged = true
+		}
 		states[a.Root] = v
+	}
+	if headers != nil && envelope.Kind == nil && !viewChanged {
+		return invalid
 	}
 	return nil
 }

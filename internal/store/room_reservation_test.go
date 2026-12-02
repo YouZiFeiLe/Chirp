@@ -2,8 +2,9 @@ package store
 
 import (
 	"errors"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 	"testing"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
 func TestRoomReservationIsolatedUntilCommitted(t *testing.T) {
@@ -15,14 +16,8 @@ func TestRoomReservationIsolatedUntilCommitted(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, path)
-	a, _, err := db.AddMember(ctx, "Alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, _, err := db.AddMember(ctx, "Carol")
-	if err != nil {
-		t.Fatal(err)
-	}
+	a, _ := addTestMember(t, db, "Alice")
+	c, _ := addTestMember(t, db, "Carol")
 	old, err := db.JoinRoom(ctx, c, "room-2", 1, 0)
 	if err != nil {
 		t.Fatal(err)

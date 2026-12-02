@@ -6,12 +6,13 @@ import (
 	"testing"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 )
 
 func TestAdminRoomPasswordIsWriteOnlyAndKeepsCurrentCall(t *testing.T) {
 	db, media, handler := newAdminTestServer(t)
 	ctx := context.Background()
-	m, _, err := db.AddMember(ctx, "Oliver")
+	m, _, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}

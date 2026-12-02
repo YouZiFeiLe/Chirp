@@ -77,12 +77,9 @@ func TestRoomDeletionSerializesWithJoinsAndRevokesEveryAdmission(t *testing.T) {
 	}
 	var members []Member
 	for i := range 32 {
-		m, _, err := db.AddMember(ctx, fmt.Sprintf("朋友 %d", i))
-		if err != nil {
-			t.Fatal(err)
-		}
+		m, _ := addTestMember(t, db, fmt.Sprintf("朋友 %d", i))
 		if _, err := db.JoinRoom(ctx, m, r.RoomID, 1, 0); err != nil {
-			t.Fatal("more than 20 participants rejected", err)
+			t.Fatal("room admission failed", err)
 		}
 		members = append(members, m)
 	}

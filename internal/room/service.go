@@ -18,18 +18,18 @@ type Participant struct {
 	DisplayName string `json:"display_name"`
 }
 
-type Backend interface {
+// DirectoryBackend provides the current set of open SFU rooms and their rosters.
+type DirectoryBackend interface {
+	ListRooms(context.Context) ([]string, error)
 	Participants(context.Context, string) ([]Participant, error)
+}
+
+type Backend interface {
 	EnsureRoom(context.Context, string) error
 }
 
-type RoomLister interface {
-	ListRooms(context.Context) ([]string, error)
-}
-
 type AdminBackend interface {
-	RoomLister
-	Participants(context.Context, string) ([]Participant, error)
+	DirectoryBackend
 	RemoveParticipant(context.Context, string, string) error
 	EndRoom(context.Context, string) error
 }
@@ -54,8 +54,7 @@ func (s *Service) ListRooms(ctx context.Context) ([]string, error) {
 
 func (s *Service) Participants(ctx context.Context, name string) ([]Participant, error) {
 	response, err := s.client.ListParticipants(ctx, &livekit.ListParticipantsRequest{Room: name})
-	var twirpErr twirp.Error
-	if errors.As(err, &twirpErr) && twirpErr.Code() == twirp.NotFound {
+	if twirpErr, ok := errors.AsType[twirp.Error](err); ok && twirpErr.Code() == twirp.NotFound {
 		return []Participant{}, nil
 	}
 	if err != nil {
@@ -84,8 +83,7 @@ func (s *Service) EndRoom(ctx context.Context, name string) error {
 }
 
 func ignoreNotFound(err error) error {
-	var twirpErr twirp.Error
-	if errors.As(err, &twirpErr) && twirpErr.Code() == twirp.NotFound {
+	if twirpErr, ok := errors.AsType[twirp.Error](err); ok && twirpErr.Code() == twirp.NotFound {
 		return nil
 	}
 	return err

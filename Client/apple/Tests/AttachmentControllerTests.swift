@@ -124,6 +124,7 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
         let fixture = fixture
         controller = RoomAttachmentController(cache: cache, makeTransport: { _,_,_ in fixture })
         let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+            "device_identity": fixtureDeviceJSON(),
             "member": ["id": "member_test", "display_name": "Test"],
             "credential": "chirp_" + String(repeating: "c", count: 43),
             "participant_identity": "member_test.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600

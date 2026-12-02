@@ -35,7 +35,6 @@
     <string name="microphone_sending_paused">麦克风暂停发送</string>
     <string name="call_channel">Chirp 语音通话</string>
     <string name="call_notification">Chirp 通话正在进行</string>
-    <string name="listen_off">停止收听</string>
     <string name="back">返回</string>
     <string name="signed_in">已使用 Passkey 登录</string>
     <string name="avatar_change">选择头像</string>

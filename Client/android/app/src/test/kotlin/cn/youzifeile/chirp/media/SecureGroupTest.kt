@@ -178,8 +178,19 @@ class SecureGroupTest {
         worker.cancelAndJoin()
     }
 
-    @Test fun legacyCoordinationKeepsTheOriginalLeaseAndDoesNotStageKeys() = runTest {
-        val service = FakeService(position, smoothRotation = false)
+    @Test fun requiresTheCurrentCoordinatorCapabilities() {
+        val enabled = kotlinx.serialization.json.JsonPrimitive(true)
+        val flags = mapOf("smooth_join" to enabled, "smooth_rotation" to enabled)
+        requireGroupCapabilities(JsonObject(flags))
+        for (name in flags.keys) {
+            assertTrue(runCatching { requireGroupCapabilities(JsonObject(flags - name)) }.isFailure)
+            val disabled = flags + (name to kotlinx.serialization.json.JsonPrimitive(false))
+            assertTrue(runCatching { requireGroupCapabilities(JsonObject(disabled)) }.isFailure)
+        }
+    }
+
+    @Test fun stableRosterRenewsLeasesWithoutStagingNewKeys() = runTest {
+        val service = FakeService(position)
         val native = FakeNative()
         val dispatcher = StandardTestDispatcher(testScheduler)
         val media = TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
@@ -194,7 +205,7 @@ class SecureGroupTest {
     }
 
     @Test fun holdingRetainsMembershipWithoutLeasesAndResumesWithFreshMedia() = runTest {
-        val service = FakeService(position, smoothRotation = false)
+        val service = FakeService(position)
         val held = MutableStateFlow(false)
         val installed = mutableListOf<TestMedia>()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -253,7 +264,8 @@ class SecureGroupTest {
         override fun close() {}
     }
 
-    private class FakeService(val position: GroupPosition, override val smoothRotation: Boolean = true) : GroupServing {
+    private class FakeService(val position: GroupPosition) : GroupServing {
+        override val admissions: SmoothJoinProtocol get() = error("No pending admission")
         override val trustReady = MutableStateFlow(true)
         var verifiedSnapshots = 0
         override suspend fun approve(state: GroupSnapshot, rotation: GroupRotation?): Boolean {

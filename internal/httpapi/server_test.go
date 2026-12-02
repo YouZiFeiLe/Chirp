@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
+
 	"github.com/livekit/protocol/auth"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
@@ -18,11 +20,24 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
+type testMedia interface {
+	room.Backend
+	room.DirectoryBackend
+}
+
+func testServer(db *store.Store, media testMedia, issuer room.Issuer, ws, origin string) *Server {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return New(db, media, Services{
+		Issuer: issuer, LiveKitURL: ws, PublicOrigin: origin, Directory: room.NewDirectory(media, nil, logger),
+	}, logger)
+}
+
 type fakeMedia struct {
 	err     error
 	creates int
 }
 
+func (m *fakeMedia) ListRooms(context.Context) ([]string, error) { return nil, m.err }
 func (m *fakeMedia) Participants(context.Context, string) ([]room.Participant, error) {
 	return []room.Participant{}, m.err
 }
@@ -36,13 +51,13 @@ func TestAuthorizationAndRoomContracts(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, dsn)
-	member, credential, err := db.AddMember(ctx, "朋友甲")
+	member, credential, err := testclient.AddMember(ctx, db, "朋友甲")
 	if err != nil {
 		t.Fatal(err)
 	}
 	media := &fakeMedia{}
 	secret := strings.Repeat("test-secret-", 4)
-	handler := New(db, media, room.Issuer{APIKey: "test-key", APISecret: secret, TTL: 5 * time.Minute}, "wss://rtc.example.com", "https://auth.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, media, room.Issuer{APIKey: "test-key", APISecret: secret, TTL: 5 * time.Minute}, "wss://rtc.example.com", "https://auth.example.com")
 	request := func(method, path, token, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -56,13 +71,13 @@ func TestAuthorizationAndRoomContracts(t *testing.T) {
 		}
 		return w
 	}
-	for _, path := range []string{"/", "/admin", "/api/overview", "/v1/room", "/v1/room/config"} {
+	for _, path := range []string{"/", "/admin", "/api/overview", "/v1/rooms", "/v1/members"} {
 		request("GET", path, credential, "", 404)
 	}
 	request("POST", "/api/members", credential, `{}`, 404)
-	request("GET", "/v1/rooms", "", "", 401)
-	request("GET", "/v1/rooms", "bad-token", "", 401)
-	directory := request("GET", "/v1/rooms", credential, "", 200)
+	request("GET", "/v1/state", "", "", 401)
+	request("GET", "/v1/state", "bad-token", "", 401)
+	directory := request("GET", "/v1/state", credential, "", 200)
 	var listing struct {
 		Rooms []room.Overview `json:"rooms"`
 	}
@@ -169,6 +184,6 @@ func TestAuthorizationAndRoomContracts(t *testing.T) {
 	if err := db.DisableMember(ctx, member.ID); err != nil {
 		t.Fatal(err)
 	}
-	request("GET", "/v1/rooms", credential, "", 403)
+	request("GET", "/v1/state", credential, "", 403)
 	request("POST", "/v1/rooms/friends/join", credential, `{"join_sequence":4}`, 403)
 }

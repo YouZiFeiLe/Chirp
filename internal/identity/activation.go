@@ -44,10 +44,5 @@ func ActivationMessage(origin, accountID, clientID, token, verifier, challenge s
 const ResumptionTokenPrefix = "resume-v1_"
 
 func ResumptionMessage(origin, platform, participant, token, challenge string, device Device) []byte {
-	domain := "Chirp login resumption v1"
-	if !strings.HasPrefix(token, ResumptionTokenPrefix) {
-		// Only previously issued handles use the pre-versioned Apple format.
-		domain = "Chirp Apple login resumption v1"
-	}
-	return Message(domain, origin, platform, participant, Hash([]byte(token)), challenge, device.Hash())
+	return Message("Chirp login resumption v1", origin, platform, participant, Hash([]byte(token)), challenge, device.Hash())
 }

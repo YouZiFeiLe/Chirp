@@ -73,11 +73,8 @@ func (s *Store) CreateRoom(ctx context.Context, name string) (RoomConfig, error)
 	if !validName(name) {
 		return RoomConfig{}, ErrInvalidName
 	}
-	id, err := randomID("room_", 18)
-	if err != nil {
-		return RoomConfig{}, err
-	}
-	if _, err = s.write(ctx, "INSERT INTO room_settings(room_id,display_name) VALUES(?,?)", id, name); err != nil {
+	id := randomID("room_", 18)
+	if _, err := s.write(ctx, "INSERT INTO room_settings(room_id,display_name) VALUES(?,?)", id, name); err != nil {
 		return RoomConfig{}, err
 	}
 	s.changes.StateChanged()
@@ -221,10 +218,7 @@ func (s *Store) JoinRoom(ctx context.Context, m Member, roomID string, sequence,
 	if revision != passwordRevision {
 		return a, ErrRoomPasswordChanged
 	}
-	entry, err := randomID("entry_", 24)
-	if err != nil {
-		return a, err
-	}
+	entry := randomID("entry_", 24)
 	a = RoomAdmission{m.ID, m.LoginID, roomID, entry, sequence, min(m.CredentialExpiresAt, time.Now().Add(AdmissionTTL).Unix())}
 	if err = activateAdmission(ctx, tx, a); err != nil {
 		return a, err

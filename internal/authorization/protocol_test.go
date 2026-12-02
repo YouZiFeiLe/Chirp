@@ -1,6 +1,8 @@
 package authorization
 
 import (
+	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -9,6 +11,23 @@ import (
 )
 
 const testOrigin = "https://fixture.test:443"
+
+func replay(account Account) (*State, error) {
+	h, err := newHistory(account.Root)
+	if err != nil {
+		return nil, err
+	}
+	for _, record := range account.Records {
+		data, err := json.Marshal(record)
+		if err != nil {
+			return nil, err
+		}
+		if err = h.add(testOrigin, record, len(data)); err != nil {
+			return nil, err
+		}
+	}
+	return h.state, nil
+}
 
 func signedEvent(state *State, signer testidentity.Client, operation, target string, social *identity.SocialEvent) Event {
 	event := Event{Origin: testOrigin, Version: state.Version + 1, PreviousHash: state.Head,
@@ -60,7 +79,7 @@ func TestRevocationCutsOffNewAuthorityButPreservesRegisteredChildren(t *testing.
 	if state.Apply(signedEvent(state, old, "social", "", &social), now) == nil {
 		t.Fatal("revoked signer granted fresh trust")
 	}
-	replayed, err := Replay(testOrigin, account)
+	replayed, err := replay(account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +108,7 @@ func TestHistoryPreservesOnlyOperationsCommittedWhileAuthorized(t *testing.T) {
 	social.Signature = identity.Sign(other.Key, social.Message())
 	appendEvent(signedEvent(state, other, "social", "", &social))
 	appendEvent(signedEvent(state, owner, "revoke", other.Device.LeafKey(), nil))
-	verified, err := Replay(testOrigin, Account{Root: owner.Device.AccountKey, Records: records})
+	verified, err := replay(Account{Root: owner.Device.AccountKey, Records: records})
 	if err != nil || len(verified.Social) != 1 {
 		t.Fatalf("historical trust lost: %v", err)
 	}
@@ -99,9 +118,9 @@ func TestHistoryPreservesOnlyOperationsCommittedWhileAuthorized(t *testing.T) {
 	if state.Apply(signedEvent(state, other, "social", "", &social), now) == nil {
 		t.Fatal("new record accepted after revocation")
 	}
-	changed := append([]Record(nil), records...)
+	changed := slices.Clone(records)
 	changed[2].Event.PreviousHash = ""
-	if _, err = Replay(testOrigin, Account{Root: owner.Device.AccountKey, Records: changed}); err == nil {
+	if _, err = replay(Account{Root: owner.Device.AccountKey, Records: changed}); err == nil {
 		t.Fatal("modified history accepted")
 	}
 }

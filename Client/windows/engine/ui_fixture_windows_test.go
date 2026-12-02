@@ -61,7 +61,7 @@ func TestLocalWinUIDesktop(t *testing.T) {
 	account := f.account(t, "Desktop")
 	e, _ := f.client(t)
 	file := f.enroll(t, e, account, false)
-	handler, err := passkeyhttp.New(f.db, config.PasskeyConfig{RPID: "localhost", Origins: []string{f.origin}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := passkeyhttp.New(f.db, config.Config{PublicOrigin: f.origin}.Passkey(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ok(t, err)
 	f.mux.HandleFunc("POST /api/client/device/poll", func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(io.LimitReader(r.Body, 4097))

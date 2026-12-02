@@ -10,6 +10,26 @@ import org.junit.Test
 class IdentityVectorTest {
     private fun vector(name: String) = javaClass.getResourceAsStream("/$name")!!.use { parseObject(it.readBytes()) }
 
+    @Test fun incompleteRecoveryRecordsAreNeverRebuiltOrOverwritten() = kotlinx.coroutines.test.runTest {
+        val backup = ByteArray(71)
+        val current = SetupRecord(backup = base64(backup), backupRoot = base64(ByteArray(32)),
+            exported = true, confirmed = true, confirmedDigest = digest(backup))
+        val record = current.toWire()
+        val vault = object : IdentityStorage {
+            var contents = record.toString()
+            override suspend fun read(scope: String) = contents
+            override suspend fun write(scope: String, contents: String) { error("Unexpected identity write") }
+        }
+        assertEquals(current, IdentitySetup.loadRecord(vault, "test"))
+        for (field in listOf("backupRoot", "confirmedDigest", "active", "candidate")) {
+            vault.contents = kotlinx.serialization.json.JsonObject(record - field).toString()
+            val error = runCatching { IdentitySetup.loadRecord(vault, "test") }.exceptionOrNull()
+            assertEquals("IDENTITY_STORAGE_INVALID", (error as? ChirpException)?.code)
+        }
+        assertThrows(ChirpException::class.java) { current.copy(backupRoot = null) }
+        assertThrows(ChirpException::class.java) { current.copy(confirmedDigest = "wrong") }
+    }
+
     @Test fun serverClockSkewDoesNotExtendDeviceActivation() {
         val now = 10_000L
         val grant = IdentityGrant("token", "account", "name", "origin", "", now + 302)
@@ -35,7 +55,11 @@ class IdentityVectorTest {
 
     @Test fun pairingTranscriptMatchesSharedVector() {
         val sample = vector("device-pairing-v1.json")
-        val request = sample.obj("request").decode<PairRequest>()
+        val fields = sample.obj("request")
+        assertThrows(kotlinx.serialization.SerializationException::class.java) {
+            kotlinx.serialization.json.JsonObject(fields - "version").decode<PairRequest>()
+        }
+        val request = fields.decode<PairRequest>()
         verifySignature(request.key,request.signature,request.message())
         assertEquals(sample.text("context"),request.context())
         assertEquals(sample.text("request_digest"),request.hash())

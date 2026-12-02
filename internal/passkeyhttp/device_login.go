@@ -11,17 +11,6 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-func nativeClientEndpoint(path string) bool {
-	switch path {
-	case "/api/client/resume/challenge", "/api/client/resume/complete":
-		return true
-	case "/api/client/exchange", "/api/client/device/start", "/api/client/device/poll", "/api/client/device/cancel", "/api/client/identity/challenge", "/api/client/identity/complete", "/api/client/identity/pairing/start", "/api/client/identity/pairing/action":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *Server) deviceStart(w http.ResponseWriter, r *http.Request) {
 	client, err := clienthttp.Identity(r)
 	if err != nil {
@@ -40,13 +29,7 @@ func (s *Server) deviceStart(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &request) {
 		return
 	}
-	clientID := store.ClientID
-	switch client.Platform {
-	case store.WindowsClientPlatform:
-		clientID = store.WindowsClientID
-	case store.AndroidClientPlatform:
-		clientID = store.AndroidClientID
-	}
+	clientID := client.ClientID()
 	if request.ClientID != clientID || request.CodeChallengeMethod != "S256" {
 		s.fail(w, r, store.ErrInvalidDeviceAuthorization)
 		return
@@ -56,7 +39,7 @@ func (s *Server) deviceStart(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	uri := s.config.DeviceVerificationURL + "?" + url.Values{"request": {device.RequestID}}.Encode()
+	uri := s.config.Origin + "/device?" + url.Values{"request": {device.RequestID}}.Encode()
 	logging.Request(r, s.logger).Info("Device login started", "event", "auth.device_started", "platform", client.Platform)
 	httpresponse.JSON(w, http.StatusCreated, struct {
 		store.DeviceAuthorization
@@ -80,14 +63,8 @@ func (s *Server) devicePoll(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &proof) {
 		return
 	}
-	clientID := store.ClientID
-	switch client.Platform {
-	case store.WindowsClientPlatform:
-		clientID = store.WindowsClientID
-	case store.AndroidClientPlatform:
-		clientID = store.AndroidClientID
-	}
-	setup, err := s.db.BeginIdentitySetup(r.Context(), proof.RequestID, proof.Verifier, clientID, s.setupOrigin(), client, true)
+	clientID := client.ClientID()
+	setup, err := s.db.BeginIdentitySetup(r.Context(), proof.RequestID, proof.Verifier, clientID, s.config.Origin, client, true)
 	if errors.Is(err, store.ErrDeviceAuthorizationPending) {
 		httpresponse.JSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return

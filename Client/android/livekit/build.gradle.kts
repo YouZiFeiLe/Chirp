@@ -31,7 +31,7 @@ abstract class PrepareLiveKit @Inject constructor(
         val source = sources.singleFile
         val sha = MessageDigest.getInstance("SHA-256").digest(source.readBytes())
             .joinToString("") { "%02x".format(it) }
-        check(sha == "3b6f3edebade43100dc25eadad0ecfa951259d156f8a7e0912dc16e3d49c8869") {
+        check(sha == "d13f645c7de86cfd6cb8531cc56de10f4e35629e5abe2e2a4be77a6229f86ced") {
             "Unexpected LiveKit sources archive"
         }
         files.sync {
@@ -50,14 +50,20 @@ val upstreamSources = configurations.create("upstreamSources") {
     isTransitive = false
     isCanBeConsumed = false
 }
+val livekitVersion = libs.versions.livekit.get()
 val prepareLiveKit = tasks.register<PrepareLiveKit>("prepareLiveKit") {
+    val patch = rootProject.file("patches/livekit-$livekitVersion.patch")
+    check(rootProject.fileTree("patches") { include("livekit-*.patch") }.files == setOf(patch)) {
+        "Keep only ${patch.name} for the LiveKit version in gradle/libs.versions.toml"
+    }
     sources.from(upstreamSources)
-    hardeningPatch.set(rootProject.file("patches/livekit-2.30.0.patch"))
+    hardeningPatch.set(patch)
     output.set(layout.buildDirectory.dir("generated/livekit"))
 }
 
 android {
     namespace = "io.livekit.android"
+    buildToolsVersion = libs.versions.buildTools.get()
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
@@ -85,19 +91,19 @@ kotlin {
 }
 
 dependencies {
-    add(upstreamSources.name, "io.livekit:livekit-android:${libs.versions.livekit.get()}:sources@jar")
-    api("io.github.webrtc-sdk:android-prefixed:150.7871.08")
-    api("com.github.davidliu:audioswitch:039a35aefab7747c557242fa216c9ea11743b604")
-    api("com.vdurmont:semver4j:3.1.0")
-    api("com.google.protobuf:protobuf-javalite:4.36.2")
+    add(upstreamSources.name, "io.livekit:livekit-android:$livekitVersion:sources@jar")
+    api(libs.webrtc)
+    api(libs.audioswitch)
+    api(libs.semver4j)
+    api(libs.protobuf.javalite)
     implementation(libs.okhttp)
     implementation(libs.coroutines)
     implementation(libs.serialization)
     implementation(libs.core)
-    implementation("io.livekit:livekit-ffi-android:0.15.0")
-    implementation("com.auth0.android:jwtdecode:2.1.0")
-    implementation("javax.sip:android-jain-sip-ri:1.3.0-91")
-    implementation("com.google.dagger:dagger:2.60.1")
+    implementation(libs.livekit.ffi)
+    implementation(libs.jwtdecode)
+    implementation(libs.jain.sip)
+    implementation(libs.dagger)
     testImplementation(libs.junit)
     constraints {
         api(libs.jetbrains.annotations)

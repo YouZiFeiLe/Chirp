@@ -76,7 +76,9 @@ internal fun AudioSettingsForm(audio: AudioState, call: CallState, back: () -> U
         SettingsGroup(stringResource(R.string.voice_activation), inset = true) {
             AudioToggle(stringResource(R.string.voice_activation_enable), audio.activation) { configure(enabled = it) }
             Text(stringResource(R.string.voice_threshold, audio.threshold.toInt()))
-            Slider(audio.threshold, { configure(threshold = it) }, valueRange = -80f..-10f, steps = 69, enabled = audio.activation)
+            val threshold = rememberSliderState(value = audio.threshold, steps = 69, trackRange = -80f..-10f)
+            threshold.value = audio.threshold
+            Slider(threshold, { configure(threshold = it) }, enabled = audio.activation)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 SettingsDescription(stringResource(R.string.more_sensitive))
                 SettingsDescription(stringResource(R.string.more_quiet))
@@ -197,7 +199,9 @@ internal fun MemberAudioDialog(member: RoomMember, call: CallState, model: CallC
             HorizontalDivider()
             Text(stringResource(R.string.member_volume, (volume * 100).toInt()), style = MaterialTheme.typography.titleSmall)
             SettingsDescription(stringResource(R.string.volume_local_help))
-            Slider(volume, { model.setMemberVolume(member.identity, it) }, valueRange = 0f..2f, steps = 39)
+            val level = rememberSliderState(value = volume, steps = 39, trackRange = 0f..2f)
+            level.value = volume
+            Slider(level, { model.setMemberVolume(member.identity, it) })
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton({ model.toggleMemberMute(member.identity) }) {
                     Text(stringResource(if (volume == 0f) R.string.member_restore_volume else R.string.member_local_mute))

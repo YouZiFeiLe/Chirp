@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -49,7 +51,7 @@ func TestDirectoryIncludesDevicesStillVerifying(t *testing.T) {
 	testdb.SeedRooms(t, dsn)
 	join := func(name, roomID string) Participant {
 		t.Helper()
-		member, _, err := db.AddMember(ctx, name)
+		member, _, err := testclient.AddMember(ctx, db, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +71,7 @@ func TestDirectoryIncludesDevicesStillVerifying(t *testing.T) {
 		}
 		return nil
 	}
-	directory := NewDirectory(media, groupIdentities)
+	directory := NewDirectory(media, groupIdentities, slog.Default())
 	check := func(want ...Participant) {
 		t.Helper()
 		rooms, err := directory.Rooms(ctx, db, "protocol")
@@ -83,7 +85,7 @@ func TestDirectoryIncludesDevicesStillVerifying(t *testing.T) {
 	}
 	check(a, b, c)
 	media.lists["friends"] = []Participant{a}
-	directory = NewDirectory(media, groupIdentities)
+	directory = NewDirectory(media, groupIdentities, slog.Default())
 	check(a, b, c)
 	// Signaling-only presence changes even while the SFU snapshot is cached.
 	live = []string{b.ID}
@@ -99,7 +101,7 @@ func TestDirectoryCoalescesAndFiltersStaleRoomEntries(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, dsn)
-	member, _, err := db.AddMember(ctx, "Latest name")
+	member, _, err := testclient.AddMember(ctx, db, "Latest name")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,12 +114,10 @@ func TestDirectoryCoalescesAndFiltersStaleRoomEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	media := &directoryMedia{lists: map[string][]Participant{"friends": {{ID: old.Identity(), DisplayName: "stale"}}, "room-2": {{ID: current.Identity(), DisplayName: "Old nickname"}}}, unavailable: "room-4"}
-	directory := NewDirectory(media, nil)
+	directory := NewDirectory(media, nil, slog.Default())
 	var wg sync.WaitGroup
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			rooms, err := directory.Rooms(ctx, db, "protocol")
 			if err != nil {
 				t.Error(err)
@@ -126,7 +126,7 @@ func TestDirectoryCoalescesAndFiltersStaleRoomEntries(t *testing.T) {
 			if len(rooms) != 5 || len(rooms[0].Participants) != 0 || len(rooms[1].Participants) != 1 || rooms[1].Participants[0].DisplayName != "Latest name" || rooms[3].Participants != nil || rooms[3].MediaStatus != "unavailable" {
 				t.Error("directory leaked stale entries or hid failure", rooms)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if media.calls.Load() != 3 || media.discoveries.Load() != 1 {
@@ -178,7 +178,7 @@ func (m *changingDirectoryMedia) Participants(ctx context.Context, id string) ([
 
 func TestDirectoryKeepsInvalidationRacingARefresh(t *testing.T) {
 	media := &changingDirectoryMedia{entered: make(chan struct{}), release: make(chan struct{})}
-	directory := NewDirectory(media, nil)
+	directory := NewDirectory(media, nil, slog.Default())
 	configs := []store.RoomConfig{{RoomID: "friends"}}
 	finished := make(chan struct{})
 	go func() {

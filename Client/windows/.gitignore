@@ -1,3 +1,44 @@
+# Rust
 /audio/target/
-/tests/bin/
-/tests/obj/
+
+# WinUI app and desktop tests
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+_ReSharper*/
+*.dotCover
+artifacts/
+Generated\ Files/
+*_wpftmp.csproj
+
+# Build logs and test results
+[Ll]og/
+[Ll]ogs/
+*.binlog
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+
+# NuGet and packaging output
+*.nupkg
+*.snupkg
+*.nuget.props
+*.nuget.targets
+project.lock.json
+AppPackages/
+BundleArtifacts/
+*.msix
+*.msixupload
+*.appx
+*.appxbundle
+*.appxupload
+publish/
+*.pubxml
+PublishScripts/

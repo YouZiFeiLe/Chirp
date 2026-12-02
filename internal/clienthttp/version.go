@@ -1,5 +1,5 @@
 // Package clienthttp shares version metadata and rejection responses between
-// public discovery and the independent Passkey login service.
+// discovery and Passkey login.
 package clienthttp
 
 import (
@@ -28,8 +28,7 @@ func Identity(r *http.Request) (store.ClientIdentity, error) {
 
 // WriteError returns false only for operational errors owned by the service.
 func WriteError(w http.ResponseWriter, err error) bool {
-	var update *store.ClientUpdateRequired
-	if errors.As(err, &update) {
+	if update, ok := errors.AsType[*store.ClientUpdateRequired](err); ok {
 		httpresponse.JSON(w, http.StatusForbidden, struct {
 			Error  map[string]string         `json:"error"`
 			Policy store.ClientVersionPolicy `json:"client_policy"`

@@ -50,15 +50,6 @@ struct APIClient: Sendable {
         self.uploadSession = HTTPDataSession(configuration: configuration)
     }
 
-    func me() async throws -> MemberInfo { try await request("v1/me") }
-    func profile() async throws -> MemberProfile {
-        let profile: MemberProfile = try await request("v1/me")
-        return try profile.validated()
-    }
-    func profiles() async throws -> [MemberProfile] {
-        let response: MemberProfilesResponse = try await request("v1/members")
-        return try response.validatedMembers()
-    }
     func rename(_ name: String) async throws -> MemberProfile {
         struct Rename: Encodable { let display_name: String }
         let profile: MemberProfile = try await request("v1/me", method: "PATCH", body: JSONEncoder().encode(Rename(display_name: name)))
@@ -83,19 +74,13 @@ struct APIClient: Sendable {
     func identityBlacklist() async throws -> [BlacklistRecord] { try await request("v1/identity/blacklist") }
     func identityDevices() async throws -> [RegisteredIdentityDevice] { try await request("v1/identity/devices") }
     func renameIdentityDevice(_ key: String, name: String) async throws {
-        struct Body: Encodable { let name: String }; _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "PATCH", body: JSONEncoder().encode(Body(name: name)))
+        struct Body: Encodable { let name: String }
+        _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "PATCH", body: JSONEncoder().encode(Body(name: name)), status: 204)
     }
-    func revokeIdentityDevice(_ key: String) async throws { _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "DELETE") }
-    func socialEvents(after version: Int64) async throws -> [SocialIdentityEvent] { try await request("v1/identity/social/\(version)") }
-    func appendSocial(_ event: SocialIdentityEvent) async throws { _ = try await send("v1/identity/social", method: "POST", body: JSONEncoder().encode(event)) }
+    func revokeIdentityDevice(_ key: String) async throws { _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "DELETE", status: 204) }
     func identitySignals(after sequence: Int64) async throws -> [RoutedIdentitySignal] { try await request("v1/identity/signals/\(sequence)") }
-    func sendIdentitySignal(_ signal: IdentitySignal) async throws { _ = try await send("v1/identity/signals", method: "POST", body: JSONEncoder().encode(signal)) }
+    func sendIdentitySignal(_ signal: IdentitySignal) async throws { _ = try await send("v1/identity/signals", method: "POST", body: JSONEncoder().encode(signal), status: 204) }
     private static func routeKey(_ key: String) -> String { key.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
-    func rooms() async throws -> RoomsResponse { try await request("v1/rooms") }
-    func roomIdentityPolicy(roomID: String) async throws -> V5RoomPolicy { try await request("v1/rooms/\(roomID)/identity-policy") }
-    func publishRoomIdentityPolicy(_ policy: V5RoomPolicy) async throws -> V5RoomPolicy {
-        try await request("v1/rooms/\(policy.roomID)/identity-policy", method: "PUT", body: JSONEncoder().encode(policy))
-    }
     func state() async throws -> ClientStateSnapshot {
         let (data, _) = try await send("v1/state")
         guard data.count <= 2 * 1_024 * 1_024 else { throw ClientFailure(.invalidResponse) }
@@ -131,8 +116,7 @@ struct APIClient: Sendable {
 
     // No call teardown happens here. Only a fully validated admission may be
     // handed to CallController for a switch; preflight and admission errors throw.
-    func authorizeRoom(roomID: String, sequence: Int64, login: ClientSession, password: String?) async throws -> JoinResponse {
-        let check = try await preflight(roomID: roomID, sequence: sequence, password: password)
+    func completeJoin(_ check: RoomPreflight, roomID: String, sequence: Int64, login: ClientSession) async throws -> JoinResponse {
         try Task.checkCancellation()
         try check.validate(roomID: roomID, sequence: sequence, login: login)
         let response = try await join(roomID: roomID, sequence: sequence, proof: check.proof)
@@ -155,7 +139,7 @@ struct APIClient: Sendable {
         struct Token: Decodable { let room_id: String; let entry_id: String; let participant_identity: String; let token: String; let expires_at: String }
         let value: Token = try await request("v1/rooms/\(admission.roomID)/media-token", body: JSONEncoder().encode(Body(entry_id: admission.entryID)))
         guard value.room_id == admission.roomID, value.entry_id == admission.entryID, value.participant_identity == admission.identity,
-              let expires = ISO8601DateFormatter().date(from: value.expires_at), expires > Date(), !value.token.isEmpty else { throw ClientFailure(.invalidAdmission) }
+              let expires = try? Date.ISO8601FormatStyle().parse(value.expires_at), expires > Date(), !value.token.isEmpty else { throw ClientFailure(.invalidAdmission) }
         return value.token
     }
     func leave(_ admission: RoomAdmission) async throws {
@@ -183,7 +167,7 @@ struct APIClient: Sendable {
     }
 
     private func send(_ path: String, method: String? = nil, body: Data? = nil,
-                      contentType: String = "application/json", accept: String = "application/json", operation: StaticString = #function) async throws -> (Data, HTTPURLResponse) {
+                      contentType: String = "application/json", accept: String = "application/json", status: Int = 200, operation: StaticString = #function) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
@@ -203,6 +187,7 @@ struct APIClient: Sendable {
             if failure.code.hasPrefix("ROOM_") { throw APIError.roomAccess(failure) }
             throw failure
         }
+        guard response.statusCode == status else { throw ClientFailure(.invalidResponse) }
         return (data, response)
     }
 }

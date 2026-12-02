@@ -19,7 +19,7 @@ import (
 )
 
 // Three independent Windows protocol processes and a real loopback SFU.
-// The control changes only capability discovery; both runs use the same builds.
+// The control requests ordinary admission after reservation.
 func TestSmoothJoinVoiceLatency(t *testing.T) {
 	if *startupProtocol == "" {
 		t.Skip("set -chirp-startup-protocol to measure the three Windows clients")
@@ -33,25 +33,75 @@ func TestSmoothJoinVoiceLatency(t *testing.T) {
 	}
 }
 
-// Simulate the previous server's capability document for compatibility tests.
-func withoutSmoothJoin(handler http.Handler) http.Handler {
+// Return the current protocol's ordinary admission decision at preparation.
+func ordinaryAdmission(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/config") && strings.Contains(r.URL.Path, "/group/") {
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, r)
-			var cfg map[string]any
-			if rec.Code == 200 && json.Unmarshal(rec.Body.Bytes(), &cfg) == nil {
-				delete(cfg, "smooth_join")
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(cfg)
+		if strings.HasSuffix(r.URL.Path, "/action") {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "invalid action", http.StatusBadRequest)
 				return
 			}
-			w.WriteHeader(rec.Code)
-			_, _ = w.Write(rec.Body.Bytes())
-			return
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			var q group.Request
+			if json.Unmarshal(data, &q) == nil && q.Operation == "admit_prepare" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(group.Snapshot{Protocol: group.Protocol, RoomID: q.RoomID, ServerID: q.ServerID, JoinStatus: "fallback"})
+				return
+			}
 		}
 		handler.ServeHTTP(w, r)
 	})
+}
+
+func TestRoomRequiresCurrentServerFields(t *testing.T) {
+	requireNative(t)
+	_, signer, err := ed25519.GenerateKey(nil)
+	ok(t, err)
+	var missing atomic.Value
+	missing.Store("")
+	var admissions atomic.Int32
+	f := serviceWithHTTP(t, "ws://127.0.0.1:9000", signer, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/reserve") || strings.HasSuffix(r.URL.Path, "/join") {
+				admissions.Add(1)
+				http.Error(w, "unexpected admission", http.StatusBadRequest)
+				return
+			}
+			field := missing.Load().(string)
+			if field == "" || !(strings.HasSuffix(r.URL.Path, "/config") || r.URL.Path == "/v1/state") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			var reply obj
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &reply) != nil {
+				t.Error("invalid room fixture")
+				http.Error(w, "invalid room fixture", http.StatusInternalServerError)
+				return
+			}
+			if field == "description" {
+				delete(reply["rooms"].([]any)[0].(map[string]any), field)
+			} else {
+				delete(reply, field)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reply)
+		})
+	})
+	client, _ := f.client(t)
+	f.enroll(t, client, f.account(t, "Maple"), false)
+	missing.Store("description")
+	if _, err := client.handle(f.ctx, command{Op: "state"}); !errors.Is(err, invalid) {
+		t.Fatal("accepted a directory without room descriptions", err)
+	}
+	for _, field := range []string{"smooth_join", "smooth_rotation"} {
+		missing.Store(field)
+		if err := client.joinRoom(f.ctx, store.DefaultRoomID, ""); !errors.Is(err, invalid) || admissions.Load() != 0 {
+			t.Fatal("attempted admission without", field, err)
+		}
+	}
 }
 
 func measureTrustedJoin(t *testing.T, smooth bool) {
@@ -66,7 +116,7 @@ func measureTrustedJoin(t *testing.T, smooth bool) {
 	newPacket := append([]byte{oldPacket[0] | 3, 1}, oldPacket[1:]...)
 	f := serviceWithHTTP(t, startSFU(t), signer, func(handler http.Handler) http.Handler {
 		if !smooth {
-			handler = withoutSmoothJoin(handler)
+			handler = ordinaryAdmission(handler)
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if *startupHTTPDelay > 0 {
@@ -228,7 +278,7 @@ func startJoinClients(t *testing.T, f fixture, missingTrust bool) []*startupClie
 	}
 	var clients []*startupClient
 	for _, d := range devices {
-		clients = append(clients, startProtocol(t, f, *startupProtocol, d))
+		clients = append(clients, startProtocol(t, f, d))
 	}
 	return clients
 }

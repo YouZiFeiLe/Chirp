@@ -10,7 +10,7 @@ import (
 )
 
 func TestRevisionHintsAndHeartbeatsNeverSubstituteForLease(t *testing.T) {
-	h := NewHub("friends", DefaultPolicy())
+	h := newHub("friends", DefaultPolicy(), testOrigin, nil)
 	now := time.Now()
 	h.now = func() time.Time { return now }
 	a := peer("a")
@@ -48,12 +48,12 @@ func TestRevisionHintsAndHeartbeatsNeverSubstituteForLease(t *testing.T) {
 		t.Fatal("current installed round cannot renew")
 	}
 	r.Revision--
-	if _, err := h.Apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrStale) {
+	if _, err := h.apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrStale) {
 		t.Fatal("stale revision obtained lease", err)
 	}
 	r.Revision = s.Revision
 	r.Confirmation = publicBlob(31)
-	if _, err := h.Apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrStale) {
+	if _, err := h.apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrStale) {
 		t.Fatal("wrong confirmation obtained lease", err)
 	}
 	s = apply(t, h, a, roundRequest(s, "refresh"))
@@ -74,34 +74,34 @@ func TestRevisionHintsAndHeartbeatsNeverSubstituteForLease(t *testing.T) {
 }
 
 func TestMemberRequestBudgetDoesNotEvictOtherMembersOrResetOnLogin(t *testing.T) {
-	h := NewHub("friends", DefaultPolicy())
+	h := newHub("friends", DefaultPolicy(), testOrigin, nil)
 	now := time.Now()
 	h.now = func() time.Time { return now }
 	a, b := peer("a"), peer("b")
 	s := complete(t, h, a, b)
 	r := roundRequest(s, "snapshot")
 	for len(h.used[a.member.ID]) < 512 {
-		if _, err := h.Apply(a.member, a.key, randomID(), r); err != nil {
+		if _, err := h.apply(a.member, a.key, randomID(), r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := h.Apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrBudget) {
+	if _, err := h.apply(a.member, a.key, randomID(), r); !errors.Is(err, ErrBudget) {
 		t.Fatal("unbounded member ledger", err)
 	}
-	if _, err := h.Apply(b.member, b.key, randomID(), r); err != nil {
+	if _, err := h.apply(b.member, b.key, randomID(), r); err != nil {
 		t.Fatal("another member lost its budget", err)
 	}
 	a.member.LoginID = "login_replaced"
-	if _, err := h.Apply(a.member, a.key, randomID(), Request{RoomID: h.roomID, EntryID: testEntryID, ServerID: h.ServerID(), Operation: "join"}); !errors.Is(err, ErrBudget) {
+	if _, err := h.apply(a.member, a.key, randomID(), Request{RoomID: h.roomID, EntryID: testEntryID, ServerID: h.serverID, Operation: "join"}); !errors.Is(err, ErrBudget) {
 		t.Fatal("login reset flood budget", err)
 	}
-	if len(h.Identities()) != 2 {
+	if len(h.identities()) != 2 {
 		t.Fatal("flood evicted group members")
 	}
 	h.policy.HeartbeatTimeout = time.Hour
 	h.policy.TransitionTimeout = time.Hour
 	now = now.Add(2*time.Minute + time.Second)
-	if _, err := h.Apply(b.member, b.key, randomID(), r); err != nil {
+	if _, err := h.apply(b.member, b.key, randomID(), r); err != nil {
 		t.Fatal("expired nonce budget did not recover", err)
 	}
 	if h.usedCount != 1 {
@@ -119,7 +119,7 @@ func TestMemberRequestBudgetDoesNotEvictOtherMembersOrResetOnLogin(t *testing.T)
 }
 
 func TestStreamReplacementAndCleanupAreBoundToTheirOwnRegistration(t *testing.T) {
-	h := NewHub("friends", DefaultPolicy())
+	h := newHub("friends", DefaultPolicy(), testOrigin, nil)
 	one, removeOne := h.registerStream("identity")
 	two, removeTwo := h.registerStream("identity")
 	select {

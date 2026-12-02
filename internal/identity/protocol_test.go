@@ -1,7 +1,6 @@
 package identity_test
 
 import (
-	"encoding/base64"
 	"testing"
 	"time"
 
@@ -9,7 +8,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
-func TestCertificateDelegationAndPossession(t *testing.T) {
+func TestCertificateDelegation(t *testing.T) {
 	owner := testidentity.New("owner")
 	child := testidentity.Child(owner, "new-device", false)
 	if err := child.Device.Validate(time.Now()); err != nil {
@@ -19,49 +18,30 @@ func TestCertificateDelegationAndPossession(t *testing.T) {
 	if grandchild.Device.Validate(time.Now()) == nil {
 		t.Fatal("device without enrollment permission issued a certificate")
 	}
-	proof := child.Login("chirp-apple", "authorization", "verifier")
-	if proof.Validate("chirp-apple", "authorization", "verifier", time.Now()) != nil {
-		t.Fatal("valid login failed")
-	}
-	if proof.Validate("chirp-apple", "other-authorization", "verifier", time.Now()) == nil {
-		t.Fatal("cross-authorization replay accepted")
-	}
-	proof.Device = owner.Device
-	if proof.Validate("chirp-apple", "authorization", "verifier", time.Now()) == nil {
-		t.Fatal("copied public identity authenticated without private key")
-	}
 }
 
-func TestRoomPolicyRevocationIsLimitedToTheExactLeaf(t *testing.T) {
-	owner := testidentity.New("room-owner")
-	bob := testidentity.New("bob")
-	impostor := testidentity.New("impostor")
-	policy := owner.Policy("https://example.test", "friends", bob)
-	if policy.Validate(time.Now()) != nil {
-		t.Fatal("valid policy failed")
-	}
-	if policy.Allows(impostor.Device, time.Now()) == nil {
-		t.Fatal("unapproved account admitted")
-	}
-	child := testidentity.Child(bob, "bob-child", true)
-	key, _ := base64.StdEncoding.DecodeString(bob.Device.LeafKey())
-	policy.RevokedDevices = []string{identity.Hash(key)}
-	policy.Signature = identity.Sign(owner.Key, policy.Message())
-	if policy.Allows(child.Device, time.Now()) != nil {
-		t.Fatal("registered child lost independent identity")
-	}
-	if policy.Allows(bob.Device, time.Now()) == nil {
-		t.Fatal("revoked leaf survived")
-	}
-	policy.Members = append(policy.Members, impostor.Device.AccountKey)
-	if policy.Validate(time.Now()) == nil {
-		t.Fatal("server changed signed membership")
+func TestRoomContextRejectsPolicyOverrides(t *testing.T) {
+	for name, change := range map[string]func(*identity.RoomPolicy){
+		"owner":       func(p *identity.RoomPolicy) { p.OwnerKey = "owner" },
+		"members":     func(p *identity.RoomPolicy) { p.Members = []string{"member"} },
+		"revocations": func(p *identity.RoomPolicy) { p.RevokedDevices = []string{"device"} },
+		"room":        func(p *identity.RoomPolicy) { p.RoomID = "other" },
+		"version":     func(p *identity.RoomPolicy) { p.Version++ },
+		"signature":   func(p *identity.RoomPolicy) { p.Signature = "extra" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			policy := identity.MutualRoom("https://example.test:443", "friends")
+			change(&policy)
+			if policy.Validate() == nil {
+				t.Fatal("accepted a modified room context")
+			}
+		})
 	}
 }
 
 func TestEntryBindingCannotBeMovedAcrossIdentitiesRoomsOrMLSKeys(t *testing.T) {
 	owner := testidentity.New("entry-owner")
-	policy := owner.Policy("https://example.test", "friends")
+	policy := identity.MutualRoom("https://example.test:443", "friends")
 	binding := owner.Binding(policy, "member.login.entry", owner.Device.LeafKey())
 	if binding.Validate(policy, time.Now()) != nil {
 		t.Fatal("valid binding failed")

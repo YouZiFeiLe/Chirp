@@ -283,7 +283,7 @@ internal class RoomTrust(private val account: AccountIdentity, private val entry
             entry.identity,m.identity,kind,payload,nowSeconds()+120,account.local.device)
         val body = s.copy(signature = account.local.sign(s.message())).toWire()
         try {
-            account.session.http.json(account.session.api("identity","signals").request(account.session.login.credential).jsonPost(body).build(),setOf(204,200), operation = LogEvent.sendSignal)
+            account.session.http.json(account.session.api("identity","signals").request(account.session.login.credential).jsonPost(body).build(),setOf(204), operation = LogEvent.sendSignal)
         } catch (e: ChirpException) {
             // The server can remove the recipient's admission before our signed roster changes.
             if (kind == "trust" && e.status == 403 && e.code == "DEVICE_IDENTITY_REQUIRED")

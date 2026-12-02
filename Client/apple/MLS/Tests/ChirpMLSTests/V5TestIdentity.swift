@@ -18,12 +18,6 @@ struct V5TestIdentity: Sendable {
         certificate.signature = try V5Crypto.sign(root.rawRepresentation, certificate.message)
         device = V5Device(accountKey: account, certificates: [certificate])
     }
-    func policy(origin: String, roomID: String, others: [V5TestIdentity] = []) throws -> V5RoomPolicy {
-        let now = Int64(Date().timeIntervalSince1970)
-        var policy = V5RoomPolicy(origin: origin, roomID: roomID, trustID: V5Crypto.hash(Data("\(origin)/\(roomID)".utf8)), ownerKey: device.accountKey, version: 1, previousHash: "", members: Array(Set([device.accountKey] + others.map { $0.device.accountKey })).sorted(), revokedDevices: [], notBefore: now - 1, notAfter: now + V5Crypto.policyLifetime - 1, signer: device)
-        policy.signature = try V5Crypto.sign(key, policy.message)
-        return policy
-    }
     func binding(policy: V5RoomPolicy, identity: String, mlsKey: String) throws -> V5EntryBinding {
         let now = Int64(Date().timeIntervalSince1970)
         var binding = V5EntryBinding(device: device, origin: policy.origin, roomID: policy.roomID, trustID: policy.trustID, policyHash: policy.digest, identity: identity, mlsKey: mlsKey, nonce: V5Crypto.hash(Data("nonce:\(identity)".utf8)), notBefore: now - 1, notAfter: now + V5Crypto.entryLifetime - 1)
@@ -32,10 +26,10 @@ struct V5TestIdentity: Sendable {
     }
     static func peers(_ clients: [MLSClient], groupID: String, staged: Bool = false, policy existing: V5RoomPolicy? = nil) async throws -> [MLSPeer] {
         let identities = try clients.map { try V5TestIdentity($0.identity) }
-        let policy = try existing ?? identities[0].policy(origin: "https://fixture.test", roomID: "friends", others: identities)
+        let policy = existing ?? .mutual(origin: "https://fixture.test:443", roomID: "friends")
         var result: [MLSPeer] = []
         for (client, identity) in zip(clients, identities) {
-            if !staged { try await client.authorize(policy: policy, trustedOwner: policy.ownerKey, origin: policy.origin, roomID: policy.roomID) }
+            if !staged { try await client.authorize(policy: policy, origin: policy.origin, roomID: policy.roomID) }
             let key = try await client.publicKey()
             let package = try await (staged ? client.stagedKeyPackage() : client.keyPackage())
             result.append(MLSPeer(identity: client.identity, name: client.identity, publicKey: key, keyPackage: package,

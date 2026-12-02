@@ -30,7 +30,7 @@ class AuthorizationHistoryInteropTest {
     private val args = InstrumentationRegistry.getArguments()
     private val vault = IdentityVault(instrumentation.targetContext)
     private val fixture by lazy {
-        assumeNotNull(args.getString("history_server"), args.getString("attachment_fixture"))
+        assumeNotNull(args.getString("authorization_history"), args.getString("attachment_fixture"))
         parseObject(File(instrumentation.targetContext.getExternalFilesDir(null), args.getString("attachment_fixture")!!).readBytes())
     }
     private val clients get() = fixture.getValue("clients").jsonArray
@@ -70,7 +70,7 @@ class AuthorizationHistoryInteropTest {
     private suspend fun history(account: AccountIdentity) =
         parseObject(requireNotNull(vault.read("history|${account.origin}")).encodeToByteArray())
 
-    private suspend fun append(account: AccountIdentity, signer: LocalDevice, operation: String, target: String = ""): Checkpoint {
+    private suspend fun append(account: AccountIdentity, signer: LocalDevice, operation: String, target: String = ""): Pair<Long, String> {
         val previous = history(account).obj("checkpoints").obj(account.local.device.accountKey).decode<Checkpoint>()
         val body = buildJsonObject {
             put("origin", account.origin); put("version", previous.version + 1); put("previous_hash", previous.hash)
@@ -80,7 +80,7 @@ class AuthorizationHistoryInteropTest {
         val signature = signer.sign(msg)
         val event = JsonObject(body + ("signature" to JsonPrimitive(signature)))
         http.json(account.session.connection.authorizationBase.path("append").request().jsonPost(event).build(), setOf(204))
-        return Checkpoint(previous.version + 1, signedDigest("Chirp authorization event digest v5", msg, signature))
+        return (previous.version + 1) to signedDigest("Chirp authorization event digest v5", msg, signature)
     }
 
     private fun response(chain: Interceptor.Chain, status: Int, body: ByteArray = byteArrayOf()) =
@@ -88,7 +88,6 @@ class AuthorizationHistoryInteropTest {
             .body(body.toResponseBody()).build()
 
     @Test fun signedReadsAndRevocationSurviveStorageFailure() = runBlocking<Unit> {
-        val legacy = args.getString("history_server") == "d670487"
         val peer = account(1)
         val owner = account(0)
         val root = owner.local.device.accountKey
@@ -100,11 +99,9 @@ class AuthorizationHistoryInteropTest {
         val friend = SocialChange("trust", peer.session.login.memberID, peerDevice.accountKey, peerDevice.leaf, "Peer")
         peer.change(SocialChange("friend", owner.session.login.memberID, root, "", "Owner"))
         owner.change(friend)
+        val social = requireNotNull(vault.read("social|${owner.origin}|$root"))
+        assertEquals(setOf("pending", "submitted", "revoke"), parseObject(social.encodeToByteArray()).keys)
         val original = history(owner)
-        val oldPins = JsonObject(original.obj("checkpoints").mapValues { JsonObject(it.value.jsonObject - "receipt") })
-        vault.write("history|${owner.origin}", buildJsonObject {
-            put("checkpoints", oldPins); put("bans", original.getValue("bans"))
-        }.toString())
 
         var failDenial = true
         val storage = object : IdentityStorage by vault {
@@ -134,11 +131,11 @@ class AuthorizationHistoryInteropTest {
         active.refresh(roots)
         val same = replies.last()
         assertTrue(added.cursor && same.cursor)
-        assertEquals(!legacy, added.changes)
-        assertEquals(!legacy, same.changes)
-        assertEquals(if (legacy) full.count + 1 else 1, added.count)
-        assertEquals(if (legacy) added.count else 0, same.count)
-        if (!legacy) assertTrue(full.bytes > added.bytes && added.bytes > same.bytes)
+        assertTrue(added.changes)
+        assertTrue(same.changes)
+        assertEquals(1, added.count)
+        assertEquals(0, same.count)
+        assertTrue(full.bytes > added.bytes && added.bytes > same.bytes)
         instrumentation.sendStatus(2, Bundle().apply {
             putString("stream", "\nAndroid authorization records/bytes: full ${full.count}/${full.bytes}, " +
                 "one new ${added.count}/${added.bytes}, unchanged ${same.count}/${same.bytes}\n")
@@ -239,8 +236,8 @@ class AuthorizationHistoryInteropTest {
             assertEquals(requests, snapshots)
             val after = history(loginAgain)
             val pin = after.obj("checkpoints").obj(root).decode<Checkpoint>()
-            assertEquals(revoked, pin.copy(receipt = null))
-            requireNotNull(pin.receipt).base64Bytes(32)
+            assertEquals(revoked, pin.version to pin.hash)
+            pin.receipt.base64Bytes(32)
             assertTrue(JsonPrimitive(device.leaf) in after.obj("localRevocations").getValue(root).jsonArray)
             assertEquals(before.getValue("bans"), after.getValue("bans"))
         }
@@ -311,36 +308,5 @@ class AuthorizationHistoryInteropTest {
         assertEquals(0L, expired.deadline)
         assertEquals(known, history(peer))
         OriginHistoryStore(vault, peer.origin).requireAllowed(peer.local.device)
-    }
-
-    @Test fun opensPreviousClientVault() = runBlocking<Unit> {
-        val owner = account(0)
-        val peer = account(1)
-        val roots = setOf(owner.local.device.accountKey, peer.local.device.accountKey)
-        val old = history(owner)
-        val social = requireNotNull(vault.read("social|${owner.origin}|${owner.local.device.accountKey}"))
-        val friends = wireJson.decodeFromJsonElement<List<Friend>>(parseObject(social.encodeToByteArray()).getValue("friends"))
-        assertTrue(friends.any { it.root == peer.local.device.accountKey })
-        val pins = old.obj("checkpoints")
-        for (root in roots) {
-            assertTrue(pins.obj(root).long("version") > 0)
-            assertFalse("receipt" in pins.obj(root))
-        }
-        owner.refresh(roots)
-        assertEquals(1, replies.size)
-        assertFalse(replies.single().cursor)
-        assertFalse(replies.single().changes)
-        val upgraded = history(owner)
-        for (root in roots) {
-            val pin = upgraded.obj("checkpoints").obj(root)
-            assertEquals(pins.obj(root), JsonObject(pin - "receipt"))
-            pin.text("receipt").base64Bytes(32)
-        }
-        assertEquals(old.getValue("bans"), upgraded.getValue("bans"))
-        assertEquals(friends, owner.view.value.friends)
-        assertFalse(owner.trusted(peer.session.login.memberID, peer.local.device))
-        owner.refresh(roots)
-        assertTrue(replies.last().changes)
-        assertEquals(0, replies.last().count)
     }
 }

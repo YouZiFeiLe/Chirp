@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -15,20 +17,47 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
-func TestV5RejectsPreviousSchemasWithoutMigration(t *testing.T) {
-	for _, version := range []int{20, 21, 22} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			db := openTestStore(t)
-			if _, err := db.db.Exec("UPDATE chirp_schema SET version = ? WHERE id = 1", version); err != nil {
+func TestOpenRejectsUnsupportedAndIncompleteDatabasesWithoutWriting(t *testing.T) {
+	for name, ddl := range map[string]string{
+		"unrelated":              "CREATE TABLE other(data); INSERT INTO other VALUES('keep')",
+		"other application":      "PRAGMA application_id=37",
+		"other version marker":   "PRAGMA user_version=1",
+		"unversioned":            schemaDDL,
+		"previous":               "CREATE TABLE chirp_schema(id INTEGER PRIMARY KEY, version INTEGER); INSERT INTO chirp_schema VALUES(1,23)",
+		"future":                 schemaSQL + "PRAGMA user_version=99",
+		"missing table":          schemaSQL + "DROP TABLE client_login_resumptions",
+		"missing index":          schemaSQL + "DROP INDEX identity_setups_expiry",
+		"missing trigger":        schemaSQL + "DROP TRIGGER identity_blacklist_no_delete",
+		"unknown table":          schemaSQL + "CREATE TABLE extra(data)",
+		"unexpected constraint":  strings.Replace(schemaSQL, ", 'chirp-android'", "", 1),
+		"missing setting":        schemaSQL + "DELETE FROM registration_settings",
+		"missing version policy": schemaSQL + "DELETE FROM client_version_policies WHERE platform='android'",
+		"missing default room":   schemaSQL + "DELETE FROM room_settings",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := testdb.Path(t)
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
 				t.Fatal(err)
 			}
-			path := db.Path()
+			if _, err := db.ExecContext(t.Context(), ddl); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if reopened, err := Open(t.Context(), path); err == nil {
-				reopened.Close()
-				t.Fatal("legacy database accepted")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, err := Open(t.Context(), path); err == nil {
+				s.Close()
+				t.Fatal("invalid schema accepted")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("rejected database changed", err)
 			}
 		})
 	}
@@ -63,9 +92,9 @@ func TestConcurrentInitializationAndRestart(t *testing.T) {
 				return
 			}
 			defer s.Close()
-			var count int
-			if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").Scan(&count); err != nil || count != 27 {
-				t.Errorf("incomplete schema: tables=%d, error=%v", count, err)
+			var version int
+			if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != SchemaVersion {
+				t.Errorf("wrong schema version: got %d, error=%v", version, err)
 			}
 		})
 	}
@@ -79,24 +108,9 @@ func TestRegistrationSettingsPreserveExistingDatabaseAndSurviveRestart(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Check that opening the database initializes a missing registration switch.
-	if _, err := db.db.ExecContext(ctx, "DROP TABLE registration_settings"); err != nil {
-		t.Fatal(err)
-	}
 	path := db.Path()
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err = Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
 	if closed, err := db.RegistrationClosed(ctx); err != nil || closed {
 		t.Fatalf("registration should initially be open: closed=%t, err=%v", closed, err)
-	}
-	if requests, err := db.ListRegistrationRequests(ctx); err != nil || len(requests) != 1 || requests[0] != request {
-		t.Fatalf("database lost an existing request: %+v, %v", requests, err)
 	}
 	if err := db.SetRegistrationClosed(ctx, true); err != nil {
 		t.Fatal(err)
@@ -109,6 +123,9 @@ func TestRegistrationSettingsPreserveExistingDatabaseAndSurviveRestart(t *testin
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { restarted.Close() })
+	if requests, err := restarted.ListRegistrationRequests(ctx); err != nil || len(requests) != 1 || requests[0] != request {
+		t.Fatalf("database lost an existing request: %+v, %v", requests, err)
+	}
 	if closed, err := restarted.RegistrationClosed(ctx); err != nil || !closed {
 		t.Fatalf("registration should remain closed after a restart: closed=%t, err=%v", closed, err)
 	}
@@ -155,10 +172,7 @@ func TestCeremonyConcurrentConsumptionAcrossPools(t *testing.T) {
 func TestSQLiteCollationsAndIdempotentUpdates(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	member, _, err := s.AddMember(ctx, "朋友 😀")
-	if err != nil {
-		t.Fatal(err)
-	}
+	member, _ := addTestMember(t, s, "朋友 😀")
 	if _, err := s.UpdateMember(ctx, member.ID, member.DisplayName, true); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +184,7 @@ func TestSQLiteCollationsAndIdempotentUpdates(t *testing.T) {
 	if _, err := s.UpdateMember(ctx, strings.ToUpper(member.ID), "wrong", true); !errors.Is(err, ErrNotFound) {
 		t.Fatal("member IDs are not case sensitive", err)
 	}
-	id, _ := NewPasskeyID()
+	id := NewPasskeyID()
 	account := PasskeyAccount{ID: id, Nickname: "Alice", CredentialID: []byte("case-test"), CredentialJSON: []byte(`{}`)}
 	if _, err := s.RegisterPasskey(ctx, account); err != nil {
 		t.Fatal(err)
@@ -178,7 +192,7 @@ func TestSQLiteCollationsAndIdempotentUpdates(t *testing.T) {
 	if err := s.CheckRegistrationName(ctx, "aLiCe"); !errors.Is(err, ErrRegistrationExists) {
 		t.Fatal("nickname uniqueness is not case insensitive", err)
 	}
-	account.ID, _ = NewPasskeyID()
+	account.ID = NewPasskeyID()
 	account.Nickname = "alice"
 	account.CredentialID = []byte("different-key")
 	if _, err := s.RegisterPasskey(ctx, account); !errors.Is(err, ErrRegistrationExists) {
@@ -190,11 +204,8 @@ func TestConcurrentPendingRegistrationLimit(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	register := func(i int) error {
-		id, err := NewPasskeyID()
-		if err != nil {
-			return err
-		}
-		_, err = s.RegisterPasskey(ctx, PasskeyAccount{ID: id, Nickname: fmt.Sprintf("Friend%c%c", 'A'+i/26, 'A'+i%26), CredentialID: []byte(fmt.Sprint(i)), CredentialJSON: []byte(`{}`)})
+		id := NewPasskeyID()
+		_, err := s.RegisterPasskey(ctx, PasskeyAccount{ID: id, Nickname: fmt.Sprintf("Friend%c%c", 'A'+i/26, 'A'+i%26), CredentialID: []byte(fmt.Sprint(i)), CredentialJSON: []byte(`{}`)})
 		return err
 	}
 	for i := range 98 {

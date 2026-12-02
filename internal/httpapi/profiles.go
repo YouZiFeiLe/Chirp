@@ -3,35 +3,22 @@ package httpapi
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
-
-func (s *Server) getProfiles(w http.ResponseWriter, r *http.Request, _ store.Member) {
-	profiles, err := s.store.MemberProfiles(r.Context())
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	httpresponse.JSON(w, 200, struct {
-		Members []store.MemberProfile `json:"members"`
-	}{profiles})
-}
 
 func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request, member store.Member) {
 	var request struct {
 		DisplayName string `json:"display_name"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF {
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 2048), &request) {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "请提交有效的昵称")
 		return
 	}

@@ -60,7 +60,7 @@ private func avatarPNG() throws -> Data {
     let valid = profileFixture(2, avatar: String(repeating: "a", count: 64))
     #expect(try valid.validated() == valid)
     #expect(MemberProfile.memberID(for: "member_test.login_second.entry_third") == "member_test")
-    #expect(throws: (any Error).self) { try MemberProfilesResponse(members: [valid, valid]).validatedMembers() }
+    #expect(throws: (any Error).self) { try MemberProfile.validateDirectory([valid, valid]) }
     for revision in ["", "../private", String(repeating: "g", count: 64)] {
         #expect(throws: (any Error).self) { try profileFixture(1, avatar: revision).validated() }
     }

@@ -3,36 +3,18 @@
 
 No microphone, production accounts, deployment config, the deployment database or external ICE.
 """
-import base64
 import argparse
-import hashlib
-import hmac
 import http.client
 import ipaddress
 import json
-import os
 from pathlib import Path
 import secrets
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def jwt(identity, secret, issuer="chat-test", lifetime=300):
-    def encode(value):
-        return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=")
-    now = int(time.time())
-    body = b".".join([encode({"alg": "HS256", "typ": "JWT"}), encode({
-        "iss": issuer, "sub": identity, "name": identity, "nbf": now - 5, "exp": now + lifetime,
-        "video": {"roomJoin": True, "room": "chat-test", "canPublish": True,
-                  "canSubscribe": True, "canPublishData": True, "canPublishSources": ["microphone"]},
-    })])
-    signature = base64.urlsafe_b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).rstrip(b"=")
-    return (body + b"." + signature).decode()
+from protocol_fixtures import ROOT, fixture_env, jwt, write_config
 
 
 def main(ios_simulator=None):
@@ -61,20 +43,20 @@ def main(ios_simulator=None):
                 "-v", f"{work}:/test:ro", "livekit/livekit-server:v1.13.11",
                 "--config", "/test/livekit.yaml"], check=True, stdout=subprocess.DEVNULL)
             address = subprocess.check_output(["docker", "port", container, "7880/tcp"], text=True).strip()
+            http_client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             for attempt in range(60):
                 try:
-                    with urllib.request.urlopen("http://" + address, timeout=1):
+                    with http_client.open("http://" + address, timeout=1):
                         break
-                except (urllib.error.URLError, OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException):
                     if attempt == 59:
                         raise RuntimeError("Disposable LiveKit did not become healthy")
                     time.sleep(0.5)
             identities = ["a.login.entry1", "b.login.entry1", "c.login.entry1", "c.login.entry2", "a.login.entry2"]
             fixture = work / "clients.json"
             fixture_info = {"url": "ws://" + address, "tokens": {identity: jwt(identity, secret) for identity in identities}}
-            fixture.touch(mode=0o600)
-            fixture.write_text(json.dumps(fixture_info))
-            env = dict(os.environ, CHIRP_CHAT_TEST_CONFIG=str(fixture))
+            write_config(fixture, fixture_info)
+            env = fixture_env(CHIRP_CHAT_TEST_CONFIG=str(fixture))
             for test in ("subscribedVoiceWaitsForLeaseAcrossRekey", "thirdMemberDecryptsBothMicrophonesAfterRekey", "chatLiveKitTransportIntegration"):
                 if ios_simulator:
                     env["TEST_RUNNER_CHIRP_CHAT_TEST_CONFIG"] = str(fixture)

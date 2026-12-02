@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http/httptest"
 	"net/url"
@@ -45,7 +44,7 @@ func (f *fixture) nativeTarget(t *testing.T, platform string) nativeTestTarget {
 	case store.AndroidClientPlatform:
 		return nativeTestTarget{client, store.AndroidClientID, store.AndroidClientRedirectURI, false}
 	default:
-		return nativeTestTarget{client, store.ClientID, store.ClientRedirectURI, false}
+		return nativeTestTarget{client, store.AppleClientID, store.AppleClientRedirectURI, false}
 	}
 }
 
@@ -78,7 +77,7 @@ func testNativeExchange(t *testing.T, platform, otherPlatform string) {
 	}
 	code(403)
 	f.request(t, f.admin, "POST", "/api/registrations/"+receipt+"/approve", map[string]any{}, 200)
-	api := httpapi.New(f.db, media{}, room.Issuer{}, "wss://rtc.test.local", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	api := httpapi.New(f.db, media{}, httpapi.Services{PublicOrigin: testOrigin, Directory: room.NewDirectory(media{}, nil, slog.Default())}, slog.Default())
 	firstCode := code(200)
 	checkHandoff := func(value string, want bool) {
 		t.Helper()
@@ -139,7 +138,7 @@ func testNativeExchange(t *testing.T, platform, otherPlatform string) {
 		}
 	}
 	// Rebuild the handler after a database restart.
-	api = httpapi.New(f.db, media{}, room.Issuer{}, "wss://rtc.test.local", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	api = httpapi.New(f.db, media{}, httpapi.Services{PublicOrigin: testOrigin, Directory: room.NewDirectory(media{}, nil, slog.Default())}, slog.Default())
 	requestAPI(one.Credential, "GET", "/v1/session", 200)
 	original := one
 	if !strings.HasPrefix(one.ResumeToken, identity.ResumptionTokenPrefix) {

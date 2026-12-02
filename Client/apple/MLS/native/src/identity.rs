@@ -191,83 +191,36 @@ impl RoomPolicy {
             &[&self.message(), self.signature.as_bytes()],
         ))
     }
-    pub fn is_mutual(&self) -> bool {
-        self.owner_key.is_empty()
+    pub fn mutual(origin: &str, room_id: &str) -> Self {
+        Self {
+            origin: origin.into(),
+            room_id: room_id.into(),
+            trust_id: hash(&message(
+                "Chirp mutual room v5",
+                &[origin.as_bytes(), room_id.as_bytes()],
+            )),
+            owner_key: String::new(),
+            version: 1,
+            previous_hash: String::new(),
+            members: vec![],
+            revoked_devices: vec![],
+            not_before: 1,
+            not_after: 253402300799,
+            signer: Device {
+                account_key: String::new(),
+                certificates: vec![],
+            },
+            signature: String::new(),
+        }
     }
-    pub fn allows(&self, device: &Device, now: u64) -> Result<()> {
-        device.validate(now)?;
-        if self.is_mutual() {
-            return self.validate(now);
-        }
-        if !self.members.contains(&device.account_key) {
-            return Err("untrusted account");
-        }
-        if self
-            .revoked_devices
-            .contains(&hash(&decode(device.leaf_key()?, 32)?))
+    pub fn validate(&self) -> Result<()> {
+        if self.origin.is_empty()
+            || self.room_id.is_empty()
+            || self.hash() != Self::mutual(&self.origin, &self.room_id).hash()
         {
-            return Err("revoked device");
+            return Err("invalid mutual room context");
         }
         Ok(())
-    }
-    pub fn validate(&self, now: u64) -> Result<()> {
-        if self.is_mutual() {
-            let expected = RoomPolicy {
-                origin: self.origin.clone(),
-                room_id: self.room_id.clone(),
-                trust_id: hash(&message(
-                    "Chirp mutual room v5",
-                    &[self.origin.as_bytes(), self.room_id.as_bytes()],
-                )),
-                owner_key: String::new(),
-                version: 1,
-                previous_hash: String::new(),
-                members: vec![],
-                revoked_devices: vec![],
-                not_before: 1,
-                not_after: 253402300799,
-                signer: Device {
-                    account_key: String::new(),
-                    certificates: vec![],
-                },
-                signature: String::new(),
-            };
-            if self.origin.is_empty() || self.room_id.is_empty() || self.hash() != expected.hash() {
-                return Err("invalid mutual room context");
-            }
-            return Ok(());
-        }
-        let ordered = |v: &[String]| v.windows(2).all(|p| p[0] < p[1]);
-        if self.origin.is_empty()
-            || self.origin.len() > 2048
-            || self.room_id.is_empty()
-            || self.room_id.len() > 64
-            || self.version == 0
-            || self.version > i64::MAX as u64
-            || self.members.is_empty()
-            || self.members.len() > 1024
-            || self.revoked_devices.len() > 1024
-            || !ordered(&self.members)
-            || !ordered(&self.revoked_devices)
-            || self.owner_key != self.signer.account_key
-            || !self.members.contains(&self.owner_key)
-        {
-            return Err("invalid V5 room policy");
-        }
-        decode(&self.trust_id, 32)?;
-        if self.version == 1 {
-            if !self.previous_hash.is_empty() {
-                return Err("invalid V5 policy parent");
-            }
-        } else {
-            decode(&self.previous_hash, 32)?;
-        }
-        for value in self.members.iter().chain(self.revoked_devices.iter()) {
-            decode(value, 32)?;
-        }
-        time(self.not_before, self.not_after, 24 * 3600, now)?;
-        self.allows(&self.signer, now)?;
-        verify(self.signer.leaf_key()?, &self.signature, &self.message())
     }
 }
 
@@ -326,7 +279,8 @@ impl EntryBinding {
         {
             return Err("invalid V5 admission binding");
         }
-        policy.allows(&self.device, now)?;
+        policy.validate()?;
+        self.device.validate(now)?;
         time(self.not_before, self.not_after, 20 * 3600, now)?;
         verify(self.device.leaf_key()?, &self.signature, &self.message())
     }
@@ -357,6 +311,34 @@ impl RoundProof {
     }
 }
 
+pub const READY_DOMAIN: &str = "Chirp epoch ready v5";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyProof {
+    pub group_id: String,
+    pub key_epoch: u64,
+    pub policy_hash: String,
+    pub roster_hash: String,
+    pub confirmation: String,
+    pub signature: String,
+}
+
+impl ReadyProof {
+    pub fn message(&self) -> Vec<u8> {
+        message(
+            READY_DOMAIN,
+            &[
+                self.group_id.as_bytes(),
+                self.key_epoch.to_string().as_bytes(),
+                self.policy_hash.as_bytes(),
+                self.roster_hash.as_bytes(),
+                self.confirmation.as_bytes(),
+            ],
+        )
+    }
+}
+
 pub fn roster_hash(peers: &[Peer]) -> Result<String> {
     let mut hashes = peers
         .iter()
@@ -380,20 +362,10 @@ pub fn validate_roster(
     key_epoch: u64,
     now: u64,
 ) -> Result<u64> {
-    policy.validate(now)?;
+    policy.validate()?;
     let hash = roster_hash(peers)?;
-    let mut deadline = policy
-        .signer
-        .certificates
-        .iter()
-        .map(|c| c.not_after)
-        .min()
-        .unwrap_or(if policy.is_mutual() {
-            policy.not_after
-        } else {
-            0
-        })
-        .min(policy.not_after);
+    let policy_hash = policy.hash();
+    let mut deadline = policy.not_after;
     let mut devices = BTreeSet::new();
     for peer in peers {
         let binding = peer
@@ -415,7 +387,7 @@ pub fn validate_roster(
             let offer = peer.offer.as_ref().ok_or("V5 round offer missing")?;
             if offer.group_id != group_id
                 || offer.key_epoch != key_epoch
-                || offer.policy_hash != policy.hash()
+                || offer.policy_hash != policy_hash
                 || offer.roster_hash != hash
                 || offer.key_package_hash
                     != self::hash(
@@ -426,6 +398,18 @@ pub fn validate_roster(
                 return Err("V5 round offer mismatch");
             }
             verify(&peer.public_key, &offer.signature, &offer.message())?;
+        }
+        // Some members may already have confirmed while others are still joining.
+        if let Some(ready) = &peer.ready {
+            if ready.group_id != group_id
+                || ready.key_epoch != key_epoch
+                || ready.policy_hash != policy_hash
+                || ready.roster_hash != hash
+            {
+                return Err("V5 ready proof context mismatch");
+            }
+            decode(&ready.confirmation, 32)?;
+            verify(&peer.public_key, &ready.signature, &ready.message())?;
         }
     }
     Ok(deadline)

@@ -15,7 +15,7 @@ class AuthorizationHistoryTest {
     private val peer = publicKey(randomBytes(32))
     private val reader = AuthorizationReader(origin, publicKey(authority), owner.device, "me")
     private val at = nowSeconds()
-    private val empty = Checkpoint(receipt = "")
+    private val empty = Checkpoint(0, "", "")
 
     private data class Entry(val record: JsonObject, val checkpoint: Checkpoint)
 
@@ -53,7 +53,7 @@ class AuthorizationHistoryTest {
     private fun full(vararg records: JsonObject, key: String = root) = buildJsonObject {
         put("root", key); put("records", JsonArray(records.toList()))
     }
-    private fun Checkpoint.cursor(privateView: Boolean) = AuthorizationCursor(version, requireNotNull(receipt), privateView)
+    private fun Checkpoint.cursor(privateView: Boolean) = AuthorizationCursor(version, receipt, privateView)
     private fun changes(base: AuthorizationCursor, head: AuthorizationCursor, vararg records: JsonObject, key: String = root) =
         JsonObject(full(*records, key = key) + mapOf("base" to base.toWire(), "head" to head.toWire()))
 
@@ -72,17 +72,30 @@ class AuthorizationHistoryTest {
         known: Map<String, Checkpoint> = prior.mapValues { it.value.checkpoint }, scope: AuthorizationReader = reader) =
         AuthorizationBatch(roots, scope, known, prior)
 
-    @Test fun receiptsMatchBothGoVectorsAndMergeLegacyPinsWithoutWeakeningThem() {
+    @Test fun receiptsMatchBothGoVectorsAndEqualVersionsMustMatchExactly() {
         val first = empty.next("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", 1700000000)
         assertEquals("ViuGgjSVoK+Aj1FPYzzDJj8nZ0C0xE78xp1kWgM/Vls=", first.receipt)
         assertEquals("x55MwOP47cTIRGiSg6PV4uLAItjzrKa23WfOZvCsmTA=",
             first.next("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=", 1700000001).receipt)
-        val old = wireJson.decodeFromString<Checkpoint>("""{"version":1,"hash":"${first.hash}"}""")
-        assertNull(old.receipt)
-        assertEquals(first, old.merge(first))
-        assertEquals(first, first.merge(old))
+        assertEquals(first, first.merge(first))
         assertThrows(ChirpException::class.java) { first.merge(first.copy(receipt = peer)) }
-        assertThrows(ChirpException::class.java) { old.merge(first.copy(hash = peer)) }
+        assertThrows(ChirpException::class.java) { first.merge(first.copy(hash = peer)) }
+    }
+
+    @Test fun incompleteStoredHistoryIsRejectedWithoutWriting() = kotlinx.coroutines.test.runTest {
+        val pin = event().checkpoint
+        val valid = OriginHistory(mapOf(root to pin)).toWire()
+        val noReceipt = JsonObject(pin.toWire() - "receipt")
+        val records = listOf(JsonObject(valid - "localRevocations"), JsonObject(valid - "checkpoints"),
+            JsonObject(valid - "bans"), JsonObject(valid + ("checkpoints" to JsonObject(mapOf(root to noReceipt)))))
+        for (record in records) {
+            val vault = object : IdentityStorage {
+                override suspend fun read(scope: String) = record.toString()
+                override suspend fun write(scope: String, contents: String) { error("Unexpected history write") }
+            }
+            val failure = runCatching { OriginHistoryStore(vault, origin).requireAllowed(owner.device) }.exceptionOrNull()
+            assertEquals("IDENTITY_STORAGE_INVALID", (failure as? ChirpException)?.code)
+        }
     }
 
     @Test fun onlyMatchingCompleteBatchesResumeAndBothAccountsRemainIsolatedOnFailure() {
@@ -99,7 +112,7 @@ class AuthorizationHistoryTest {
         assertTrue(ownBase.privateView)
         assertFalse(publicBase.privateView)
         assertNull(batch(prior - peer, roots).cursorHeader)
-        assertNull(batch(prior, roots, mapOf(root to enroll.checkpoint.copy(receipt = null))).cursorHeader)
+        assertNull(batch(prior, roots, mapOf(root to enroll.checkpoint)).cursorHeader)
         assertNull(batch(prior, scope = reader.copy(origin = "https://other.test:443")).cursorHeader)
         assertNull(batch(prior, scope = reader.copy(publicKey = peer)).cursorHeader)
         assertNull(batch(prior, scope = reader.copy(accountId = "different")).cursorHeader)
@@ -112,7 +125,9 @@ class AuthorizationHistoryTest {
         assertTrue(prior.getValue(root).friends.isEmpty())
         assertTrue(prior.getValue(root).socialHashes.isEmpty())
         val next = read.verifySnapshot(signed(suffix, unchanged, delta = true), nonce)
-        val fromFull = read.verifySnapshot(signed(full(enroll.record, added.record), full(key = peer)), nonce)
+        val fullResponse = signed(full(enroll.record, added.record), full(key = peer))
+        assertThrows(ChirpException::class.java) { read.verifySnapshot(fullResponse, nonce) }
+        val fromFull = batch(roots = roots).verifySnapshot(fullResponse, nonce)
         for (key in roots) {
             val state = next.getValue(key)
             val replayed = fromFull.getValue(key)
@@ -131,10 +146,9 @@ class AuthorizationHistoryTest {
     @Test fun signedFullResponsesVerifyEveryKnownPrefixAndCannotMoveTheClockBack() {
         val first = event()
         val second = event(first.checkpoint, "social", at + 2, social = social())
-        val legacy = first.checkpoint.copy(receipt = null)
-        val prior = batch(known = mapOf(root to legacy)).verifySnapshot(signed(full(first.record)), nonce)
+        val prior = batch(known = mapOf(root to first.checkpoint)).verifySnapshot(signed(full(first.record)), nonce)
         assertEquals(first.checkpoint, prior.getValue(root).checkpoint)
-        val read = batch(prior, known = mapOf(root to second.checkpoint.copy(receipt = null)))
+        val read = batch(prior, known = mapOf(root to second.checkpoint))
         assertNull(read.cursorHeader)
         assertEquals(second.checkpoint, read.verifySnapshot(signed(full(first.record, second.record)), nonce).getValue(root).checkpoint)
         val changedTime = JsonObject(first.record + ("accepted_at" to JsonPrimitive(at + 1)))
@@ -147,8 +161,12 @@ class AuthorizationHistoryTest {
         assertThrows(ChirpException::class.java) { multi.verifySnapshot(signed(full(first.record), full(key = peer), issued = at + 9), nonce) }
         assertThrows(ChirpException::class.java) { multi.verifySnapshot(signed(full(first.record), full(first.record)), nonce) }
         assertThrows(ChirpException::class.java) { multi.verifySnapshot(signed(full(first.record)), nonce) }
-        for (invalid in listOf(Checkpoint(-1), Checkpoint(0, peer), Checkpoint(0, "", peer), legacy.copy(hash = peer))) {
-            assertThrows(ChirpException::class.java) { batch(known = mapOf(root to invalid)).verifySnapshot(signed(full(first.record)), nonce) }
+        assertThrows(ChirpException::class.java) { empty.copy(version = -1) }
+        assertThrows(ChirpException::class.java) { empty.copy(hash = peer) }
+        assertThrows(ChirpException::class.java) { empty.copy(receipt = peer) }
+        assertThrows(ChirpException::class.java) { first.checkpoint.copy(receipt = "") }
+        assertThrows(ChirpException::class.java) {
+            batch(known = mapOf(root to first.checkpoint.copy(hash = peer))).verifySnapshot(signed(full(first.record)), nonce)
         }
     }
 

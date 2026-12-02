@@ -12,8 +12,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"golang.org/x/crypto/argon2"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
 
 func key(label string) ed25519.PrivateKey {
@@ -43,21 +44,18 @@ func main() {
 	certificate := identity.Certificate{AccountKey: public(root), DeviceKey: public(deviceKey), IssuerKey: public(root), Serial: base64.StdEncoding.EncodeToString(make([]byte, 16)), CanEnroll: true, NotBefore: now - 1, NotAfter: now + 3600}
 	certificate.Signature = identity.Sign(root, certificate.Message())
 	device := identity.Device{AccountKey: public(root), Certificates: []identity.Certificate{certificate}}
-	policy := identity.RoomPolicy{Origin: "https://voice.example.test", RoomID: "friends", TrustID: identity.Hash([]byte("V5 vector room")), OwnerKey: public(root), Version: 1, Members: []string{public(root)}, RevokedDevices: []string{}, NotBefore: now - 1, NotAfter: now + 1800, Signer: device}
-	policy.Signature = identity.Sign(deviceKey, policy.Message())
+	policy := identity.MutualRoom("https://voice.example.test:443", "friends")
 	binding := identity.EntryBinding{Device: device, Origin: policy.Origin, RoomID: policy.RoomID, TrustID: policy.TrustID, PolicyHash: policy.Hash(), Identity: "member.login.entry_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MLSKey: public(mls), Nonce: identity.Hash([]byte("V5 vector nonce")), NotBefore: now - 1, NotAfter: now + 1200}
 	binding.Signature = identity.Sign(deviceKey, binding.Message())
 	offer := identity.RoundProof{GroupID: "fixture/server/session/1", PolicyHash: policy.Hash(), RosterHash: identity.RosterHash([]identity.EntryBinding{binding}), KeyPackageHash: identity.Hash([]byte("public fixture package"))}
 	offer.Signature = identity.Sign(mls, offer.Message())
 	ready := identity.ReadyProof{GroupID: offer.GroupID, PolicyHash: policy.Hash(), RosterHash: offer.RosterHash, Confirmation: identity.Hash([]byte("public fixture confirmation"))}
 	ready.Signature = identity.Sign(mls, ready.Message())
-	login := identity.LoginProof{Device: device, Nonce: identity.Hash([]byte("public fixture login nonce"))}
-	login.Signature = identity.Sign(deviceKey, login.Message("chirp-apple", "authorization-vector", "pkce-verifier-vector"))
 	messages := map[string]string{}
-	for name, message := range map[string][]byte{"certificate": certificate.Message(), "policy": policy.Message(), "binding": binding.Message(), "offer": offer.Message(), "ready": ready.Message(), "login": login.Message("chirp-apple", "authorization-vector", "pkce-verifier-vector")} {
+	for name, message := range map[string][]byte{"certificate": certificate.Message(), "policy": policy.Message(), "binding": binding.Message(), "offer": offer.Message(), "ready": ready.Message()} {
 		messages[name] = base64.StdEncoding.EncodeToString(message)
 	}
-	write("v5.json", map[string]any{"now": now, "device": device, "policy": policy, "binding": binding, "offer": offer, "ready": ready, "login": login, "messages": messages,
+	write("v5.json", map[string]any{"now": now, "device": device, "policy": policy, "binding": binding, "offer": offer, "ready": ready, "messages": messages,
 		"hashes": map[string]string{"certificate": certificate.Hash(), "device": device.Hash(), "policy": policy.Hash(), "binding": binding.Hash(), "roster": offer.RosterHash}})
 	request := identity.DevicePairingRequest{Version: 1, Origin: "https://fixture.test:443", AccountID: "member_pairing_vector", AccountKey: public(root), DeviceKey: public(deviceKey), Nonce: identity.Hash([]byte("pairing nonce")), ExpiresAt: 1700000297, Commitment: identity.Hash([]byte("pairing commitment"))}
 	request.Signature = identity.Sign(deviceKey, request.Message())

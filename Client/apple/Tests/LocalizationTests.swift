@@ -50,7 +50,7 @@ import Testing
 
 @Test func builtInRoomNamesAreLocalizedWhileAdministratorNamesStayVerbatim() {
     #expect(RoomOverview.loading(id: "dynamic").localizedDisplayName(in: AppLanguage.english.locale) == "Loading rooms…")
-    let room = RoomOverview(roomID: "friends", displayName: "公开大厅", keyProtocol: VoiceRooms.keyProtocol,
+    let room = RoomOverview(roomID: "friends", displayName: "公开大厅", description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol,
         maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: false)
     #expect(room.localizedDisplayName(in: AppLanguage.english.locale) == "公开大厅")
 }

@@ -183,20 +183,15 @@ final class CallController: ObservableObject {
             guard serverSequence < Int64.max, lastJoinSequence < Int64.max else { throw ClientFailure(.joinSequenceExhausted) }
             lastJoinSequence = max(serverSequence, lastJoinSequence) + 1
             let sequence = lastJoinSequence
-            let response: JoinResponse, committed: SmoothJoinRound?
-            if dependencies.supportsSmoothJoin, let api = api as? any SmoothAdmissionAPI, let roomIdentity {
-                (response, committed) = try await roomIdentity.coordinateAdmission(api: api, login: login, roomID: target.roomID, sequence: sequence, password: password) { phase in
-                    guard preparationID == id else { return }
-                    switch phase {
-                    case "busy": preparationStatus = "正在等待其他成员完成入房"
-                    case "trust", "finishing_rotation": preparationStatus = "正在核对入房设备"
-                    case "ready": preparationStatus = "正在确认入房"
-                    default: preparationStatus = "正在协商房间密钥"
-                    }
+            let (response, committed) = try await api.admit(roomID: target.roomID, sequence: sequence, login: login,
+                                                            password: password, identity: roomIdentity) { phase in
+                guard preparationID == id else { return }
+                switch phase {
+                case "busy": preparationStatus = "正在等待其他成员完成入房"
+                case "trust", "finishing_rotation": preparationStatus = "正在核对入房设备"
+                case "ready": preparationStatus = "正在确认入房"
+                default: preparationStatus = "正在协商房间密钥"
                 }
-            } else {
-                response = try await api.authorizeRoom(roomID: target.roomID, sequence: sequence, login: login, password: password)
-                committed = nil
             }
             do {
                 try response.validate(roomID: target.roomID, sequence: sequence, login: login)
@@ -318,29 +313,27 @@ final class CallController: ObservableObject {
                 try? roomIdentity.updateRoster(call.roster, reconnected: true)
                 Task { await roomIdentity.social.refresh() }
             }
-            if media.supportsSmoothRotation {
-                callbacks.prepare = { [weak self, weak call] native, members, index in
-                    guard let self, let call else { throw CancellationError() }
-                    try self.require(call)
-                    try await call.media?.prepareKeys(native, members: members, index: index)
-                }
-                callbacks.switchKeys = { [weak self, weak call] index in
-                    guard let self, let call else { throw CancellationError() }
-                    try self.require(call)
-                    self.pauseChat()
-                    try await call.media?.switchKeys(index: index)
-                    try self.require(call)
-                    guard self.maySend(call) else { throw CancellationError() }
-                    self.chat.activate()
-                    call.keyRevision &+= 1; self.record(.keysInstalled)
-                }
-                callbacks.retireKeys = { [weak self, weak call] index in
-                    guard let self, let call else { throw CancellationError() }
-                    try self.require(call)
-                    try call.media?.retireKeys(index: index)
-                }
+            callbacks.prepare = { [weak self, weak call] native, members, index in
+                guard let self, let call else { throw CancellationError() }
+                try self.require(call)
+                try await call.media?.prepareKeys(native, members: members, index: index)
             }
-            if dependencies.supportsSmoothJoin, media.supportsSmoothRotation, let identity = roomIdentity {
+            callbacks.switchKeys = { [weak self, weak call] index in
+                guard let self, let call else { throw CancellationError() }
+                try self.require(call)
+                self.pauseChat()
+                try await call.media?.switchKeys(index: index)
+                try self.require(call)
+                guard self.maySend(call) else { throw CancellationError() }
+                self.chat.activate()
+                call.keyRevision &+= 1; self.record(.keysInstalled)
+            }
+            callbacks.retireKeys = { [weak self, weak call] index in
+                guard let self, let call else { throw CancellationError() }
+                try self.require(call)
+                try call.media?.retireKeys(index: index)
+            }
+            if let identity = roomIdentity {
                 callbacks.smoothJoin = SmoothJoinCallbacks(social: identity.social, committed: call.committedJoin, adopt: { [weak self, weak call] state, round in
                     guard let self, let call else { throw CancellationError() }
                     try self.require(call)
@@ -500,7 +493,8 @@ final class CallController: ObservableObject {
         try roomIdentity?.updateRoster(members)
         guard let media = call.media else { throw CancellationError() }
         let transport = call.transportGeneration
-        try await media.installKeys(native, members: members, firstSlot: call.group?.firstSlot ?? 0)
+        guard let group = call.group else { throw ClientFailure(.secureTransportMissing) }
+        try await media.installKeys(native, members: members, firstSlot: group.firstSlot)
         try require(call)
         guard call.group?.groupID == groupID, call.transportGeneration == transport else { throw CancellationError() }
         call.installedGroupID = groupID; call.installedTransport = transport; call.keyRevision &+= 1
@@ -798,7 +792,6 @@ final class CallController: ObservableObject {
         }
         guard let binding = peer.binding else { return profileNames[MemberProfile.memberID(for: peer.identity)] ?? peer.name }
         if let friend = roomIdentity?.social.friends.first(where: { $0.accountID == MemberProfile.memberID(for: peer.identity) && $0.accountKey == binding.device.accountKey }) { return friend.name }
-        if let name = dependencies.identity?.displayName(for: binding.device.accountKey) { return name }
         // Nicknames are labels. Device trust is shown separately and never
         // inferred from a server-supplied name or avatar.
         return profileNames[MemberProfile.memberID(for: peer.identity)] ?? peer.name

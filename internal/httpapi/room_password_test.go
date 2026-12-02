@@ -3,8 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -12,6 +10,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -24,7 +23,7 @@ func TestRoomPasswordPreflightKeepsOldRoomAndProtectsEveryJoin(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, dsn)
-	m, token, err := db.AddMember(ctx, "Oliver")
+	m, token, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +35,7 @@ func TestRoomPasswordPreflightKeepsOldRoomAndProtectsEveryJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	media := &fakeMedia{}
-	handler := New(db, media, room.Issuer{APIKey: "test", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}, "wss://rtc.example.com", "https://auth.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, media, room.Issuer{APIKey: "test", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}, "wss://rtc.example.com", "https://auth.example.com")
 	request := func(path string, body any, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, _ := json.Marshal(body)
@@ -124,7 +123,7 @@ func TestRoomPasswordPreflightKeepsOldRoomAndProtectsEveryJoin(t *testing.T) {
 	}
 	request("/v1/rooms/room-3/preflight", map[string]any{"join_sequence": 3}, 200)
 	listing := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/v1/rooms", nil)
+	r := httptest.NewRequest("GET", "/v1/state", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
 	handler.ServeHTTP(listing, r)
 	if listing.Code != 200 || !strings.Contains(listing.Body.String(), `"password_required":true`) {

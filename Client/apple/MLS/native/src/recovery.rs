@@ -8,7 +8,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAGIC: &[u8; 8] = b"CHIRPKEY";
 
@@ -28,7 +28,6 @@ pub struct RecoveryPayload {
 }
 impl Drop for RecoveryPayload {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
         self.root_seed.zeroize();
     }
 }
@@ -134,21 +133,18 @@ pub fn decrypt(file: &[u8], password: &str) -> Result<Zeroizing<String>> {
     let derived = key(password, &file[22..38])?;
     let cipher =
         Aes256Gcm::new_from_slice(derived.as_ref()).map_err(|_| "recovery decryption failed")?;
-    let clear = Zeroizing::new(
-        cipher
-            .decrypt(
-                &Nonce::from(
-                    <[u8; 12]>::try_from(&file[38..50]).map_err(|_| "invalid recovery nonce")?,
-                ),
-                Payload {
-                    msg: &file[54..],
-                    aad: &file[..54],
-                },
-            )
-            .map_err(|_| "wrong password or damaged recovery file")?,
-    );
-    let text =
-        Zeroizing::new(String::from_utf8(clear.to_vec()).map_err(|_| "invalid recovery UTF-8")?);
+    let clear = cipher
+        .decrypt(
+            &Nonce::from(
+                <[u8; 12]>::try_from(&file[38..50]).map_err(|_| "invalid recovery nonce")?,
+            ),
+            Payload { msg: &file[54..], aad: &file[..54] },
+        )
+        .map_err(|_| "wrong password or damaged recovery file")?;
+    let text = Zeroizing::new(String::from_utf8(clear).map_err(|error| {
+        error.into_bytes().zeroize();
+        "invalid recovery UTF-8"
+    })?);
     let value: RecoveryPayload =
         serde_json::from_str(&text).map_err(|_| "invalid recovery payload")?;
     value.validate()?;

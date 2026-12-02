@@ -105,7 +105,7 @@ enum VoiceRooms {
 struct RoomOverview: Decodable, Identifiable, Sendable {
     let roomID: String
     let displayName: String
-    var description: String?
+    let description: String
     let keyProtocol: String
     let maxParticipants: Int
     let participants: [MemberInfo]?
@@ -118,39 +118,28 @@ struct RoomOverview: Decodable, Identifiable, Sendable {
     func localizedDisplayName(in locale: Locale) -> String {
         mediaStatus == "loading" ? LocalizedMessage("正在读取房间…").localized(in: locale) : displayName
     }
-    func displayDescription(in locale: Locale) -> String {
-        guard let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return LocalizedMessage("一个房间，几个朋友，随时聊聊。").localized(in: locale)
-        }
-        return description
-    }
     enum CodingKeys: String, CodingKey {
         case description, participants
         case roomID = "room_id", displayName = "display_name", keyProtocol = "key_protocol"
         case maxParticipants = "max_participants", mediaStatus = "media_status", passwordRequired = "password_required", isDefault = "is_default"
     }
     static func loading(id: String) -> RoomOverview {
-        RoomOverview(roomID: id, displayName: "", keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
+        RoomOverview(roomID: id, displayName: "", description: "", keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
                      participants: nil, mediaStatus: "loading", passwordRequired: false)
     }
 
-}
-
-struct RoomsResponse: Decodable, Sendable {
-    let rooms: [RoomOverview]
-    func validatedRooms(defaultRoomID: String? = nil) throws -> [RoomOverview] {
+    static func validateDirectory(_ rooms: [RoomOverview], defaultRoomID: String) throws {
         guard !rooms.isEmpty, Set(rooms.map(\.roomID)).count == rooms.count,
               rooms.filter(\.isDefault).count == 1, rooms.first?.isDefault == true,
-              defaultRoomID == nil || rooms.first?.roomID == defaultRoomID,
+              rooms.first?.roomID == defaultRoomID,
               rooms.allSatisfy({ room in
                   VoiceRooms.validID(room.roomID) && VoiceRooms.validName(room.displayName) && room.keyProtocol == VoiceRooms.keyProtocol
+                      && !room.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                       && room.maxParticipants == 0 && ["available", "unavailable"].contains(room.mediaStatus)
                       && (room.isAvailable ? room.participants != nil : room.participants == nil)
                       && Set((room.participants ?? []).map(\.id)).count == (room.participants?.count ?? 0)
               }) else { throw ClientFailure(.invalidRoomList) }
-        return rooms
     }
-
 }
 
 struct RoomAdmission: Sendable {

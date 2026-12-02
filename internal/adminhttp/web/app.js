@@ -211,8 +211,7 @@ function renderRegistrations() {
     (registrationFilter === 'all' || Boolean(item.member_id) === (registrationFilter === 'approved')) &&
     `${item.nickname} ${item.request_id}`.toLowerCase().includes(search));
   setText('#registration-results', 'admin.registrations.results', {count: filtered.length});
-  const full = overview.max_members > 0 && overview.members.filter((member) => member.enabled).length >= overview.max_members;
-  $('#registrations-list').innerHTML = filtered.length ? filtered.map((item) => `<article class="registration-item"><div class="registration-info"><div class="registration-heading"><strong>${escapeHTML(item.nickname)}</strong><span class="pill ${item.member_id ? 'enabled' : 'neutral'}">${h(item.member_id ? 'admin.registrations.approved' : 'admin.registrations.pending')}</span></div><div class="registration-id-row"><code class="registration-id">${escapeHTML(item.request_id)}</code><button type="button" class="copy-chip" data-copy-id="${escapeHTML(item.request_id)}" aria-label="${h('admin.registrations.copyId')}">${icon('copy')}<span>${h('common.copy')}</span></button></div><p>${h('admin.registrations.createdAt', {date: formatDate(item.created_at)})}${item.member_id ? ` · ${h('admin.registrations.approvedAt', {date: formatDate(item.approved_at)})}` : ''}</p></div><div class="registration-actions">${item.member_id ? `<span class="field-help">${h('admin.registrations.manageMember')}</span>` : `<button class="button primary" type="button" data-registration-action="approve" data-id="${escapeHTML(item.request_id)}" ${full || busy ? 'disabled' : ''}>${h(full ? 'admin.registrations.full' : 'admin.registrations.approve')}</button><button class="button danger-outline" type="button" data-registration-action="delete" data-id="${escapeHTML(item.request_id)}" ${busy ? 'disabled' : ''}>${h('admin.registrations.delete')}</button>`}</div></article>`).join('') : `<p class="empty-description">${h(search ? 'admin.registrations.notFound' : 'admin.registrations.empty')}</p>`;
+  $('#registrations-list').innerHTML = filtered.length ? filtered.map((item) => `<article class="registration-item"><div class="registration-info"><div class="registration-heading"><strong>${escapeHTML(item.nickname)}</strong><span class="pill ${item.member_id ? 'enabled' : 'neutral'}">${h(item.member_id ? 'admin.registrations.approved' : 'admin.registrations.pending')}</span></div><div class="registration-id-row"><code class="registration-id">${escapeHTML(item.request_id)}</code><button type="button" class="copy-chip" data-copy-id="${escapeHTML(item.request_id)}" aria-label="${h('admin.registrations.copyId')}">${icon('copy')}<span>${h('common.copy')}</span></button></div><p>${h('admin.registrations.createdAt', {date: formatDate(item.created_at)})}${item.member_id ? ` · ${h('admin.registrations.approvedAt', {date: formatDate(item.approved_at)})}` : ''}</p></div><div class="registration-actions">${item.member_id ? `<span class="field-help">${h('admin.registrations.manageMember')}</span>` : `<button class="button primary" type="button" data-registration-action="approve" data-id="${escapeHTML(item.request_id)}" ${busy ? 'disabled' : ''}>${h('admin.registrations.approve')}</button><button class="button danger-outline" type="button" data-registration-action="delete" data-id="${escapeHTML(item.request_id)}" ${busy ? 'disabled' : ''}>${h('admin.registrations.delete')}</button>`}</div></article>`).join('') : `<p class="empty-description">${h(search ? 'admin.registrations.notFound' : 'admin.registrations.empty')}</p>`;
 }
 
 function renderSystem(apiAvailable = true) {
@@ -323,7 +322,7 @@ function updateButtons() {
   $('#new-room-name').disabled = busy || !ready;
   $('#create-room-submit').disabled = busy || !ready || !$('#new-room-name').value.trim();
   document.querySelectorAll('#members-body button, #participants-list button, #room-list button, #version-platform-cards button').forEach((button) => { button.disabled = busy; });
-  document.querySelectorAll('[data-registration-action]').forEach((button) => { button.disabled = busy || (button.dataset.registrationAction === 'approve' && overview.max_members > 0 && overview.members.filter((member) => member.enabled).length >= overview.max_members); });
+  document.querySelectorAll('[data-registration-action]').forEach((button) => { button.disabled = busy; });
 }
 
 async function refresh({ quiet = false } = {}) {
@@ -821,7 +820,8 @@ $('#identity-dialog-content').addEventListener('click', (event) => {
   const button = event.target.closest('[data-revoke-device]'); if (!button || busy) return;
   $('#identity-dialog').close();
   confirm({title: 'admin.identity.revokeDeviceConfirm', description: 'admin.identity.deviceHelp', label: 'admin.identity.revoke', action: async () => {
-    await api(`/members/${encodeURIComponent(button.dataset.member)}/devices/${encodeURIComponent(button.dataset.revokeDevice)}`, 'DELETE');
+    const key = button.dataset.revokeDevice.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    await api(`/members/${encodeURIComponent(button.dataset.member)}/devices/${key}`, 'DELETE');
     $('#confirm-dialog').close(); await refresh({quiet: true});
   }});
 });

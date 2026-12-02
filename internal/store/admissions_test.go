@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"errors"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 	"sync"
 	"testing"
 	"time"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
 func TestAdmissionSequenceScopeExpiryAndLoginReplacement(t *testing.T) {
@@ -18,10 +20,10 @@ func TestAdmissionSequenceScopeExpiryAndLoginReplacement(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, dsn)
-	m, token, err := db.AddMember(ctx, "Oliver")
-	if err != nil {
-		t.Fatal(err)
-	}
+	account := approvedAccount(t, db)
+	device := testidentity.New("admission-replacement")
+	login := activateIdentity(t, db, account, device)
+	m, token := login.Member, login.Credential
 	first, err := db.JoinRoom(ctx, m, "friends", 1, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -74,14 +76,7 @@ func TestAdmissionSequenceScopeExpiryAndLoginReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement, err := db.ResetCredential(ctx, m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newer, err := db.MemberByCredential(ctx, replacement)
-	if err != nil {
-		t.Fatal(err)
-	}
+	newer := activateIdentity(t, db, account, device).Member
 	if _, err := db.MemberByCredential(ctx, token); !errors.Is(err, ErrNotFound) {
 		t.Fatal("old credential valid")
 	}
@@ -113,15 +108,10 @@ func TestConcurrentRoomSelectionHasOneMonotonicWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer two.Close()
-	m, _, err := one.AddMember(ctx, "Oliver")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, _ := addTestMember(t, one, "Oliver")
 	var wg sync.WaitGroup
 	for i := range 20 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			db := one
 			if i%2 == 0 {
 				db = two
@@ -130,7 +120,7 @@ func TestConcurrentRoomSelectionHasOneMonotonicWinner(t *testing.T) {
 			if err != nil && !errors.Is(err, ErrAdmissionChanged) {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	active, err := one.ActiveRoomMembers(ctx)
@@ -145,17 +135,14 @@ func TestConcurrentRoomSelectionHasOneMonotonicWinner(t *testing.T) {
 		t.Fatal("five rooms missing", err)
 	}
 	if _, err := one.RenameRoom(ctx, "room-6", "invalid"); !errors.Is(err, ErrNotFound) {
-		t.Fatal("sixth room accepted")
+		t.Fatal("nonexistent room accepted")
 	}
 }
 
 func TestAdmissionNotificationsFollowCommittedScope(t *testing.T) {
 	db := openTestStore(t)
 	ctx := t.Context()
-	m, _, err := db.AddMember(ctx, "Member")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, _ := addTestMember(t, db, "Member")
 	access, unsubscribe := db.Changes().WatchAccess(m.ID, DefaultRoomID)
 	defer unsubscribe()
 	neighbour, unsubscribeNeighbour := db.Changes().WatchAccess("neighbour", DefaultRoomID)

@@ -64,19 +64,24 @@ func TestClientPolicyValidatesTheEntireMinimumPair(t *testing.T) {
 	}
 }
 
-func TestDefaultClientPoliciesRejectRetiredReleases(t *testing.T) {
+func TestDefaultClientPoliciesRequireCurrentBuild(t *testing.T) {
 	db := openTestStore(t)
-	for _, retired := range []ClientIdentity{
-		{Platform: "ios", Version: "0.14.0", Build: 14},
-		{Platform: "macos", Version: "0.14.0", Build: 14},
-		{Platform: WindowsClientPlatform, Version: "0.1.0", Build: 1},
-		{Platform: AndroidClientPlatform, Version: "2026.11.19", Build: 22},
-	} {
-		t.Run(retired.Platform, func(t *testing.T) {
-			_, err := db.CheckClientVersion(t.Context(), retired)
-			var update *ClientUpdateRequired
-			if !errors.As(err, &update) || update.Policy.Platform != retired.Platform {
-				t.Fatalf("retired client %+v: want an update for its platform, got %v", retired, err)
+	for _, platform := range []string{"ios", "macos", WindowsClientPlatform, AndroidClientPlatform} {
+		t.Run(platform, func(t *testing.T) {
+			current := latestTestClient(t, db, platform)
+			policy, err := db.CheckClientVersion(t.Context(), current)
+			if err != nil || policy.MinimumVersion != current.Version || policy.MinimumBuild != current.Build {
+				t.Fatal("fresh policy must start at the current release", policy, err)
+			}
+			previous := current
+			if previous.Build > 1 {
+				previous.Build--
+			} else {
+				previous.Version = "0.0.0"
+			}
+			_, err = db.CheckClientVersion(t.Context(), previous)
+			if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy != policy {
+				t.Fatalf("expected update for %+v, got %v", previous, err)
 			}
 		})
 	}
@@ -103,8 +108,7 @@ func TestVersionResetAllowsNewVersionAndRejectsOldVersionWithHighBuild(t *testin
 		t.Fatal(err)
 	}
 	_, err := db.CheckClientVersion(ctx, ClientIdentity{Platform: AndroidClientPlatform, Version: "2026.11.19", Build: MaxClientBuild})
-	var update *ClientUpdateRequired
-	if !errors.As(err, &update) || update.Policy.MinimumVersion != "2026.11.22" {
+	if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy.MinimumVersion != "2026.11.22" {
 		t.Fatal("old version bypassed minimum with a high build", err)
 	}
 	if _, err := db.CheckClientVersion(ctx, ClientIdentity{Platform: AndroidClientPlatform, Version: "2026.11.22", Build: 1}); err != nil {
@@ -130,8 +134,7 @@ func TestClientPoliciesSeparatePlatformsPersistAndEnforceMinimum(t *testing.T) {
 	}
 	for _, build := range []int{1, 14, 16} {
 		_, err := db.CheckClientVersion(ctx, ClientIdentity{Platform: "ios", Version: p.MinimumVersion, Build: build})
-		var update *ClientUpdateRequired
-		if !errors.As(err, &update) || update.Policy != p {
+		if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy != p {
 			t.Fatalf("build %d: want an update to %+v, got %#v", build, p, err)
 		}
 	}
@@ -190,19 +193,12 @@ func TestRaisingMinimumBeforeRedemptionPreservesLoginAndUnconsumedProofs(t *test
 		t.Fatal(err)
 	}
 	client := ClientIdentity{Platform: policy.Platform, Version: policy.MinimumVersion, Build: policy.MinimumBuild}
+	previous := activateIdentity(t, db, account, testidentity.New("version-check"))
 	code, err := db.CreateClientAuthorization(ctx, account, account.CredentialJSON, authorization)
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := db.ExchangeClientAuthorization(ctx, code, verifier, ClientID, ClientRedirectURI, client, testidentity.New("existing-login-fixture").Login(ClientID, code, verifier))
-	if err != nil {
-		t.Fatal(err)
-	}
-	code, err = db.CreateClientAuthorization(ctx, account, account.CredentialJSON, authorization)
-	if err != nil {
-		t.Fatal(err)
-	}
-	device, err := db.BeginDeviceAuthorization(ctx, authorization.CodeChallenge, ClientID)
+	device, err := db.BeginDeviceAuthorization(ctx, authorization.CodeChallenge, AppleClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,11 +210,10 @@ func TestRaisingMinimumBeforeRedemptionPreservesLoginAndUnconsumedProofs(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, exchangeErr := db.ExchangeClientAuthorization(ctx, code, verifier, ClientID, ClientRedirectURI, client, testidentity.New("existing-login-fixture").Login(ClientID, code, verifier))
-	_, pollErr := db.PollDeviceAuthorization(ctx, device.RequestID, verifier, client, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier))
+	_, exchangeErr := db.BeginIdentitySetup(ctx, code, verifier, AppleClientID, setupTestOrigin, client, false)
+	_, pollErr := db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, client, true)
 	for _, err := range []error{exchangeErr, pollErr} {
-		var update *ClientUpdateRequired
-		if !errors.As(err, &update) || update.Policy != policy {
+		if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy != policy {
 			t.Fatalf("client %+v: want an update to %+v, got %#v", client, policy, err)
 		}
 	}
@@ -227,10 +222,10 @@ func TestRaisingMinimumBeforeRedemptionPreservesLoginAndUnconsumedProofs(t *test
 		t.Fatal("rejection changed existing login", current, err)
 	}
 	client.Build = policy.LatestBuild
-	if _, err := db.PollDeviceAuthorization(ctx, device.RequestID, verifier, client, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); err != nil {
+	if _, err := db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, client, true); err != nil {
 		t.Fatal("rejected poll consumed device authorization", err)
 	}
-	if _, err := db.ExchangeClientAuthorization(ctx, code, verifier, ClientID, ClientRedirectURI, client, testidentity.New("existing-login-fixture").Login(ClientID, code, verifier)); err != nil {
+	if _, err := db.BeginIdentitySetup(ctx, code, verifier, AppleClientID, setupTestOrigin, client, false); err != nil {
 		t.Fatal("rejected exchange consumed authorization code", err)
 	}
 }

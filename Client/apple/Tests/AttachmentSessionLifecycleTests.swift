@@ -108,12 +108,13 @@ struct AttachmentSessionLifecycleTests {
         let copy = client
         client.close()
         copy.close()
-        await #expect(throws: CancellationError.self) { _ = try await copy.me() }
+        await #expect(throws: CancellationError.self) { _ = try await copy.state() }
         await #expect(throws: CancellationError.self) { _ = try await copy.setAvatar(Data([1])) }
     }
 
     @Test func groupRequestsAfterCloseReturnCancellation() async throws {
         let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+            "device_identity": fixtureDeviceJSON(),
             "member": ["id": "member_test", "display_name": "Test"],
             "credential": "chirp_" + String(repeating: "c", count: 43),
             "participant_identity": "member_test.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600,

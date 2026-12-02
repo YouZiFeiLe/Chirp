@@ -45,6 +45,8 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -130,6 +132,7 @@ import cn.youzifeile.chirp.media.TransferState
 import cn.youzifeile.chirp.media.validChatText
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
@@ -255,14 +258,18 @@ internal fun RoomScreen(
         }
     }
     if (password) {
-        var value by remember { mutableStateOf("") }
+        val field = remember(room.id) { TextFieldState() }
+        val value = field.text.toString()
+        LaunchedEffect(field) {
+            snapshotFlow { field.text.toString() }.drop(1).collect { model.dismissJoinError(room.id) }
+        }
         val checking = state.preparingRoom == room.id
         val tooLong = value.length > 512 || value.toByteArray(Charsets.UTF_8).size > 512
         val canJoin = value.isNotEmpty() && !tooLong && !checking && state.directory?.fresh == true
-        val dismiss = { if (!checking) { value = ""; password = false; model.dismissJoinError(room.id) } }
+        val dismiss = { if (!checking) { field.clearText(); password = false; model.dismissJoinError(room.id) } }
         val confirm = { if (canJoin) model.join(room, value) }
         val switch = call.room != null && !here
-        LaunchedEffect(here) { if (here) { value = ""; password = false } }
+        LaunchedEffect(here) { if (here) { field.clearText(); password = false } }
         ChirpDialog(
             icon = R.drawable.ic_lock,
             onDismissRequest = dismiss,
@@ -271,7 +278,7 @@ internal fun RoomScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(if (switch) R.string.room_password_switch_target else R.string.room_password_for_room,
                         room.title()))
-                    PasswordField(value, { value = it; model.dismissJoinError(room.id) }, R.string.room_password,
+                    PasswordField(field, R.string.room_password,
                         enabled = !checking, isError = tooLong || joinError?.code == "ROOM_PASSWORD_INCORRECT", onDone = confirm)
                     if (tooLong) ErrorNote("CLIENT_PASSWORD_TOO_LONG")
                     if (checking) {
@@ -368,7 +375,7 @@ private fun RoomMembers(
                 val profile = profileMap[memberID]
                 val peer = call?.trust?.peers?.find { it.identity == member.identity }
                 val own = call?.entryID?.let { it == member.identity.substringAfterLast('.') } ?: (memberID == ownID)
-                val display = if (secure) member.copy(speaking = member.speaking && call?.held != true)
+                val display = if (secure) member.copy(speaking = member.speaking && !call.held)
                     else member.copy(name = peer?.name ?: profile?.name ?: member.name)
                 MemberCard(display, call != null, own, profile, load,
                     verified = peer?.let { it.identity in call.trust.trusted },

@@ -204,7 +204,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
     val row = if (onClick == null) Modifier else Modifier.clickable(
         enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
     ListItem(
-        headlineContent = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
+        content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
         supportingContent = supporting?.let { { Text(it, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium) } },
         leadingContent = {
             Surface(shape = MaterialTheme.shapes.medium,
@@ -359,7 +359,7 @@ internal fun RoomInfo.title(): String = if (isDefault && (name.isEmpty() || name
 
 @Composable
 internal fun RoomInfo.displayDescription(): String =
-    description?.takeIf { it.isNotBlank() } ?: stringResource(R.string.room_overview)
+    description.ifBlank { stringResource(R.string.room_overview) }
 
 @Composable
 internal fun CallState.status(): String = stringResource(when {

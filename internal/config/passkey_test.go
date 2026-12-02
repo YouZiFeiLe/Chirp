@@ -10,7 +10,7 @@ func TestPasskeyUsesUnifiedOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := c.Passkey()
-	if !p.SecureCookies || p.RPID != "chirp.youzifeile.cn" || len(p.Origins) != 1 || p.Origins[0] != c.PublicOrigin || p.DeviceVerificationURL != c.PublicOrigin+"/device" {
+	if !p.SecureCookies || p.RPID != "chirp.youzifeile.cn" || p.Origin != c.PublicOrigin {
 		t.Fatal(p)
 	}
 	t.Setenv("CHIRP_PUBLIC_ORIGIN", "http://localhost:18115")

@@ -1,26 +1,19 @@
 package httpapi
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
 func (s *Server) receiveAttachment(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	var body struct {
 		Digest string `json:"ciphertext_sha256"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF {
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 1024), &body) {
 		s.attachmentError(w, r, store.ErrAttachmentInvalid)
 		return
 	}

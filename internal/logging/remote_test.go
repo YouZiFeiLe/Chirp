@@ -44,13 +44,11 @@ func TestRemoteDeliversEveryRecordAndNeverCreatesLocalDirectory(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for worker := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for entry := range 20 {
 				logger.Info("remote test", "worker", worker, "entry", entry)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if err := sink.Close(); err != nil {

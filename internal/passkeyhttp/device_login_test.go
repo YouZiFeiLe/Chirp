@@ -94,14 +94,15 @@ func TestDevicePasskeyApprovalAndNativeClaim(t *testing.T) {
 	mac := f.nativeTarget(t, "macos")
 	windows := f.nativeTarget(t, "windows")
 	f.nativeDeviceForPlatform(t, windows.client, "start", map[string]string{
-		"client_id": store.ClientID, "code_challenge": b64(digest[:]), "code_challenge_method": "S256",
+		"client_id": store.AppleClientID, "code_challenge": b64(digest[:]), "code_challenge_method": "S256",
 	}, 400)
-	client := store.ClientAuthorization{ClientID: store.ClientID, RedirectURI: store.ClientRedirectURI, State: strings.Repeat("s", 43), CodeChallenge: b64(digest[:]), CodeChallengeMethod: "S256"}
+	client := store.ClientAuthorization{ClientID: store.AppleClientID, RedirectURI: store.AppleClientRedirectURI, State: strings.Repeat("s", 43), CodeChallenge: b64(digest[:]), CodeChallengeMethod: "S256"}
 	code, err := f.db.CreateClientAuthorization(context.Background(), account, account.CredentialJSON, client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := f.db.ExchangeClientAuthorization(context.Background(), code, verifier, store.ClientID, store.ClientRedirectURI, mac.client, testidentity.New("existing-login-fixture").Login(store.ClientID, code, verifier))
+	deviceKey := testidentity.New("existing-login-fixture")
+	previous, err := testclient.Activate(t.Context(), f.db, mac.client, deviceKey, testOrigin, code, verifier, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func TestDevicePasskeyApprovalAndNativeClaim(t *testing.T) {
 	if _, err := f.db.MemberByCredential(context.Background(), previous.Credential); err != nil {
 		t.Fatal("setup prematurely replaced active login", err)
 	}
-	claimed = f.finishIdentitySetup(t, claimed, verifier, mac, testidentity.New("existing-login-fixture"))
+	claimed = f.finishIdentitySetup(t, claimed, verifier, mac, deviceKey)
 	login := decodeJSON[struct {
 		store.ClientLogin
 		ParticipantIdentity string `json:"participant_identity"`
@@ -218,8 +219,8 @@ func TestDeviceRequestOriginAndInputBoundaries(t *testing.T) {
 	f := newFixture(t)
 	device, _ := f.startDevice(t)
 	f.nativeDevice(t, "start", map[string]string{"client_id": "unrelated", "code_challenge": strings.Repeat("a", 43), "code_challenge_method": "S256"}, 400)
-	f.nativeDevice(t, "start", map[string]string{"client_id": store.ClientID, "code_challenge": strings.Repeat("a", 43), "code_challenge_method": "plain"}, 400)
-	f.nativeDevice(t, "start", map[string]string{"client_id": store.ClientID, "code_challenge": "short", "code_challenge_method": "S256"}, 400)
+	f.nativeDevice(t, "start", map[string]string{"client_id": store.AppleClientID, "code_challenge": strings.Repeat("a", 43), "code_challenge_method": "plain"}, 400)
+	f.nativeDevice(t, "start", map[string]string{"client_id": store.AppleClientID, "code_challenge": "short", "code_challenge_method": "S256"}, 400)
 	f.request(t, f.http, "POST", "/api/auth/login/begin", map[string]any{"device_request": device.RequestID, "client": store.ClientAuthorization{}}, 400)
 	mac := testclient.MustLatest(t, f.db, "macos")
 	for _, path := range []string{"/api/client/device/start", "/api/client/device/poll", "/api/client/device/cancel", "/api/auth/login/begin"} {

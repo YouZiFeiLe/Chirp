@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
 
@@ -35,12 +36,12 @@ func Open(path, origin string, key ed25519.PrivateKey) (*Server, error) {
 	if err != nil || normalized != origin || len(encodedOrigin) > 2048 || len(key) != ed25519.PrivateKeySize {
 		return nil, ErrInvalid
 	}
-	db, err := openDatabase(path, true)
+	db, err := openDatabase(path)
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{
-		db: db, origin: origin, key: append(ed25519.PrivateKey(nil), key...), now: time.Now,
+		db: db, origin: origin, key: slices.Clone(key), now: time.Now,
 		readers:       make(chan *historyConn, snapshotReaders),
 		checks:        make(chan *historyConn, 1),
 		writer:        make(chan *historyConn, 1),
@@ -49,10 +50,6 @@ func Open(path, origin string, key ed25519.PrivateKey) (*Server, error) {
 	// One extra connection remains available for health checks.
 	db.SetMaxOpenConns(snapshotReaders + 3)
 	ctx := context.Background()
-	if err = changeLayout(ctx, db, origin, false); err != nil {
-		s.Close()
-		return nil, err
-	}
 	for _, pool := range []chan *historyConn{s.readers, s.checks, s.writer} {
 		for range cap(pool) {
 			conn, err := db.Conn(ctx)
@@ -112,7 +109,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func read(w http.ResponseWriter, r *http.Request, value any) bool {
-	if !decodeJSON(http.MaxBytesReader(w, r.Body, 65536), value) {
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 64<<10), value) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return false
 	}
@@ -242,14 +239,11 @@ func (s *Server) append(ctx context.Context, c *historyConn, e Event) (err error
 		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM authorization_accounts").Scan(&count); err != nil {
 			return err
 		}
-		if count >= maxAccounts && !h.exists {
+		if count >= maxAccounts {
 			return errCapacity
 		}
-		if !h.exists {
-			if err = execOne(ctx, tx, insertHead, h.account.Root); err != nil {
-				return err
-			}
-			h.exists = true
+		if err = execOne(ctx, tx, insertHead, h.account.Root); err != nil {
+			return err
 		}
 	}
 	if err = execOne(ctx, tx, insertRecord, h.account.Root, e.Version, data); err != nil {
@@ -280,8 +274,8 @@ func (r SnapshotRequest) Message() []byte {
 	if r.Device == nil {
 		return nil
 	}
-	roots := append([]string(nil), r.Roots...)
-	sort.Strings(roots)
+	roots := slices.Clone(r.Roots)
+	slices.Sort(roots)
 	fields := []string{r.Origin, r.Nonce, r.Device.Hash(), strconv.FormatInt(r.SignedAt, 10)}
 	return identity.Message("Chirp authorization read v5", append(fields, roots...)...)
 }
@@ -314,7 +308,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request, c *historyConn
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	sort.Strings(request.Roots)
+	slices.Sort(request.Roots)
 	for i, root := range request.Roots {
 		if _, ok := identity.Bytes(root, 32); !ok || (i > 0 && request.Roots[i-1] == root) {
 			http.Error(w, "invalid roots", http.StatusBadRequest)

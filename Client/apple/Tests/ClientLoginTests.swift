@@ -1,4 +1,5 @@
 import CryptoKit
+import ChirpMLS
 import Foundation
 import LocalAuthentication
 import Testing
@@ -30,12 +31,35 @@ import Testing
     }
 }
 
+// Fixture callers supply a signed device in the wire response. Production
+// activation and resumption separately pin the locally selected signing key.
+extension ClientSession {
+    init(data: Data, connection: ServerConnection, expectedDevice: V5Device? = nil) throws {
+        let response = try JSONDecoder().decode(Response.self, from: data)
+        try self.init(response: response, connection: connection, expectedDevice: expectedDevice ?? response.deviceIdentity)
+    }
+}
+
+func fixtureDeviceJSON() throws -> Any {
+    try JSONSerialization.jsonObject(with: JSONEncoder().encode(V5TestIdentity("client-session").device))
+}
+
 @Test func loginSessionRejectsInvalidExpiryAndIdentity() throws {
     func data(expiry: Double, identity: String) throws -> Data {
-        try JSONSerialization.data(withJSONObject: ["member": ["id": "member_test", "display_name": "Oliver"], "credential": "chirp_" + String(repeating: "a", count: 43), "expires_at": expiry, "participant_identity": identity])
+        try JSONSerialization.data(withJSONObject: ["device_identity": fixtureDeviceJSON(), "member": ["id": "member_test", "display_name": "Oliver"], "credential": "chirp_" + String(repeating: "a", count: 43), "expires_at": expiry, "participant_identity": identity])
     }
     let valid = try ClientSession(data: data(expiry: Date().timeIntervalSince1970 + 72000, identity: "member_test.login_test"), connection: testServerConnection)
     #expect(valid.member.id == "member_test")
+    let response = try data(expiry: valid.expiresAt.timeIntervalSince1970, identity: valid.participantIdentity)
+    let wrongDevice = try V5TestIdentity("other-login-device").device
+    #expect(throws: V5IdentityError.self) {
+        try ClientSession(data: response, connection: testServerConnection, expectedDevice: wrongDevice)
+    }
+    var incomplete = try #require(JSONSerialization.jsonObject(with: response) as? [String: Any])
+    incomplete.removeValue(forKey: "device_identity")
+    #expect(throws: DecodingError.self) {
+        try ClientSession(data: JSONSerialization.data(withJSONObject: incomplete), connection: testServerConnection)
+    }
     for (expiry, identity) in [(Date().timeIntervalSince1970 - 1, "member_test.login_test"), (Date().timeIntervalSince1970 + 90000, "member_test.login_test"), (Date().timeIntervalSince1970 + 3600, "member_other.login_test")] {
         #expect(throws: (any Error).self) { try ClientSession(data: data(expiry: expiry, identity: identity), connection: testServerConnection) }
     }
@@ -85,7 +109,7 @@ import Testing
     @Test func coldLaunchPromptsOnceAndWarmReturnsKeepTheSameSession() async throws {
         let vault = TestLoginVault(), session = try session(until: Date().addingTimeInterval(20 * 3600))
         let original = LoginSession(vault: vault)
-        original.accept(session, savedLogin: SavedLogin(session: session, token: token))
+        original.accept(session, savedLogin: try #require(SavedLogin(session: session, token: token)))
         let ticket = try #require(vault.saved)
         let json = String(decoding: try JSONEncoder().encode(ticket), as: UTF8.self)
         #expect(!json.contains(session.credential))
@@ -120,13 +144,12 @@ import Testing
         original.clear()
     }
 
-    @Test(arguments: [false, true])
-    func missingOrUnsaveableGrantNeedsPasskeyOnlyAfterProcessExit(writeFails: Bool) throws {
+    @Test func keychainWriteFailureNeedsPasskeyOnlyAfterProcessExit() throws {
         let vault = TestLoginVault(), live = try session()
         let login = LoginSession(vault: vault)
         login.leaveForeground()
-        if writeFails { vault.saveFailure = ClientFailure(.secureLoginFailed) }
-        login.accept(live, savedLogin: writeFails ? SavedLogin(session: live, token: token) : nil)
+        vault.saveFailure = ClientFailure(.secureLoginFailed)
+        login.accept(live, savedLogin: try #require(SavedLogin(session: live, token: token)))
         login.enterForeground()
         login.leaveForeground()
         login.enterForeground()
@@ -134,26 +157,19 @@ import Testing
         let restarted = LoginSession(vault: vault)
         restarted.enterForeground()
         #expect(restarted.session == nil && !restarted.isLocked && !restarted.isUnlocking)
-        #expect(vault.saved == nil && vault.reads == 0 && vault.saves == (writeFails ? 1 : 0))
+        #expect(vault.saved == nil && vault.reads == 0 && vault.saves == 1)
         login.clear()
     }
 
     @Test func aNewProcessCanReadTheReferenceImmediatelyAfterSave() throws {
         let id = UUID().uuidString
         let directory = FileManager.default.temporaryDirectory.appending(path: id)
-        let defaults = try #require(UserDefaults(suiteName: id))
-        defer {
-            try? FileManager.default.removeItem(at: directory)
-            defaults.removePersistentDomain(forName: id)
-        }
-        let legacyKey = "chirp.savedLogin.reference.v1"
-        let reference = LoginReferenceStore.Reference(account: UUID(), expiresAt: Date(timeIntervalSince1970: 1_800_000_000), usesSessionExpiry: true)
-        defaults.set(try JSONEncoder().encode(reference), forKey: legacyKey)
-        let store = LoginReferenceStore(directory: directory, defaults: defaults)
-        #expect(store.load()?.account == reference.account)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let reference = LoginReferenceStore.Reference(account: UUID(), expiresAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let store = LoginReferenceStore(directory: directory)
+        #expect(store.load() == nil)
         try store.save(reference)
-        #expect(defaults.data(forKey: legacyKey) == nil)
-        let restarted = LoginReferenceStore(directory: directory, defaults: defaults)
+        let restarted = LoginReferenceStore(directory: directory)
         let saved = try #require(restarted.load())
         #expect(saved.account == reference.account && saved.expiresAt == reference.expiresAt)
         restarted.clear()
@@ -245,8 +261,16 @@ import Testing
     @Test func expirationTimerEndsAnOpenSessionAndErasesTheReceipt() async throws {
         let vault = TestLoginVault(), short = try session(until: Date().addingTimeInterval(0.3))
         let login = LoginSession(vault: vault)
-        login.accept(short, savedLogin: SavedLogin(session: short, token: token))
+        login.accept(short, savedLogin: try #require(SavedLogin(session: short, token: token)))
         try await wait { login.session == nil }
         #expect(vault.saved == nil && login.message == ClientFailure(.loginExpired))
+    }
+}
+
+@MainActor
+extension LoginSession {
+    func acceptFixture(_ session: ClientSession) throws {
+        let grant = try #require(SavedLogin(session: session, token: "resume-v1_" + String(repeating: "r", count: 43)))
+        accept(session, savedLogin: grant)
     }
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/application"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpserver"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
@@ -40,7 +41,11 @@ func run(args []string, output io.Writer) error {
 		return err
 	}
 	if len(args) == 1 && args[0] == "version" {
-		return json.NewEncoder(output).Encode(map[string]any{"version": version, "service": "chirp", "database_engine": "sqlite", "sqlite_target_version": store.SQLiteVersion, "schema": store.SchemaVersion})
+		return json.NewEncoder(output).Encode(map[string]any{
+			"version": version, "service": "chirp", "database_engine": "sqlite",
+			"sqlite_target_version": store.SQLiteVersion,
+			"schema":                store.SchemaVersion, "authorization_schema": authorization.SchemaVersion,
+		})
 	}
 	if len(args) == 1 && args[0] == "healthcheck" {
 		client := &http.Client{Timeout: 2 * time.Second}
@@ -67,7 +72,7 @@ func run(args []string, output io.Writer) error {
 }
 
 func openLogger() (*slog.Logger, io.Closer, error) {
-	_, serverURL, err := config.LogServer()
+	remote, serverURL, err := config.LogServer()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -83,7 +88,13 @@ func openLogger() (*slog.Logger, io.Closer, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return logger.With("version", version), sink, nil
+	logger = logger.With("version", version)
+	mode := "local"
+	if remote {
+		mode = "victorialogs"
+	}
+	logger.Info("Logging configured", "event", "logging.configured", "log_mode", mode, "log_level", levelText)
+	return logger, sink, nil
 }
 
 func serve() (result error) {
@@ -112,11 +123,7 @@ func serve() (result error) {
 	if err := cfg.ValidateServer(); err != nil {
 		return err
 	}
-	mode := "local"
-	if cfg.LogServerEnabled {
-		mode = "victorialogs"
-	}
-	logger.Info("Application configuration loaded", "event", "application.configured", "log_mode", mode, "log_level", cfg.LogLevel, "listen", cfg.ListenAddr)
+	logger.Info("Application configuration loaded", "event", "application.configured", "listen", cfg.ListenAddr)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	db, err := store.Open(ctx, cfg.DatabasePath)

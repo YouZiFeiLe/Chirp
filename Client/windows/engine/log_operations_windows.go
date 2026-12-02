@@ -14,12 +14,12 @@ import (
 // become events. No argument, URL, exception message or model is a log detail.
 var commandLogOps = map[string]logOp{
 	"discover": {"settings", "discoverServer"}, "confirmConnection": {"settings", "confirmServer"}, "restoreConnection": {"settings", "restoreServer"},
-	"register": {"account", "register"}, "savedIdentities": {"identity", "savedIdentities"}, "savedAccounts": {"account", "savedAccounts"},
+	"register": {"account", "register"}, "savedAccounts": {"account", "savedAccounts"},
 	"browser": {"account", "browserLogin"}, "phone": {"account", "phoneLogin"}, "exchange": {"account", "exchangeLogin"},
 	"resumeLogin": {"account", "resumeLogin"}, "commitResume": {"account", "unlockLogin"},
 	"pollPhone": {"account", "pollPhoneLogin"}, "finishPhone": {"account", "finishPhoneLogin"}, "cancelLogin": {"account", "cancelLogin"}, "logout": {"account", "logout"},
 	"backup": {"identity", "createBackup"}, "unlockBackup": {"identity", "unlockBackup"}, "backupExported": {"identity", "backupExported"},
-	"verifyBackup": {"identity", "verifyBackup"}, "finishBackup": {"identity", "finishBackup"}, "confirmBackup": {"identity", "confirmBackup"}, "recover": {"identity", "recoverIdentity"},
+	"verifyBackup": {"identity", "verifyBackup"}, "finishBackup": {"identity", "finishBackup"}, "recover": {"identity", "recoverIdentity"},
 	"pairNew": {"identity", "pairNewDevice"}, "pairOld": {"identity", "approveDevice"}, "pairPoll": {"identity", "pollDevicePairing"},
 	"pairCheckCode": {"identity", "checkPairingCode"}, "pairConfirm": {"identity", "confirmDevice"}, "finishPair": {"identity", "finishDevicePairing"}, "pairCancel": {"identity", "cancelDevicePairing"},
 	"watchDirectory": {"network", "watchDirectory"}, "unwatchDirectory": {"network", "unwatchDirectory"}, "state": {"network", "refreshDirectory"}, "networkRestored": {"network", "networkRestored"},

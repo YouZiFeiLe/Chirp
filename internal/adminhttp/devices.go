@@ -1,10 +1,12 @@
 package adminhttp
 
 import (
-	"encoding/base64"
+	"errors"
 	"net/http"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
 func (s *Server) adminDevices(w http.ResponseWriter, r *http.Request) {
@@ -15,27 +17,18 @@ func (s *Server) adminDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	httpresponse.JSON(w, 200, devices)
 }
+
 func (s *Server) adminRevokeDevice(w http.ResponseWriter, r *http.Request) {
-	devices, err := s.store.Devices(r.Context(), r.PathValue("id"))
-	if err != nil {
-		s.adminStoreError(w, r, err)
+	key, ok := httprequest.DeviceKey(r.PathValue("device"))
+	if !ok {
+		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "设备公钥无效")
 		return
 	}
-	key := r.PathValue("device")
-	if decoded, e := base64.RawURLEncoding.DecodeString(key); e == nil && len(decoded) == 32 {
-		key = base64.StdEncoding.EncodeToString(decoded)
-	}
-	found := false
-	for _, d := range devices {
-		if d.DeviceKey == key {
-			found = true
+	if err := s.store.AdminRevokeDevice(r.Context(), r.PathValue("id"), key); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpresponse.Error(w, http.StatusNotFound, "NOT_FOUND", "未找到设备")
+			return
 		}
-	}
-	if !found {
-		httpresponse.Error(w, 404, "NOT_FOUND", "未找到设备")
-		return
-	}
-	if err = s.store.AdminRevokeDevice(r.Context(), key); err != nil {
 		s.adminStoreError(w, r, err)
 		return
 	}
@@ -44,6 +37,7 @@ func (s *Server) adminRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "admin.device_revoked", "target_member_id", r.PathValue("id"))
 	w.WriteHeader(204)
 }
+
 func (s *Server) adminBlacklist(w http.ResponseWriter, r *http.Request) {
 	v, err := s.store.Blacklist(r.Context())
 	if err != nil {

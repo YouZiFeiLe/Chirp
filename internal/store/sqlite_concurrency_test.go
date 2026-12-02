@@ -65,10 +65,7 @@ func TestSQLiteWriterWaitsWithoutBlockingReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer two.Close()
-	member, token, err := one.AddMember(ctx, "committed")
-	if err != nil {
-		t.Fatal(err)
-	}
+	member, token := addTestMember(t, one, "committed")
 	tx, err := one.beginWrite(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -114,14 +111,14 @@ func TestSQLiteWaitingWriterHonorsCancellation(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, _, err = s.AddMember(waitCtx, "cancelled writer")
+	_, err = s.CreateRoom(waitCtx, "cancelled writer")
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 2*time.Second {
 		t.Fatal("waiting writer did not honor cancellation", time.Since(started), err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.AddMember(ctx, "next writer"); err != nil {
+	if _, err := s.CreateRoom(ctx, "next writer"); err != nil {
 		t.Fatal("cancellation leaked a transaction or connection", err)
 	}
 }
@@ -151,10 +148,7 @@ func TestSQLiteMultiProcessInitializationAndAuthorization(t *testing.T) {
 	if accepted := runSQLiteWorkers(t, path, "consume", Member{}); accepted != 1 {
 		t.Fatalf("one ceremony was consumed %d times across processes", accepted)
 	}
-	member, _, err := s.AddMember(ctx, "concurrent room member")
-	if err != nil {
-		t.Fatal(err)
-	}
+	member, _ := addTestMember(t, s, "concurrent room member")
 	runSQLiteWorkers(t, path, "join", member)
 	var sequence, count int
 	if err := s.db.QueryRow("SELECT room_join_sequence FROM members WHERE id = ?", member.ID).Scan(&sequence); err != nil || sequence != 160 {
@@ -197,9 +191,9 @@ func runSQLiteWorkers(t *testing.T, path, action string, member Member) int {
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("SQLite %s worker failed: %v\n%s", action, err, outputs[i])
 		}
-		for _, line := range strings.Split(outputs[i].String(), "\n") {
-			if strings.HasPrefix(line, "consumed=") {
-				n, err := strconv.Atoi(strings.TrimPrefix(line, "consumed="))
+		for line := range strings.SplitSeq(outputs[i].String(), "\n") {
+			if after, ok := strings.CutPrefix(line, "consumed="); ok {
+				n, err := strconv.Atoi(after)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -218,10 +212,7 @@ func TestSQLiteRecoveryAfterKilledWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	member, _, err := s.AddMember(ctx, "before crash")
-	if err != nil {
-		t.Fatal(err)
-	}
+	member, _ := addTestMember(t, s, "before crash")
 	s.Close()
 	encoded, _ := json.Marshal(member)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSQLiteWorkerProcess$")
@@ -301,9 +292,7 @@ func TestSQLiteWorkerProcess(t *testing.T) {
 	switch action {
 	case "create":
 		for i := range 40 {
-			if _, _, err := s.AddMember(ctx, fmt.Sprintf("process %d member %d 😀", index, i)); err != nil {
-				t.Fatal(err)
-			}
+			addTestMember(t, s, fmt.Sprintf("process %d member %d 😀", index, i))
 			if i%4 == 0 {
 				if _, err := s.CreateRoom(ctx, fmt.Sprintf("process %d room %d", index, i)); err != nil {
 					t.Fatal(err)

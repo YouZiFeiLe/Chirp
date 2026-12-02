@@ -1,6 +1,6 @@
-//! Small C boundary around OpenMLS. JSON carries public keys/packages, request
-//! signatures, encrypted Welcome messages, confirmations, and errors. Group state
-//! stays in this client process; sender keys use a dedicated byte-buffer API.
+//! Local C boundary around OpenMLS. Recovery RPC requests can contain passwords
+//! and identity seeds, and successful decryption returns the plaintext backup.
+//! Keep RPC bodies out of logs and diagnostics. Sender keys use a byte-buffer API.
 use ::tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::*;
@@ -10,6 +10,7 @@ use openmls_traits::{signatures::Signer, OpenMlsProvider};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::{c_char, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -22,7 +23,7 @@ mod security;
 
 // Apple media authorization includes device sleep, unlike uptime-only timers.
 #[cfg(target_vendor = "apple")]
-fn continuous_ns() -> u64 {
+fn continuous_ns() -> Result<u64> {
     #[repr(C)]
     struct Timebase { numer: u32, denom: u32 }
     unsafe extern "C" {
@@ -30,36 +31,103 @@ fn continuous_ns() -> u64 {
         fn mach_timebase_info(info: *mut Timebase) -> i32;
     }
     let mut info = Timebase { numer: 0, denom: 0 };
+    // SAFETY: Timebase matches mach_timebase_info_data_t and lives through the call.
     unsafe {
-        if mach_timebase_info(&mut info) != 0 || info.denom == 0 { return u64::MAX; }
-        ((mach_continuous_time() as u128 * info.numer as u128) / info.denom as u128).min(u64::MAX as u128) as u64
+        if mach_timebase_info(&mut info) != 0 || info.numer == 0 || info.denom == 0 {
+            return Err(CLOCK_UNAVAILABLE);
+        }
+        let ns = u128::from(mach_continuous_time()) * u128::from(info.numer) / u128::from(info.denom);
+        u64::try_from(ns).map_err(|_| CLOCK_UNAVAILABLE)
     }
 }
 #[cfg(windows)]
-fn continuous_ns() -> u64 {
+fn continuous_ns() -> Result<u64> {
     // Interrupt time advances over sleep and is independent of wall-clock changes.
     #[link(name = "kernel32")]
     unsafe extern "system" { fn GetTickCount64() -> u64; }
-    unsafe { GetTickCount64() }.saturating_mul(1_000_000)
+    // SAFETY: GetTickCount64 takes no arguments and uses the system ABI.
+    unsafe { GetTickCount64() }.checked_mul(1_000_000).ok_or(CLOCK_UNAVAILABLE)
 }
 #[cfg(target_os = "android")]
-fn continuous_ns() -> u64 {
+fn continuous_ns() -> Result<u64> {
     // Android builds support 64-bit ABIs. CLOCK_BOOTTIME includes deep sleep.
     #[repr(C)]
     struct Timespec { seconds: i64, nanos: i64 }
     unsafe extern "C" { fn clock_gettime(clock: i32, time: *mut Timespec) -> i32; }
     let mut t = Timespec { seconds: 0, nanos: 0 };
-    if unsafe { clock_gettime(7, &mut t) } != 0 { return u64::MAX; }
-    (t.seconds as u64).saturating_mul(1_000_000_000).saturating_add(t.nanos as u64)
+    // SAFETY: t matches the 64-bit Bionic timespec and is writable for this call.
+    if unsafe { clock_gettime(7, &mut t) } != 0 || !(0..1_000_000_000).contains(&t.nanos) {
+        return Err(CLOCK_UNAVAILABLE);
+    }
+    u64::try_from(t.seconds).ok()
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(t.nanos as u64))
+        .ok_or(CLOCK_UNAVAILABLE)
 }
 #[cfg(not(any(target_vendor = "apple", target_os = "android", windows)))]
-fn continuous_ns() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or(u64::MAX)
+fn continuous_ns() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CLOCK_UNAVAILABLE)?;
+    u64::try_from(elapsed.as_nanos()).map_err(|_| CLOCK_UNAVAILABLE)
 }
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const CLOCK_UNAVAILABLE: &str = "continuous clock unavailable";
+const MEDIA_KEY_LIFETIME_NS: u64 = 120_000_000_000;
 type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy)]
+struct ClockSample {
+    ns: u64,
+    generation: u64,
+}
+
+// Active and staged rounds share the same clock. After a failed or backward
+// reading, a fresh round can start, but no earlier start time is comparable.
+struct MediaClock {
+    read_ns: fn() -> Result<u64>,
+    last_ns: Cell<Option<u64>>,
+    generation: Cell<Option<u64>>,
+}
+
+impl MediaClock {
+    fn new(read_ns: fn() -> Result<u64>) -> Self {
+        Self {
+            read_ns,
+            last_ns: Cell::new(None),
+            generation: Cell::new(Some(0)),
+        }
+    }
+
+    fn sample(&self) -> Result<ClockSample> {
+        let generation = self.generation.get().ok_or(CLOCK_UNAVAILABLE)?;
+        match (self.read_ns)() {
+            Ok(ns) if self.last_ns.get().is_none_or(|last| ns >= last) => {
+                self.last_ns.set(Some(ns));
+                Ok(ClockSample { ns, generation })
+            }
+            _ => {
+                if self.last_ns.take().is_some() {
+                    self.generation.set(generation.checked_add(1));
+                }
+                Err(CLOCK_UNAVAILABLE)
+            }
+        }
+    }
+
+    fn remaining_ns(&self, start: Option<ClockSample>) -> Result<u64> {
+        let start = start.ok_or("key not created")?;
+        let now = self.sample()?;
+        if now.generation != start.generation {
+            return Err("media key expired");
+        }
+        let elapsed = now.ns - start.ns;
+        if elapsed >= MEDIA_KEY_LIFETIME_NS {
+            return Err("media key expired");
+        }
+        Ok(MEDIA_KEY_LIFETIME_NS - elapsed)
+    }
+}
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +143,7 @@ struct Peer {
     #[serde(default)]
     offer: Option<identity::RoundProof>,
     #[serde(default)]
-    ready: Option<serde_json::Value>,
+    ready: Option<identity::ReadyProof>,
 }
 
 #[derive(Deserialize)]
@@ -117,7 +185,8 @@ struct Client {
     trust: Option<identity::RoomPolicy>,
     approval: Option<(String, String, String)>,
     authorized_until: u64,
-    created_at_ns: Option<u64>,
+    clock: MediaClock,
+    created_at: Option<ClockSample>,
 }
 
 // Candidate state shares the admission's signer, but never the active round's
@@ -127,7 +196,7 @@ struct Round {
     group: Option<MlsGroup>,
     prepared: bool,
     authorized_until: u64,
-    created_at_ns: Option<u64>,
+    created_at: Option<ClockSample>,
 }
 
 impl Round {
@@ -137,7 +206,7 @@ impl Round {
             group: None,
             prepared: false,
             authorized_until: 0,
-            created_at_ns: None,
+            created_at: None,
         }
     }
 }
@@ -171,7 +240,8 @@ impl Client {
             trust: None,
             approval: None,
             authorized_until: 0,
-            created_at_ns: None,
+            clock: MediaClock::new(continuous_ns),
+            created_at: None,
         })
     }
 
@@ -189,7 +259,7 @@ impl Client {
         self.provider = OpenMlsRustCrypto::default();
         self.prepared = false;
         self.authorized_until = 0;
-        self.created_at_ns = None;
+        self.created_at = None;
     }
 
     fn swap_round(&mut self, other: &mut Round) {
@@ -197,7 +267,7 @@ impl Client {
         std::mem::swap(&mut self.group, &mut other.group);
         std::mem::swap(&mut self.prepared, &mut other.prepared);
         std::mem::swap(&mut self.authorized_until, &mut other.authorized_until);
-        std::mem::swap(&mut self.created_at_ns, &mut other.created_at_ns);
+        std::mem::swap(&mut self.created_at, &mut other.created_at);
     }
 
     fn with_staged<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -243,7 +313,7 @@ impl Client {
         Ok(roster)
     }
 
-    fn check_group(&self, group: &MlsGroup, id: &str, peers: &[Peer]) -> Result<()> {
+    fn checked_confirmation(&self, group: &MlsGroup, id: &str, peers: &[Peer]) -> Result<String> {
         if id.is_empty()
             || id.len() > 192
             || group.group_id().as_slice() != id.as_bytes()
@@ -266,12 +336,12 @@ impl Client {
         if actual != expected {
             return Err("authenticated group membership differs from admission roster");
         }
-        Ok(())
-    }
-
-    fn confirmation(&self) -> Result<Value> {
-        let group = self.group.as_ref().ok_or("group not ready")?;
-        Ok(json!({"confirmation": B64.encode(group.epoch_authenticator().as_slice())}))
+        let confirmation = B64.encode(group.epoch_authenticator().as_slice());
+        let mut proofs = peers.iter().filter_map(|peer| peer.ready.as_ref());
+        if proofs.any(|proof| proof.confirmation != confirmation) {
+            return Err("V5 ready proof differs from local MLS confirmation");
+        }
+        Ok(confirmation)
     }
 
     fn call(&mut self, mut request: Request) -> Result<Value> {
@@ -305,8 +375,8 @@ impl Client {
             }
             "authorize" => {
                 let policy = request.policy.ok_or("V5 room policy missing")?;
-                policy.validate(identity::now())?;
-                if policy.owner_key != request.trusted_owner
+                policy.validate()?;
+                if !request.trusted_owner.is_empty()
                     || policy.origin != request.origin
                     || policy.room_id != request.room_id
                 {
@@ -324,6 +394,7 @@ impl Client {
                 {
                     return Err("candidate group context mismatch");
                 }
+                self.clock.remaining_ns(staged.created_at)?;
                 let mut staged = self.staged.take().ok_or("candidate round missing")?;
                 self.swap_round(&mut staged);
                 // Drop wipes the old round; it can never be reactivated.
@@ -341,7 +412,7 @@ impl Client {
                     .map_err(|_| "invalid proof message")?;
                 let allowed = message.starts_with(b"Chirp group request v5\n")
                     || message.starts_with(&identity::message("Chirp round offer v5", &[]))
-                    || message.starts_with(&identity::message("Chirp epoch ready v5", &[]));
+                    || message.starts_with(&identity::message(identity::READY_DOMAIN, &[]));
                 if message.len() > 4096 || !allowed {
                     return Err("invalid proof domain");
                 }
@@ -349,8 +420,7 @@ impl Client {
                 Ok(json!({"signature": B64.encode(signature)}))
             }
             "lifetime" => {
-                let start = self.created_at_ns.ok_or("key not created")?;
-                let remaining = 120_000_000_000u64.saturating_sub(continuous_ns().saturating_sub(start)) / 1_000_000;
+                let remaining = self.clock.remaining_ns(self.created_at)? / 1_000_000;
                 if remaining == 0 { return Err("media key expired"); }
                 Ok(json!({"milliseconds": remaining.to_string()}))
             }
@@ -372,22 +442,7 @@ impl Client {
                 Ok(json!({"key_package": B64.encode(public)}))
             }
             "create" => {
-                self.require_approval(&request)?;
-                if self.created_at_ns.is_none() { self.created_at_ns = Some(continuous_ns()); }
-                let policy = self
-                    .trust
-                    .as_ref()
-                    .ok_or("V5 verified room trust required")?;
-                self.authorized_until = identity::validate_roster(
-                    policy,
-                    &request.members,
-                    &request.group_id,
-                    request.key_epoch,
-                    identity::now(),
-                )?;
-                if !self.prepared || self.group.is_some() {
-                    return Err("fresh key package required");
-                }
+                self.begin_round(&request)?;
                 self.roster(&request.members)?;
                 if request.group_id.is_empty() || request.group_id.len() > 192 {
                     return Err("invalid group id");
@@ -448,29 +503,13 @@ impl Client {
                             .map_err(|_| "welcome encoding failed")?,
                     )
                 };
-                self.check_group(&group, &request.group_id, &request.members)?;
+                let confirmation =
+                    self.checked_confirmation(&group, &request.group_id, &request.members)?;
                 self.group = Some(group);
-                let mut result = self.confirmation()?;
-                result["welcome"] = Value::String(welcome);
-                Ok(result)
+                Ok(json!({"confirmation": confirmation, "welcome": welcome}))
             }
             "join" => {
-                self.require_approval(&request)?;
-                if self.created_at_ns.is_none() { self.created_at_ns = Some(continuous_ns()); }
-                let policy = self
-                    .trust
-                    .as_ref()
-                    .ok_or("V5 verified room trust required")?;
-                self.authorized_until = identity::validate_roster(
-                    policy,
-                    &request.members,
-                    &request.group_id,
-                    request.key_epoch,
-                    identity::now(),
-                )?;
-                if !self.prepared || self.group.is_some() {
-                    return Err("fresh key package required");
-                }
+                self.begin_round(&request)?;
                 let bytes = B64.decode(request.welcome).map_err(|_| "invalid welcome")?;
                 if bytes.len() > 131072 {
                     return Err("welcome too large");
@@ -487,9 +526,10 @@ impl Client {
                     .map_err(|_| "welcome authentication failed")?
                     .into_group(&self.provider)
                     .map_err(|_| "welcome activation failed")?;
-                self.check_group(&group, &request.group_id, &request.members)?;
+                let confirmation =
+                    self.checked_confirmation(&group, &request.group_id, &request.members)?;
                 self.group = Some(group);
-                self.confirmation()
+                Ok(json!({"confirmation": confirmation}))
             }
             _ => Err("unsupported native operation"),
         }
@@ -503,10 +543,30 @@ impl Client {
         Ok(())
     }
 
+    fn begin_round(&mut self, request: &Request) -> Result<()> {
+        self.require_approval(request)?;
+        if !self.prepared || self.group.is_some() {
+            return Err("fresh key package required");
+        }
+        let policy = self.trust.as_ref().ok_or("V5 verified room trust required")?;
+        let until = identity::validate_roster(
+            policy, &request.members, &request.group_id, request.key_epoch, identity::now(),
+        )?;
+        if self.created_at.is_some() {
+            // A retry of a partially prepared round keeps its original deadline.
+            self.clock.remaining_ns(self.created_at)?;
+        } else {
+            self.created_at = Some(self.clock.sample()?);
+        }
+        self.authorized_until = until;
+        Ok(())
+    }
+
     fn media_key(&self, identity: &str) -> Result<Vec<u8>> {
-        if self.authorized_until <= identity::now() || self.created_at_ns.is_none_or(|start| continuous_ns().saturating_sub(start) >= 120_000_000_000) {
+        if self.authorized_until <= identity::now() {
             return Err("V5 authorization expired");
         }
+        self.clock.remaining_ns(self.created_at)?;
         let group = self.group.as_ref().ok_or("group not ready")?;
         let present = group.members().any(|m| {
             BasicCredential::try_from(m.credential)
@@ -536,13 +596,13 @@ pub struct ChirpMLSContext(Mutex<Client>);
 
 /// # Safety
 /// `identity` must be null or a valid NUL-terminated UTF-8 string for this call.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_new(identity: *const c_char) -> *mut ChirpMLSContext {
     if identity.is_null() {
         return std::ptr::null_mut();
     }
     catch_unwind(|| {
-        let identity = CStr::from_ptr(identity).to_str().ok()?;
+        let identity = unsafe { CStr::from_ptr(identity) }.to_str().ok()?;
         Client::new(identity)
             .ok()
             .map(|c| Box::into_raw(Box::new(ChirpMLSContext(Mutex::new(c)))))
@@ -555,17 +615,21 @@ pub unsafe extern "C" fn chirp_mls_new(identity: *const c_char) -> *mut ChirpMLS
 /// # Safety
 /// `context` must be null or a live handle returned by `chirp_mls_new`, freed
 /// exactly once with no concurrent calls or remaining references.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_free(context: *mut ChirpMLSContext) {
     if !context.is_null() {
-        drop(Box::from_raw(context));
+        drop(unsafe { Box::from_raw(context) });
     }
 }
 
+/// Recovery requests and responses can carry passwords or plaintext identity
+/// seeds. Diagnostics may record the operation and result code only.
+///
 /// # Safety
 /// `context` must be a live handle for the entire call; `request` must be a
-/// valid NUL-terminated UTF-8 string. Free the returned string with this API.
-#[no_mangle]
+/// valid NUL-terminated UTF-8 string. Release the unmodified response exactly
+/// once with `chirp_mls_string_free`; the caller owns any copies it makes.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_call(
     context: *mut ChirpMLSContext,
     request: *const c_char,
@@ -574,12 +638,12 @@ pub unsafe extern "C" fn chirp_mls_call(
         return std::ptr::null_mut();
     }
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value> {
-        let bytes = CStr::from_ptr(request).to_bytes();
+        let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
         if bytes.len() > 256 * 1024 {
             return Err("native request too large");
         }
         let request = serde_json::from_slice(bytes).map_err(|_| "invalid native request")?;
-        (*context)
+        unsafe { &*context }
             .0
             .lock()
             .map_err(|_| "native context unavailable")?
@@ -599,10 +663,10 @@ pub unsafe extern "C" fn chirp_mls_call(
 
 /// # Safety
 /// `value` must be null or a string returned by `chirp_mls_call`, freed once.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_string_free(value: *mut c_char) {
     if !value.is_null() {
-        let mut bytes = CString::from_raw(value).into_bytes_with_nul();
+        let mut bytes = unsafe { CString::from_raw(value) }.into_bytes_with_nul();
         bytes.zeroize();
     }
 }
@@ -610,24 +674,24 @@ pub unsafe extern "C" fn chirp_mls_string_free(value: *mut c_char) {
 /// # Safety
 /// `context` must be live, `identity` a valid NUL-terminated UTF-8 string, and
 /// `output` a writable, non-overlapping buffer of at least 32 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_media_key(
     context: *mut ChirpMLSContext,
     identity: *const c_char,
     output: *mut u8,
 ) -> i32 {
-    copy_media_key(context, identity, output, false)
+    unsafe { copy_media_key(context, identity, output, false) }
 }
 
 /// # Safety
 /// Same buffer and lifetime requirements as `chirp_mls_media_key`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_mls_staged_media_key(
     context: *mut ChirpMLSContext,
     identity: *const c_char,
     output: *mut u8,
 ) -> i32 {
-    copy_media_key(context, identity, output, true)
+    unsafe { copy_media_key(context, identity, output, true) }
 }
 
 unsafe fn copy_media_key(
@@ -640,10 +704,10 @@ unsafe fn copy_media_key(
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let identity = CStr::from_ptr(identity)
+        let identity = unsafe { CStr::from_ptr(identity) }
             .to_str()
             .map_err(|_| "invalid sender")?;
-        let mut client = (*context)
+        let mut client = unsafe { &*context }
             .0
             .lock()
             .map_err(|_| "native context unavailable")?;
@@ -652,7 +716,11 @@ unsafe fn copy_media_key(
         } else {
             client.media_key(identity)?
         };
-        std::ptr::copy_nonoverlapping(key.as_ptr(), output, 32);
+        if key.len() != 32 {
+            key.zeroize();
+            return Err("invalid media key length");
+        }
+        unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, 32) };
         key.zeroize();
         Ok(())
     }))

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -79,7 +79,7 @@ func NewAttachmentStorage(db *store.Store, directory string, protectedPaths ...s
 		root.Close()
 		return nil, err
 	}
-	if err = f.Reap(context.Background()); err != nil {
+	if err = f.reap(context.Background(), slog.Default()); err != nil {
 		root.Close()
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func (f *AttachmentStorage) Monitor(ctx context.Context, logger *slog.Logger) {
 			return
 		case now := <-gc.C:
 			f.feed.pruneRooms(now)
-			cleanup.Observe(ctx, f.Reap(ctx, logger))
+			cleanup.Observe(ctx, f.reap(ctx, logger))
 		case <-ticker.C:
 			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			reconcile.Observe(ctx, f.reconcile(checkCtx))
@@ -111,7 +111,7 @@ func (f *AttachmentStorage) Monitor(ctx context.Context, logger *slog.Logger) {
 		}
 	}
 }
-func (f *AttachmentStorage) Reap(ctx context.Context, loggers ...*slog.Logger) error {
+func (f *AttachmentStorage) reap(ctx context.Context, logger *slog.Logger) error {
 	if err := f.reconcile(ctx); err != nil {
 		return err
 	}
@@ -146,17 +146,13 @@ func (f *AttachmentStorage) Reap(ctx context.Context, loggers ...*slog.Logger) e
 			orphans++
 		}
 	}
-	if (len(removed) > 0 || orphans > 0) && len(loggers) > 0 {
-		loggers[0].Info("Attachment cache reclaimed", "event", "attachment.reclaimed", "expired_attachments", len(removed), "removed_directories", orphans)
+	if len(removed) > 0 || orphans > 0 {
+		logger.Info("Attachment cache reclaimed", "event", "attachment.reclaimed", "expired_attachments", len(removed), "removed_directories", orphans)
 	}
 	return nil
 }
 
 func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	var request struct {
 		ID         string   `json:"id"`
 		EntryID    string   `json:"entry_id"`
@@ -164,9 +160,7 @@ func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m stor
 		Digest     string   `json:"ciphertext_sha256"`
 		Recipients []string `json:"recipients"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF {
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 128*1024), &request) {
 		s.attachmentError(w, r, store.ErrAttachmentInvalid)
 		return
 	}
@@ -205,10 +199,6 @@ func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m stor
 }
 
 func (s *Server) attachment(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"))
 	if err != nil {
 		s.attachmentError(w, r, err)
@@ -224,10 +214,6 @@ func (s *Server) attachment(w http.ResponseWriter, r *http.Request, m store.Memb
 }
 
 func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	index, err := strconv.ParseInt(r.PathValue("chunk"), 10, 64)
 	if err != nil || index < 0 {
 		s.attachmentError(w, r, store.ErrAttachmentInvalid)
@@ -278,7 +264,7 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 		return
 	}
 	name := fmt.Sprintf("%s/ciphertext", a.ID)
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if !f.feed.online(store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry"))) {
 			s.attachmentError(w, r, store.ErrNotFound)
 			return
@@ -500,6 +486,9 @@ func (s *Server) writeAttachmentChunk(w http.ResponseWriter, r *http.Request, m 
 				w.Header().Set("Content-Range", contentRange)
 				w.WriteHeader(http.StatusPartialContent)
 			}
+		}
+		if r.Method == http.MethodHead {
+			return
 		}
 		_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		n, err := w.Write(block)

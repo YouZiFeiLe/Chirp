@@ -7,13 +7,17 @@ import Testing
 @testable import Chirp
 #endif
 
+private let pulsePolicy = V5RoomPolicy.mutual(origin: "https://keys.example.test:443", roomID: "friends")
+private let pulseInformation = GroupRoomInformation(serverTimeMS: 1_800_000_000_000, rotationIntervalMS: 60_000,
+                                                     keyEpoch: 0, memberCount: 1, updateReason: "initial_connection")
+
 @Test func onlyAnExactCurrentRoundCanGrantMediaPermission() throws {
     let expected = GroupSnapshot(roomID: "friends", protocolName: VoiceRooms.keyProtocol, serverID: "server", sessionID: "session",
-                                 generation: 3, phase: "ready", leader: "member", members: [], welcome: "", confirmation: "confirmed", revision: 9, suspended: false)
+                                 generation: 3, phase: "ready", leader: "member", members: [], welcome: "", confirmation: "confirmed", revision: 9, suspended: false, identityPolicy: pulsePolicy, roomInformation: pulseInformation)
     func pulse(room: String = "friends", server: String = "server", generation: UInt64 = 3, revision: UInt64 = 9,
                phase: String = "ready", suspended: Bool = false, lease: Int = 3000) -> GroupPulse {
         GroupPulse(roomID: room, protocolName: VoiceRooms.keyProtocol, serverID: server, sessionID: "session", generation: generation,
-                   revision: revision, phase: phase, suspended: suspended, leaseMS: lease)
+                   revision: revision, phase: phase, suspended: suspended, leaseMS: lease, roomInformation: pulseInformation)
     }
     try pulse().validate(expected: expected, grantingLease: true)
     // A notification/heartbeat can announce a later generation, but cannot
@@ -37,7 +41,7 @@ import Testing
     func snapshot(_ generation: UInt64, _ revision: UInt64, _ peer: MLSPeer) -> GroupSnapshot {
         GroupSnapshot(roomID: "friends", protocolName: VoiceRooms.keyProtocol, serverID: "server", sessionID: "session",
                       generation: generation, phase: "ready", leader: "peer", members: [peer], welcome: "",
-                      confirmation: "confirmed", revision: revision, suspended: false)
+                      confirmation: "confirmed", revision: revision, suspended: false, identityPolicy: pulsePolicy, roomInformation: pulseInformation)
     }
     let current = snapshot(3, 9, first)
     #expect(try snapshot(2, 8, other).isStale(comparedTo: current))
@@ -80,4 +84,38 @@ import Testing
         _ = gate.authorize(until: now.advanced(by: .seconds(oldLease)), now: now.advanced(by: .seconds(-1)))
         #expect(!gate.handoff(keyDeadline: now.advanced(by: .seconds(newKey)), lease: now.advanced(by: .seconds(newLease)), now: now))
     }
+}
+
+@Test func mediaLeaseCannotBeExtendedByDelayedReplies() throws {
+    var lease = MediaLease()
+    let started = ContinuousClock.now
+    try lease.renew(requestStartedAt: started, milliseconds: 3000)
+    #expect(lease.isValid(at: started.advanced(by: .milliseconds(2900))))
+    #expect(!lease.isValid(at: started.advanced(by: .seconds(3))))
+    #expect(!lease.isValid(at: started.advanced(by: .seconds(5))))
+    #expect(throws: (any Error).self) { try lease.renew(requestStartedAt: started, milliseconds: 3001) }
+    lease.revoke()
+    #expect(!lease.isValid(at: started))
+}
+
+@Test func groupConfigurationRequiresBothTransitionsAndTheExactMutualPolicy() throws {
+    let config: [String: Any] = [
+        "room_id": "friends", "protocol": VoiceRooms.keyProtocol, "server_id": "server",
+        "heartbeat_ms": 2000, "lease_refresh_ms": 1000, "max_lease_ms": 3000,
+        "smooth_rotation": true, "smooth_join": true,
+        "identity_policy": try JSONSerialization.jsonObject(with: JSONEncoder().encode(pulsePolicy))
+    ]
+    func validate(_ values: [String: Any], origin: String = "https://keys.example.test") throws {
+        let value = try JSONDecoder().decode(GroupConfiguration.self, from: JSONSerialization.data(withJSONObject: values))
+        try value.validate(roomID: "friends", passkeyOrigin: #require(URL(string: origin)))
+    }
+    try validate(config)
+    for field in ["smooth_join", "smooth_rotation", "identity_policy"] {
+        var changed = config
+        changed[field] = nil
+        #expect(throws: (any Error).self) { try validate(changed) }
+        changed[field] = false
+        #expect(throws: (any Error).self) { try validate(changed) }
+    }
+    #expect(throws: (any Error).self) { try validate(config, origin: "https://other.example.test") }
 }

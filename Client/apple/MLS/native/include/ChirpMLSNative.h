@@ -6,7 +6,10 @@
 typedef struct ChirpMLSContext ChirpMLSContext;
 ChirpMLSContext *chirp_mls_new(const char *identity);
 void chirp_mls_free(ChirpMLSContext *context);
-// RPC responses contain only public protocol material, signatures, or errors.
+// Treat both RPC bodies as confidential. Recovery requests may contain a password
+// or identity seed. Successful decryption returns the plaintext identity backup.
+// Log only the operation and result code. Release each unmodified response once
+// with chirp_mls_string_free and clear caller-owned temporary copies after use.
 char *chirp_mls_call(ChirpMLSContext *context, const char *request);
 void chirp_mls_string_free(char *value);
 // Copies one sender key directly into a caller-owned 32-byte buffer, never JSON.

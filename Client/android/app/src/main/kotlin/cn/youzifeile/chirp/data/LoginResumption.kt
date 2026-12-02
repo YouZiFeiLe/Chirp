@@ -3,7 +3,6 @@ package cn.youzifeile.chirp.data
 import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -70,12 +69,10 @@ internal class SavedLogin(
         private fun isNonce(value: String) = tokenPattern.matches(value) &&
             base64url(Base64.getUrlDecoder().decode(value)) == value
 
-        fun fromActivation(response: JsonObject, login: Login, connection: ServerConnection): SavedLogin? {
-            val token = (response["resume_token"] as? JsonPrimitive)?.takeIf {
-                it.isString && it.content.startsWith("resume-v1_") && isNonce(it.content.removePrefix("resume-v1_"))
-            }
-                ?.content ?: return null
-            val device = login.device ?: return null
+        fun fromActivation(response: JsonObject, login: Login, connection: ServerConnection): SavedLogin {
+            val token = response.text("resume_token")
+            verify(token.startsWith("resume-v1_") && isNonce(token.removePrefix("resume-v1_")), "CLIENT_INVALID_LOGIN_SESSION")
+            val device = login.device ?: throw ChirpException("DEVICE_IDENTITY_REQUIRED")
             return SavedLogin(token, connection, login.memberID, login.identity, device.hash(), login.expiresAt)
         }
     }

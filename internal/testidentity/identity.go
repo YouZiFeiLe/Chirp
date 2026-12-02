@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
-	"sort"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
@@ -40,28 +39,6 @@ func Child(parent Client, label string, canEnroll bool) Client {
 	cert.Signature = identity.Sign(parent.Key, cert.Message())
 	chain := append(append([]identity.Certificate{}, parent.Device.Certificates...), cert)
 	return Client{nil, private, identity.Device{AccountKey: parent.Device.AccountKey, Certificates: chain}}
-}
-
-func (c Client) Login(client, authorization, verifier string) identity.LoginProof {
-	proof := identity.LoginProof{Device: c.Device, Nonce: base64.StdEncoding.EncodeToString(make([]byte, 32))}
-	proof.Signature = identity.Sign(c.Key, proof.Message(client, authorization, verifier))
-	return proof
-}
-
-func (c Client) Policy(origin, room string, clients ...Client) identity.RoomPolicy {
-	roots := []string{c.Device.AccountKey}
-	seen := map[string]bool{c.Device.AccountKey: true}
-	for _, peer := range clients {
-		if !seen[peer.Device.AccountKey] {
-			roots = append(roots, peer.Device.AccountKey)
-			seen[peer.Device.AccountKey] = true
-		}
-	}
-	sort.Strings(roots)
-	now := time.Now().Unix()
-	policy := identity.RoomPolicy{Origin: origin, RoomID: room, TrustID: identity.Hash([]byte(origin + "/" + room)), OwnerKey: c.Device.AccountKey, Version: 1, Members: roots, RevokedDevices: []string{}, NotBefore: now - 1, NotAfter: now + int64(identity.MaxPolicyLifetime/time.Second) - 1, Signer: c.Device}
-	policy.Signature = identity.Sign(c.Key, policy.Message())
-	return policy
 }
 
 func (c Client) Binding(policy identity.RoomPolicy, admission, mlsKey string) identity.EntryBinding {

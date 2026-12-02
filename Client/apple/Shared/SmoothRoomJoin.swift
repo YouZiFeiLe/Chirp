@@ -72,7 +72,8 @@ final class SmoothJoinRound {
 
     init(roomID: String, serverID: String, sessionID: String, base: UInt64, candidate: JoinCandidate,
          policy: V5RoomPolicy, binding: V5EntryBinding, native: MLSClient, social: SocialIdentity, device: DeviceIdentityStore, resident: Bool) throws {
-        guard policy.isMutual, roomID == policy.roomID, !sessionID.isEmpty, !serverID.isEmpty, base > 0,
+        try policy.validate()
+        guard roomID == policy.roomID, !sessionID.isEmpty, !serverID.isEmpty, base > 0,
               candidate.generation > base, (0...1).contains(candidate.firstSlot) else { throw V5IdentityError.invalid }
         self.policy = policy; self.binding = binding; self.native = native; self.social = social; self.device = device; self.resident = resident
         target = JoinTarget(roomID: roomID, serverID: serverID, sessionID: sessionID, base: base, generation: candidate.generation,
@@ -236,45 +237,43 @@ struct RoomReservation: Decodable, Sendable {
 
 @MainActor
 extension RoomIdentity {
-    func coordinateAdmission(api: any SmoothAdmissionAPI, login: ClientSession, roomID: String, sequence: Int64,
+    func coordinateAdmission(api: APIClient, login: ClientSession, roomID: String, sequence: Int64,
                              password: String?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
         async let configuration = api.groupConfiguration(roomID: roomID, login: login)
         let proof = try await api.preflight(roomID: roomID, sequence: sequence, password: password)
         try proof.validate(roomID: roomID, sequence: sequence, login: login)
         let config = try await configuration
-        guard config.roomID == roomID, config.protocolName == VoiceRooms.keyProtocol, !config.serverID.isEmpty else { throw ClientFailure(.groupProtocolMismatch) }
-        if config.smoothJoin == true, config.smoothRotation == true, let policy = config.identityPolicy, policy.isMutual {
-            _ = try identity.acceptRoomPolicy(policy, origin: ServerAddress.identityOrigin(login.connection.passkeyOrigin), roomID: roomID)
-            progress("trust")
-            // A reserve may succeed before a lost response. Resolve it using the same proof even on cancellation.
-            let reservation = try await Task {
-                do { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
-                catch is URLError { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
-            }.value
-            let reserved = reservation.response(token: "")
-            guard reserved.matchesAdmission(roomID: roomID, sequence: sequence, login: login) else { throw ClientFailure(.invalidAdmission) }
-            var committed: SmoothJoinRound?
-            do {
+        try config.validate(roomID: roomID, passkeyOrigin: login.connection.passkeyOrigin)
+        let policy = config.identityPolicy
+        progress("trust")
+        // A reserve may succeed before a lost response. Resolve it using the same proof even on cancellation.
+        let reservation = try await Task {
+            do { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
+            catch is URLError { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
+        }.value
+        let reserved = reservation.response(token: "")
+        guard reserved.matchesAdmission(roomID: roomID, sequence: sequence, login: login) else { throw ClientFailure(.invalidAdmission) }
+        var committed: SmoothJoinRound?
+        do {
+            try Task.checkCancellation()
+            try reserved.validate(roomID: roomID, sequence: sequence, login: login)
+            guard reservation.expires <= Int64(Date().timeIntervalSince1970) + 30 else { throw ClientFailure(.invalidAdmission) }
+            _ = try ServerAddress.validate(reservation.livekitURL, websocket: true)
+            committed = try await prepareReservation(reserved, config: config, policy: policy, login: login, progress: progress)
+            if let committed {
+                let token = try await api.freshMediaToken(reserved.admission)
                 try Task.checkCancellation()
-                try reserved.validate(roomID: roomID, sequence: sequence, login: login)
-                guard reservation.expires <= Int64(Date().timeIntervalSince1970) + 30 else { throw ClientFailure(.invalidAdmission) }
-                _ = try ServerAddress.validate(reservation.livekitURL, websocket: true)
-                committed = try await prepareReservation(reserved, config: config, policy: policy, login: login, progress: progress)
-                if let committed {
-                    let token = try await api.freshMediaToken(reserved.admission)
-                    try Task.checkCancellation()
-                    return (reservation.response(token: token), committed)
-                }
-            } catch {
-                committed?.release()
-                await Task { try? await api.leave(reserved.admission) }.value
-                throw error
+                return (reservation.response(token: token), committed)
             }
+        } catch {
+            committed?.release()
             await Task { try? await api.leave(reserved.admission) }.value
+            throw error
         }
+        await Task { try? await api.leave(reserved.admission) }.value
         try Task.checkCancellation()
         guard social.voiceAllowed else { throw V5IdentityError.expired }
-        return (try await api.join(roomID: roomID, sequence: sequence, proof: proof.proof), nil)
+        return (try await api.completeJoin(proof, roomID: roomID, sequence: sequence, login: login), nil)
     }
 
     private func prepareReservation(_ reserved: JoinResponse, config: GroupConfiguration, policy: V5RoomPolicy, login: ClientSession,
@@ -283,7 +282,7 @@ extension RoomIdentity {
         let native = try MLSClient(identity: admission.identity)
         let publicKey = try await native.publicKey()
         let binding = try identity.entryBinding(login: login, admission: admission, mlsKey: publicKey, policy: policy)
-        try await native.authorize(policy: policy, trustedOwner: "", origin: policy.origin, roomID: admission.roomID)
+        try await native.authorize(policy: policy, origin: policy.origin, roomID: admission.roomID)
         let transport = GroupTransport(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission, native: native, publicKey: publicKey)
         defer { transport.close() }
         let end = ContinuousClock.now.advanced(by: .seconds(min(20, Double(reserved.admissionExpiresAt) - Date().timeIntervalSince1970)))

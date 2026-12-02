@@ -79,7 +79,7 @@ android {
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
-    buildToolsVersion = "37.0.0"
+    buildToolsVersion = libs.versions.buildTools.get()
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
@@ -87,18 +87,19 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 17
+        versionCode = 18
         versionName = "2026.11.30"
-        buildConfigField("int", "CLIENT_BUILD", "10")
+        buildConfigField("int", "CLIENT_BUILD", "11")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }
 
-    sourceSets["main"].assets.srcDir(file("../../apple/MLS/Sources/ChirpMLS/Resources"))
-    sourceSets["main"].assets.srcDir(rnnoiseAssets.get().asFile)
-    sourceSets["test"].resources.srcDir(rootProject.file("../../internal/identity/testdata"))
-    sourceSets["androidTest"].assets.srcDir(rootProject.file("../../internal/identity/testdata"))
+    sourceSets["main"].assets.directories.add("../../apple/MLS/Sources/ChirpMLS/Resources")
+    sourceSets["main"].assets.directories.add(rnnoiseAssets.get().asFile.absolutePath)
+    val identityVectors = rootProject.file("../../internal/identity/testdata").absolutePath
+    sourceSets["test"].resources.directories.add(identityVectors)
+    sourceSets["androidTest"].assets.directories.add(identityVectors)
 
     // GitHub source snapshots omit the private release signing directory.
     val signingDirectory = rootProject.file("signing")

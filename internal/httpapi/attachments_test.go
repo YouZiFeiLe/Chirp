@@ -16,9 +16,8 @@ import (
 	"sync"
 	"testing"
 
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testfs"
 )
@@ -30,9 +29,9 @@ func TestAttachmentCiphertextTransportAdmissionAndReentry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	a, at, _ := db.AddMember(ctx, "a")
-	b, bt, _ := db.AddMember(ctx, "b")
-	c, ct, _ := db.AddMember(ctx, "late")
+	a, at, _ := testclient.AddMember(ctx, db, "a")
+	b, bt, _ := testclient.AddMember(ctx, db, "b")
+	c, ct, _ := testclient.AddMember(ctx, db, "late")
 	aa, _ := db.JoinRoom(ctx, a, "friends", 1, 0)
 	ba, _ := db.JoinRoom(ctx, b, "friends", 1, 0)
 	root := t.TempDir()
@@ -41,9 +40,12 @@ func TestAttachmentCiphertextTransportAdmissionAndReentry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	_, disconnect := files.feed.register(ba.Identity())
+	_, disconnect, err := files.connect(ctx, ba.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer disconnect()
-	h := NewWithAttachments(db, &fakeMedia{}, room.Issuer{}, "wss://example.test", "https://example.test", slog.New(slog.NewTextHandler(io.Discard, nil)), config.DefaultClientEndpoints("https://example.test"), files, nil)
+	h := New(db, &fakeMedia{}, Services{Attachments: files}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	request := func(method, path, token, entry string, body []byte, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, bytes.NewReader(body))
@@ -101,7 +103,7 @@ func TestAttachmentCiphertextTransportAdmissionAndReentry(t *testing.T) {
 	if err = db.LeaveRoom(ctx, a, "friends", aa.EntryID); err != nil {
 		t.Fatal(err)
 	}
-	if err = files.Reap(ctx); err != nil {
+	if err = files.reap(ctx, slog.Default()); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", base+"/chunks/0", bt, ba.EntryID, nil, 200)
@@ -111,7 +113,7 @@ func TestAttachmentCiphertextTransportAdmissionAndReentry(t *testing.T) {
 	}
 	newB, _ := db.JoinRoom(ctx, b, "friends", 2, 0)
 	request("GET", base, bt, newB.EntryID, nil, 404)
-	if err = files.Reap(ctx); err != nil {
+	if err = files.reap(ctx, slog.Default()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = os.Stat(filepath.Join(root, id)); !os.IsNotExist(err) {
@@ -140,16 +142,16 @@ func TestAttachmentRevocationDuringChunkAndOrphanRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	m, token, _ := db.AddMember(ctx, "owner")
+	m, token, _ := testclient.AddMember(ctx, db, "owner")
 	a, _ := db.JoinRoom(ctx, m, "friends", 1, 0)
 	root := t.TempDir()
 	files, err := NewAttachmentStorage(db, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewWithAttachments(db, &fakeMedia{}, room.Issuer{}, "wss://example.test", "https://example.test", slog.New(slog.NewTextHandler(io.Discard, nil)), config.DefaultClientEndpoints("https://example.test"), files, nil)
+	h := New(db, &fakeMedia{}, Services{Attachments: files}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	id := strings.Repeat("b", 32)
-	_, err = db.CreateAttachment(ctx, m, "friends", a.EntryID, id, 32, strings.Repeat("0", 64), nil)
+	_, err = db.CreateAttachment(ctx, m, "friends", a.EntryID, id, 32, strings.Repeat("0", 64), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +236,7 @@ func TestAttachmentStorageRejectsDirectoryContainingDatabase(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			member, credential, err := db.AddMember(ctx, "preserved")
+			member, credential, err := testclient.AddMember(ctx, db, "preserved")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,7 +244,7 @@ func TestAttachmentStorageRejectsDirectoryContainingDatabase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attachment, err := db.CreateAttachment(ctx, member, admission.RoomID, admission.EntryID, strings.Repeat("c", 32), 32, strings.Repeat("0", 64), nil)
+			attachment, err := db.CreateAttachment(ctx, member, admission.RoomID, admission.EntryID, strings.Repeat("c", 32), 32, strings.Repeat("0", 64), nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

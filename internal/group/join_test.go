@@ -4,22 +4,22 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
-	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 	"slices"
 	"testing"
 	"time"
+
+	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
 func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
-	h := NewHub(store.DefaultRoomID, DefaultPolicy())
+	h := newHub(store.DefaultRoomID, DefaultPolicy(), testOrigin, nil)
 	now := time.Now()
 	h.now = func() time.Time { return now }
 	a, b, c := peer("alice"), peer("bob"), peer("carol")
 	base := complete(t, h, a, b)
-	policy := v5.MutualRoom("https://chirp.example", h.roomID)
-	h.setIdentityPolicy(policy)
+	policy := *h.identityPolicy
 	devices := map[string]testidentity.Client{}
 	bindings := map[string]v5.EntryBinding{}
 	for _, p := range []hubPeer{a, b, c} {
@@ -29,8 +29,6 @@ func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
 		devices[id], bindings[id] = d, binding
 		if live := h.members[id]; live != nil {
 			live.Binding = &binding
-			live.smoothJoin = true
-			live.smoothRotation = true
 		}
 	}
 	var commits int
@@ -57,7 +55,7 @@ func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
 		return s.Join
 	}
 	target := start()
-	if ids := h.Identities(); len(ids) != 2 || slices.Contains(ids, c.identity()) {
+	if ids := h.identities(); len(ids) != 2 || slices.Contains(ids, c.identity()) {
 		t.Fatal("directory exposed a candidate", ids)
 	}
 	if s := h.snapshotLocked(a.identity(), now); s.Generation != base.Generation || s.Revision != base.Revision || s.LeaseMS <= 0 || len(s.Members) != 2 {
@@ -110,16 +108,11 @@ func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
 	if _, err := action(a, "consent", &consent); !errors.Is(err, ErrConflict) {
 		t.Fatal("replayed a canceled attempt", err)
 	}
-	h.RemoveLogin(c.member.ParticipantIdentity())
+	h.removeLogin(c.member.ParticipantIdentity())
 	if h.pending != nil || h.generation != base.Generation || h.snapshotLocked(b.identity(), now).LeaseMS <= 0 {
 		t.Fatal("canceling the applicant disturbed the original group")
 	}
-	h.members[b.identity()].smoothJoin = false
-	if s, err := action(c, "prepare", nil); err != nil || s.JoinStatus != "fallback" || s.Join != nil {
-		t.Fatal("incapable incumbent did not retain legacy path", err)
-	}
 
-	h.members[b.identity()].smoothJoin = true
 	now = h.readyAt.Add(h.policy.Rotation - 5*time.Second)
 	for _, m := range h.members {
 		m.lastSeen = now
@@ -143,6 +136,109 @@ func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
 	h.expireLocked(now)
 	if h.pending != nil || h.snapshotLocked(a.identity(), now).LeaseMS != 0 {
 		t.Fatal("expired predecessor or candidate retained authority")
+	}
+}
+
+func TestPromotionRequiresSuccessfulReservationCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"committed", nil},
+		{"reservation expired", store.ErrAdmissionChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHub("friends", DefaultPolicy(), testOrigin, nil)
+			var peers [2]hubPeer
+			var devices [2]testidentity.Client
+			var keys [2]ed25519.PrivateKey
+			var bindings [2]v5.EntryBinding
+			for i, name := range []string{"alice", "bob"} {
+				key, private, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				peers[i] = hubPeer{member: store.Member{ID: name, LoginID: "login_1", Enabled: true}, key: key}
+				keys[i], devices[i] = private, testidentity.New(name)
+				bindings[i] = devices[i].Binding(*h.identityPolicy, peers[i].identity(), base64.StdEncoding.EncodeToString(key))
+			}
+			alice, bob := peers[0], peers[1]
+			base := complete(t, h, alice)
+			h.members[alice.identity()].Binding = &bindings[0]
+			commits := 0
+			commit := func(residents []string) error {
+				commits++
+				if !slices.Equal(residents, []string{alice.identity()}) {
+					t.Fatal("wrong set of active entries", residents)
+				}
+				return tc.err
+			}
+			send := func(peer hubPeer, r Request) Snapshot {
+				t.Helper()
+				s, err := h.applyAdmission(peer.member, peer.key, randomID(), r, commit)
+				if err != nil {
+					t.Fatal(r.Operation, err)
+				}
+				return s
+			}
+			prepare := roundRequest(base, "admit_prepare")
+			prepare.SmoothJoin, prepare.SmoothRotation, prepare.Binding = true, true, &bindings[1]
+			target := send(bob, prepare).Join
+			if target == nil || target.Phase != "trust" {
+				t.Fatal("missing candidate", target)
+			}
+			action := func(op string) Request {
+				r := roundRequest(base, "admit_"+op)
+				r.JoinGeneration = target.Generation
+				return r
+			}
+			groupID, roster := h.pending.group, v5.RosterHash(bindings[:])
+			for i, p := range peers {
+				r := action("consent")
+				r.Consent = &JoinConsent{Base: base.Generation, FirstSlot: target.FirstSlot, Entrant: bob.identity(),
+					GroupID: groupID, Roster: roster, Identity: p.identity(), Expires: time.Now().Unix() + 90, Approved: true}
+				r.Consent.Signature = v5.Sign(devices[i].Key, r.Consent.Message())
+				send(p, r)
+			}
+			for i, p := range peers {
+				r := action("package")
+				r.KeyPackage = publicBlob(128)
+				r.Offer = &v5.RoundProof{GroupID: groupID, PolicyHash: h.identityPolicy.Hash(), RosterHash: roster, KeyPackageHash: v5.Hash(make([]byte, 128))}
+				r.Offer.Signature = v5.Sign(keys[i], r.Offer.Message())
+				send(p, r)
+			}
+			publish := action("publish")
+			publish.Welcome, publish.Confirmation = publicBlob(512), publicBlob(32)
+			send(alice, publish)
+			for i, p := range peers {
+				r := action("ack")
+				r.Confirmation = publish.Confirmation
+				r.Ready = &v5.ReadyProof{GroupID: groupID, PolicyHash: h.identityPolicy.Hash(), RosterHash: roster, Confirmation: r.Confirmation}
+				r.Ready.Signature = v5.Sign(keys[i], r.Ready.Message())
+				send(p, r)
+			}
+			state, err := h.applyAdmission(bob.member, bob.key, randomID(), action("commit"), commit)
+			if commits != 1 || !errors.Is(err, tc.err) || h.pending != nil {
+				t.Fatal("unexpected commit result", commits, err)
+			}
+			if err != nil {
+				current := apply(t, h, alice, roundRequest(base, "snapshot"))
+				if current.Generation != base.Generation || len(current.Members) != 1 || current.LeaseMS <= 0 {
+					t.Fatal("failed reservation disturbed current authority")
+				}
+				return
+			}
+			if state.JoinStatus != "committed" || state.Generation != target.Generation || state.JoinSource != base.Generation ||
+				state.Phase != "ready" || state.LeaseMS <= 0 || len(state.Members) != 2 {
+				t.Fatal("incomplete promotion")
+			}
+			for _, op := range []string{"commit", "status"} {
+				retry := send(bob, action(op))
+				if retry.JoinStatus != "committed" || retry.Generation != state.Generation || commits != 1 {
+					t.Fatal("retry changed the committed admission", op)
+				}
+			}
+		})
 	}
 }
 

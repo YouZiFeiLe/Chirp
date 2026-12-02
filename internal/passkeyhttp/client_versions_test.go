@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
@@ -36,12 +35,13 @@ func TestNativeLoginChecksCurrentPolicyWithoutRevokingExistingSessions(t *testin
 	}
 	verifier := strings.Repeat("v", 43)
 	digest := sha256.Sum256([]byte(verifier))
-	authorization := store.ClientAuthorization{ClientID: store.ClientID, RedirectURI: store.ClientRedirectURI, State: strings.Repeat("s", 43), CodeChallenge: b64(digest[:]), CodeChallengeMethod: "S256"}
+	authorization := store.ClientAuthorization{ClientID: store.AppleClientID, RedirectURI: store.AppleClientRedirectURI, State: strings.Repeat("s", 43), CodeChallenge: b64(digest[:]), CodeChallengeMethod: "S256"}
 	code, err := f.db.CreateClientAuthorization(ctx, account, account.CredentialJSON, authorization)
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, err := f.db.ExchangeClientAuthorization(ctx, code, verifier, store.ClientID, store.ClientRedirectURI, before, testidentity.New("existing-login-fixture").Login(store.ClientID, code, verifier))
+	deviceKey := testidentity.New("existing-login-fixture")
+	previous, err := testclient.Activate(t.Context(), f.db, before, deviceKey, testOrigin, code, verifier, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +72,8 @@ func TestNativeLoginChecksCurrentPolicyWithoutRevokingExistingSessions(t *testin
 			t.Fatal("rejection missing or leaked a login", w.Body.String())
 		}
 	}
-	exchange := map[string]string{"code": code, "code_verifier": verifier, "client_id": store.ClientID, "redirect_uri": store.ClientRedirectURI}
-	start := map[string]string{"client_id": store.ClientID, "code_challenge": authorization.CodeChallenge, "code_challenge_method": "S256"}
+	exchange := map[string]string{"code": code, "code_verifier": verifier, "client_id": store.AppleClientID, "redirect_uri": store.AppleClientRedirectURI}
+	start := map[string]string{"client_id": store.AppleClientID, "code_challenge": authorization.CodeChallenge, "code_challenge_method": "S256"}
 	proof := map[string]string{"request_id": device.RequestID, "code_verifier": deviceVerifier}
 	native("/api/client/exchange", nil, exchange, 400)
 	for _, build := range []int{before.Build, store.MaxClientBuild} {
@@ -83,7 +83,7 @@ func TestNativeLoginChecksCurrentPolicyWithoutRevokingExistingSessions(t *testin
 		native("/api/client/device/start", &outdated, start, 403)
 		native("/api/client/device/poll", &outdated, proof, 403)
 	}
-	api := httpapi.New(f.db, media{}, room.Issuer{}, "wss://rtc.example.test", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	api := httpapi.New(f.db, media{}, httpapi.Services{PublicOrigin: testOrigin, Directory: room.NewDirectory(media{}, nil, slog.Default())}, slog.Default())
 	r := httptest.NewRequest("GET", "/v1/me", nil)
 	r.Header.Set("Authorization", "Bearer "+previous.Credential)
 	w := httptest.NewRecorder()

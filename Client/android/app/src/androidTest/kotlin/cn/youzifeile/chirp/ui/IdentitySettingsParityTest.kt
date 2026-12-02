@@ -11,7 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
@@ -159,7 +159,7 @@ class IdentitySettingsParityTest {
         val activity = compose.activity
         val device = base64(ByteArray(32) { 3 })
         val friend = Friend("river", base64(ByteArray(32) { 2 }), "River", setOf(device))
-        val ban = Ban(1, "device", device, friend.id, friend.root, friend.name)
+        val ban = Ban(1, "device", device, friend.id, friend.root, friend.name, 1700000000)
         val state = MainState(checking = false, account = Profile("local", "Local", 1),
             identity = AccountView(friends = listOf(friend), bans = listOf(ban), synced = true))
         compose.setContent {

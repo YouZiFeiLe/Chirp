@@ -25,10 +25,6 @@ type Config struct {
 	LiveKitAPISecret          string
 	TokenTTL                  time.Duration
 	GroupRotation             time.Duration
-	LogLevel                  string
-	LogServerEnabled          bool
-	LogServerURL              string
-	ClientEndpoints           ClientEndpoints
 }
 
 func Load() (Config, error) {
@@ -37,16 +33,11 @@ func Load() (Config, error) {
 		LiveKitHTTPURL:   env("LIVEKIT_HTTP_URL", "http://livekit:7880"),
 		LiveKitAPIKey:    os.Getenv("LIVEKIT_API_KEY"),
 		LiveKitAPISecret: os.Getenv("LIVEKIT_API_SECRET"),
-		LogLevel:         env("CHIRP_LOG_LEVEL", "info"),
 	}
 	if _, _, err := net.SplitHostPort(c.ListenAddr); err != nil {
 		return c, fmt.Errorf("invalid CHIRP_LISTEN_ADDR: %w", err)
 	}
 	var err error
-	c.LogServerEnabled, c.LogServerURL, err = LogServer()
-	if err != nil {
-		return c, err
-	}
 	c.PublicOrigin, err = PublicPasskeyOrigin(env("CHIRP_PUBLIC_ORIGIN", "https://chirp.youzifeile.cn"))
 	if err != nil {
 		return c, fmt.Errorf("CHIRP_PUBLIC_ORIGIN: %w", err)
@@ -58,7 +49,6 @@ func Load() (Config, error) {
 		origin.Scheme = "ws"
 	}
 	c.LiveKitWSURL = origin.String()
-	c.ClientEndpoints = DefaultClientEndpoints(c.PublicOrigin)
 	c.TokenTTL, err = time.ParseDuration(env("CHIRP_TOKEN_TTL", "5m"))
 	if err != nil || c.TokenTTL < time.Second || c.TokenTTL > 15*time.Minute {
 		return c, errors.New("CHIRP_TOKEN_TTL must be between 1s and 15m")
@@ -110,7 +100,7 @@ func (c Config) ValidateServer() error {
 		return fmt.Errorf("LIVEKIT_HTTP_URL: %w", err)
 	}
 	if err := ValidateURL(c.LiveKitWSURL, true); err != nil {
-		return fmt.Errorf("LIVEKIT_WS_URL: %w", err)
+		return fmt.Errorf("signaling URL derived from CHIRP_PUBLIC_ORIGIN: %w", err)
 	}
 	return nil
 }

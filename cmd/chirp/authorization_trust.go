@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"os"
@@ -28,10 +28,8 @@ func manageTrust(public ed25519.PublicKey, expectedPath string, export bool, out
 		if err != nil || len(data) > 65536 {
 			return errors.New("invalid client trust configuration size")
 		}
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
 		var expected trustConfiguration
-		if decoder.Decode(&expected) != nil || decoder.Decode(new(any)) != io.EOF {
+		if jsonv2.Unmarshal(data, &expected, jsonv2.RejectUnknownMembers(true)) != nil {
 			return errors.New("invalid client trust configuration")
 		}
 		if expected != entry {

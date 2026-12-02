@@ -42,7 +42,7 @@ func TestRoomInformationWaitsForAllActivationsAndResetsWithMembership(t *testing
 	if s.RoomInformation.LastRotationAtMS != finished || s.RoomInformation.ServerTimeMS != now.UnixMilli() {
 		t.Fatal("heartbeat restarted the completed event's timestamp", s.RoomInformation)
 	}
-	h.Remove(peers[1].identity())
+	h.remove(peers[1].identity())
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	info = s.RoomInformation
 	if info.EstablishedAtMS != 0 || info.LastRotationAtMS != 0 || info.NextRotationAtMS != 0 || info.MemberCount != 1 || info.UpdateReason != "members_changed" {
@@ -52,12 +52,12 @@ func TestRoomInformationWaitsForAllActivationsAndResetsWithMembership(t *testing
 
 func TestRoomInformationSuppressesScheduleWhileSuspended(t *testing.T) {
 	h, peers, _, s := rotationFixture(t)
-	h.Reconcile(nil, false)
+	h.reconcile(nil, false)
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	if !s.Suspended || s.RoomInformation.NextRotationAtMS != 0 || s.LeaseMS != 0 {
 		t.Fatal("paused room retained a live schedule or lease", s)
 	}
-	h.Reconcile(nil, true)
+	h.reconcile(nil, true)
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	if s.RoomInformation.EstablishedAtMS != 0 || s.RoomInformation.NextRotationAtMS != 0 {
 		t.Fatal("authority recovery retained previous connection timestamps", s.RoomInformation)
@@ -69,7 +69,7 @@ func TestRoomInformationInFullAndCompactRepliesNeverGrantsPermission(t *testing.
 	for _, operation := range []string{"snapshot", "heartbeat", "lease"} {
 		t.Run(operation, func(t *testing.T) {
 			response := httptest.NewRecorder()
-			new(Server).reply(response, operation, state)
+			reply(response, Request{Operation: operation}, state)
 			var body struct {
 				Information RoomInformation `json:"room_information"`
 				LeaseMS     int64           `json:"lease_ms"`

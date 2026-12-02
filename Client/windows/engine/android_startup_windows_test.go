@@ -39,7 +39,7 @@ func TestAndroidJoinsWindowsRoom(t *testing.T) {
 	var requests atomic.Int64
 	f := startupService(t, rtc, testBundledSigner(t), &requests)
 	android := enrollStartupDevice(t, f, "Android").enrolled
-	host := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Windows"))
+	host := startProtocol(t, f, enrollStartupDevice(t, f, "Windows"))
 	hostID := host.join(t).state().Identity
 
 	// Compare independently generated commitments. Both peers wait for a match before confirming.

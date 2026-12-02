@@ -11,10 +11,7 @@ import (
 
 func administratorRegistration(t *testing.T, db *Store, nickname string) (PasskeyAccount, RegistrationRequest) {
 	t.Helper()
-	id, err := NewPasskeyID()
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := NewPasskeyID()
 	a := PasskeyAccount{ID: id, Nickname: nickname, CredentialID: []byte(id), CredentialJSON: []byte(`{}`)}
 	r, err := db.RegisterPasskey(context.Background(), a)
 	if err != nil {
@@ -34,8 +31,10 @@ func TestBootstrapIsAtomicAndCannotBeRepeated(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for _, id := range []string{a.RequestID, b.RequestID} {
-		wg.Add(1)
-		go func(id string) { defer wg.Done(); _, err := db.BootstrapAdministrator(ctx, id); results <- err }(id)
+		wg.Go(func() {
+			_, err := db.BootstrapAdministrator(ctx, id)
+			results <- err
+		})
 	}
 	wg.Wait()
 	close(results)

@@ -27,7 +27,7 @@ enum SettingsDesignSamples {
     private static func device(_ byte: UInt8, name: String, platform: String, revoked: Bool = false) -> RegisteredIdentityDevice {
         RegisteredIdentityDevice(deviceKey: key(byte), accountID: "member_design", accountKey: key(0),
             device: V5Device(accountKey: key(0), certificates: []), name: name, platform: platform,
-            createdAt: 1792224000, lastLoginAt: byte == 3 ? nil : 1794902400, revoked: revoked)
+            createdAt: 1792224000, lastLoginAt: byte == 3 ? 0 : 1794902400, revoked: revoked)
     }
 }
 

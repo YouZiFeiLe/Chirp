@@ -33,9 +33,7 @@ type preflightProofs struct{ key [32]byte }
 
 func newPreflightProofs() preflightProofs {
 	var p preflightProofs
-	if _, err := rand.Read(p.key[:]); err != nil {
-		panic("cannot create room admission proof key")
-	}
+	rand.Read(p.key[:])
 	return p
 }
 

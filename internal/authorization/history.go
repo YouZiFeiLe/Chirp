@@ -1,13 +1,14 @@
 package authorization
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"slices"
 	"strconv"
+	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
@@ -22,7 +23,6 @@ var errCapacity = errors.New("authorization capacity reached")
 var errInvalidHistory = errors.New("invalid committed authorization history")
 
 type history struct {
-	exists   bool
 	account  Account
 	state    *State
 	receipts []string
@@ -63,7 +63,10 @@ func (h *history) add(origin string, r Record, recordBytes int) error {
 	if h.size+recordBytes > maxAccountBytes || (r.Event.Operation != "revoke" && h.size+recordBytes > maxOrdinaryBytes) {
 		return errCapacity
 	}
-	if err := h.state.applyRecord(origin, r, h.lastTime()); err != nil {
+	if r.AcceptedAt <= 0 || r.AcceptedAt < h.lastTime() || r.Event.Origin != origin {
+		return ErrInvalid
+	}
+	if err := h.state.Apply(r.Event, time.Unix(r.AcceptedAt, 0)); err != nil {
 		return err
 	}
 	previous := h.receipt(int64(len(h.receipts)))
@@ -84,8 +87,9 @@ func loadHistory(ctx context.Context, tx *sql.Tx, origin, root string) (*history
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	h.exists = err == nil
-	if version < 0 || version > MaxRecords {
+	// A committed account must contain at least one event. For absent
+	// accounts, still check for orphaned records before signing an empty log.
+	if err == nil && (version <= 0 || version > MaxRecords) {
 		return nil, errInvalidHistory
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT version, CASE WHEN length(record)<=? THEN record END FROM authorization_records WHERE root=? ORDER BY version", maxAccountBytes, root)
@@ -100,7 +104,8 @@ func loadHistory(ctx context.Context, tx *sql.Tx, origin, root string) (*history
 			return nil, err
 		}
 		var record Record
-		if index != h.state.Version+1 || index > version || !decodeJSON(bytes.NewReader(data), &record) ||
+		if index != h.state.Version+1 || index > version ||
+			jsonv2.Unmarshal(data, &record, jsonv2.RejectUnknownMembers(true)) != nil ||
 			h.add(origin, record, len(data)) != nil {
 			return nil, errInvalidHistory
 		}

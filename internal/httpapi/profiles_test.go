@@ -12,13 +12,13 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
-	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -93,15 +93,15 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer db.Close()
-	member, token, err := db.AddMember(ctx, "Oliver")
+	member, token, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, otherToken, err := db.AddMember(ctx, "Alice")
+	other, otherToken, err := testclient.AddMember(ctx, db, "Alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := New(db, &fakeMedia{}, room.Issuer{}, "", "https://auth.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, &fakeMedia{}, room.Issuer{}, "", "https://auth.example.com")
 	request := func(method, path, credential, contentType string, data []byte, chunked bool, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, path, bytes.NewReader(data))
@@ -127,15 +127,16 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 		}
 		return p
 	}
-	request("GET", "/v1/members", "", "", nil, false, 401)
+	request("GET", "/v1/state", "", "", nil, false, 401)
 	request("PATCH", "/v1/me", "", "application/json", []byte(`{"display_name":"new"}`), false, 401)
 	request("PUT", "/v1/me/avatar", "", "image/png", avatarFixture(t), false, 401)
 	request("DELETE", "/v1/me/avatar", "", "", nil, false, 401)
 	for _, body := range []string{`null`, `{}`, `{"display_name":"\n"}`, `{"display_name":"new","enabled":true}`, `{"display_name":"new","id":"` + other.ID + `"}`, `{"display_name":"new"} {}`} {
 		request("PATCH", "/v1/me", token, "application/json", []byte(body), false, 400)
 	}
+	initial := profile(request("GET", "/v1/me", token, "", nil, false, 200))
 	p := profile(request("PATCH", "/v1/me", token, "application/json", []byte(`{"display_name":"  朋友 😀  "}`), false, 200))
-	if p.ID != member.ID || p.DisplayName != "朋友 😀" || p.ProfileRevision != 1 {
+	if p.ID != member.ID || p.DisplayName != "朋友 😀" || p.ProfileRevision != initial.ProfileRevision+1 {
 		t.Fatal("rename did not update only own display name", p)
 	}
 	if got, _ := db.MemberProfile(ctx, other.ID); got.DisplayName != other.DisplayName {
@@ -148,7 +149,7 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 	request("PUT", "/v1/me/avatar", token, "image/png", make([]byte, store.MaxAvatarBytes+1), true, 413)
 	nearLimit := append(bytes.Clone(input), make([]byte, store.MaxAvatarBytes-1-len(input))...)
 	p = profile(request("PUT", "/v1/me/avatar", token, "image/png", nearLimit, true, 200))
-	if p.AvatarRevision == "" || p.ProfileRevision != 2 {
+	if p.AvatarRevision == "" || p.ProfileRevision != initial.ProfileRevision+2 {
 		t.Fatal("avatar version missing", p)
 	}
 	path := "/v1/members/" + member.ID + "/avatar/" + p.AvatarRevision
@@ -165,7 +166,7 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 	if w.Code != 304 || w.Body.Len() != 0 {
 		t.Fatal("conditional avatar read failed")
 	}
-	listed := request("GET", "/v1/members", otherToken, "", nil, false, 200)
+	listed := request("GET", "/v1/state", otherToken, "", nil, false, 200)
 	for _, private := range []string{"credential", "login_id", "image_data", "created_at"} {
 		if strings.Contains(listed.Body.String(), private) {
 			t.Fatal("public profile response contains private fields", private)
@@ -182,7 +183,7 @@ func TestProfileAPIEnforcesOwnershipUploadLimitsAndAvatarVersions(t *testing.T) 
 	profile(request("PUT", "/v1/me/avatar", token, "image/jpeg", changed.Bytes(), false, 200))
 	request("GET", path, otherToken, "", nil, false, 404)
 	p = profile(request("DELETE", "/v1/me/avatar", token, "", nil, false, 200))
-	if p.AvatarRevision != "" || p.ProfileRevision != 4 {
+	if p.AvatarRevision != "" || p.ProfileRevision != initial.ProfileRevision+4 {
 		t.Fatal("avatar deletion did not update profile", p)
 	}
 	request("DELETE", "/v1/me/avatar", token, "", nil, false, 200)
@@ -239,12 +240,12 @@ func TestAvatarUploadSlotsAndSessionChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	member, token, err := db.AddMember(ctx, "Test")
+	member, token, err := testclient.AddMember(ctx, db, "Test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newServer(db, &fakeMedia{}, room.Issuer{}, "", "https://auth.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	handler := s.handler()
+	s := testServer(db, &fakeMedia{}, room.Issuer{}, "", "https://auth.example.com")
+	handler := s
 	input := avatarFixture(t)
 	put := func(body io.Reader) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("PUT", "/v1/me/avatar", body)

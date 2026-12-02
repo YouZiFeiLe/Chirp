@@ -69,11 +69,7 @@ type ClientUpdateRequired struct{ Policy ClientVersionPolicy }
 
 func (*ClientUpdateRequired) Error() string { return "client update required" }
 
-type clientPolicyReader interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func readClientPolicy(ctx context.Context, reader clientPolicyReader, platform string) (ClientVersionPolicy, error) {
+func readClientPolicy(ctx context.Context, reader rowReader, platform string) (ClientVersionPolicy, error) {
 	var p ClientVersionPolicy
 	if !ValidClientPlatform(platform) {
 		return p, ErrInvalidClientVersion
@@ -87,12 +83,12 @@ func readClientPolicy(ctx context.Context, reader clientPolicyReader, platform s
 		return p, ErrClientPolicyUnavailable
 	}
 	if err != nil {
-		return p, fmt.Errorf("%w: %v", ErrClientPolicyUnavailable, err)
+		return p, fmt.Errorf("%w: %w", ErrClientPolicyUnavailable, err)
 	}
 	return p, nil
 }
 
-func checkClientVersion(ctx context.Context, reader clientPolicyReader, c ClientIdentity) (ClientVersionPolicy, error) {
+func checkClientVersion(ctx context.Context, reader rowReader, c ClientIdentity) (ClientVersionPolicy, error) {
 	if !c.Valid() {
 		return ClientVersionPolicy{}, ErrInvalidClientVersion
 	}

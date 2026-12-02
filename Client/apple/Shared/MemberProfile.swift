@@ -27,15 +27,11 @@ struct MemberProfile: Codable, Equatable, Sendable, Identifiable {
     static func memberID(for identity: String) -> String {
         String(identity.prefix { $0 != "." })
     }
-}
 
-struct MemberProfilesResponse: Decodable, Sendable {
-    let members: [MemberProfile]
-
-    func validatedMembers() throws -> [MemberProfile] {
+    static func validateDirectory(_ members: [MemberProfile]) throws {
         guard Set(members.map(\.id)).count == members.count else {
             throw ClientFailure(.invalidMemberProfiles)
         }
-        return try members.map { try $0.validated() }
+        for member in members { _ = try member.validated() }
     }
 }

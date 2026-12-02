@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"database/sql"
-	"encoding/json"
+	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,28 +15,19 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
-func legacyDatabase(t testing.TB, path string, accounts ...Account) *sql.DB {
+func seedHistory(t testing.TB, s *Server, account Account) {
 	t.Helper()
-	db, err := openDatabase(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec(blobTable); err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range accounts {
-		data, err := json.Marshal(a)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = db.Exec("INSERT INTO authorization_accounts VALUES(?,?)", a.Root, data); err != nil {
-			t.Fatal(err)
+	now := s.now
+	defer func() { s.now = now }()
+	for _, record := range account.Records {
+		s.now = func() time.Time { return time.Unix(record.AcceptedAt, 0) }
+		if status := appendStatus(t, s, record.Event); status != 204 {
+			t.Fatalf("append version %d: HTTP %d", record.Event.Version, status)
 		}
 	}
-	return db
 }
 
-func openAuthority(t *testing.T, path string) *Server {
+func openAuthority(t testing.TB, path string) *Server {
 	t.Helper()
 	s, err := Open(path, testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32)))
 	if err != nil {
@@ -66,99 +59,111 @@ func historyFixture(t *testing.T) (Account, testidentity.Client, testidentity.Cl
 	return h, owner, child
 }
 
-func TestOldDatabaseRoundTripPreservesCommittedHistory(t *testing.T) {
+func TestConcurrentFirstOpens(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "authority ?#.db")
-	a, owner, child := historyFixture(t)
-	legacy := legacyDatabase(t, path, a)
-	defer legacy.Close()
-	s := openAuthority(t, path)
-	var doc []byte
-	if err := legacy.QueryRow("SELECT document FROM authorization_accounts WHERE root=?", a.Root).Scan(&doc); err == nil {
-		t.Fatal("old binary could read a stale legacy document")
+	path := filepath.Join(t.TempDir(), "authority.db")
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	start := make(chan struct{})
+	done := make(chan error, 4)
+	for range cap(done) {
+		go func() {
+			<-start
+			s, err := Open(path, testOrigin, key)
+			if err == nil {
+				err = s.Close()
+			}
+			done <- err
+		}()
 	}
-	current, err := s.account(ctx, a.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	check := func(want, got Account) {
-		t.Helper()
-		w, _ := json.Marshal(want)
-		g, _ := json.Marshal(got)
-		if !bytes.Equal(w, g) {
-			t.Fatal("record, ordering, signature, social body or acceptance time changed")
+	close(start)
+	for range cap(done) {
+		if err := <-done; err != nil {
+			t.Error(err)
 		}
 	}
-	check(a, current)
-	state, err := Replay(testOrigin, current)
+}
+
+func TestReopenPreservesSignedRecordsAndReceipts(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "authority #.db")
+	s := openAuthority(t, path)
+	a, owner, child := historyFixture(t)
+	state, err := replay(a)
 	if err != nil {
 		t.Fatal(err)
 	}
 	revoke := signedEvent(state, owner, "revoke", child.Device.LeafKey(), nil)
-	if appendStatus(t, s, revoke) != 204 {
-		t.Fatal("revocation after upgrade")
-	}
-	current, err = s.account(ctx, a.Root)
-	if err != nil {
+	a.Records = append(a.Records, Record{Event: revoke, AcceptedAt: time.Now().Unix()})
+	seedHistory(t, s, a)
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if err = s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err = ConvertDatabase(ctx, path, "https://wrong.test", true); err == nil {
-		t.Fatal("wrong origin rollback succeeded")
-	}
-	if err = ConvertDatabase(ctx, path, testOrigin, true); err != nil {
-		t.Fatal(err)
-	}
-	if err = ConvertDatabase(ctx, path, testOrigin, true); err != nil {
-		t.Fatal(err)
-	}
-	if err = legacy.QueryRow("SELECT document FROM authorization_accounts WHERE root=?", a.Root).Scan(&doc); err != nil {
-		t.Fatal(err)
-	}
-	var rolled Account
-	if err = json.Unmarshal(doc, &rolled); err != nil {
-		t.Fatal(err)
-	}
-	check(current, rolled)
-	rolledState, err := Replay(testOrigin, rolled)
-	if err != nil || !rolledState.Revoked[child.Device.LeafKey()] || len(rolledState.Social) != 1 {
-		t.Fatal("rollback lost revocation or accepted social history", err)
 	}
 	again := openAuthority(t, path)
 	if appendStatus(t, again, revoke) != 204 {
-		t.Fatal("retry after rollback and upgrade")
+		t.Fatal("idempotent retry after reopening failed")
 	}
-	after, err := again.account(ctx, a.Root)
-	if err != nil {
-		t.Fatal(err)
+	stored, err := again.account(t.Context(), a.Root)
+	if err != nil || !reflect.DeepEqual(stored, a) {
+		t.Fatal("committed history changed", err)
 	}
-	check(rolled, after)
+	if revoked, err := again.DeviceRevoked(t.Context(), a.Root, child.Device.LeafKey()); err != nil || !revoked {
+		t.Fatal("lost revocation", err)
+	}
 }
 
-func TestMigrationRejectsDamagedHistoryAtomically(t *testing.T) {
+func TestUnsupportedSchemaLeavesDatabaseUntouched(t *testing.T) {
 	t.Parallel()
-	a, _, _ := historyFixture(t)
-	bad := a
-	bad.Root = identity.Hash([]byte("second account"))
-	path := filepath.Join(t.TempDir(), "auth.db")
-	db := legacyDatabase(t, path, a, bad)
-	defer db.Close()
-	if s, err := Open(path, testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32))); err == nil {
-		s.Close()
-		t.Fatal("invalid history migrated")
+	for _, tc := range []struct{ name, ddl string }{
+		{"unversioned", "CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL); INSERT INTO authorization_accounts VALUES('owner', x'01')"},
+		{"orphaned sequence", "CREATE TABLE unused(n INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE unused"},
+		{"foreign application", "PRAGMA application_id=42"},
+		{"future version", "PRAGMA user_version=2"},
+		{"missing tables", "PRAGMA user_version=1"},
+		{"missing records", schemaSQL + "DROP TABLE authorization_records"},
+		{"wrong primary key", strings.Replace(schemaSQL, "KEY(root, version)", "KEY(root)", 1)},
+		{"unexpected objects", schemaSQL + "CREATE TABLE extra(n)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.ExecContext(t.Context(), tc.ddl); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, err := Open(path, testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32))); err == nil {
+				s.Close()
+				t.Fatal("unsupported layout accepted")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("rejected database was modified", err)
+			}
+		})
 	}
-	var version, count int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 0 {
-		t.Fatalf("version %d: %v", version, err)
+}
+
+func TestEmptyAccountCannotSignOrRestartHistory(t *testing.T) {
+	t.Parallel()
+	s := openAuthority(t, filepath.Join(t.TempDir(), "auth.db"))
+	owner := testidentity.New(t.Name())
+	root := owner.Device.AccountKey
+	if _, err := s.db.ExecContext(t.Context(), insertHead, root); err != nil {
+		t.Fatal(err)
 	}
-	if err := db.QueryRow("SELECT count(document) FROM authorization_accounts").Scan(&count); err != nil || count != 2 {
-		t.Fatalf("legacy records %d: %v", count, err)
-	}
-	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name IN ('authorization_records','authorization_legacy')").Scan(&count); err != nil || count != 0 {
-		t.Fatalf("partial schema %d: %v", count, err)
+	request := SnapshotRequest{Origin: testOrigin, Nonce: identity.Hash([]byte("challenge")), Roots: []string{root}}
+	snapshotResponse(t, s, request, nil, 503)
+	if appendStatus(t, s, signedEvent(emptyState(root), owner, "enroll", "", nil)) != 503 {
+		t.Fatal("empty committed history was treated as a new account")
 	}
 }
 
@@ -166,14 +171,14 @@ func TestCacheRechecksExternalCommitsAndFailedWrites(t *testing.T) {
 	t.Parallel()
 	a, owner, child := historyFixture(t)
 	path := filepath.Join(t.TempDir(), "auth.db")
-	external := legacyDatabase(t, path, a)
-	defer external.Close()
 	s := openAuthority(t, path)
+	seedHistory(t, s, a)
 	other := openAuthority(t, path)
+	external := other.db
 	if revoked, err := s.DeviceRevoked(t.Context(), a.Root, child.Device.LeafKey()); err != nil || revoked {
 		t.Fatal(revoked, err)
 	}
-	state, err := Replay(testOrigin, a)
+	state, err := replay(a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +187,10 @@ func TestCacheRechecksExternalCommitsAndFailedWrites(t *testing.T) {
 	if _, err = external.Exec("CREATE TRIGGER deny_head BEFORE UPDATE ON authorization_accounts BEGIN SELECT RAISE(ABORT,'test write failure'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if appendStatus(t, s, revoke) != 503 || appendStatus(t, s, revoke) != 503 {
-		t.Fatal("failed transaction acknowledged")
+	for range 2 {
+		if appendStatus(t, s, revoke) != 503 {
+			t.Fatal("failed transaction acknowledged")
+		}
 	}
 	if revoked, err := s.DeviceRevoked(t.Context(), a.Root, child.Device.LeafKey()); err != nil || revoked {
 		t.Fatal("uncommitted revocation", err)
@@ -206,24 +213,5 @@ func TestCacheRechecksExternalCommitsAndFailedWrites(t *testing.T) {
 	}
 	if appendStatus(t, other, revoke) != 503 {
 		t.Fatal("idempotent path accepted damaged history")
-	}
-	if err = ConvertDatabase(t.Context(), path, testOrigin, true); err == nil {
-		t.Fatal("rollback exported damaged history")
-	}
-}
-
-func TestConversionPreservesUnrecognizedLegacyColumns(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "auth.db")
-	db := legacyDatabase(t, path)
-	defer db.Close()
-	if _, err := db.Exec("ALTER TABLE authorization_accounts ADD COLUMN audit_note TEXT"); err != nil {
-		t.Fatal(err)
-	}
-	if err := ConvertDatabase(t.Context(), path, testOrigin, false); err == nil {
-		t.Fatal("overwrote a customized legacy layout")
-	}
-	if _, err := db.Exec("SELECT document,audit_note FROM authorization_accounts LIMIT 0"); err != nil {
-		t.Fatal(err)
 	}
 }

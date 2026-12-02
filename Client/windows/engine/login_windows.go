@@ -180,23 +180,17 @@ func (e *engine) begin(ctx context.Context, phone bool) (obj, error) {
 	f.expires = r.Expires
 	return obj{"url": r.URL, "interval": r.Interval, "expires": r.Expires, "id": f.state}, nil
 }
-func (e *engine) exchange(ctx context.Context, callback string) (obj, error) {
-	return e.claim(ctx, callback, false)
-}
-func (e *engine) claim(ctx context.Context, callback string, deferred bool) (obj, error) {
+func (e *engine) claim(ctx context.Context, callback string) (obj, error) {
 	f := e.flow
 	if f == nil || e.conn == nil || e.session != nil || f.expires <= time.Now().Unix() {
 		return nil, errors.New("LOGIN_EXPIRED")
 	}
-	if deferred && f.phone && f.setup.AccountID != "" {
-		return obj{"step": "claimed"}, nil
-	}
 	operation := "exchangeLogin"
 	var ep string
 	var body obj
-	if f.requestID != "" {
-		if callback != "" {
-			return nil, invalid
+	if f.phone {
+		if f.setup.AccountID != "" {
+			return obj{"step": "claimed"}, nil
 		}
 		operation = "pollPhoneLogin"
 		ep = e.conn.endpoints.DevicePollURL
@@ -225,7 +219,7 @@ func (e *engine) claim(ctx context.Context, callback string, deferred bool) (obj
 	if err != nil {
 		return nil, err
 	}
-	if status == 202 {
+	if f.phone && status == http.StatusAccepted {
 		return obj{"step": "waiting"}, nil
 	}
 	if setup.Origin != e.conn.origin || setup.AccountID == "" || setup.Token == "" || setup.ExpiresAt <= time.Now().Unix() || setup.ExpiresAt > time.Now().Unix()+301 {
@@ -234,7 +228,7 @@ func (e *engine) claim(ctx context.Context, callback string, deferred bool) (obj
 	f.setup = setup
 	f.expires = setup.ExpiresAt
 	f.requestID = ""
-	if deferred {
+	if f.phone {
 		return obj{"step": "claimed"}, nil
 	}
 	return e.continueSetup(ctx)
@@ -251,8 +245,7 @@ func (e *engine) continueSetup(ctx context.Context) (obj, error) {
 		e.vault.Accounts[setup.Origin+"|"+setup.AccountID] = e.account
 	}
 	if len(e.account.Backup) > 0 {
-		root := e.account.pendingRoot()
-		if setup.AccountKey != "" && root != "" && root != setup.AccountKey {
+		if setup.AccountKey != "" && e.account.BackupRoot != setup.AccountKey {
 			return obj{"step": "recover", "username": setup.Username, "conflict": true, "id": f.state}, nil
 		}
 		return e.backupView("resumeBackup"), nil
@@ -267,7 +260,7 @@ func (e *engine) continueSetup(ctx context.Context) (obj, error) {
 				if err == nil {
 					return res, nil
 				}
-				if temporarilyUnavailable(err) || e.flow == nil {
+				if errors.Is(err, invalid) || temporarilyUnavailable(err) || e.flow == nil {
 					return nil, err
 				}
 				var status *apiError
@@ -348,17 +341,8 @@ func (e *engine) backup(password string) (obj, error) {
 	e.flow.rootSeed, e.flow.newDevice = nil, nil
 	return e.backupView("savedBackup"), nil
 }
-func (a *storedAccount) pendingRoot() string {
-	if a.BackupRoot != "" {
-		return a.BackupRoot
-	}
-	if a.Candidate != nil {
-		return a.Candidate.Device.AccountKey
-	}
-	return ""
-}
 func (e *engine) backupView(step string) obj {
-	return obj{"step": step, "username": e.flow.setup.Username, "id": e.flow.state, "key": identity.Hash(e.account.Backup), "file": e.account.Backup, "exported": e.account.BackupExported || e.account.BackupConfirmed}
+	return obj{"step": step, "username": e.flow.setup.Username, "id": e.flow.state, "key": identity.Hash(e.account.Backup), "file": e.account.Backup, "exported": e.account.BackupExported}
 }
 
 type recoveryPayload struct {
@@ -377,7 +361,7 @@ type recoveryPayload struct {
 func (p recoveryPayload) rootKey(origin, account, expectedRoot string) (ed25519.PrivateKey, error) {
 	normalized, err := identity.NormalizeOrigin(p.Origin)
 	_, dateErr := time.Parse(time.RFC3339Nano, p.Created)
-	if err != nil || normalized != p.Origin || p.Origin != origin || p.Account != account || (expectedRoot != "" && p.Root != expectedRoot) ||
+	if err != nil || normalized != p.Origin || p.Origin != origin || p.Account != account || p.Root != expectedRoot ||
 		p.Username == nil || p.Version != 1 || p.Protocol != identity.Protocol || p.Algorithm != "Ed25519" ||
 		len(p.Created) > 64 || dateErr != nil || !(strings.HasSuffix(p.Created, "Z") || strings.HasSuffix(p.Created, "+00:00")) {
 		return nil, errors.New("RECOVERY_IDENTITY_MISMATCH")
@@ -427,19 +411,16 @@ func (e *engine) backupAction(ctx context.Context, op string, a args) (obj, erro
 	if e.flow == nil || e.flow.state != a.ID || e.flow.expires <= time.Now().Unix() || e.account == nil || len(e.account.Backup) == 0 || identity.Hash(e.account.Backup) != a.Key {
 		return nil, errors.New("LOGIN_EXPIRED")
 	}
-	expected := e.account.pendingRoot()
-	if bound := e.flow.setup.AccountKey; bound != "" {
-		if expected != "" && bound != expected {
-			return nil, errors.New("RECOVERY_IDENTITY_MISMATCH")
-		}
-		expected = bound
+	expected := e.account.BackupRoot
+	if bound := e.flow.setup.AccountKey; expected == "" || bound != "" && bound != expected {
+		return nil, errors.New("RECOVERY_IDENTITY_MISMATCH")
 	}
 	before := *e.account
 	switch op {
 	case "unlockBackup", "verifyBackup":
 		file := e.account.Backup
 		if op == "verifyBackup" {
-			if !e.flow.backupUnlocked || expected == "" {
+			if !e.flow.backupUnlocked {
 				return nil, invalid
 			}
 			file = a.File
@@ -452,8 +433,7 @@ func (e *engine) backupAction(ctx context.Context, op string, a args) (obj, erro
 		if op == "verifyBackup" {
 			return e.backupView("savedBackup"), nil
 		}
-		e.account.BackupRoot = b64(root.Public().(ed25519.PublicKey))
-		if !e.canResumeDevice(e.account.Candidate, e.account.BackupRoot) {
+		if !e.canResumeDevice(e.account.Candidate, expected) {
 			e.account.Candidate = issueKey(root)
 		}
 	case "backupExported", "finishBackup":
@@ -487,39 +467,22 @@ func (e *engine) backupAction(ctx context.Context, op string, a args) (obj, erro
 	return e.backupView("savedBackup"), nil
 }
 
-func (e *engine) recover(ctx context.Context, file []byte, password string, verify bool) (obj, error) {
-	if e.flow == nil || e.account == nil {
+func (e *engine) recover(ctx context.Context, file []byte, password string) (obj, error) {
+	if e.flow == nil || e.account == nil || e.flow.setup.AccountKey == "" {
 		return nil, invalid
 	}
 	bound := e.flow.setup.AccountKey
-	if verify {
-		if len(e.account.Backup) == 0 || identity.Hash(file) != identity.Hash(e.account.Backup) {
-			return nil, invalid
-		}
-		if bound != "" && e.account.pendingRoot() != "" && bound != e.account.pendingRoot() {
-			return nil, errors.New("RECOVERY_IDENTITY_MISMATCH")
-		}
-		if bound == "" {
-			bound = e.account.pendingRoot()
-		}
-	} else if bound == "" {
-		return nil, invalid
-	}
 	root, err := e.openRecovery(file, password, bound)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(root)
-	bound = b64(root.Public().(ed25519.PublicKey))
 	before := *e.account
 	if !e.canResumeDevice(e.account.Candidate, bound) || e.flow.deviceRejected {
-		if !verify && !e.flow.deviceRejected && e.canResumeDevice(e.account.Active, bound) {
+		if !e.flow.deviceRejected && e.canResumeDevice(e.account.Active, bound) {
 			return e.activate(ctx, e.account.Active)
 		}
 		e.account.Candidate = issueKey(root)
-	}
-	if verify {
-		e.account.BackupRoot, e.account.BackupExported, e.account.BackupConfirmed = bound, true, true
 	}
 	if err = e.vault.save(); err != nil {
 		*e.account = before
@@ -558,16 +521,18 @@ func (e *engine) activate(ctx context.Context, d *deviceKey) (obj, error) {
 	body["device_name"] = "Windows"
 	var result struct {
 		session
-		ResumeToken json.RawMessage `json:"resume_token"`
+		ResumeToken string `json:"resume_token"`
 	}
 	headers := http.Header{"Cache-Control": {"no-store"}}
-	if e.flow.offerResumption && e.loginPath != "" {
+	requestGrant := e.flow.offerResumption && e.loginPath != ""
+	if requestGrant {
 		headers.Set("X-Chirp-Login-Resumption", "1")
 	}
 	if _, err := request(ctx, "completeIdentity", "POST", e.conn.origin+"/api/client/identity/complete", body, "", headers, &result, 65536); err != nil {
 		return nil, err
 	}
-	if !result.validFor(s.AccountID, d.Device, time.Now()) {
+	if !result.validFor(s.AccountID, d.Device, time.Now()) ||
+		requestGrant && !validGrant(result.ResumeToken) || !requestGrant && result.ResumeToken != "" {
 		return nil, invalid
 	}
 	before := *e.account

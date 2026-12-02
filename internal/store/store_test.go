@@ -1,13 +1,11 @@
 package store
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
-	"sync"
-	"sync/atomic"
+	"strings"
 	"testing"
+	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
@@ -24,85 +22,29 @@ func openTestStore(t *testing.T) *Store {
 	return s
 }
 
-func TestCredentialLifecycleAndPersistence(t *testing.T) {
-	ctx := context.Background()
-	dsn := testdb.Path(t)
-	s, err := Open(ctx, dsn)
+// addTestMember supplies an active login for tests of room and storage operations.
+// Enrollment and credential lifetime tests exercise the real setup flow instead.
+func addTestMember(t *testing.T, db *Store, name string) (Member, string) {
+	t.Helper()
+	now := time.Now().UTC()
+	m := Member{
+		ID: randomID("member_", 12), DisplayName: name, Enabled: true,
+		CreatedAt: now.Format(time.RFC3339), UpdatedAt: now.Format(time.RFC3339),
+		LoginID: randomID("login_", 12), CredentialExpiresAt: now.Add(ClientCredentialTTL).Unix(),
+	}
+	token := randomID("chirp_", 32)
+	_, err := db.write(t.Context(), `INSERT INTO members(id,display_name,created_at,updated_at,login_id,credential_hash,credential_expires_at)
+		VALUES(?,?,?,?,?,?,?)`, m.ID, m.DisplayName, m.CreatedAt, m.UpdatedAt, m.LoginID, tokenHash(token), m.CredentialExpiresAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, token, err := s.AddMember(ctx, "朋友甲")
+	nickname := strings.Map(func(r rune) rune { return 'a' + r%26 }, randomID("", 9))
+	_, err = db.write(t.Context(), `INSERT INTO passkey_accounts(id,nickname,request_id,member_id,created_at,approved_at)
+		VALUES(?,?,?,?,?,?)`, m.ID, nickname, m.ID, m.ID, m.CreatedAt, m.CreatedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.MemberByCredential(ctx, token); err != nil {
-		t.Fatal(err)
-	}
-	var persisted []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT credential_hash FROM members WHERE id = ?", m.ID).Scan(&persisted); err != nil {
-		t.Fatal(err)
-	}
-	hash := sha256.Sum256([]byte(token))
-	if !bytes.Equal(persisted, hash[:]) {
-		t.Fatal("credential was not persisted as a SHA-256 digest")
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s, err = Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if loaded, err := s.MemberByCredential(ctx, token); err != nil || loaded.ID != m.ID {
-		t.Fatal("member was not persisted", err)
-	}
-	replacement, err := s.ResetCredential(ctx, m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.MemberByCredential(ctx, token); !errors.Is(err, ErrNotFound) {
-		t.Fatal("old credential remains valid")
-	}
-	if err := s.DisableMember(ctx, m.ID); err != nil {
-		t.Fatal(err)
-	}
-	if disabled, err := s.MemberByCredential(ctx, replacement); err != nil || disabled.Enabled {
-		t.Fatal("disabled member remains enabled", err)
-	}
-	if _, err := s.ResetCredential(ctx, "unknown"); !errors.Is(err, ErrNotFound) {
-		t.Fatal("reset created an unknown member")
-	}
-}
-
-func TestConcurrentMembersBeyondTwenty(t *testing.T) {
-	s := openTestStore(t)
-	var accepted atomic.Int32
-	var wg sync.WaitGroup
-	for range 48 {
-		wg.Go(func() {
-			_, _, err := s.AddMember(context.Background(), "朋友")
-			if err == nil {
-				accepted.Add(1)
-			} else {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if accepted.Load() != 48 {
-		t.Fatalf("accepted %d members", accepted.Load())
-	}
-	members, err := s.ListMembers(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DisableMember(context.Background(), members[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.AddMember(context.Background(), "新朋友"); err != nil {
-		t.Fatal("disabled member should release a place", err)
-	}
+	return m, token
 }
 
 func TestRoomInitializationAndEngine(t *testing.T) {
@@ -121,10 +63,7 @@ func TestRoomInitializationAndEngine(t *testing.T) {
 func TestMemberEditingAndDeletion(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	member, credential, err := s.AddMember(ctx, "original")
-	if err != nil {
-		t.Fatal(err)
-	}
+	member, credential := addTestMember(t, s, "original")
 	updated, err := s.UpdateMember(ctx, member.ID, "  renamed  ", false)
 	if err != nil || updated.Enabled || updated.DisplayName != "renamed" || updated.CreatedAt != member.CreatedAt {
 		t.Fatal("member update failed", err)
@@ -146,68 +85,5 @@ func TestMemberEditingAndDeletion(t *testing.T) {
 	}
 	if err := s.DeleteMember(ctx, member.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatal("missing member deletion succeeded")
-	}
-}
-
-func TestConcurrentReenableAndCreateBeyondTwenty(t *testing.T) {
-	ctx := context.Background()
-	dsn := testdb.Path(t)
-	s, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	other, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { other.Close() })
-	var disabled []Member
-	for range 32 {
-		member, _, err := s.AddMember(ctx, "disabled")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.DisableMember(ctx, member.ID); err != nil {
-			t.Fatal(err)
-		}
-		disabled = append(disabled, member)
-	}
-	var accepted atomic.Int32
-	var wg sync.WaitGroup
-	for _, member := range disabled {
-		wg.Go(func() {
-			_, err := s.UpdateMember(ctx, member.ID, "enabled", true)
-			if err == nil {
-				accepted.Add(1)
-			} else if !errors.Is(err, ErrBlacklisted) {
-				t.Error(err)
-			}
-		})
-		wg.Go(func() {
-			_, _, err := other.AddMember(ctx, "new")
-			if err == nil {
-				accepted.Add(1)
-			} else {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if accepted.Load() != 32 {
-		t.Fatalf("concurrent updates enabled %d members, want %d", accepted.Load(), 32)
-	}
-	members, err := s.ListMembers(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, member := range members {
-		if !member.Enabled {
-			if _, err := s.UpdateMember(ctx, member.ID, "reenabled", true); !errors.Is(err, ErrBlacklisted) {
-				t.Fatal("re-enabling bypassed member limit", err)
-			}
-		} else if _, err := s.UpdateMember(ctx, member.ID, "renamed at capacity", true); err != nil {
-			t.Fatal("renaming an enabled member consumed an extra place", err)
-		}
 	}
 }

@@ -4,7 +4,6 @@ import cn.youzifeile.chirp.data.CallStage
 import cn.youzifeile.chirp.data.ClientLog
 import cn.youzifeile.chirp.data.DiagnosticPhase
 import cn.youzifeile.chirp.data.LogEvent
-import cn.youzifeile.chirp.data.LogOutcome
 import android.Manifest
 import android.content.Context
 import android.content.Intent

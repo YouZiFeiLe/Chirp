@@ -49,13 +49,35 @@ func snapshotResponse(t *testing.T, s *Server, request SnapshotRequest, cursors 
 	return e, payload
 }
 
+func TestCursorRequiresExactFields(t *testing.T) {
+	t.Parallel()
+	root := identity.Hash([]byte("root"))
+	for _, test := range []struct{ name, cursor string }{
+		{"null", "null"},
+		{"empty", "{}"},
+		{"missing version", `{"receipt":"","private":false}`},
+		{"missing receipt", `{"version":0,"private":false}`},
+		{"missing visibility", `{"version":0,"receipt":""}`},
+		{"null visibility", `{"version":0,"receipt":"","private":null}`},
+		{"unknown field", `{"version":0,"receipt":"","private":false,"extra":1}`},
+		{"duplicate", `{"version":1,"version":0,"receipt":"","private":false}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			header := make(http.Header)
+			header.Set(cursorHeader, base64.StdEncoding.EncodeToString([]byte(`{"`+root+`":`+test.cursor+`}`)))
+			if _, err := parseCursors(header, []string{root}); err == nil {
+				t.Fatal("invalid cursor accepted")
+			}
+		})
+	}
+}
+
 func TestSignedChangesBindVerifiedPrefixHeadAndVisibility(t *testing.T) {
 	t.Parallel()
 	a, owner, child := historyFixture(t)
 	path := filepath.Join(t.TempDir(), "auth.db")
-	legacy := legacyDatabase(t, path, a)
-	defer legacy.Close()
 	s := openAuthority(t, path)
+	seedHistory(t, s, a)
 	peer := SnapshotRequest{Origin: testOrigin, Nonce: identity.Hash([]byte("peer challenge")), Roots: []string{a.Root}}
 	private := peer
 	private.Nonce = identity.Hash([]byte("owner challenge"))
@@ -108,7 +130,7 @@ func TestSignedChangesBindVerifiedPrefixHeadAndVisibility(t *testing.T) {
 		t.Fatal("views disagree on history")
 	}
 	cursors[a.Root] = ownHead
-	state, err := Replay(testOrigin, a)
+	state, err := replay(a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,10 +213,9 @@ func TestSnapshotRefreshesAfterConcurrentRevocationBeforeIssue(t *testing.T) {
 	t.Parallel()
 	a, owner, child := historyFixture(t)
 	path := filepath.Join(t.TempDir(), "auth.db")
-	db := legacyDatabase(t, path, a)
-	defer db.Close()
 	reader, writer := openAuthority(t, path), openAuthority(t, path)
-	state, err := Replay(testOrigin, a)
+	seedHistory(t, writer, a)
+	state, err := replay(a)
 	if err != nil {
 		t.Fatal(err)
 	}

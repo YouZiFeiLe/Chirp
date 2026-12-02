@@ -9,9 +9,18 @@ struct GroupConfiguration: Decodable, Sendable {
     let heartbeatMS: Int
     let leaseRefreshMS: Int
     let maxLeaseMS: Int
-    var smoothRotation: Bool?
-    var smoothJoin: Bool?
-    var identityPolicy: V5RoomPolicy?
+    let smoothRotation: Bool
+    let smoothJoin: Bool
+    let identityPolicy: V5RoomPolicy
+    func validate(roomID requested: String, passkeyOrigin: URL) throws {
+        guard roomID == requested, protocolName == VoiceRooms.keyProtocol, !serverID.isEmpty,
+              heartbeatMS == 2_000, maxLeaseMS == 3_000, leaseRefreshMS == 1_000,
+              smoothRotation, smoothJoin,
+              identityPolicy == .mutual(origin: ServerAddress.identityOrigin(passkeyOrigin), roomID: requested) else {
+            throw ClientFailure(.groupProtocolMismatch)
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case roomID = "room_id", protocolName = "protocol", serverID = "server_id", heartbeatMS = "heartbeat_ms", maxLeaseMS = "max_lease_ms", leaseRefreshMS = "lease_refresh_ms", smoothRotation = "smooth_rotation", smoothJoin = "smooth_join", identityPolicy = "identity_policy"
     }
@@ -37,9 +46,9 @@ struct GroupSnapshot: Decodable, Sendable {
     var firstSlot: Int32?
     func slot(for epoch: UInt64) -> Int32 { (firstSlot ?? 0) ^ Int32(epoch % 2) }
     var rotation: GroupRotation?
-    var identityPolicy: V5RoomPolicy?
+    let identityPolicy: V5RoomPolicy
     var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
-    var roomInformation: GroupRoomInformation?
+    let roomInformation: GroupRoomInformation
     var requestStartedAt: ContinuousClock.Instant?
     var rosterBindings: Set<String> { Set(members.compactMap { $0.binding?.digest }) }
 
@@ -252,7 +261,7 @@ struct GroupPulse: Decodable, Sendable {
     var keyEpoch: UInt64?
     var rotationRevision: UInt64?
     var joinSource: UInt64?
-    var roomInformation: GroupRoomInformation?
+    let roomInformation: GroupRoomInformation
     var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
     enum CodingKeys: String, CodingKey {
         case generation, revision, phase, suspended

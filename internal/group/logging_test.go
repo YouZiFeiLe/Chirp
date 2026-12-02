@@ -12,7 +12,7 @@ import (
 
 func TestPhaseLogsMatchReturnedRevisionAndExcludeMLSMaterial(t *testing.T) {
 	var output bytes.Buffer
-	h := NewHub(store.DefaultRoomID, DefaultPolicy(), slog.New(slog.NewJSONHandler(&output, nil)))
+	h := newHub(store.DefaultRoomID, DefaultPolicy(), testOrigin, slog.New(slog.NewJSONHandler(&output, nil)))
 	p := peer("member_test")
 	var snapshot Snapshot
 	for _, operation := range []string{"join", "package", "publish", "ack"} {

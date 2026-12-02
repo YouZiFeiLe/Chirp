@@ -1,6 +1,18 @@
+diff --git a/Sources/LiveKit/Core/Room+ChirpMicrophoneIntent.swift b/Sources/LiveKit/Core/Room+ChirpMicrophoneIntent.swift
+new file mode 100644
+index 0000000..e999d82
+--- /dev/null
++++ b/Sources/LiveKit/Core/Room+ChirpMicrophoneIntent.swift
+@@ -0,0 +1,4 @@
++public extension Room {
++    /// Remote signaling may mute capture; only the application may enable it.
++    static var chirpLocalMicrophoneIntent: Bool { true }
++}
+diff --git a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
+index 5c9ab2d..3b4cb57 100644
 --- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
 +++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
-@@ -215,12 +215,13 @@
+@@ -214,12 +214,13 @@ extension Room: SignalClientDelegate {
              return
          }
  
@@ -19,10 +31,3 @@
          } catch {
              log("Failed to update mute for publication, error: \(error)", .error)
          }
---- /dev/null
-+++ b/Sources/LiveKit/Core/Room+ChirpMicrophoneIntent.swift
-@@ -0,0 +1,4 @@
-+public extension Room {
-+    /// Remote signaling may mute capture; only the application may enable it.
-+    static var chirpLocalMicrophoneIntent: Bool { true }
-+}

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -48,7 +50,7 @@ func TestEnforcerRemovesOldEntriesAcrossAllRooms(t *testing.T) {
 	}
 	defer db.Close()
 	testdb.SeedRooms(t, dsn)
-	member, credential, err := db.AddMember(ctx, "Oliver")
+	member, credential, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +65,7 @@ func TestEnforcerRemovesOldEntriesAcrossAllRooms(t *testing.T) {
 	media := &sessionTestMedia{participants: map[string][]room.Participant{"friends": {{ID: old.Identity()}}, "room-5": {{ID: current.Identity()}}}}
 	for range 2 {
 		media.removed = nil
-		if err := EnforceSessions(ctx, db, media); err != nil {
+		if err := enforceSessions(ctx, db, media, slog.Default()); err != nil {
 			t.Fatal(err)
 		}
 		if len(media.removed) != 1 || media.removed[0] != "friends:"+old.Identity() {
@@ -74,7 +76,7 @@ func TestEnforcerRemovesOldEntriesAcrossAllRooms(t *testing.T) {
 		t.Fatal(err)
 	}
 	media.removed = nil
-	if err := EnforceSessions(ctx, db, media); err != nil || len(media.removed) != 2 {
+	if err := enforceSessions(ctx, db, media, slog.Default()); err != nil || len(media.removed) != 2 {
 		t.Fatal("global revocation did not remove both old JWT entries", err, media.removed)
 	}
 }
@@ -90,7 +92,7 @@ func TestEnforcerStillRemovesCachedMediaTokensForDeletedRooms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := db.AddMember(ctx, "Oliver")
+	m, _, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestEnforcerStillRemovesCachedMediaTokensForDeletedRooms(t *testing.T) {
 	// kick. The deleted ID must remain covered on every monitor iteration.
 	for range 2 {
 		media.removed = nil
-		if err := EnforceSessions(ctx, db, media); err != nil || len(media.removed) != 1 || media.removed[0] != r.RoomID+":"+a.Identity() {
+		if err := enforceSessions(ctx, db, media, slog.Default()); err != nil || len(media.removed) != 1 || media.removed[0] != r.RoomID+":"+a.Identity() {
 			t.Fatal("deleted room escaped cleanup", media.removed, err)
 		}
 	}
@@ -131,7 +133,7 @@ func TestEnforcerSkipsInactiveTombstonesAndForeignRooms(t *testing.T) {
 	media := &sessionTestMedia{participants: map[string][]room.Participant{
 		store.DefaultRoomID: {}, "foreign-room": {{ID: "another-application"}},
 	}}
-	if err := EnforceSessions(ctx, db, media); err != nil {
+	if err := enforceSessions(ctx, db, media, slog.Default()); err != nil {
 		t.Fatal(err)
 	}
 	if media.lists != 1 || !slices.Equal(media.lookups, []string{store.DefaultRoomID}) || len(media.removed) != 0 {

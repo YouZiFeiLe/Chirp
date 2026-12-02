@@ -81,7 +81,7 @@ struct LoginView: View {
         }
         .onChange(of: login.server.address) { login.message = nil; notice = nil }
         #if os(macOS)
-        .sheet(item: $phoneLogin) { PhoneLoginView(connection: $0.connection, identity: application.identity) }
+        .sheet(item: $phoneLogin) { PhoneLoginView(connection: $0.connection) }
         #endif
     }
 

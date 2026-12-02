@@ -64,10 +64,10 @@ public actor MLSClient {
         try field("signature", from: call(["operation": "sign", "message": proof.base64EncodedString()]))
     }
 
-    public func authorize(policy: V5RoomPolicy, trustedOwner: String, origin: String, roomID: String) throws {
+    public func authorize(policy: V5RoomPolicy, origin: String, roomID: String) throws {
         try policy.validate()
-        guard policy.ownerKey == trustedOwner, policy.origin == origin, policy.roomID == roomID else { throw V5IdentityError.untrusted }
-        _ = try call(["operation": "authorize", "policy": try JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)), "trusted_owner": trustedOwner, "origin": origin, "room_id": roomID])
+        guard policy.origin == origin, policy.roomID == roomID else { throw V5IdentityError.untrusted }
+        _ = try call(["operation": "authorize", "policy": try JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)), "origin": origin, "room_id": roomID])
     }
 
     /// Called only after local identity, independent revocation state and exact
@@ -105,8 +105,21 @@ public actor MLSClient {
         return data
     }
 
+    /// Recovery requests may carry passwords and the returned JSON may contain a plaintext identity seed.
+    /// Keep both bodies out of diagnostics and clear the returned bytes after decoding a backup.
     public func security(_ parameters: [String: String]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: call(["operation": "security", "security": parameters]), options: [.sortedKeys])
+        struct Status: Decodable { let error: String? }
+        var output = try nativeResponse(["operation": "security", "security": parameters])
+        do {
+            guard let status = try? JSONDecoder().decode(Status.self, from: output) else {
+                throw MLSError.failed("原生组件响应无效")
+            }
+            if let error = status.error { throw MLSError.failed(error) }
+            return output
+        } catch {
+            output.resetBytes(in: 0..<output.count)
+            throw error
+        }
     }
 
     public func clear() throws { _ = try call(["operation": "clear"]) }
@@ -131,12 +144,20 @@ public actor MLSClient {
         return value
     }
 
-    private func call(_ parameters: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: parameters, options: [.sortedKeys])
-        let input = String(decoding: data, as: UTF8.self)
-        guard let result = input.withCString({ chirp_mls_call(handle.pointer, $0) }) else { throw MLSError.failed("原生组件无法响应") }
+    private func nativeResponse(_ parameters: [String: Any]) throws -> Data {
+        var input = try JSONSerialization.data(withJSONObject: parameters, options: [.sortedKeys])
+        input.append(0)
+        defer { input.resetBytes(in: 0..<input.count) }
+        let result = input.withUnsafeBytes { bytes in
+            chirp_mls_call(handle.pointer, bytes.bindMemory(to: CChar.self).baseAddress)
+        }
+        guard let result else { throw MLSError.failed("原生组件无法响应") }
         defer { chirp_mls_string_free(result) }
-        let output = Data(bytes: result, count: strlen(result))
+        return Data(bytes: result, count: strlen(result))
+    }
+
+    private func call(_ parameters: [String: Any]) throws -> [String: Any] {
+        let output = try nativeResponse(parameters)
         guard let response = try JSONSerialization.jsonObject(with: output) as? [String: Any] else { throw MLSError.failed("原生组件响应无效") }
         if let error = response["error"] as? String { throw MLSError.failed(error) }
         return response

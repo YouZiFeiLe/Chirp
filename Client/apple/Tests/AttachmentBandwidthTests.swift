@@ -25,11 +25,11 @@ import Testing
 
 @Test func attachmentUploadAndDownloadHaveIndependentBudgetsIncludingRetries() async throws {
     let chunk = AttachmentTransport.chunkBytes
-    let budget = AttachmentBandwidth(normalRate: chunk)
-    try await budget.acquire(chunk, direction: .upload, deadline: .now.advanced(by: .seconds(1)))
-    try await budget.acquire(chunk, direction: .download, deadline: .now.advanced(by: .milliseconds(200)))
+    let budget = AttachmentBandwidth(normalRate: chunk / 2)
+    try await budget.acquire(chunk, deadline: .now.advanced(by: .seconds(1)))
+    _ = try await budget.acquire(upTo: chunk, direction: .download, deadline: .now.advanced(by: .milliseconds(200)))
     do {
-        try await budget.acquire(chunk, direction: .download, deadline: .now.advanced(by: .milliseconds(100)))
+        _ = try await budget.acquire(upTo: chunk, direction: .download, deadline: .now.advanced(by: .milliseconds(100)))
         Issue.record("A download retry bypassed its direction's budget")
     } catch let error as URLError { #expect(error.code == .timedOut) }
 }
@@ -75,7 +75,7 @@ import Testing
     let budget = AttachmentBandwidth(), checks = Mutex(0)
     await budget.update(.paused)
     do {
-        try await budget.acquire(128 * 1024, direction: .download, deadline: .now.advanced(by: .seconds(2))) {
+        _ = try await budget.acquire(upTo: 128 * 1024, direction: .download, deadline: .now.advanced(by: .seconds(2))) {
             let count = checks.withLock { $0 += 1; return $0 }
             if count == 3 { throw CancellationError() }
         }

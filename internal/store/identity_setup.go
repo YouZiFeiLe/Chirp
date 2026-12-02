@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -30,7 +29,7 @@ func (s *Store) BeginIdentitySetup(ctx context.Context, code, verifier, clientID
 	if err != nil {
 		return result, ErrInvalidAuthorization
 	}
-	if clientID != clientIDForPlatform(client.Platform) {
+	if clientID == "" || clientID != client.ClientID() {
 		return result, ErrInvalidAuthorization
 	}
 	tx, err := s.beginWrite(ctx)
@@ -62,21 +61,18 @@ func (s *Store) BeginIdentitySetup(ctx context.Context, code, verifier, clientID
 		if err != nil {
 			return result, err
 		}
+		if !verifyPKCE(challenge, verifier) {
+			return result, ErrInvalidAuthorization
+		}
 	}
-	if !verifyPKCE(challenge, verifier) {
-		return result, ErrInvalidAuthorization
-	}
-	if err = accountAllowedForSetup(ctx, tx, memberID); err != nil {
+	if err = accountAllowed(ctx, tx, memberID); err != nil {
 		return result, err
 	}
 	result.AccountID, result.Origin, result.ExpiresAt = memberID, origin, time.Now().Add(IdentitySetupTTL).Unix()
-	if err = tx.QueryRowContext(ctx, "SELECT coalesce(a.nickname, m.display_name), coalesce(i.account_key, '') FROM members m LEFT JOIN passkey_accounts a ON a.member_id = m.id LEFT JOIN member_identities i ON i.member_id = m.id WHERE m.id = ?", memberID).Scan(&result.Username, &result.AccountKey); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT a.nickname, coalesce(i.account_key, '') FROM passkey_accounts a LEFT JOIN member_identities i ON i.member_id = a.member_id WHERE a.member_id = ?", memberID).Scan(&result.Username, &result.AccountKey); err != nil {
 		return result, err
 	}
-	result.Token, err = randomID("setup_", 32)
-	if err != nil {
-		return result, err
-	}
+	result.Token = randomID("setup_", 32)
 	if _, err = tx.ExecContext(ctx, "DELETE FROM identity_setups WHERE expires_at <= ?", time.Now().Unix()); err != nil {
 		return result, err
 	}
@@ -94,16 +90,15 @@ func (s *Store) BeginIdentitySetup(ctx context.Context, code, verifier, clientID
 	return result, tx.Commit()
 }
 
-func accountAllowedForSetup(ctx context.Context, tx *sql.Tx, memberID string) error {
-	return accountAllowed(ctx, tx, memberID)
+type setupState struct {
+	memberID, clientID, origin, root, device, challenge string
+	expiresAt                                           int64
 }
-
-type setupState struct{ memberID, clientID, origin, root, device, challenge string }
 
 func readIdentitySetup(ctx context.Context, tx *sql.Tx, token, verifier, origin string, client ClientIdentity) (setupState, error) {
 	var v setupState
 	var pkce string
-	err := tx.QueryRowContext(ctx, "SELECT member_id, client_id, origin, candidate_root, candidate_device, challenge, code_challenge FROM identity_setups WHERE token_hash = ? AND expires_at > ? AND completed = 0", tokenHash(token), time.Now().Unix()).Scan(&v.memberID, &v.clientID, &v.origin, &v.root, &v.device, &v.challenge, &pkce)
+	err := tx.QueryRowContext(ctx, "SELECT member_id, client_id, origin, candidate_root, candidate_device, challenge, code_challenge, expires_at FROM identity_setups WHERE token_hash = ? AND expires_at > ?", tokenHash(token), time.Now().Unix()).Scan(&v.memberID, &v.clientID, &v.origin, &v.root, &v.device, &v.challenge, &pkce, &v.expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, ErrInvalidAuthorization
 	}
@@ -111,13 +106,13 @@ func readIdentitySetup(ctx context.Context, tx *sql.Tx, token, verifier, origin 
 		return v, err
 	}
 	normalized, err := identity.NormalizeOrigin(origin)
-	if err != nil || normalized != v.origin || v.clientID != clientIDForPlatform(client.Platform) || !verifyPKCE(pkce, verifier) {
+	if err != nil || normalized != v.origin || v.clientID != client.ClientID() || !verifyPKCE(pkce, verifier) {
 		return v, ErrInvalidAuthorization
 	}
 	if _, err = checkClientVersion(ctx, tx, client); err != nil {
 		return v, err
 	}
-	return v, accountAllowedForSetup(ctx, tx, v.memberID)
+	return v, accountAllowed(ctx, tx, v.memberID)
 }
 
 func (s *Store) BindIdentityChallenge(ctx context.Context, token, verifier, origin string, client ClientIdentity, device identity.Device) (string, error) {
@@ -145,10 +140,7 @@ func (s *Store) BindIdentityChallenge(ctx context.Context, token, verifier, orig
 		return "", ErrIdentityConflict
 	}
 	if state.challenge == "" {
-		state.challenge, err = randomID("", 32)
-		if err != nil {
-			return "", err
-		}
+		state.challenge = randomID("", 32)
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE identity_setups SET candidate_root = ?, candidate_device = ?, challenge = ? WHERE token_hash = ?", device.AccountKey, device.Hash(), state.challenge, tokenHash(token)); err != nil {
 		return "", err
@@ -186,14 +178,7 @@ func (s *Store) CompleteIdentitySetup(ctx context.Context, token, verifier, orig
 	if err = registerDevice(ctx, tx, state.memberID, device, client.Platform, options.DeviceName); err != nil {
 		return result, err
 	}
-	data, err := json.Marshal(device)
-	if err != nil {
-		return result, err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO member_identities(member_id, account_key, device_identity, login_id) VALUES(?, ?, ?, '') ON CONFLICT(member_id) DO UPDATE SET device_identity = excluded.device_identity", state.memberID, device.AccountKey, data); err != nil {
-		return result, err
-	}
-	result, err = issueClientLogin(ctx, tx, state.memberID)
+	result, err = issueClientLogin(ctx, tx, state.memberID, device)
 	if err != nil {
 		return result, err
 	}
@@ -203,7 +188,7 @@ func (s *Store) CompleteIdentitySetup(ctx context.Context, token, verifier, orig
 			return ClientLogin{}, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE identity_setups SET completed = 1 WHERE token_hash = ?", tokenHash(token)); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM identity_setups WHERE token_hash = ?", tokenHash(token)); err != nil {
 		return result, err
 	}
 	return result, s.commitChange(tx, "member/"+state.memberID)

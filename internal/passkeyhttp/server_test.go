@@ -22,6 +22,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/adminhttp"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testadmin"
@@ -54,6 +55,11 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
+func testAdmin(db *store.Store, logger *slog.Logger) http.Handler {
+	groups := group.New(db, group.DefaultPolicy(), logger, testOrigin)
+	return adminhttp.New(db, media{}, config.Config{PublicOrigin: testOrigin, LiveKitWSURL: "ws://localhost:18117"}, logger, room.NewDirectory(media{}, groups.LiveIdentities, logger), groups)
+}
+
 func (f *fixture) restart(t *testing.T) {
 	t.Helper()
 	if f.db != nil {
@@ -66,11 +72,11 @@ func (f *fixture) restart(t *testing.T) {
 	f.db = db
 	t.Cleanup(func() { db.Close() })
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	f.http, err = New(db, config.PasskeyConfig{RPID: "localhost", Origins: []string{testOrigin}}, logger)
+	f.http, err = New(db, config.Config{PublicOrigin: testOrigin}.Passkey(), logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin := adminhttp.New(db, media{}, "ws://localhost:18117", logger)
+	admin := testAdmin(db, logger)
 	var administrator *http.Cookie
 	f.admin = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if administrator == nil {
@@ -395,7 +401,7 @@ func TestInputAndOriginBoundaries(t *testing.T) {
 	for _, name := range []string{"ab", "abcdefghijklmnop", "Alice1", "Alice Bob", "中文昵称", " Alice", "Alice ", "Ａlice"} {
 		f.request(t, f.http, "POST", "/api/auth/register/begin", map[string]string{"nickname": name}, 400)
 	}
-	for _, path := range []string{"/", "/register", "/assets/app.js", "/assets/styles.css", "/assets/theme.css", "/assets/icon.svg", "/assets/i18n.js", "/assets/locales/zh-CN.js", "/assets/locales/en.js", "/healthz"} {
+	for _, path := range []string{"/", "/register", "/assets/app.js", "/assets/styles.css", "/assets/theme.css", "/assets/icon.svg", "/assets/i18n.js", "/assets/locales/zh-CN.js", "/assets/locales/en.js"} {
 		w := f.request(t, f.http, "GET", path, nil, 200)
 		if w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal("public response is cacheable")
@@ -426,7 +432,7 @@ func TestBootstrapPasskeyAuthenticatesAdministratorAndLogoutRevokesAccess(t *tes
 	if !decodeJSON[store.Member](t, login).IsAdmin {
 		t.Fatal("administrator role missing from verified login")
 	}
-	admin := adminhttp.New(f.db, media{}, "ws://localhost:18117", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	admin := testAdmin(f.db, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	f.request(t, admin, "GET", "/admin/api/overview", nil, 200)
 	f.request(t, f.http, "POST", "/api/auth/logout", map[string]any{}, 204)
 	f.request(t, admin, "GET", "/admin/api/overview", nil, 401)

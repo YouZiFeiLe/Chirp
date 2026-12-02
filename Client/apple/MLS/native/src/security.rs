@@ -7,7 +7,6 @@ use vodozemac::{
     sas::{EstablishedSas, Mac, Sas},
     Curve25519PublicKey,
 };
-use zeroize::Zeroizing;
 
 // Best-effort clearing of the native JSON copies. The UI also releases its
 // temporary strings; neither layer promises forensic memory erasure.
@@ -65,19 +64,19 @@ impl Security {
     pub fn call(&mut self, v: Value) -> Result<Value> {
         let request = SecretRequest(v);
         let v = &request.0;
-        let operation = text(&v, "action")?;
+        let operation = text(v, "action")?;
         if operation == "encrypt" {
-            let password = Zeroizing::new(text(&v, "password")?.to_owned());
-            let payload = Zeroizing::new(text(&v, "payload")?.to_owned());
-            return Ok(json!({"file":B64.encode(recovery::encrypt(&payload,&password)?)}));
+            let file = recovery::encrypt(text(v, "payload")?, text(v, "password")?)?;
+            return Ok(json!({"file": B64.encode(file)}));
         }
         if operation == "decrypt" {
-            let password = Zeroizing::new(text(&v, "password")?.to_owned());
             let file = B64
-                .decode(text(&v, "file")?)
+                .decode(text(v, "file")?)
                 .map_err(|_| "invalid recovery encoding")?;
-            let payload = recovery::decrypt(&file, &password)?;
-            return Ok(json!({"payload":*payload}));
+            let mut payload = recovery::decrypt(&file, text(v, "password")?)?;
+            let mut response = json!({});
+            response["payload"] = Value::String(std::mem::take(&mut *payload));
+            return Ok(response);
         }
         self.sessions.retain(|_, s| s.expires > identity::now());
         let id = text(&v, "id")?.to_owned();

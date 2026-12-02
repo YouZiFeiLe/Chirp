@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,6 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
 type fixtureStore struct {
@@ -32,8 +32,6 @@ type fixtureStore struct {
 	mu                   sync.Mutex
 	admissions           map[string]store.RoomAdmission
 	devices              map[string]identity.Device
-	policies             map[string]identity.RoomPolicy
-	origin               string
 }
 
 func (s *fixtureStore) Changes() *store.Changes { return &s.changes }
@@ -100,7 +98,6 @@ func (*fixtureStore) Room(_ context.Context, id string) (store.RoomConfig, error
 	}
 	return store.RoomConfig{RoomID: id}, nil
 }
-func (*fixtureStore) Ping(context.Context) error { return nil }
 
 func (s *fixtureStore) LoginDevice(_ context.Context, member, login string) (identity.Device, error) {
 	s.mu.Lock()
@@ -111,22 +108,14 @@ func (s *fixtureStore) LoginDevice(_ context.Context, member, login string) (ide
 	}
 	return device, nil
 }
-func (s *fixtureStore) RoomPolicy(_ context.Context, room string) (identity.RoomPolicy, error) {
-	if strings.HasPrefix(room, "mutual-") {
-		return identity.MutualRoom("https://keys.example.test:443", room), nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if p, ok := s.policies[room]; ok {
-		return p, nil
-	}
-	clients := make([]testidentity.Client, 24)
-	for i := range clients {
-		clients[i] = testidentity.New(fmt.Sprintf("group-peer-%02d", i))
-	}
-	p := clients[0].Policy(s.origin, room, clients...)
-	s.policies[room] = p
-	return p, nil
+
+// This fixture injects active entries. The SQLite fixture tests reservations.
+func (*fixtureStore) ReservationAllowed(context.Context, string, store.Member, string) (bool, error) {
+	return false, nil
+}
+
+func (*fixtureStore) CommitReservation(context.Context, string, store.Member, string, []string) error {
+	return store.ErrAdmissionChanged
 }
 
 func main() {
@@ -150,7 +139,7 @@ func main() {
 			panic(err)
 		}
 	}
-	db := &fixtureStore{admissions: make(map[string]store.RoomAdmission), devices: make(map[string]identity.Device), policies: make(map[string]identity.RoomPolicy), origin: "http://" + listener.Addr().String()}
+	db := &fixtureStore{admissions: make(map[string]store.RoomAdmission), devices: make(map[string]identity.Device)}
 	var server atomic.Pointer[group.Server]
 	var restartMu sync.Mutex
 	var monitorCancel context.CancelFunc
@@ -162,7 +151,7 @@ func main() {
 		if monitorCancel != nil {
 			monitorCancel()
 		}
-		next := group.New(db, policy, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		next := group.New(db, policy, slog.New(slog.NewTextHandler(os.Stderr, nil)), "https://keys.example.test:443")
 		ctx, cancel := context.WithCancel(context.Background())
 		monitorCancel = cancel
 		server.Store(next)
@@ -176,7 +165,6 @@ func main() {
 	}
 	restart()
 	var unavailable atomic.Bool
-	var legacy atomic.Bool
 	var requests, responseBytes atomic.Uint64
 	type delayRule struct {
 		RoomID     string `json:"room_id"`
@@ -189,6 +177,14 @@ func main() {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/v1/group/rooms/") && strings.HasSuffix(r.URL.Path, "/config") {
 			roomID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/group/rooms/"), "/config")
+			if roomID == "unsupported-protocol" {
+				recorder := httptest.NewRecorder()
+				server.Load().ServeHTTP(recorder, r)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(recorder.Code)
+				_, _ = w.Write(bytes.Replace(recorder.Body.Bytes(), []byte(group.Protocol), []byte("unsupported"), 1))
+				return
+			}
 			delayMu.Lock()
 			delay := delays[roomID+"/config"]
 			delayMu.Unlock()
@@ -202,26 +198,6 @@ func main() {
 				}
 			}
 		}
-		if r.Method == "POST" && r.URL.Path == "/test/v5-expiry" {
-			var input struct {
-				RoomID  string `json:"room_id"`
-				Seconds int64  `json:"seconds"`
-			}
-			if json.NewDecoder(r.Body).Decode(&input) != nil || !store.ValidRoomID(input.RoomID) || input.Seconds < 1 || input.Seconds > 20 {
-				w.WriteHeader(400)
-				return
-			}
-			p, _ := db.RoomPolicy(r.Context(), input.RoomID)
-			p.NotBefore = time.Now().Unix() - 1
-			p.NotAfter = time.Now().Unix() + input.Seconds
-			owner := testidentity.New("group-peer-00")
-			p.Signature = identity.Sign(owner.Key, p.Message())
-			db.mu.Lock()
-			db.policies[input.RoomID] = p
-			db.mu.Unlock()
-			w.WriteHeader(204)
-			return
-		}
 		if r.Method == "POST" && r.URL.Path == "/test/group-delay" {
 			var rule delayRule
 			if json.NewDecoder(r.Body).Decode(&rule) != nil || !store.ValidRoomID(rule.RoomID) || rule.Operation == "" ||
@@ -234,35 +210,6 @@ func main() {
 			delayMu.Unlock()
 			w.WriteHeader(204)
 			return
-		}
-		if r.Method == "POST" && (r.URL.Path == "/test/legacy" || r.URL.Path == "/test/modern") {
-			legacy.Store(r.URL.Path == "/test/legacy")
-			w.WriteHeader(204)
-			return
-		}
-		if legacy.Load() && strings.HasPrefix(r.URL.Path, "/v1/group/") {
-			if strings.HasSuffix(r.URL.Path, "/config") {
-				recorder := httptest.NewRecorder()
-				server.Load().ServeHTTP(recorder, r)
-				var config map[string]json.RawMessage
-				_ = json.Unmarshal(recorder.Body.Bytes(), &config)
-				delete(config, "smooth_rotation")
-				config["protocol"] = json.RawMessage(`"chirp-mls-reinit-v3"`)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(recorder.Code)
-				_ = json.NewEncoder(w).Encode(config)
-				return
-			}
-			if r.Method == "POST" {
-				body, _ := io.ReadAll(r.Body)
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				var payload map[string]json.RawMessage
-				_ = json.Unmarshal(body, &payload)
-				if payload["smooth_rotation"] != nil || payload["key_epoch"] != nil {
-					http.Error(w, "legacy parser rejected extension", 400)
-					return
-				}
-			}
 		}
 		if r.Method == "POST" && r.URL.Path == "/test/disconnect-events" {
 			disconnect()
@@ -298,11 +245,6 @@ func main() {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]uint64{"requests": requests.Load(), "response_bytes": responseBytes.Load(), "touches": db.touches.Load()})
-			return
-		}
-		if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/test/v5-policy/") {
-			p, _ := db.RoomPolicy(r.Context(), strings.TrimPrefix(r.URL.Path, "/test/v5-policy/"))
-			_ = json.NewEncoder(w).Encode(p)
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/test/admission" {
@@ -391,9 +333,7 @@ func main() {
 			if !wait(rule.ResponseMS) {
 				return
 			}
-			for key, values := range recorder.Header() {
-				w.Header()[key] = values
-			}
+			maps.Copy(w.Header(), recorder.Header())
 			w.WriteHeader(recorder.Code)
 			_, _ = w.Write(recorder.Body.Bytes())
 			return

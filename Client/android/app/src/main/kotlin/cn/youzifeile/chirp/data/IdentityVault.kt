@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 
 @kotlinx.serialization.Serializable
 internal data class SavedIdentity(
@@ -44,8 +45,11 @@ internal suspend fun IdentityStorage.writeConfirmed(scope: String, encoded: Stri
 }
 
 @kotlinx.serialization.Serializable
-internal data class OriginHistory(val checkpoints: Map<String, Checkpoint> = emptyMap(), val bans: List<Ban> = emptyList(),
-    val localRevocations: Map<String, Set<String>> = emptyMap())
+internal data class OriginHistory(
+    @Required val checkpoints: Map<String, Checkpoint> = emptyMap(),
+    @Required val bans: List<Ban> = emptyList(),
+    @Required val localRevocations: Map<String, Set<String>> = emptyMap(),
+)
 
 internal class OriginHistoryStore(private val vault: IdentityStorage, origin: String) {
     private val key = "history|$origin"

@@ -3,7 +3,6 @@ package adminhttp
 import (
 	"errors"
 	"net/http"
-	"net/url"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/browserauth"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
@@ -12,13 +11,6 @@ import (
 )
 
 func (s *Server) requireAdministrator(next http.Handler) http.Handler {
-	origin, _ := url.Parse(s.wsURL)
-	if origin.Scheme == "wss" {
-		origin.Scheme = "https"
-	} else {
-		origin.Scheme = "http"
-	}
-	origin.Path, origin.RawQuery, origin.Fragment = "", "", ""
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(browserauth.SessionCookie)
 		if err != nil || len(cookie.Value) != 43 {
@@ -40,7 +32,7 @@ func (s *Server) requireAdministrator(next http.Handler) http.Handler {
 			httpresponse.Error(w, 403, "ADMIN_REQUIRED", "此账号没有管理员权限")
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != origin.String() {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && (len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != s.origin) {
 			httpresponse.Error(w, 403, "ORIGIN_NOT_ALLOWED", "请从 Chirp 管理台操作")
 			return
 		}

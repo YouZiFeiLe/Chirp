@@ -56,7 +56,6 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
     private val bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
     private val base = session.api("rooms", entry.room.id, "attachments")
     private val http = session.http
-    @Volatile private var wholeChunkDownloads = false
 
     fun watch(): Flow<AttachmentRevision> = http.events(request("events").header("Accept", "text/event-stream").build(), operation = LogEvent.attachmentEvents).transform { event ->
         when (event.name) {
@@ -124,16 +123,10 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
         var offset = 0
         while (offset < length) {
             val part = retry(check) {
-                val count = if (wholeChunkDownloads) length - offset else minOf(length - offset, bandwidth.downloadBurstBytes)
+                val count = minOf(length - offset, bandwidth.downloadBurstBytes)
                 bandwidth.acquire(count, upload = false, check = check)
                 check()
-                http.downloadChunkPart(get, offset, count, length).also { bytes ->
-                    if (bytes.size > count) {
-                        // Older servers return the whole chunk. Charge the additional bytes once.
-                        wholeChunkDownloads = true
-                        bandwidth.acquire(bytes.size - count, upload = false, check = check)
-                    }
-                }
+                http.downloadChunkPart(get, offset, count, length)
             }
             if (part.size == length) return part
             if (chunk == null) chunk = ByteArray(length)

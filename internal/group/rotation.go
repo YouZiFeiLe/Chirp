@@ -1,14 +1,14 @@
 package group
 
 import (
-	"sort"
+	"slices"
 	"time"
 
 	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
 
-// A key epoch is independent of the admission generation. Only an unchanged,
-// unanimously capable roster may overlap keys; revocation always restarts Hub.
+// RotationSnapshot describes the next key epoch for an unchanged admission
+// generation. Revocation discards this round and restarts the group.
 type RotationSnapshot struct {
 	Epoch        uint64   `json:"epoch"`
 	Phase        string   `json:"phase"`
@@ -29,23 +29,18 @@ type rotationRound struct {
 	switchAt, deadline    time.Time
 }
 
-func (h *Hub) rotationChangedLocked() {
+func (h *roomHub) rotationChangedLocked() {
 	h.rotationRevision++
 	close(h.changed)
 	h.changed = make(chan struct{})
 }
 
-func (h *Hub) smoothRotationLocked(now time.Time) bool {
-	for _, p := range h.members {
-		if !p.smoothRotation {
-			return false
-		}
-	}
+func (h *roomHub) smoothRotationLocked(now time.Time) {
 	if h.rotation == nil {
 		switchAt := h.readyAt.Add(h.policy.Rotation)
 		window := min(h.policy.TransitionTimeout, h.policy.Rotation/2)
 		if now.Before(switchAt.Add(-window)) {
-			return true
+			return
 		}
 		h.rotation = &rotationRound{epoch: h.keyEpoch + 1, phase: "collecting", packages: make(map[string]string),
 			confirmed: make(map[string]bool), activated: make(map[string]bool), offers: make(map[string]*v5.RoundProof), readies: make(map[string]*v5.ReadyProof), switchAt: switchAt, deadline: switchAt.Add(h.policy.Lease)}
@@ -55,17 +50,16 @@ func (h *Hub) smoothRotationLocked(now time.Time) bool {
 	r := h.rotation
 	if !now.Before(r.deadline) {
 		h.restartLocked(now, "rotation_timeout")
-		return true
+		return
 	}
 	if r.phase == "ready" && !now.Before(r.switchAt) {
 		r.phase = "switching"
 		h.rotationChangedLocked()
 		h.logState("rotation_switching")
 	}
-	return true
 }
 
-func (h *Hub) rotationSnapshotLocked(identity string) *RotationSnapshot {
+func (h *roomHub) rotationSnapshotLocked(identity string) *RotationSnapshot {
 	r := h.rotation
 	if r == nil {
 		return nil
@@ -82,14 +76,14 @@ func (h *Hub) rotationSnapshotLocked(identity string) *RotationSnapshot {
 		}
 		s.Members = append(s.Members, m)
 	}
-	sort.Slice(s.Members, func(i, j int) bool { return s.Members[i].Identity < s.Members[j].Identity })
+	slices.SortFunc(s.Members, compareMembers)
 	if identity != h.leader && !r.confirmed[identity] && (r.phase == "confirming" || r.phase == "ready" || r.phase == "switching") {
 		s.Welcome = r.welcome
 	}
 	return s
 }
 
-func (h *Hub) applyRotationLocked(identity string, request Request, now time.Time) error {
+func (h *roomHub) applyRotationLocked(identity string, request Request, now time.Time) error {
 	r := h.rotation
 	if h.suspended || h.phase != "ready" || r == nil || request.KeyEpoch != r.epoch {
 		return ErrStale

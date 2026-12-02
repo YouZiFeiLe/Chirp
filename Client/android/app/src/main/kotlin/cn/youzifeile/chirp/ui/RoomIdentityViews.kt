@@ -40,7 +40,7 @@ internal fun RoomVerificationLauncher(view: RoomTrustView, controller: CallContr
     val available = peer != null && trusted == initiallyTrusted && view.verification == null && view.notice == null
     LaunchedEffect(target, available) { if (!available) target = null }
     content { target = it.identity }
-    if (available && peer != null) key(peer.identity) {
+    if (available) key(peer.identity) {
         PrepareRoomVerification(view.verificationName(peer), trusted, dismiss = { target = null }, start = {
             target = null
             onStarted()

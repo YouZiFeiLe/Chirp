@@ -6,13 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -21,6 +20,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/browserauth"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/clienthttp"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -61,12 +61,8 @@ type ceremony struct {
 }
 
 func New(db *store.Store, cfg config.PasskeyConfig, logger *slog.Logger) (http.Handler, error) {
-	if cfg.DeviceVerificationURL == "" && len(cfg.Origins) > 0 {
-		cfg.DeviceVerificationURL = cfg.Origins[0] + "/device"
-	}
-
 	auth, err := webauthn.New(&webauthn.Config{
-		RPID: cfg.RPID, RPDisplayName: "Chirp", RPOrigins: cfg.Origins,
+		RPID: cfg.RPID, RPDisplayName: "Chirp", RPOrigins: []string{cfg.Origin},
 		AttestationPreference:  protocol.PreferNoAttestation,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{ResidentKey: protocol.ResidentKeyRequirementRequired, UserVerification: protocol.VerificationRequired},
 	})
@@ -86,7 +82,6 @@ func New(db *store.Store, cfg config.PasskeyConfig, logger *slog.Logger) (http.H
 	for _, path := range []string{"app.js", "native-login.js", "styles.css"} {
 		mux.Handle("GET /assets/"+path, http.StripPrefix("/assets/", http.FileServerFS(assets)))
 	}
-	mux.HandleFunc("GET /healthz", httpresponse.Health(db, "passkey"))
 	mux.HandleFunc("POST /api/auth/register/begin", s.registerBegin)
 	mux.HandleFunc("POST /api/auth/register/finish", s.registerFinish)
 	mux.HandleFunc("POST /api/auth/login/begin", s.loginBegin)
@@ -111,7 +106,10 @@ func New(db *store.Store, cfg config.PasskeyConfig, logger *slog.Logger) (http.H
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		if r.Method == http.MethodPost {
-			if !slices.Contains(cfg.Origins, r.Header.Get("Origin")) && !(nativeClientEndpoint(r.URL.Path) && r.Header.Get("Origin") == "") {
+			origins := r.Header.Values("Origin")
+			browser := len(origins) == 1 && origins[0] == cfg.Origin
+			native := len(origins) == 0 && strings.HasPrefix(r.URL.Path, "/api/client/")
+			if !browser && !native {
 				httpresponse.Error(w, 403, "ORIGIN_NOT_ALLOWED", "请从登记的 Passkey 网页入口操作")
 				return
 			}
@@ -127,14 +125,8 @@ func New(db *store.Store, cfg config.PasskeyConfig, logger *slog.Logger) (http.H
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if err := d.Decode(target); err != nil {
-		httpresponse.Error(w, 400, "BAD_REQUEST", "请提交有效的登记信息")
-		return false
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		httpresponse.Error(w, 400, "BAD_REQUEST", "只允许一个 JSON 对象")
+	if !httprequest.Object(r.Body, target) {
+		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请提交有效的登录或登记信息")
 		return false
 	}
 	return true
@@ -148,12 +140,10 @@ func cookieValue(r *http.Request, name string) string {
 	return cookie.Value
 }
 
-func randomToken() (string, error) {
+func randomToken() string {
 	var data [32]byte
-	if _, err := rand.Read(data[:]); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(data[:]), nil
+	rand.Read(data[:])
+	return base64.RawURLEncoding.EncodeToString(data[:])
 }
 
 func (s *Server) cookie(w http.ResponseWriter, name, value string, ttl time.Duration) {
@@ -174,11 +164,8 @@ func (s *Server) saveCeremony(w http.ResponseWriter, r *http.Request, kind strin
 		s.fail(w, r, err)
 		return false
 	}
-	token, err := randomToken()
-	if err == nil {
-		err = s.db.SavePasskeyCeremony(r.Context(), token, cookieValue(r, ceremonyCookie), kind, payload, time.Now().Add(ceremonyTTL))
-	}
-	if err != nil {
+	token := randomToken()
+	if err := s.db.SavePasskeyCeremony(r.Context(), token, cookieValue(r, ceremonyCookie), kind, payload, time.Now().Add(ceremonyTTL)); err != nil {
 		s.fail(w, r, err)
 		return false
 	}
@@ -226,11 +213,7 @@ func (s *Server) registerBegin(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	id, err := store.NewPasskeyID()
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
+	id := store.NewPasskeyID()
 	u := user{ID: id, Nickname: request.Nickname}
 	options, session, err := s.auth.BeginRegistration(u)
 	if err != nil {
@@ -361,11 +344,7 @@ func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
 		httpresponse.JSON(w, 200, map[string]string{"redirect_url": callback.String()})
 		return
 	}
-	token, err := randomToken()
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
+	token := randomToken()
 	member, err := s.db.FinishPasskeyLogin(r.Context(), account, data, token, time.Now().Add(sessionTTL))
 	if err != nil {
 		s.fail(w, r, err)
@@ -446,6 +425,8 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		httpresponse.Error(w, 400, "INVALID_AUTHORIZATION", "本次客户端登录已失效，请重新登录")
 	case errors.Is(err, store.ErrResumptionProof):
 		httpresponse.Error(w, 409, "RESUMPTION_PROOF_INVALID", "本次解锁请求未通过验证，请重试")
+	case errors.Is(err, store.ErrInvalidName):
+		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "设备名称无效")
 	case errors.Is(err, store.ErrInvalidNickname):
 		httpresponse.Error(w, 400, "INVALID_NICKNAME", "昵称须为 3–15 位纯英文字母")
 	case errors.Is(err, store.ErrRegistrationClosed):
@@ -487,7 +468,7 @@ func (s *Server) clientExchange(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, store.ErrInvalidAuthorization)
 		return
 	}
-	setup, err := s.db.BeginIdentitySetup(r.Context(), request.Code, request.Verifier, request.ClientID, s.setupOrigin(), client, false)
+	setup, err := s.db.BeginIdentitySetup(r.Context(), request.Code, request.Verifier, request.ClientID, s.config.Origin, client, false)
 	if err != nil {
 		s.fail(w, r, err)
 		return

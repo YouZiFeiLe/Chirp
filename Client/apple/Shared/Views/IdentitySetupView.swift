@@ -29,7 +29,6 @@ struct IdentitySetupView: View {
     @FocusState private var confirmationFocused: Bool
     @State private var exporting = false
     @State private var exportRecord: PendingIdentitySetup?
-    @State private var exportScope = ""
     @State private var importing = false
     @State private var importPurpose = RecoveryFilePurpose.restore
     @State private var importToken = ""
@@ -102,10 +101,10 @@ struct IdentitySetupView: View {
         #endif
         .fileExporter(isPresented: $exporting, document: exportRecord.map { RecoveryFileDocument(data: $0.file) }, contentType: .chirpRecovery, defaultFilename: setup.filename) { result in
             defer { exportRecord = nil }
-            guard exportScope == setup.scope, exportRecord?.digest == setup.pending?.digest else { return }
+            guard let record = exportRecord, record.scope == setup.scope, record.file == setup.pending?.file else { return }
             switch result {
             case .success(let url):
-                setup.exported(success: true, expectedScope: exportScope, expectedDigest: exportRecord?.digest)
+                setup.exported(record)
                 savedFilename = url.lastPathComponent
                 fileFailure = nil
             case .failure(let error):
@@ -431,7 +430,7 @@ struct IdentitySetupView: View {
     private func startExport() {
         ClientLog.shared.record(.identity, "exportRecoveryFile")
         guard !setup.busy, let record = setup.pending else { return }
-        fileFailure = nil; exportRecord = record; exportScope = setup.scope; exporting = true
+        fileFailure = nil; exportRecord = record; exporting = true
     }
 
     private func chooseFile(for purpose: RecoveryFilePurpose) {
@@ -447,9 +446,9 @@ struct IdentitySetupView: View {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            guard let size, size <= 54 + 65536 + 16 else { throw IdentitySetupError.invalid("恢复文件过大。") }
+            guard let size, size <= RecoveryFile.maxFileBytes else { throw IdentitySetupError.invalid("恢复文件过大。") }
             let data = try Data(contentsOf: url)
-            guard !data.isEmpty, data.count <= 54 + 65536 + 16 else { throw CocoaError(.fileReadCorruptFile) }
+            guard !data.isEmpty, data.count <= RecoveryFile.maxFileBytes else { throw CocoaError(.fileReadCorruptFile) }
             selectedFile = RecoveryFileSelection(name: url.lastPathComponent, data: data, purpose: importPurpose, token: importToken)
             fileFailure = nil
         } catch {

@@ -29,7 +29,7 @@ func (s *Store) approveAdministrator(ctx context.Context, requestID string, boot
 	}
 	defer tx.Rollback()
 	var initialized bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM administrator_bootstrap)").Scan(&initialized); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT admin_bootstrapped FROM registration_settings WHERE id=1").Scan(&initialized); err != nil {
 		return Member{}, err
 	}
 	if bootstrap && initialized {
@@ -46,7 +46,7 @@ func (s *Store) approveAdministrator(ctx context.Context, requestID string, boot
 		return Member{}, err
 	}
 	if bootstrap {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO administrator_bootstrap(id, initialized_at) VALUES(1, ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE registration_settings SET admin_bootstrapped=1 WHERE id=1"); err != nil {
 			return Member{}, err
 		}
 	}

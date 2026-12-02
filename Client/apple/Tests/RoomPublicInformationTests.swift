@@ -1,3 +1,4 @@
+import ChirpMLS
 import Foundation
 import Testing
 #if SWIFT_PACKAGE
@@ -55,8 +56,20 @@ private func publicInformationFixture() -> GroupRoomInformation {
     #expect(collecting.isValid)
 }
 
-@Test func legacyGroupSnapshotsRemainDecodableWithoutPublicInformation() throws {
-    let bytes = Data(#"{"room_id":"r","protocol":"chirp-mls-authenticated-v5","server_id":"s","session_id":"c","generation":1,"phase":"collecting","leader":"p","members":[],"welcome":"","confirmation":"","revision":2,"suspended":false}"#.utf8)
-    let snapshot = try JSONDecoder().decode(GroupSnapshot.self, from: bytes)
-    #expect(snapshot.roomInformation == nil)
+@Test func completeGroupSnapshotsRequirePolicyAndPublicInformation() throws {
+    var fields: [String: Any] = [
+        "room_id": "r", "protocol": VoiceRooms.keyProtocol, "server_id": "s", "session_id": "c",
+        "generation": 1, "phase": "collecting", "leader": "p", "members": [], "welcome": "", "confirmation": "",
+        "revision": 2, "suspended": false
+    ]
+    let policy = V5RoomPolicy.mutual(origin: "https://fixture.test:443", roomID: "r")
+    fields["identity_policy"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(policy))
+    func decode() throws -> GroupSnapshot {
+        try JSONDecoder().decode(GroupSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    #expect(throws: DecodingError.self) { try decode() }
+    fields["room_information"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(publicInformationFixture()))
+    #expect(try decode().roomInformation == publicInformationFixture())
+    fields.removeValue(forKey: "identity_policy")
+    #expect(throws: DecodingError.self) { try decode() }
 }

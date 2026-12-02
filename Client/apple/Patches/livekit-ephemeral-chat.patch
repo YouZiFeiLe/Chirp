@@ -1,8 +1,8 @@
 diff --git a/Sources/LiveKit/Core/DataChannelDrain.swift b/Sources/LiveKit/Core/DataChannelDrain.swift
-index 262557b..3efd48a 100644
+index efa8e04..fb03752 100644
 --- a/Sources/LiveKit/Core/DataChannelDrain.swift
 +++ b/Sources/LiveKit/Core/DataChannelDrain.swift
-@@ -95,7 +95,7 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -94,7 +94,7 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
  
      private enum Event {
          /// Work to prepare and queue.
@@ -11,7 +11,7 @@ index 262557b..3efd48a 100644
          case commanded(Stage.Command)
          case drained(UInt64)
          /// A channel was attached or swapped: the mirror starts over, and under
-@@ -213,8 +213,9 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -212,8 +212,9 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
      /// rather than stranded.
      /// - Warning: Cancelling the submitting task does **not** withdraw a queued write; it stays
      ///   queued until the channel takes it or ``reset(throwing:)`` fails it.
@@ -23,7 +23,7 @@ index 262557b..3efd48a 100644
      }
  
      /// Submits work and suspends until its last write reaches the channel (or it is dropped,
-@@ -222,9 +223,26 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -221,9 +222,26 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
      /// that need an await use this rather than re-deriving the wrapping — and the awaited `self`
      /// keeps the drain alive for the write's whole lifetime, which the raw entry point requires of
      /// its callers.
@@ -53,7 +53,7 @@ index 262557b..3efd48a 100644
          }
      }
  
-@@ -263,8 +281,8 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -262,8 +280,8 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
  
      private func process(_ event: Event, state: inout LoopState) {
          switch event {
@@ -64,7 +64,7 @@ index 262557b..3efd48a 100644
          case let .commanded(command):
              // Replays append synchronously, inside this event: routing them back through the
              // stream would let a concurrent reset()'s .fail land between two replays, re-queueing
-@@ -309,8 +327,13 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -308,8 +326,13 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
      private func enqueue(
          _ input: Stage.Input,
          continuation: CheckedContinuation<Void, any Error>?,
@@ -78,7 +78,7 @@ index 262557b..3efd48a 100644
          state.scratch.removeAll(keepingCapacity: true)
          do {
              try state.stage.prepare(input, into: &state.scratch)
-@@ -343,6 +366,7 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -342,6 +365,7 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
                  into: &state.writes,
                  continuation: continuation,
                  maxMessageSize: state.maxMessageSize,
@@ -86,7 +86,7 @@ index 262557b..3efd48a 100644
              )
          } catch {
              continuation?.resume(throwing: error)
-@@ -379,6 +403,14 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -378,6 +402,14 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
      /// signaling timeouts, and a dedicated executor for the drains is the eventual fix if pool
      /// starvation is ever observed.
      private func dispatch(state: inout LoopState) {
@@ -101,7 +101,7 @@ index 262557b..3efd48a 100644
          while state.meter.hasHeadroom {
              // Readiness before promotion: while the channel is still opening, a queued group must
              // stay in the evictable `pending` slot so a newer group can still replace it —
-@@ -400,6 +432,15 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
+@@ -399,6 +431,15 @@ final class DataChannelDrain<Stage: SendStage>: NSObject, LKRTCDataChannelDelega
              }
              state.queue.promoteIfIdle()
              guard let write = state.queue.next else { return }
@@ -118,17 +118,19 @@ index 262557b..3efd48a 100644
  
              guard channel.send(write.payload) else {
 diff --git a/Sources/LiveKit/Core/DataChannelPair.swift b/Sources/LiveKit/Core/DataChannelPair.swift
-index f531d1e..46b68cc 100644
+index a50bf8d..174f386 100644
 --- a/Sources/LiveKit/Core/DataChannelPair.swift
 +++ b/Sources/LiveKit/Core/DataChannelPair.swift
-@@ -168,17 +168,31 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
-         })
+@@ -168,16 +168,34 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
      }
  
--    func send(dataPacket packet: consuming Livekit_DataPacket) async throws {
+     func send(dataPacket packet: consuming Livekit_DataPacket) async throws {
++        try await send(dataPacket: packet, chirpKeyProvider: nil, chirpAuthorization: nil)
++    }
++
 +    func send(dataPacket packet: consuming Livekit_DataPacket,
-+              chirpKeyProvider: BaseKeyProvider? = nil,
-+              chirpAuthorization: (@Sendable () -> Bool)? = nil) async throws {
++              chirpKeyProvider: BaseKeyProvider?,
++              chirpAuthorization: (@Sendable () -> Bool)?) async throws {
          // Encrypt off the event loop: CPU work that doesn't touch ordering.
 -        let encryptedPacket = try withEncryption(packet)
 +        let encryptedPacket: Livekit_DataPacket
@@ -157,7 +159,7 @@ index f531d1e..46b68cc 100644
          }
      }
  
-@@ -195,6 +209,25 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
+@@ -194,6 +212,25 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
          return packet.modifying { $0.encryptedPacket = encrypted }
      }
  
@@ -183,7 +185,7 @@ index f531d1e..46b68cc 100644
      func retryReliable(lastSequence: UInt32) {
          reliable.submit(command: .replay(after: lastSequence))
      }
-@@ -240,6 +273,11 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
+@@ -239,6 +276,11 @@ class DataChannelPair: NSObject, @unchecked Sendable, Loggable {
              let decryptedData = try e2eeManager.handle(encryptedData: encryptedPacket.toRTCEncryptedPacket(), participantIdentity: dataPacket.participantIdentity)
              let decryptedPayload = try Livekit_EncryptedPacketPayload(serializedBytes: decryptedData)
  
@@ -196,10 +198,10 @@ index f531d1e..46b68cc 100644
  
              delegates.notify { [decrypted] in
 diff --git a/Sources/LiveKit/Core/DataChannelWrite.swift b/Sources/LiveKit/Core/DataChannelWrite.swift
-index 379a1cc..73aca2b 100644
+index ea291ae..b5d8037 100644
 --- a/Sources/LiveKit/Core/DataChannelWrite.swift
 +++ b/Sources/LiveKit/Core/DataChannelWrite.swift
-@@ -94,11 +94,14 @@ struct ReadyWrite {
+@@ -93,11 +93,14 @@ struct ReadyWrite {
      let payload: Data
      let sequence: UInt32
      let token: SendToken?
@@ -215,7 +217,7 @@ index 379a1cc..73aca2b 100644
      }
  
      var byteCount: Int { payload.count }
-@@ -117,14 +120,17 @@ struct RetainedWrite {
+@@ -116,14 +119,17 @@ struct RetainedWrite {
      let payload: Data
      let sequence: UInt32
  
@@ -234,7 +236,7 @@ index 379a1cc..73aca2b 100644
      }
  }
  
-@@ -143,6 +149,7 @@ func makeWrites(
+@@ -142,6 +148,7 @@ func makeWrites(
      into group: inout [ReadyWrite],
      continuation: CheckedContinuation<Void, any Error>?,
      maxMessageSize: UInt64,
@@ -242,7 +244,7 @@ index 379a1cc..73aca2b 100644
  ) throws {
      group.removeAll(keepingCapacity: true)
      group.reserveCapacity(prepared.count)
-@@ -158,6 +165,7 @@ func makeWrites(
+@@ -157,6 +164,7 @@ func makeWrites(
              payload: bytes.bytes,
              sequence: bytes.sequence,
              token: index == prepared.count - 1 ? continuation.map(SendToken.init) : nil,
@@ -251,11 +253,11 @@ index 379a1cc..73aca2b 100644
      }
  }
 diff --git a/Sources/LiveKit/Core/Room+EngineDelegate.swift b/Sources/LiveKit/Core/Room+EngineDelegate.swift
-index f3edcc2..f3834d2 100644
+index 2893c8a..62ee518 100644
 --- a/Sources/LiveKit/Core/Room+EngineDelegate.swift
 +++ b/Sources/LiveKit/Core/Room+EngineDelegate.swift
-@@ -209,12 +209,12 @@ extension Room {
-         let participant = _state.remoteParticipants[identity]
+@@ -201,12 +201,12 @@ extension Room {
+         let participant = _state.remoteParticipants[Participant.Identity(from: participantIdentity)]
  
          if case .connected = engine._state.connectionState {
 -            delegates.notify(label: { "room.didReceive data: \(packet.payload)" }) {
@@ -270,10 +272,10 @@ index f3edcc2..f3834d2 100644
                      delegate.participant?(participant, didReceiveData: packet.payload, forTopic: packet.topic, encryptionType: encryptionType)
                  }
 diff --git a/Sources/LiveKit/E2EE/E2EEManager.swift b/Sources/LiveKit/E2EE/E2EEManager.swift
-index 8fff8ec..b79709a 100644
+index 09173d7..0b5f85d 100644
 --- a/Sources/LiveKit/E2EE/E2EEManager.swift
 +++ b/Sources/LiveKit/E2EE/E2EEManager.swift
-@@ -461,6 +461,21 @@ extension E2EEManager: RoomDelegate {
+@@ -460,6 +460,21 @@ extension E2EEManager: RoomDelegate {
  // MARK: - Data Packet encryption
  
  extension E2EEManager {
@@ -296,10 +298,10 @@ index 8fff8ec..b79709a 100644
          guard let room = _room,
                let identity = room.localParticipant.identity?.stringValue
 diff --git a/Sources/LiveKit/Participant/LocalParticipant.swift b/Sources/LiveKit/Participant/LocalParticipant.swift
-index 196edb5..85db654 100644
+index b8b4ea3..611b1f7 100644
 --- a/Sources/LiveKit/Participant/LocalParticipant.swift
 +++ b/Sources/LiveKit/Participant/LocalParticipant.swift
-@@ -1022,3 +1022,31 @@ extension LocalParticipant {
+@@ -1027,3 +1027,31 @@ extension LocalParticipant {
          !_internalState.enabledPublishVideoCodecs.isEmpty
      }
  }

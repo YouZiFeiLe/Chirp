@@ -25,11 +25,7 @@ type MemberProfile struct {
 
 const profileSelect = "SELECT m.id, m.display_name, m.profile_revision, COALESCE(a.revision, '') FROM members m LEFT JOIN member_avatars a ON a.member_id = m.id"
 
-type profileReader interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func readProfile(ctx context.Context, db profileReader, id string) (MemberProfile, error) {
+func readProfile(ctx context.Context, db rowReader, id string) (MemberProfile, error) {
 	var p MemberProfile
 	err := db.QueryRowContext(ctx, profileSelect+" WHERE m.id = ? AND m.enabled = 1", id).Scan(&p.ID, &p.DisplayName, &p.ProfileRevision, &p.AvatarRevision)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -87,7 +83,7 @@ func (s *Store) SetOwnAvatar(ctx context.Context, member Member, data []byte) (M
 	hash := sha256.Sum256(data)
 	revision := hex.EncodeToString(hash[:])
 	return s.updateOwnProfile(ctx, member, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "INSERT INTO member_avatars(member_id, image_data, revision, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(member_id) DO UPDATE SET image_data = excluded.image_data, revision = excluded.revision, updated_at = excluded.updated_at", member.ID, data, revision, time.Now().UTC().Format(time.RFC3339))
+		_, err := tx.ExecContext(ctx, "INSERT INTO member_avatars(member_id, image_data, revision) VALUES(?, ?, ?) ON CONFLICT(member_id) DO UPDATE SET image_data = excluded.image_data, revision = excluded.revision", member.ID, data, revision)
 		return err
 	})
 }

@@ -165,7 +165,7 @@ private fun FriendDirectory(state: MainState, model: MainViewModel, query: Strin
                     }
                     SettingsGroup {
                         ListItem(modifier = Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) { focus.clearFocus(); onSelect(friend.root) },
-                            headlineContent = { Text(friend.name, style = MaterialTheme.typography.titleMedium) },
+                            content = { Text(friend.name, style = MaterialTheme.typography.titleMedium) },
                             supportingContent = { SettingsDescription(summary) },
                             leadingContent = { Avatar(friend.id, friend.name, state.directory?.members?.find { it.id == friend.id }, model::avatar, 36.dp) },
                             trailingContent = { Glyph(R.drawable.ic_chevron, Modifier.size(18.dp)) },
@@ -319,7 +319,7 @@ private fun DeviceSettingsRow(device: String, label: DeviceLabel?, identity: Acc
                             Text(stringResource(R.string.verification_device_fp), style = MaterialTheme.typography.labelLarge)
                             devices.forEach { device ->
                                 IdentityFingerprint(device.subject)
-                                if (device.createdAt > 0) SettingsDescription(displayTime(device.createdAt * 1000))
+                                SettingsDescription(displayTime(device.createdAt * 1000))
                             }
                         }
                     }

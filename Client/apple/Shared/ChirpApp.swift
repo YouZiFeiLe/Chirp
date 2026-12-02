@@ -89,7 +89,6 @@ struct ChirpApp: App {
         LiveKitSDK.disableLogging()
         ClientLog.shared.start()
         _application = State(initialValue: ApplicationSession())
-        SavedConnection.discardRetiredRoomKeys()
         _ = AttachmentCache.shared
     }
 

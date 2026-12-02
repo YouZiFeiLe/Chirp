@@ -12,6 +12,12 @@ class NativeFeatureTest {
         MlsNative("recovery-vector").use { native ->
             val file = sample.text("file")
             val password = sample.text("password")
+            for (version in listOf(0, 2)) {
+                val unsupported = file.base64Bytes(71, 65606).also { it[9] = version.toByte() }
+                assertThrows(ChirpException::class.java) {
+                    native.security("decrypt", "file" to base64(unsupported), "password" to password)
+                }
+            }
             assertEquals(sample.text("payload"),native.security("decrypt","file" to file,"password" to password).text("payload"))
             assertThrows(ChirpException::class.java) { native.security("decrypt","file" to file,"password" to password.trim()) }
         }

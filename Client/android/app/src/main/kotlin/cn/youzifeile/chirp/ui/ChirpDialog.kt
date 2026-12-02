@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
@@ -30,7 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,8 +49,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import cn.youzifeile.chirp.R
@@ -162,8 +162,7 @@ internal fun ConfirmDestructiveAction(
 
 @Composable
 internal fun PasswordField(
-    value: String,
-    change: (String) -> Unit,
+    state: TextFieldState,
     @StringRes label: Int,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
@@ -172,16 +171,16 @@ internal fun PasswordField(
     imeAction: ImeAction = if (onDone == null) ImeAction.Default else ImeAction.Done,
     supportingText: (@Composable () -> Unit)? = null,
 ) {
-    var visible by remember { mutableStateOf(false) }
-    OutlinedTextField(
-        value, change, modifier.fillMaxWidth(),
-        enabled = enabled, isError = isError, singleLine = true,
+    var visible by remember(state) { mutableStateOf(false) }
+    OutlinedSecureTextField(
+        state, modifier.fillMaxWidth(),
+        enabled = enabled, isError = isError,
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Password,
             imeAction = imeAction,
         ),
-        keyboardActions = KeyboardActions(onDone = onDone?.let { done -> { done() } }),
-        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        onKeyboardAction = onDone?.let { done -> KeyboardActionHandler { done() } },
+        textObfuscationMode = if (visible) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
         label = { Text(stringResource(label)) },
         supportingText = supportingText,
         trailingIcon = {

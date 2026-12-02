@@ -60,10 +60,10 @@ struct IdentityDeviceCard: View {
         }
     }
 
-    private func timestamp(_ title: LocalizedMessage, value: Int64?) -> some View {
+    private func timestamp(_ title: LocalizedMessage, value: Int64) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             MessageText(title).foregroundStyle(ChirpTheme.secondary)
-            if let value, value > 0 {
+            if value > 0 {
                 Text(Date(timeIntervalSince1970: TimeInterval(value)), format: .dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute())
                     .foregroundStyle(ChirpTheme.ink)
             } else { MessageText("暂无记录").foregroundStyle(ChirpTheme.secondary) }
@@ -74,10 +74,8 @@ struct IdentityDeviceCard: View {
 
     private var platformIcon: String {
         switch device.platform.lowercased() {
-        case "macos", "mac": "laptopcomputer"
-        case "ios", "iphone": "iphone"
-        case "ipados": "ipad"
-        case "windows", "linux": "desktopcomputer"
+        case "macos": "laptopcomputer"
+        case "ios": "iphone"
         case "android": "smartphone"
         default: "desktopcomputer"
         }
@@ -85,12 +83,10 @@ struct IdentityDeviceCard: View {
 
     private var platformName: String {
         switch device.platform.lowercased() {
-        case "macos", "mac": "macOS"
-        case "ios", "iphone": "iOS"
-        case "ipados": "iPadOS"
+        case "macos": "macOS"
+        case "ios": "iOS"
         case "windows": "Windows"
         case "android": "Android"
-        case "linux": "Linux"
         default: device.platform
         }
     }

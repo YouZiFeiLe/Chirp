@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
+
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/webhook"
 
@@ -27,7 +29,7 @@ func TestLiveKitWebhookAuthenticatesBodyAndRechecksCurrentEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	m, _, err := db.AddMember(ctx, "Member")
+	m, _, err := testclient.AddMember(ctx, db, "Member")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +43,7 @@ func TestLiveKitWebhookAuthenticatesBodyAndRechecksCurrentEntry(t *testing.T) {
 	}
 	const key, secret = "webhook-test", "isolated-signing-credential-for-webhook-test"
 	media := &sessionTestMedia{}
-	handler := LiveKitWebhook(db, media, room.NewDirectory(media, nil), key, secret, slog.Default())
+	handler := LiveKitWebhook(db, media, room.NewDirectory(media, nil, slog.Default()), key, secret, slog.Default())
 	payload := func(kind, roomID, id string) []byte {
 		t.Helper()
 		body, err := json.Marshal(map[string]any{"event": kind, "room": map[string]string{"name": roomID}, "participant": map[string]string{"identity": id}})

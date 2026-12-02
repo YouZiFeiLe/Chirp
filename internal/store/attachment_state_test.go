@@ -14,14 +14,14 @@ import (
 func TestAttachmentRetryKeepsOriginalCiphertextAudienceAndAdmission(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	owner, _, _ := s.AddMember(ctx, "owner")
-	peer, _, _ := s.AddMember(ctx, "peer")
-	late, _, _ := s.AddMember(ctx, "late")
+	owner, _ := addTestMember(t, s, "owner")
+	peer, _ := addTestMember(t, s, "peer")
+	late, _ := addTestMember(t, s, "late")
 	a, _ := s.JoinRoom(ctx, owner, "friends", 1, 0)
 	b, _ := s.JoinRoom(ctx, peer, "friends", 1, 0)
 	c, _ := s.JoinRoom(ctx, late, "friends", 1, 0)
 	id, hash := strings.Repeat("a", 32), strings.Repeat("1", 64)
-	original, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, AttachmentChunkBytes+16, hash, []string{b.Identity()})
+	original, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, AttachmentChunkBytes+16, hash, []string{b.Identity()}, map[string]bool{b.Identity(): true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestAttachmentRetryKeepsOriginalCiphertextAudienceAndAdmission(t *testing.T
 		t.Fatal(err)
 	}
 	// An unchanged retry is allowed even when an original recipient has left.
-	retry, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, original.Size, hash, []string{b.Identity(), a.Identity(), b.Identity()})
+	retry, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, original.Size, hash, []string{b.Identity(), a.Identity(), b.Identity()}, nil)
 	if err != nil || retry != paused {
 		t.Fatal("retry changed immutable state", retry, err)
 	}
@@ -50,7 +50,7 @@ func TestAttachmentRetryKeepsOriginalCiphertextAudienceAndAdmission(t *testing.T
 		{original.Size, hash, []string{c.Identity()}},
 		{original.Size, hash, []string{b.Identity(), c.Identity()}},
 	} {
-		if _, err = s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, change.size, change.hash, change.recipients); !errors.Is(err, ErrAttachmentConflict) {
+		if _, err = s.CreateAttachment(ctx, owner, "friends", a.EntryID, id, change.size, change.hash, change.recipients, nil); !errors.Is(err, ErrAttachmentConflict) {
 			t.Fatal("mutable retry accepted", err)
 		}
 	}
@@ -85,7 +85,7 @@ func TestAttachmentRetryKeepsOriginalCiphertextAudienceAndAdmission(t *testing.T
 	if _, err = s.Attachment(ctx, owner, "friends", fresh.EntryID, id); !errors.Is(err, ErrNotFound) {
 		t.Fatal("reentry inherited old file", err)
 	}
-	if _, err = s.CreateAttachment(ctx, owner, "friends", fresh.EntryID, id, original.Size, hash, nil); !errors.Is(err, ErrAttachmentConflict) {
+	if _, err = s.CreateAttachment(ctx, owner, "friends", fresh.EntryID, id, original.Size, hash, nil, nil); !errors.Is(err, ErrAttachmentConflict) {
 		t.Fatal("reentry reused old ID", err)
 	}
 }
@@ -104,11 +104,11 @@ func TestAttachmentCompleteCancelRaceAcrossSQLitePools(t *testing.T) {
 	}
 	defer b.Close()
 	testdb.SeedRooms(t, path)
-	owner, _, _ := a.AddMember(ctx, "owner")
+	owner, _ := addTestMember(t, a, "owner")
 	entry, _ := a.JoinRoom(ctx, owner, "friends", 1, 0)
 	for i := range 24 {
 		id := strings.Repeat("0", 30) + string("0123456789abcdef"[i/16]) + string("0123456789abcdef"[i%16])
-		f, err := a.CreateAttachment(ctx, owner, "friends", entry.EntryID, id, 16, strings.Repeat("0", 64), nil)
+		f, err := a.CreateAttachment(ctx, owner, "friends", entry.EntryID, id, 16, strings.Repeat("0", 64), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,13 +155,13 @@ func TestAttachmentCompleteCancelRaceAcrossSQLitePools(t *testing.T) {
 func TestAttachmentReconciliationAndTerminalRetention(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	owner, _, _ := s.AddMember(ctx, "owner")
-	peer, _, _ := s.AddMember(ctx, "peer")
+	owner, _ := addTestMember(t, s, "owner")
+	peer, _ := addTestMember(t, s, "peer")
 	a, _ := s.JoinRoom(ctx, owner, "friends", 1, 0)
 	b, _ := s.JoinRoom(ctx, peer, "friends", 1, 0)
 	create := func(digit string) Attachment {
 		t.Helper()
-		f, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, strings.Repeat(digit, 32), 16, strings.Repeat("0", 64), []string{b.Identity()})
+		f, err := s.CreateAttachment(ctx, owner, "friends", a.EntryID, strings.Repeat(digit, 32), 16, strings.Repeat("0", 64), []string{b.Identity()}, map[string]bool{b.Identity(): true})
 		if err != nil {
 			t.Fatal(err)
 		}

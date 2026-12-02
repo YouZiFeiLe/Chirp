@@ -2,11 +2,10 @@ package main
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/base64"
-	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -35,7 +34,15 @@ func TestAuthorizationMaintenanceUsesUnifiedBinaryWithoutMediaConfig(t *testing.
 	output.Reset()
 	t.Setenv("CHIRP_AUTHORIZATION_KEY_FILE", key)
 	args := []string{"authorization"}
-	if err := run(append(args, "-export-trust"), &output); err != nil {
+	err = run(append(args, "-export-trust"), &output)
+	if runtime.GOOS == "windows" {
+		// The native filesystem does not report owner-only POSIX modes.
+		if err == nil || output.Len() != 0 {
+			t.Fatal("exported trust without verifying private file permissions")
+		}
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	pin := filepath.Join(t.TempDir(), "trust.json")
@@ -45,47 +52,13 @@ func TestAuthorizationMaintenanceUsesUnifiedBinaryWithoutMediaConfig(t *testing.
 	if err := run(append(args, "-verify-trust", pin), &output); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestInvalidAuthorizationCommands(t *testing.T) {
+	var output bytes.Buffer
 	for _, args := range [][]string{{"authorization"}, {"authorization", "-generate-key", "-export-trust"}, {"authorization", "serve"}} {
 		if err := run(args, &output); err == nil {
 			t.Fatal("invalid authorization command accepted", args)
 		}
 	}
-}
-
-func TestAuthorizationDatabaseConversionCommands(t *testing.T) {
-	t.Setenv("CHIRP_PUBLIC_ORIGIN", "https://fixture.test")
-	path := filepath.Join(t.TempDir(), "authorization.db")
-	invoke := func(args ...string) error { return run(append([]string{"authorization"}, args...), io.Discard) }
-	if err := invoke("-upgrade-db", path); err == nil {
-		t.Fatal("created a missing database")
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err = db.Exec("CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL)"); err != nil {
-		t.Fatal(err)
-	}
-	version := func(want int) {
-		t.Helper()
-		var n int
-		if err := db.QueryRow("PRAGMA user_version").Scan(&n); err != nil || n != want {
-			t.Fatalf("version %d, want %d: %v", n, want, err)
-		}
-	}
-	if err := invoke("-upgrade-db", path); err != nil {
-		t.Fatal(err)
-	}
-	version(1)
-	for _, args := range [][]string{{"-restore-legacy-db", path, "-generate-key"}, {"-upgrade-db", path, "-restore-legacy-db", path}, {"-restore-legacy-db", path, "-origin", "invalid"}} {
-		if err := invoke(args...); err == nil {
-			t.Fatalf("accepted incompatible arguments %v", args)
-		}
-	}
-	version(1)
-	if err := invoke("-restore-legacy-db", path); err != nil {
-		t.Fatal(err)
-	}
-	version(0)
 }

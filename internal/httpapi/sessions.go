@@ -14,8 +14,7 @@ import (
 )
 
 type sessionMedia interface {
-	room.RoomLister
-	Participants(context.Context, string) ([]room.Participant, error)
+	room.DirectoryBackend
 	RemoveParticipant(context.Context, string, string) error
 }
 
@@ -36,11 +35,7 @@ func enforceParticipant(ctx context.Context, db *store.Store, media sessionMedia
 	return nil
 }
 
-func EnforceSessions(ctx context.Context, db *store.Store, media sessionMedia, loggers ...*slog.Logger) error {
-	logger := slog.Default()
-	if len(loggers) > 0 {
-		logger = loggers[0]
-	}
+func enforceSessions(ctx context.Context, db *store.Store, media sessionMedia, logger *slog.Logger) error {
 	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	ids, err := media.ListRooms(listCtx)
 	cancel()
@@ -79,7 +74,7 @@ func MonitorSessions(ctx context.Context, db *store.Store, media sessionMedia, l
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		changed := db.Changes().Admissions()
-		health.Observe(ctx, EnforceSessions(ctx, db, media, logger))
+		health.Observe(ctx, enforceSessions(ctx, db, media, logger))
 		select {
 		case <-ctx.Done():
 			return

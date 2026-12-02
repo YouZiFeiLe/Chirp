@@ -114,13 +114,11 @@ func TestLocalConcurrentJSONWritesAppendAndPermissions(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		for worker := range 16 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for entry := range 32 {
 					logger.Info("test", "worker", worker, "entry", entry)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		if err := sink.Close(); err != nil {

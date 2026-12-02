@@ -45,14 +45,12 @@ type PasskeyAccount struct {
 	CredentialJSON []byte
 }
 
-func NewPasskeyID() (string, error) { return randomID("passkey_", 32) }
+func NewPasskeyID() string { return randomID("passkey_", 32) }
 
-func randomID(prefix string, size int) (string, error) {
+func randomID(prefix string, size int) string {
 	value := make([]byte, size)
-	if _, err := rand.Read(value); err != nil {
-		return "", err
-	}
-	return prefix + base64.RawURLEncoding.EncodeToString(value), nil
+	rand.Read(value)
+	return prefix + base64.RawURLEncoding.EncodeToString(value)
 }
 
 const registrationClosedQuery = "SELECT closed FROM registration_settings WHERE id = 1"
@@ -86,10 +84,7 @@ func (s *Store) RegisterPasskey(ctx context.Context, account PasskeyAccount) (Re
 	if !nicknamePattern.MatchString(account.Nickname) {
 		return RegistrationRequest{}, ErrInvalidNickname
 	}
-	requestID, err := randomID("CHIRP-", 12)
-	if err != nil {
-		return RegistrationRequest{}, err
-	}
+	requestID := randomID("CHIRP-", 12)
 	request := RegistrationRequest{RequestID: requestID, Nickname: account.Nickname, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
@@ -122,8 +117,7 @@ func (s *Store) RegisterPasskey(ctx context.Context, account PasskeyAccount) (Re
 		_, err = tx.ExecContext(ctx, "INSERT INTO passkey_credentials(id, account_id, credential_json) VALUES(?, ?, ?)", account.CredentialID, account.ID, account.CredentialJSON)
 	}
 	if err != nil {
-		var constraint *sqlite.Error
-		if errors.As(err, &constraint) && (constraint.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE || constraint.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+		if constraint, ok := errors.AsType[*sqlite.Error](err); ok && (constraint.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE || constraint.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
 			return request, ErrRegistrationExists
 		}
 		return request, err
@@ -162,17 +156,10 @@ func (s *Store) ApproveRegistration(ctx context.Context, requestID string) (Memb
 }
 
 func approveRegistration(ctx context.Context, tx *sql.Tx, requestID string) (Member, error) {
-	_, hash, err := newCredential()
-	if err != nil {
-		return Member{}, err
-	}
-	id, err := randomID("member_", 12)
-	if err != nil {
-		return Member{}, err
-	}
+	id := randomID("member_", 12)
 	var nickname string
 	var memberID sql.NullString
-	if err = tx.QueryRowContext(ctx, "SELECT nickname, member_id FROM passkey_accounts WHERE request_id = ?", requestID).Scan(&nickname, &memberID); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, "SELECT nickname, member_id FROM passkey_accounts WHERE request_id = ?", requestID).Scan(&nickname, &memberID); errors.Is(err, sql.ErrNoRows) {
 		return Member{}, ErrNotFound
 	} else if err != nil {
 		return Member{}, err
@@ -182,10 +169,10 @@ func approveRegistration(ctx context.Context, tx *sql.Tx, requestID string) (Mem
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	member := Member{ID: id, DisplayName: nickname, Enabled: true, CreatedAt: now, UpdatedAt: now}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO members(id, display_name, credential_hash, enabled, created_at, updated_at) VALUES(?, ?, ?, 1, ?, ?)", id, nickname, hash, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO members(id, display_name, created_at, updated_at) VALUES(?, ?, ?, ?)", id, nickname, now, now); err != nil {
 		return Member{}, err
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE passkey_accounts SET member_id = ?, approved_at = ? WHERE request_id = ?", id, now, requestID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE passkey_accounts SET member_id = ?, approved_at = ? WHERE request_id = ?", id, now, requestID); err != nil {
 		return Member{}, err
 	}
 	return member, nil
@@ -206,7 +193,7 @@ func (s *Store) DeleteRegistration(ctx context.Context, requestID string) error 
 	if approved.Valid {
 		return ErrAlreadyApproved
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO retired_passkeys(credential_id,account_id,nickname,credential_json,retired_at,status) SELECT c.id,a.id,a.nickname,c.credential_json,?,'rejected' FROM passkey_accounts a JOIN passkey_credentials c ON c.account_id=a.id WHERE a.request_id=?", time.Now().Unix(), requestID); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO retired_passkeys(credential_id,account_id,nickname,credential_json,status) SELECT c.id,a.id,a.nickname,c.credential_json,'rejected' FROM passkey_accounts a JOIN passkey_credentials c ON c.account_id=a.id WHERE a.request_id=?", requestID); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM passkey_accounts WHERE request_id=?", requestID); err != nil {
@@ -278,14 +265,12 @@ func (s *Store) ConsumePasskeyCeremony(ctx context.Context, token, kind string) 
 	return payload, nil
 }
 
-func (s *Store) FinishPasskeyLogin(ctx context.Context, account PasskeyAccount, credentialJSON []byte, token string, expires time.Time) (Member, error) {
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return Member{}, err
-	}
-	defer tx.Rollback()
+// A verified assertion can create a browser session, issue a native code or
+// approve a QR request. All three must check the same account and atomically
+// replace only the exact credential state used to verify the assertion.
+func recordPasskeyAssertion(ctx context.Context, tx *sql.Tx, account PasskeyAccount, credentialJSON []byte) (Member, error) {
 	var member Member
-	err = tx.QueryRowContext(ctx, "SELECT m.id, m.display_name, m.enabled, m.created_at, m.updated_at, m.is_admin FROM passkey_accounts a JOIN members m ON m.id = a.member_id WHERE a.id = ?", account.ID).Scan(&member.ID, &member.DisplayName, &member.Enabled, &member.CreatedAt, &member.UpdatedAt, &member.IsAdmin)
+	err := tx.QueryRowContext(ctx, "SELECT m.id, m.display_name, m.enabled, m.created_at, m.updated_at, m.is_admin FROM passkey_accounts a JOIN members m ON m.id = a.member_id WHERE a.id = ?", account.ID).Scan(&member.ID, &member.DisplayName, &member.Enabled, &member.CreatedAt, &member.UpdatedAt, &member.IsAdmin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return member, ErrNotApproved
 	} else if err != nil {
@@ -299,6 +284,19 @@ func (s *Store) FinishPasskeyLogin(ctx context.Context, account PasskeyAccount, 
 		return member, ErrPasskeyChanged
 	} else if err != nil {
 		return member, err
+	}
+	return member, nil
+}
+
+func (s *Store) FinishPasskeyLogin(ctx context.Context, account PasskeyAccount, credentialJSON []byte, token string, expires time.Time) (Member, error) {
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return Member{}, err
+	}
+	defer tx.Rollback()
+	member, err := recordPasskeyAssertion(ctx, tx, account, credentialJSON)
+	if err != nil {
+		return Member{}, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM passkey_sessions WHERE expires_at <= ?", time.Now().Unix()); err != nil {
 		return member, err

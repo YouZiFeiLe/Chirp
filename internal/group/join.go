@@ -55,14 +55,14 @@ type JoinCandidate struct {
 }
 type pendingJoin struct {
 	waiting                bool
-	target                 *Hub
+	target                 *roomHub
 	entrant, group, roster string
 	consents               map[string]JoinConsent
 	deadline               time.Time
 	declined               bool
 }
 
-func (h *Hub) allocateGeneration() uint64 {
+func (h *roomHub) allocateGeneration() uint64 {
 	h.generationCounter = max(h.generationCounter, h.generation) + 1
 	return h.generationCounter
 }
@@ -99,7 +99,7 @@ func (p *pendingJoin) view(id string) *JoinCandidate {
 	return &JoinCandidate{Generation: h.generation, Entrant: p.entrant, FirstSlot: h.firstSlot, Phase: phase, Leader: s.Leader, Members: s.Members, Consents: maps.Clone(p.consents), Welcome: s.Welcome, Confirmation: s.Confirmation}
 }
 
-func (h *Hub) startAdmission(m store.Member, key string, r Request, now time.Time) string {
+func (h *roomHub) startAdmission(m store.Member, key string, r Request, now time.Time) string {
 	id := store.AdmissionIdentity(m, r.EntryID)
 	if h.pending != nil {
 		if h.pending.entrant != id {
@@ -107,20 +107,23 @@ func (h *Hub) startAdmission(m store.Member, key string, r Request, now time.Tim
 		}
 		return "pending"
 	}
-	if h.suspended || h.identityPolicy == nil {
+	if h.suspended {
 		return "aborted"
 	}
-	if !h.identityPolicy.IsMutual() || h.phase != "ready" || !r.SmoothJoin || !r.SmoothRotation {
+	if h.phase != "ready" {
 		return "fallback"
 	}
-	for i, p := range h.members {
-		if memberID(i) == m.ID || !p.smoothJoin || !p.smoothRotation {
+	for i := range h.members {
+		if memberID(i) == m.ID {
 			return "fallback"
 		}
 	}
-	t := NewHub(h.roomID, h.policy)
-	t.serverID, t.sessionID, t.generation = h.serverID, h.sessionID, h.allocateGeneration()
-	t.identityPolicy, t.now, t.phase = h.identityPolicy, h.now, "collecting"
+	// The candidate shares immutable room context but has its own MLS state.
+	t := &roomHub{
+		roomID: h.roomID, policy: h.policy, identityPolicy: h.identityPolicy, now: h.now,
+		serverID: h.serverID, sessionID: h.sessionID, generation: h.allocateGeneration(),
+		members: make(map[string]*participant, len(h.members)+1), changed: make(chan struct{}), phase: "collecting",
+	}
 	oldEpoch := h.keyEpoch
 	if h.rotation != nil {
 		if h.rotation.phase == "switching" {
@@ -131,9 +134,9 @@ func (h *Hub) startAdmission(m store.Member, key string, r Request, now time.Tim
 	}
 	t.firstSlot = h.firstSlot ^ byte(oldEpoch%2) ^ 1
 	for i, p := range h.members {
-		t.members[i] = &participant{Member: Member{Identity: i, Name: p.Name, PublicKey: p.PublicKey, Binding: p.Binding}, lastSeen: p.lastSeen, smoothJoin: true, smoothRotation: true}
+		t.members[i] = &participant{Identity: i, Name: p.Name, PublicKey: p.PublicKey, Binding: p.Binding, lastSeen: p.lastSeen}
 	}
-	t.members[id] = &participant{Member: Member{Identity: id, Name: m.DisplayName, PublicKey: key, Binding: r.Binding}, lastSeen: now, smoothJoin: true, smoothRotation: true}
+	t.members[id] = &participant{Identity: id, Name: m.DisplayName, PublicKey: key, Binding: r.Binding, lastSeen: now}
 	bindings := make([]v5.EntryBinding, 0, len(t.members))
 	for i, p := range t.members {
 		if p.Binding == nil {
@@ -159,7 +162,7 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func (h *Hub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce string, r Request, commit func([]string) error) (Snapshot, error) {
+func (h *roomHub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce string, r Request, commit func([]string) error) (Snapshot, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
@@ -300,7 +303,7 @@ func (h *Hub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce string
 
 // Wait on the same change channel as the resident event streams. Always recheck
 // database authority and the signed request after waking.
-func (h *Hub) waitAdmission(ctx context.Context, id, pub string, r Request) {
+func (h *roomHub) waitAdmission(ctx context.Context, id, pub string, r Request) {
 	h.mu.Lock()
 	p := h.pending
 	if p == nil || p.waiting || p.entrant != id || p.target.generation != r.JoinGeneration || p.target.members[id].PublicKey != pub || h.rotationRevision != r.Revision {
@@ -324,7 +327,7 @@ func (h *Hub) waitAdmission(ctx context.Context, id, pub string, r Request) {
 
 // A canceled request may lose its first prepare response. Release the slot even
 // when the entrant never learned its generation. Check outside the room lock.
-func (h *Hub) checkReservation(ctx context.Context, db reservationStore) {
+func (h *roomHub) checkReservation(ctx context.Context, db reservationStore) {
 	h.mu.Lock()
 	p := h.pending
 	h.mu.Unlock()

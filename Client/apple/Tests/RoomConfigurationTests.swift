@@ -6,36 +6,35 @@ import Testing
 @testable import Chirp
 #endif
 
+private func decodeDirectory(_ rooms: [[String: Any]]) throws -> [RoomOverview] {
+    let payload: [String: Any] = ["server_id": "fixture", "revision": 1, "rooms": rooms, "members": []]
+    let data = try JSONSerialization.data(withJSONObject: payload)
+    return try JSONDecoder().decode(ClientStateSnapshot.self, from: data).validated(defaultRoomID: "friends").rooms
+}
+
 private func roomPayload(_ id: String) -> [String: Any] {
-    ["room_id": id, "display_name": "周末大厅 😀 <朋友>", "key_protocol": VoiceRooms.keyProtocol,
+    ["room_id": id, "description": "周末一起聊天", "display_name": "周末大厅 😀 <朋友>", "key_protocol": VoiceRooms.keyProtocol,
      "is_default": id == "friends", "max_participants": 0, "participants": [], "media_status": "available", "password_required": false]
 }
 
-@Test func roomDescriptionsAreVerbatimWithALocalizedFallbackForOlderServers() throws {
-    let chinese = AppLanguage.simplifiedChinese.locale, english = AppLanguage.english.locale
+@Test func roomDescriptionsAreRequiredAndVerbatim() throws {
     let defaultText = "一个房间，几个朋友，随时聊聊。"
     func decode(description: Any?) throws -> RoomOverview {
         var room = roomPayload("friends")
         room["description"] = description
-        let data = try JSONSerialization.data(withJSONObject: ["rooms": [room]])
-        return try JSONDecoder().decode(RoomsResponse.self, from: data).validatedRooms()[0]
+        return try decodeDirectory([room])[0]
     }
     for value in [nil, NSNull(), "  \n"] as [Any?] {
-        let room = try decode(description: value)
-        #expect(room.displayDescription(in: chinese) == defaultText)
-        #expect(room.displayDescription(in: english) == "A room, a few friends, a moment to talk.")
+        #expect(throws: (any Error).self) { try decode(description: value) }
     }
     for text in [defaultText, "房间名称", "周五 8:00 🎵\n<朋友> %@ **歌单**"] {
         let room = try decode(description: text)
-        #expect(room.displayDescription(in: chinese) == text)
-        #expect(room.displayDescription(in: english) == text)
+        #expect(room.description == text)
     }
 }
 
 @Test func dynamicRoomDirectoryRejectsRoutingPolicyAndCountConfusion() throws {
-    func decode(_ rooms: [[String: Any]]) throws -> [RoomOverview] {
-        try JSONDecoder().decode(RoomsResponse.self, from: JSONSerialization.data(withJSONObject: ["rooms": rooms])).validatedRooms(defaultRoomID: "friends")
-    }
+    let decode = decodeDirectory
     let rooms = (["friends"] + (2...8).map { "room_\($0)" }).map(roomPayload)
     #expect(try decode(rooms).count == 8)
     var occupied = rooms
@@ -63,6 +62,7 @@ private func roomPayload(_ id: String) -> [String: Any] {
 @Test func joinResponseCannotChangeRoomEntryLoginOrSecurityPolicy() throws {
     let now = Int64(Date().timeIntervalSince1970)
     let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "device_identity": fixtureDeviceJSON(),
         "member": ["id": "member_test", "display_name": "Oliver"],
         "credential": "chirp_" + String(repeating: "a", count: 43),
         "expires_at": now + 3600, "participant_identity": "member_test.login_test"

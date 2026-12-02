@@ -9,8 +9,8 @@ struct ClientStateSnapshot: Decodable, Sendable {
 
     func validated(defaultRoomID: String) throws -> ClientStateSnapshot {
         guard !serverID.isEmpty, serverID.utf8.count <= 128, revision > 0 else { throw ClientFailure(.invalidResponse) }
-        _ = try RoomsResponse(rooms: rooms).validatedRooms(defaultRoomID: defaultRoomID)
-        _ = try MemberProfilesResponse(members: members).validatedMembers()
+        try RoomOverview.validateDirectory(rooms, defaultRoomID: defaultRoomID)
+        try MemberProfile.validateDirectory(members)
         return self
     }
 }

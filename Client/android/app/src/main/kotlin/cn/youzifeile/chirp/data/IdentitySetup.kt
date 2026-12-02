@@ -5,6 +5,7 @@ import cn.youzifeile.chirp.media.MlsNative
 import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -50,15 +51,25 @@ internal data class LocalDevice(val seed: String, val device: DeviceIdentity) {
 
 @Serializable
 internal data class SetupRecord(
-    val active: LocalDevice? = null,
-    val candidate: LocalDevice? = null,
-    val backup: String? = null,
-    val exported: Boolean = false,
-    val confirmed: Boolean = false,
-    val pairingSeed: String? = null,
-    val backupRoot: String? = null,
-    val confirmedDigest: String? = null,
-)
+    @Required val active: LocalDevice? = null,
+    @Required val candidate: LocalDevice? = null,
+    @Required val backup: String? = null,
+    @Required val exported: Boolean = false,
+    @Required val confirmed: Boolean = false,
+    @Required val pairingSeed: String? = null,
+    @Required val backupRoot: String? = null,
+    @Required val confirmedDigest: String? = null,
+) {
+    init {
+        verify((backup != null) == (backupRoot != null) && (!exported || backup != null) &&
+            confirmed == (confirmedDigest != null) && (!confirmed || exported), "IDENTITY_STORAGE_INVALID")
+        if (backupRoot != null) {
+            backupRoot.base64Bytes(32)
+            verify(candidate == null || candidate.device.accountKey == backupRoot, "IDENTITY_STORAGE_INVALID")
+        }
+        if (confirmed) verify(digest(requireNotNull(backup).base64Bytes(71, 65606)) == confirmedDigest, "IDENTITY_STORAGE_INVALID")
+    }
+}
 
 internal enum class SetupStep { Create, Restore, Resume, Export, Saved, Confirm, Activate }
 
@@ -98,8 +109,7 @@ internal class IdentitySetup(
 
     suspend fun load() {
         record = loadRecord(vault, scope)
-        val root = record.backupRoot ?: record.candidate?.device?.accountKey
-        locked = record.backup != null && (grant.root.isEmpty() || root == null || grant.root == root)
+        locked = record.backup != null && (grant.root.isEmpty() || grant.root == record.backupRoot)
         record.active?.let { rememberIdentity(it) }
     }
 
@@ -174,7 +184,7 @@ internal class IdentitySetup(
         save(record.copy(confirmed = true, confirmedDigest = digest(backupBytes())))
     }
 
-    private suspend fun <T> unlock(file: ByteArray, password: String, expectedRoot: String?, use: (ByteArray) -> T): T =
+    private suspend fun <T> unlock(file: ByteArray, password: String, expectedRoot: String, use: (ByteArray) -> T): T =
         withContext(Dispatchers.Default) {
             grant.validate(connection)
             verify(file.size <= 65606, "RECOVERY_TOO_LARGE")
@@ -189,7 +199,7 @@ internal class IdentitySetup(
             }
             val rootKey = payload.text("root_public_key")
             verify(payload.text("service_origin") == grant.origin && payload.text("account_id") == grant.account &&
-                (expectedRoot == null || rootKey == expectedRoot), "RECOVERY_ACCOUNT_MISMATCH")
+                rootKey == expectedRoot, "RECOVERY_ACCOUNT_MISMATCH")
             verify(payload.int("payload_version") == 1 && payload.text("identity_protocol") == GROUP_PROTOCOL &&
                 payload.text("root_algorithm") == "Ed25519" && payload.text("source_platform") in setOf("Android", "iOS", "macOS", "Windows"),
                 "RECOVERY_INVALID")
@@ -206,13 +216,11 @@ internal class IdentitySetup(
     suspend fun resume(password: String) = LogEvent.resumeSetup.measure(started = true) {
         verify(step == SetupStep.Resume, "RECOVERY_INVALID")
         val file = backupBytes()
-        val expected = record.backupRoot ?: record.candidate?.device?.accountKey ?: grant.root.ifEmpty { null }
-        val candidate = unlock(file, password, expected) { root ->
+        val candidate = unlock(file, password, requireNotNull(record.backupRoot)) { root ->
             record.candidate?.takeIf { it.device.accountKey == publicKey(root) && runCatching { it.validate() }.isSuccess }
                 ?: newCandidate(root)
         }
-        save(record.copy(candidate = candidate, backupRoot = candidate.device.accountKey,
-            confirmed = record.exported && record.confirmedDigest == digest(file)))
+        save(record.copy(candidate = candidate))
         locked = false
     }
 
@@ -221,8 +229,7 @@ internal class IdentitySetup(
     suspend fun verifyBackup(file: ByteArray, password: String) = LogEvent.verifyBackup.measure(started = true) {
         backupVerified = false
         verify(step == SetupStep.Saved, "RECOVERY_INVALID")
-        val root = record.backupRoot ?: requireNotNull(record.candidate).device.accountKey
-        unlock(file, password, root) {}
+        unlock(file, password, requireNotNull(record.backupRoot)) {}
         backupVerified = true
     }
 
@@ -244,7 +251,7 @@ internal class IdentitySetup(
         val next = LocalDevice(requireNotNull(record.pairingSeed), device)
         next.validate()
         verify(device.accountKey == grant.root, "IDENTITY_INVALID")
-        save(record.copy(candidate = next, backup = null, exported = false, confirmed = false))
+        save(record.copy(candidate = next, backup = null, backupRoot = null, confirmedDigest = null, exported = false, confirmed = false))
     }
 
     suspend fun finish(requireClock: () -> Unit, requestResumption: Boolean = false): ActivatedLogin {
@@ -276,9 +283,9 @@ internal class IdentitySetup(
             body.forEach { (k,v) -> put(k,v) }; put("signature", local.sign(proof)); put("device_name", Build.MODEL.take(64))
         })
         val login = Login.fromResponse(response, grant.account, local.device)
+        val saved = if (requestResumption) SavedLogin.fromActivation(response, login, connection) else null
         rememberIdentity(local)
         save(SetupRecord(active = local))
-        val saved = if (requestResumption) SavedLogin.fromActivation(response, login, connection) else null
         return ActivatedLogin(login, saved)
     }
     suspend fun pairingStart(request: JsonObject): JsonObject = http.json(connection.passkeyOrigin.path("api","client","identity","pairing","start")
@@ -288,8 +295,8 @@ internal class IdentitySetup(
 
     companion object {
         fun scope(origin: String, account: String) = "device|$origin|$account"
-        suspend fun loadRecord(vault: IdentityVault, scope: String): SetupRecord =
-            vault.read(scope)?.let { wireJson.decodeFromString<SetupRecord>(it) } ?: SetupRecord()
+        suspend fun loadRecord(vault: IdentityStorage, scope: String): SetupRecord =
+            vault.readRecord<SetupRecord>(scope) ?: SetupRecord()
         suspend fun activeForLogin(vault: IdentityVault, origin: String, account: String): LocalDevice? =
             loadRecord(vault, scope(origin, account)).active?.also { OriginHistoryStore(vault, origin).requireAllowed(it.device) }
     }

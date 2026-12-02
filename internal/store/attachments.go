@@ -42,28 +42,28 @@ func (s AttachmentState) Terminal() bool {
 // Only randomized ciphertext hashes are stored, never plaintext hashes, file
 // names, content types, decryption keys or recoverable key wrappers.
 type Attachment struct {
-	ID          string          `json:"id"`
-	RoomID      string          `json:"room_id"`
-	Owner       string          `json:"-"`
-	Size        int64           `json:"ciphertext_size"`
-	Uploaded    int64           `json:"uploaded_chunks"`
-	Digest      string          `json:"ciphertext_sha256"`
-	State       AttachmentState `json:"state"`
-	Revision    uint64          `json:"revision"`
-	CreatedAt   int64           `json:"-"`
-	UpdatedAt   int64           `json:"updated_at"`
-	CompletedAt int64           `json:"completed_at"`
-	TerminalAt  int64           `json:"-"`
-	ExpiresAt   int64           `json:"expires_at"`
+	ID       string          `json:"id"`
+	RoomID   string          `json:"room_id"`
+	Owner    string          `json:"-"`
+	Size     int64           `json:"ciphertext_size"`
+	Uploaded int64           `json:"uploaded_chunks"`
+	Digest   string          `json:"ciphertext_sha256"`
+	State    AttachmentState `json:"state"`
+	Revision uint64          `json:"revision"`
+
+	UpdatedAt   int64 `json:"updated_at"`
+	CompletedAt int64 `json:"completed_at"`
+	TerminalAt  int64 `json:"-"`
+	ExpiresAt   int64 `json:"expires_at"`
 }
 
-const attachmentColumns = "f.id,f.room_id,f.owner_identity,f.ciphertext_size,f.uploaded_chunks,f.ciphertext_sha256,f.state,f.revision,f.created_at,f.updated_at,f.completed_at,f.terminal_at,f.expires_at"
+const attachmentColumns = "f.id,f.room_id,f.owner_identity,f.ciphertext_size,f.uploaded_chunks,f.ciphertext_sha256,f.state,f.revision,f.updated_at,f.completed_at,f.terminal_at,f.expires_at"
 
 type attachmentScanner interface{ Scan(...any) error }
 
 func scanAttachment(row attachmentScanner) (Attachment, error) {
 	var a Attachment
-	err := row.Scan(&a.ID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.CreatedAt, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt)
+	err := row.Scan(&a.ID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -108,7 +108,7 @@ func admissionInTx(ctx context.Context, tx *sql.Tx, roomID, identity string) (bo
 	return allowed, err
 }
 
-func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, entryID, id string, size int64, digest string, recipients []string, online ...map[string]bool) (Attachment, error) {
+func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, entryID, id string, size int64, digest string, recipients []string, online map[string]bool) (Attachment, error) {
 	if !ValidAttachmentID(id) || !ValidRoomID(roomID) || !ValidEntryID(entryID) || !ValidCiphertextDigest(digest) || size < 16 || size > MaxAttachmentBytes || len(recipients) > 256 {
 		return Attachment{}, ErrAttachmentInvalid
 	}
@@ -188,8 +188,8 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 		}
 	}
 	now := time.Now().Unix()
-	a := Attachment{ID: id, RoomID: roomID, Owner: owner, Size: size, Digest: digest, State: AttachmentReserved, Revision: 1, CreatedAt: now, UpdatedAt: now, ExpiresAt: time.Now().Add(AttachmentUploadTTL).Unix()}
-	_, err = tx.ExecContext(ctx, `INSERT INTO room_attachments(id,room_id,owner_identity,ciphertext_size,ciphertext_sha256,state,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, roomID, owner, size, digest, a.State, now, now, a.ExpiresAt)
+	a := Attachment{ID: id, RoomID: roomID, Owner: owner, Size: size, Digest: digest, State: AttachmentReserved, Revision: 1, UpdatedAt: now, ExpiresAt: time.Now().Add(AttachmentUploadTTL).Unix()}
+	_, err = tx.ExecContext(ctx, `INSERT INTO room_attachments(id,room_id,owner_identity,ciphertext_size,ciphertext_sha256,state,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?)`, id, roomID, owner, size, digest, a.State, now, a.ExpiresAt)
 	if err != nil {
 		return Attachment{}, err
 	}
@@ -202,7 +202,7 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 		state := "pending"
 		if id == owner {
 			state = "received" // The sender already owns the authenticated local copy.
-		} else if len(online) != 0 && !online[0][id] {
+		} else if !online[id] {
 			state = "skipped"
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO attachment_recipients(attachment_id,identity,state) VALUES(?,?,?)`, a.ID, id, state); err != nil {
@@ -319,7 +319,9 @@ func (s *Store) AdvanceAttachment(ctx context.Context, a Attachment, digest stri
 	if err != nil {
 		return err
 	}
-	if n, _ := result.RowsAffected(); n != 1 {
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
 		return ErrAttachmentConflict
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO attachment_chunks(attachment_id,chunk_index,sha256) VALUES(?,?,?)`, a.ID, a.Uploaded, digest); err != nil {

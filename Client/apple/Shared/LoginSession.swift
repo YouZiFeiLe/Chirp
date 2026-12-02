@@ -38,16 +38,16 @@ final class LoginSession {
         }
     }
 
-    func accept(_ value: ClientSession, savedLogin: SavedLogin? = nil) {
+    func accept(_ value: ClientSession, savedLogin: SavedLogin) {
+        guard savedLogin == SavedLogin(session: value, token: savedLogin.token) else {
+            clear(ClientFailure(.invalidLoginSession)); return
+        }
+        guard value.expiresAt > now() else { clear(ClientFailure(.loginExpired)); return }
         cancelUnlock()
         if let vault {
             vault.clear()
-            if let savedLogin, savedLogin.expiresAt == value.expiresAt, savedLogin.expiresAt > now() {
-                do { try vault.save(savedLogin) }
-                catch { log.record(.account, "saveLoginForRelaunch", outcome: .failed, failure: ClientFailure(.secureLoginFailed)) }
-            } else {
-                log.record(.account, "loginWithoutResumptionGrant")
-            }
+            do { try vault.save(savedLogin) }
+            catch { log.record(.account, "saveLoginForRelaunch", outcome: .failed, failure: ClientFailure(.secureLoginFailed)) }
         }
         firstForeground = false
         isLocked = false
@@ -84,7 +84,8 @@ final class LoginSession {
                 if expiryTask == nil { scheduleExpiry(saved.expiresAt) }
                 let resumed = try await restore(saved)
                 try Task.checkCancellation()
-                guard resumed.expiresAt > now(), resumed.expiresAt <= saved.expiresAt else { throw ClientFailure(.loginExpired) }
+                guard resumed.expiresAt > now() else { throw ClientFailure(.loginExpired) }
+                guard resumed.expiresAt == saved.expiresAt else { throw ClientFailure(.invalidLoginSession) }
                 isLocked = false
                 activate(resumed)
             } catch {

@@ -15,7 +15,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
-func appendStatus(t *testing.T, s *Server, event Event) int {
+func appendStatus(t testing.TB, s *Server, event Event) int {
 	t.Helper()
 	body, err := json.Marshal(event)
 	if err != nil {
@@ -49,7 +49,7 @@ func TestSeparateWritersCannotOverwriteACommittedHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := Replay(testOrigin, account)
+	state, err := replay(account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestBackwardClockCannotCorruptHistory(t *testing.T) {
 		t.Fatal("enrollment")
 	}
 	account, _ := s.account(t.Context(), owner.Device.AccountKey)
-	state, _ := Replay(testOrigin, account)
+	state, _ := replay(account)
 	event := signedEvent(state, owner, "revoke", owner.Device.LeafKey(), nil)
 	now = now.Add(-time.Second)
 	if appendStatus(t, s, event) != 503 {
@@ -141,7 +141,11 @@ func TestFullOrdinaryHistoryStillAcceptsRevocationAndCompleteSnapshot(t *testing
 	if err := state.Apply(enrolled, now); err != nil {
 		t.Fatal(err)
 	}
-	account := Account{Root: owner.Device.AccountKey, Records: []Record{{Event: enrolled, AcceptedAt: now.Unix()}}}
+	s := openAuthority(t, path)
+	s.now = func() time.Time { return now }
+	if appendStatus(t, s, enrolled) != 204 {
+		t.Fatal("enrollment")
+	}
 	var rejected Event
 	for i := int64(1); ; i++ {
 		previous := ""
@@ -151,52 +155,32 @@ func TestFullOrdinaryHistoryStillAcceptsRevocationAndCompleteSnapshot(t *testing
 		social := identity.SocialEvent{Origin: testOrigin, AccountID: "owner", Version: i, PreviousHash: previous, Operation: "friend", FriendID: "friend", FriendKey: owner.Device.AccountKey, Name: strings.Repeat("n", 320), Signer: owner.Device}
 		social.Signature = identity.Sign(owner.Key, social.Message())
 		event := signedEvent(state, owner, "social", "", &social)
-		candidate := Account{Root: account.Root, Records: append(append([]Record{}, account.Records...), Record{Event: event, AcceptedAt: now.Unix()})}
-		encoded, _ := json.Marshal(candidate)
-		if len(encoded) > 512*1024 {
+		status := appendStatus(t, s, event)
+		if status == 503 {
 			rejected = event
 			break
+		}
+		if status != 204 {
+			t.Fatalf("unexpected status for social event %d: HTTP %d", i, status)
 		}
 		if err := state.Apply(event, now); err != nil {
 			t.Fatal(err)
 		}
-		account = candidate
 	}
-	data, _ := json.Marshal(account)
-	legacy, err := openDatabase(path, true)
-	if err != nil {
-		t.Fatal(err)
+	before, err := s.account(t.Context(), state.Root)
+	if err != nil || int64(len(before.Records)) != state.Version {
+		t.Fatal("rejected append changed history", err)
 	}
-	if _, err = legacy.Exec(blobTable); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = legacy.Exec("INSERT INTO authorization_accounts(root,document) VALUES(?,?)", account.Root, data); err != nil {
-		t.Fatal(err)
-	}
-	if err = legacy.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(path, testOrigin, ed25519.NewKeyFromSeed(make([]byte, 32)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if appendStatus(t, s, rejected) != 503 {
-		t.Fatal("ordinary byte cap not enforced")
-	}
-	before, _ := s.account(t.Context(), account.Root)
-	if len(before.Records) != len(account.Records) {
-		t.Fatal("rejected append changed history")
+	stored, _ := json.Marshal(before)
+	extra, _ := json.Marshal(Record{Event: rejected, AcceptedAt: now.Unix()})
+	if len(stored) > 512<<10 || len(stored)+1+len(extra) <= 512<<10 {
+		t.Fatal("unexpected ordinary history byte limit")
 	}
 	if appendStatus(t, s, signedEvent(state, owner, "revoke", owner.Device.LeafKey(), nil)) != 204 {
 		t.Fatal("revocation reserve unavailable")
 	}
-	body, _ := json.Marshal(SnapshotRequest{Origin: testOrigin, Nonce: identity.Hash([]byte("challenge")), Roots: []string{account.Root, testidentity.New("empty-root").Device.AccountKey}})
-	response := httptest.NewRecorder()
-	s.Handler().ServeHTTP(response, httptest.NewRequest("POST", "/v5/snapshot", bytes.NewReader(body)))
-	if response.Code != 200 {
-		t.Fatal("committed history cannot be read", response.Code)
-	}
+	request := SnapshotRequest{Origin: testOrigin, Nonce: identity.Hash([]byte("challenge")), Roots: []string{state.Root, testidentity.New("empty-root").Device.AccountKey}}
+	snapshotResponse(t, s, request, nil, 200)
 }
 
 func TestSeparateWritersShareLastAccountSlot(t *testing.T) {

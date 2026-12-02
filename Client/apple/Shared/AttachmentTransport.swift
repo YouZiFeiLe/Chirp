@@ -1,6 +1,5 @@
 import Foundation
 import CryptoKit
-import Synchronization
 
 final class AttachmentTransport: AttachmentServing {
     static let chunkBytes = 1024 * 1024
@@ -10,7 +9,6 @@ final class AttachmentTransport: AttachmentServing {
     let bandwidth: AttachmentBandwidth
     private let session: URLSession
     private let responses: AttachmentResponseDelegate
-    private let wholeChunkDownloads = Mutex(false)
 
     init(baseURL: URL, credential: String, admission: RoomAdmission, configuration: URLSessionConfiguration? = nil,
          bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
@@ -184,30 +182,19 @@ final class AttachmentTransport: AttachmentServing {
         while chunk.count < length {
             let offset = chunk.count
             @Sendable func reservePart(until limit: ContinuousClock.Instant) async throws -> AttachmentChunkPart {
-                let whole = wholeChunkDownloads.withLock { $0 }
-                let start = whole ? 0 : offset
-                let count = try await bandwidth.acquire(upTo: length - start, direction: .download, limitDownloadBurst: !whole,
+                let count = try await bandwidth.acquire(upTo: length - offset, direction: .download,
                                                         deadline: limit, check: check)
-                return AttachmentChunkPart(offset: start, count: count, total: length)
+                return AttachmentChunkPart(offset: offset, count: count, total: length)
             }
             // A paused transfer may wait for its media permit before the HTTP retry window begins.
             let first = try await reservePart(until: deadline)
             let requestDeadline = min(deadline, ContinuousClock.now.advanced(by: .seconds(30)))
-            let (part, data) = try await retrying(until: requestDeadline, operation: "downloadChunk") { attempt in
+            let data = try await retrying(until: requestDeadline, operation: "downloadChunk") { attempt in
                 let part = attempt == 0 ? first : try await reservePart(until: requestDeadline)
                 var request = self.makeRequest(path, binary: true)
                 request.setValue(part.rangeHeader, forHTTPHeaderField: "Range")
                 try await check()
-                let data = try await self.responses.perform(request, session: self.session, maxBytes: length, part: part)
-                return (part, data)
-            }
-            if data.count == length {
-                if part.count < length {
-                    // A legacy server ignored Range. Replace any prefix already in memory.
-                    wholeChunkDownloads.withLock { $0 = true }
-                    try await bandwidth.acquire(length - part.count, direction: .download, deadline: deadline, check: check)
-                }
-                return data
+                return try await self.responses.perform(request, session: self.session, maxBytes: part.count, part: part)
             }
             if chunk.isEmpty { chunk.reserveCapacity(length) }
             chunk.append(data)
@@ -239,7 +226,7 @@ final class AttachmentTransport: AttachmentServing {
         let request = makeRequest(suffix, method: method, body: body, binary: binary)
         return try await retrying(until: deadline, operation: operation) { attempt in
             if attempt > 0, budgetBytes > 0 {
-                try await self.bandwidth.acquire(budgetBytes, direction: .upload, deadline: deadline)
+                try await self.bandwidth.acquire(budgetBytes, deadline: deadline)
             }
             return try await self.responses.perform(request, session: self.session, maxBytes: maxBytes)
         }
@@ -279,15 +266,10 @@ private struct AttachmentChunkPart: Sendable {
     let total: Int
 
     private var bounds: String { "\(offset)-\(offset + count - 1)" }
-    var rangeHeader: String? { count < total ? "bytes=\(bounds)" : nil }
+    var rangeHeader: String { "bytes=\(bounds)" }
 
-    func bodyLength(for response: HTTPURLResponse) -> Int? {
-        switch response.statusCode {
-        case 200: return total
-        case 206 where rangeHeader != nil && response.value(forHTTPHeaderField: "Content-Range") == "bytes \(bounds)/\(total)":
-            return count
-        default: return nil
-        }
+    func matches(_ response: HTTPURLResponse) -> Bool {
+        response.statusCode == 206 && response.value(forHTTPHeaderField: "Content-Range") == "bytes \(bounds)/\(total)"
     }
 }
 
@@ -394,11 +376,10 @@ private final class AttachmentResponse: @unchecked Sendable {
             limit = success ? maxBytes : 4096
             if success, let part {
                 guard response.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream",
-                      let expected = part.bodyLength(for: response),
-                      response.expectedContentLength < 0 || response.expectedContentLength == Int64(expected) else {
+                      part.matches(response),
+                      response.expectedContentLength < 0 || response.expectedContentLength == Int64(part.count) else {
                     failure = ClientFailure(.attachmentIntegrity); return false
                 }
-                limit = expected
             }
             guard response.expectedContentLength <= Int64(limit) else {
                 failure = ClientFailure(.attachmentInvalid); return false

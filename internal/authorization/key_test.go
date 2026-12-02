@@ -4,7 +4,10 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testfs"
 )
 
 func TestSeedFileIsOwnerOnlyAndRegular(t *testing.T) {
@@ -19,20 +22,21 @@ func TestSeedFileIsOwnerOnlyAndRegular(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := ReadKeyFile(path)
-		if (err == nil) != (mode == 0400 || mode == 0600) {
+		ownerOnly := runtime.GOOS != "windows" && (mode == 0400 || mode == 0600)
+		if (err == nil) != ownerOnly {
 			t.Errorf("mode %o: %v", mode, err)
 		}
 	}
 	if err := os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	link := path + ".link"
-	if err := os.Symlink(path, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadKeyFile(link); err == nil {
-		t.Fatal("symlink accepted")
-	}
+	t.Run("symlink", func(t *testing.T) {
+		link := path + ".link"
+		testfs.Symlink(t, path, link)
+		if _, err := ReadKeyFile(link); err == nil {
+			t.Fatal("symlink accepted")
+		}
+	})
 	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}

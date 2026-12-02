@@ -181,7 +181,7 @@ func (f *loginFlow) setResumption(a args) {
 
 // A new installation can opt in from Settings during this login. Until then
 // the optional grant stays in the engine, and a restart still requires Passkey.
-func (e *engine) receiveLoginGrant(f *loginFlow, raw json.RawMessage) string {
+func (e *engine) receiveLoginGrant(f *loginFlow, token string) string {
 	e.pendingLoginGrant = ""
 	if err := e.checkLoginClear(); err == errLoginClearPending {
 		return "clearPending"
@@ -189,12 +189,7 @@ func (e *engine) receiveLoginGrant(f *loginFlow, raw json.RawMessage) string {
 		return "unavailable"
 	}
 	_ = e.forgetSavedLogin()
-	if !f.offerResumption || e.loginPath == "" {
-		return "unavailable"
-	}
-	var token string
-	if json.Unmarshal(raw, &token) != nil || !validGrant(token) {
-		installationLog.finish(installationLog.begin(), logOp{"account", "loginWithoutResumptionGrant"}, errSavedLoginInvalid, 0)
+	if token == "" {
 		return "unavailable"
 	}
 	e.pendingLoginGrant = token

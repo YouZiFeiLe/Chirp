@@ -183,8 +183,7 @@ public sealed partial class MainPage
                 (room.Bool("password_required") ? T("入房需要密码", "Password required") : T("入房无需密码", "Open to signed-in members"));
             if (room is not null)
             {
-                var description = room.Str("description");
-                RoomDescription.Text = string.IsNullOrWhiteSpace(description) ? L("一个房间，几个朋友，随时聊聊。") : description;
+                RoomDescription.Text = room.Str("description");
                 RenderRoom(room);
             }
             else if (directory is null && !directoryStale)

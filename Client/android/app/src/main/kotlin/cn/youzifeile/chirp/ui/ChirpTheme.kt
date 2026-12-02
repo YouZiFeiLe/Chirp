@@ -20,7 +20,7 @@ import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.text.font.FontWeight
 import cn.youzifeile.chirp.R
 
-// Material roles for the Chirp Together palette in design-system/chirp-together/design-tokens.json.
+// Material roles for the shared Chirp Together palette.
 private fun chirpColors(dark: Boolean, canvas: Color, brand: Color, contrast: Float): ColorScheme {
     fun tone(light: Long, night: Long) = Color(if (dark) night else light)
     val emphasis = contrast.coerceIn(0f, 1f)

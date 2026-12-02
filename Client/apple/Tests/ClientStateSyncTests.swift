@@ -47,6 +47,7 @@ private final class StateFeedFixture: Sendable {
 
 private func stateLogin(_ marker: String = "a") throws -> ClientSession {
     try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "device_identity": fixtureDeviceJSON(),
         "member": ["id": "member_test", "display_name": "Member"],
         "credential": "chirp_" + String(repeating: marker, count: 43),
         "participant_identity": "member_test.login_" + marker, "expires_at": Date().timeIntervalSince1970 + 3600,
@@ -55,7 +56,7 @@ private func stateLogin(_ marker: String = "a") throws -> ClientSession {
 
 private func stateSnapshot(_ revision: UInt64, server: String = "server-one", name: String = "Room") -> ClientStateSnapshot {
     ClientStateSnapshot(serverID: server, revision: revision,
-        rooms: [RoomOverview(roomID: "friends", displayName: name, keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
+        rooms: [RoomOverview(roomID: "friends", displayName: name, description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
                              participants: [], mediaStatus: "available", passwordRequired: false, isDefault: true)],
         members: [MemberProfile(id: "member_test", displayName: name, profileRevision: Int64(revision), avatarRevision: nil)])
 }
