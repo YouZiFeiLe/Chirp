@@ -8,12 +8,14 @@ import UIKit
 @MainActor
 private final class ActiveCall {
     let login: ClientSession
+    var committedJoin: SmoothJoinRound?
     let response: JoinResponse
     var admission: RoomAdmission { response.admission }
     var media: (any CallMedia)?
     var group: (any CallGroupCoordinating)?
     var connectTask: Task<Void, Never>?
     var microphoneTask: Task<Void, Never>?
+    var microphoneRevision: UInt64 = 0
     var recoveryTask: Task<Void, Never>?
     var presetTask: Task<Void, Error>?
     var transportGeneration: UInt64 = 0
@@ -44,6 +46,7 @@ final class CallController: ObservableObject {
     @Published private(set) var phase: CallPhase = .idle
     @Published private(set) var roomDisplayName = "公开大厅"
     @Published private(set) var preparingRoomID: String?
+    @Published private(set) var preparationStatus: LocalizedMessage = "正在验证入房"
     @Published private var connectionStatus: LocalizedMessage = "尚未加入"
     @Published private(set) var audioInterruption: CallAudioInterruption?
     var status: LocalizedMessage { audioInterruption?.status ?? connectionStatus }
@@ -72,7 +75,7 @@ final class CallController: ObservableObject {
     var roomIdentity: RoomIdentity? {
         didSet {
             roomIdentity?.onStop = { [weak self] failure in self?.leave(); self?.errorMessage = failure }
-            roomIdentity?.onMute = { [weak self] in self?.muteForIdentityTransition() }
+            roomIdentity?.onSuspendSending = { [weak self] in self?.suspendForIdentityTransition(clearMicrophoneIntent: $0) }
             roomIdentity?.onChange = { [weak self] in self?.updateIdentityStatus() }
         }
     }
@@ -92,6 +95,11 @@ final class CallController: ObservableObject {
     var hasSession: Bool { current != nil }
     var isBusy: Bool { [.authorizing, .connecting, .securing, .leaving].contains(phase) }
     var isConnected: Bool { phase == .active && current.map { maySend($0) } == true }
+    var canToggleMicrophone: Bool {
+        guard hasSession else { return false }
+        if !isMuted { return true }
+        return isConnected && !isChangingMicrophone && !isChangingAudioPreset
+    }
     var canSendAttachment: Bool { identityAllowsSending && isConnected && chat.isReady }
     var canSendChat: Bool { identityAllowsSending && isConnected && chat.canSend }
     var canChangeAudioPreset: Bool {
@@ -128,8 +136,8 @@ final class CallController: ObservableObject {
     }
 
     private func owns(_ call: ActiveCall) -> Bool { current === call }
-    private func maySend(_ call: ActiveCall, allowRebuilding: Bool = false) -> Bool {
-        owns(call) && (identityAllowsSending || (allowRebuilding && roomIdentity?.social.voiceAllowed == true && roomIdentity?.trust == .rebuilding)) && !call.reconnecting && audioInterruption == nil && call.keysReady && call.media?.isConnected == true
+    private func maySend(_ call: ActiveCall) -> Bool {
+        owns(call) && identityAllowsSending && !call.reconnecting && audioInterruption == nil && call.keysReady && call.media?.isConnected == true
             && call.group?.maySend == true && call.login.expiresAt > Date()
             && call.installedTransport == call.transportGeneration && call.installedGroupID == call.group?.groupID
     }
@@ -157,7 +165,7 @@ final class CallController: ObservableObject {
         if currentRoomID == target.roomID { return }
         guard let login = clientSession, login.expiresAt > Date() else { throw APIError.unauthorized }
         let id = UUID()
-        preparationID = id; preparingRoomID = target.roomID
+        preparationID = id; preparingRoomID = target.roomID; preparationStatus = "正在验证入房"
         if current == nil { transition(.authorizing, message: "正在加入房间") }
         record(.authorizationStarted)
         let task = Task { @MainActor [self] in
@@ -175,13 +183,28 @@ final class CallController: ObservableObject {
             guard serverSequence < Int64.max, lastJoinSequence < Int64.max else { throw ClientFailure(.joinSequenceExhausted) }
             lastJoinSequence = max(serverSequence, lastJoinSequence) + 1
             let sequence = lastJoinSequence
-            let response = try await api.authorizeRoom(roomID: target.roomID, sequence: sequence, login: login, password: password)
+            let response: JoinResponse, committed: SmoothJoinRound?
+            if dependencies.supportsSmoothJoin, let api = api as? any SmoothAdmissionAPI, let roomIdentity {
+                (response, committed) = try await roomIdentity.coordinateAdmission(api: api, login: login, roomID: target.roomID, sequence: sequence, password: password) { phase in
+                    guard preparationID == id else { return }
+                    switch phase {
+                    case "busy": preparationStatus = "正在等待其他成员完成入房"
+                    case "trust", "finishing_rotation": preparationStatus = "正在核对入房设备"
+                    case "ready": preparationStatus = "正在确认入房"
+                    default: preparationStatus = "正在协商房间密钥"
+                    }
+                }
+            } else {
+                response = try await api.authorizeRoom(roomID: target.roomID, sequence: sequence, login: login, password: password)
+                committed = nil
+            }
             do {
                 try response.validate(roomID: target.roomID, sequence: sequence, login: login)
                 _ = try ServerAddress.validate(response.livekitURL, websocket: true)
                 try Task.checkCancellation()
                 guard preparationID == id, clientSession?.credential == login.credential else { throw CancellationError() }
             } catch {
+                committed?.release()
                 if response.matchesAdmission(roomID: target.roomID, sequence: sequence, login: login) {
                     await release(response.admission, login: login)
                 }
@@ -190,6 +213,7 @@ final class CallController: ObservableObject {
             if current != nil { detachCurrentCall() }
             let cleanup = leaving
             let call = ActiveCall(login: login, response: response)
+            call.committedJoin = committed
             current = call; isMuted = true; errorMessage = nil
             roomIdentity?.begin(login: login, admission: response.admission)
             memberVolumes = [:]; trackDiagnostics = []
@@ -263,9 +287,13 @@ final class CallController: ObservableObject {
                 self.fail(failure, call: call)
             })
             callbacks.authorizeMedia = { [weak self, weak call] deadline, voiceKeyIndex in
-                guard let self, let call, self.owns(call) else { return }
-                guard deadline == nil || (self.audioInterruption == nil && !call.reconnecting) else { return }
-                call.media?.authorizeMedia(until: deadline, voiceKeyIndex: voiceKeyIndex)
+                guard let self, let call, self.owns(call) else { return false }
+                guard deadline == nil || (self.audioInterruption == nil && !call.reconnecting) else { return false }
+                if deadline == nil {
+                    call.keysReady = false
+                    call.microphoneTask?.cancel()
+                }
+                return call.media?.authorizeMedia(until: deadline, voiceKeyIndex: voiceKeyIndex) == true
             }
             callbacks.roomInformation = { [weak self, weak call] information in
                 guard let self, let call, self.owns(call) else { return }
@@ -284,7 +312,7 @@ final class CallController: ObservableObject {
                 self.updateMembers(call)
                 return approval
             }
-            callbacks.authorizationDeadline = { [weak self] in self?.roomIdentity?.social.sendingDeadline }
+            callbacks.authorizationDeadline = { [weak self] in self?.roomIdentity?.sendingDeadline }
             callbacks.reconnected = { [weak self, weak call] in
                 guard let self, let call, self.owns(call), let roomIdentity = self.roomIdentity else { return }
                 try? roomIdentity.updateRoster(call.roster, reconnected: true)
@@ -312,6 +340,32 @@ final class CallController: ObservableObject {
                     try call.media?.retireKeys(index: index)
                 }
             }
+            if dependencies.supportsSmoothJoin, media.supportsSmoothRotation, let identity = roomIdentity {
+                callbacks.smoothJoin = SmoothJoinCallbacks(social: identity.social, committed: call.committedJoin, adopt: { [weak self, weak call] state, round in
+                    guard let self, let call else { throw CancellationError() }
+                    try self.require(call)
+                    try identity.updateRoster(state.members, smoothJoin: round)
+                }, handoff: { [weak self, weak call] native, state, deadline, valid in
+                    guard let self, let call, let media = call.media else { throw CancellationError() }
+                    try self.require(call)
+                    self.pauseChat()
+                    self.checkRecordingPermission(call)
+                    let transport = call.transportGeneration
+                    try await media.handoff(native, state: state, deadline: deadline) {
+                        self.owns(call) && call.transportGeneration == transport && !call.reconnecting
+                            && self.audioInterruption == nil && media.isConnected && valid()
+                    }
+                }, didHandoff: { [weak self, weak call] state in
+                    guard let self, let call, self.owns(call) else { return }
+                    call.installedGroupID = state.groupID; call.installedTransport = call.transportGeneration
+                    call.keyRevision &+= 1; call.roster = state.members; call.decryptionIssues = [:]
+                    self.chat.install(groupID: state.groupID, members: state.members)
+                    self.chat.updateDisplayNames(self.profileNames); self.chat.activate(); self.updateMembers(call)
+                    let sounds = call.presence.confirm(Set(state.members.map(\.identity)), localIdentity: call.admission.identity)
+                    if self.isListening { for sound in sounds { self.audio.playRoomSound(sound) } }
+                    self.record(.keysInstalled)
+                })
+            }
             let group = try dependencies.makeGroup(call.login, call.admission, callbacks)
             async let configuration: Void = group.prepareConfiguration()
             connectionStatus = "正在建立语音连接"; encryptionStatus = "端到端加密已配置，等待音频验证"
@@ -323,6 +377,7 @@ final class CallController: ObservableObject {
             await configuration
             try require(call)
             call.group = group
+            call.committedJoin = nil
             if call.reconnecting || audioInterruption != nil {
                 try await group.suspend()
                 try require(call)
@@ -333,6 +388,8 @@ final class CallController: ObservableObject {
             if owns(call) { fail(ClientFailure.capture(error, fallback: .voiceConnectionFailed), call: call) }
         }
     }
+
+    func cancelPreparation() { preparation?.cancel() }
 
     func leave() { leave(releaseAdmissionImmediately: false) }
 
@@ -354,8 +411,10 @@ final class CallController: ObservableObject {
         let call = current
         guard call != nil || authorization != nil || audioPresetTask != nil || audioCleanup != nil else { return }
         audio.stopRoomSounds()
+        call?.committedJoin?.release(); call?.committedJoin = nil
         roomIdentity?.end()
         current = nil
+        isMuted = true
         audioInterruption = nil
         // Revoke data queues and attachment leases before the first await.
         call?.media?.invalidate(); call?.keysReady = false; call?.group?.cancel()
@@ -441,9 +500,9 @@ final class CallController: ObservableObject {
         try roomIdentity?.updateRoster(members)
         guard let media = call.media else { throw CancellationError() }
         let transport = call.transportGeneration
-        try await media.installKeys(native, members: members)
+        try await media.installKeys(native, members: members, firstSlot: call.group?.firstSlot ?? 0)
         try require(call)
-        guard call.group?.groupID == groupID else { throw CancellationError() }
+        guard call.group?.groupID == groupID, call.transportGeneration == transport else { throw CancellationError() }
         call.installedGroupID = groupID; call.installedTransport = transport; call.keyRevision &+= 1
         call.roster = members
         call.decryptionIssues = [:]
@@ -459,24 +518,29 @@ final class CallController: ObservableObject {
         try require(call)
         guard audioInterruption == nil else { return }
         guard call.group?.maySend == true else { throw CancellationError() }
-        record(.mediaLeaseGranted)
-        try roomIdentity?.keysReady()
         guard let media = call.media else { throw CancellationError() }
         call.keysReady = call.installedTransport == call.transportGeneration && call.installedGroupID == call.group?.groupID
         guard call.keysReady, !call.reconnecting, media.isConnected else { return }
+        record(.mediaLeaseGranted)
+        try roomIdentity?.keysReady()
         let epoch = call.transportGeneration, groupID = call.group?.groupID
         let authorized: @MainActor () -> Bool = { [weak self, weak call] in
             guard let self, let call else { return false }
-            return self.maySend(call, allowRebuilding: true) && call.transportGeneration == epoch && call.group?.groupID == groupID
+            return self.maySend(call) && call.transportGeneration == epoch && call.group?.groupID == groupID
         }
         do {
             try await media.activate(authorized: authorized)
             try require(call)
-            guard audioInterruption == nil else { return }
-            try await media.setMicrophone(enabled: !isMuted, authorized: { [weak self] in authorized() && self?.isMuted == false })
+            guard authorized() else { throw CancellationError() }
+            checkRecordingPermission(call)
+            try await media.setMicrophone(enabled: !isMuted, authorized: { [weak self] in
+                guard let self else { return false }
+                return authorized() && !self.isMuted && self.dependencies.microphoneAccessGranted()
+            })
         } catch is CancellationError {
             try require(call)
             if audioInterruption != nil { return }
+            checkRecordingPermission(call)
             // Muting while the device starts is a new user intent, not a failed
             // group. The adapter has already muted the interrupted publication.
             guard authorized(), isMuted else { throw CancellationError() }
@@ -574,39 +638,80 @@ final class CallController: ObservableObject {
         guard current != nil, [.securing, .verifying, .active, .recovering].contains(phase), let roomIdentity else { return }
         if roomIdentity.trust == .pending {
             if phase != .verifying { transition(.verifying, message: "等待身份核验"); record(.verificationPending) }
-            if encryptionStatus != "存在未核验设备，语音、文字和附件均已暂停。" {
-                encryptionStatus = "存在未核验设备，语音、文字和附件均已暂停。"
+            if encryptionStatus != "正在核对房间设备，语音、文字和附件均已暂停。" {
+                encryptionStatus = "正在核对房间设备，语音、文字和附件均已暂停。"
             }
         } else if phase == .verifying {
             transition(.securing, message: "正在建立安全群组")
             encryptionStatus = "正在更新群组密钥"
         }
     }
-    private func muteForIdentityTransition() {
-        isMuted = true
-        guard let call = current else { return }; call.media?.suspendSending(); pauseChat(); call.microphoneTask?.cancel()
-        Task { try? await call.media?.setMicrophone(enabled: false, authorized: { true }) }
+    private func suspendForIdentityTransition(clearMicrophoneIntent: Bool) {
+        guard let call = current else { return }
+        if clearMicrophoneIntent { isMuted = true }
+        call.keysReady = false
+        call.microphoneTask?.cancel()
+        call.media?.suspendSending()
+        pauseChat()
+        // A signed denial can arrive and be superseded between group watchdog ticks.
+        // Include rounds that have started key agreement but do not yet have a lease.
+        Task.immediate { @MainActor in
+            do { try await call.group?.invalidateRosterApproval() }
+            catch { if !(error is CancellationError) { fail(ClientFailure(.secureConnectionRecoveryFailed), call: call) } }
+        }
     }
-    func toggleMute() {
-        if isMuted && !identityAllowsSending { return }
-        guard let call = current, !isChangingMicrophone, !isChangingAudioPreset,
-              isConnected || !isMuted else { return }
+
+    private func checkRecordingPermission(_ call: ActiveCall) {
+        if !isMuted && !dependencies.microphoneAccessGranted() {
+            isMuted = true
+            call.media?.revokeMicrophone()
+            errorMessage = ClientFailure(.microphonePermissionRequired)
+        }
+    }
+
+    /// Capture the action displayed by this control. A mute follows its admission across rekeys.
+    var toggleMute: @MainActor () -> Void {
+        guard canToggleMicrophone, let call = current else { return {} }
         let enabled = isMuted, epoch = call.transportGeneration, groupID = call.group?.groupID
-        // Remain muted until permission is granted. A rekey or reconnect while
-        // the system alert is open must not inherit an unauthorized unmute.
-        if !enabled { isMuted = true }
+        let revision = call.microphoneRevision
+        return { [weak self, weak call] in
+            guard let self, let call, self.owns(call) else { return }
+            if enabled {
+                guard self.isMuted, self.canToggleMicrophone, call.transportGeneration == epoch,
+                      call.group?.groupID == groupID, call.microphoneRevision == revision else { return }
+            } else if self.isMuted && !self.isChangingMicrophone { return }
+            self.setMicrophone(enabled: enabled, call: call)
+        }
+    }
+
+    private func setMicrophone(enabled: Bool, call: ActiveCall) {
+        let epoch = call.transportGeneration, groupID = call.group?.groupID
+        let previous = call.microphoneTask
+        if !enabled {
+            isMuted = true
+            call.media?.revokeMicrophone()
+            previous?.cancel()
+        }
         if enabled { record(.microphoneRequested) }
+        call.microphoneRevision &+= 1
+        let revision = call.microphoneRevision
         isChangingMicrophone = true
         call.microphoneTask = Task { @MainActor [weak self, weak call] in
             guard let self, let call else { return }
-            defer { if owns(call) { isChangingMicrophone = false; call.microphoneTask = nil } }
+            defer {
+                if owns(call), call.microphoneRevision == revision { isChangingMicrophone = false; call.microphoneTask = nil }
+            }
             do {
+                await previous?.value
+                try require(call)
                 if enabled {
+                    guard call.transportGeneration == epoch, call.group?.groupID == groupID,
+                          maySend(call), isMuted else { throw CancellationError() }
                     let allowed = await dependencies.requestMicrophoneAccess()
                     try require(call)
                     guard call.transportGeneration == epoch, call.group?.groupID == groupID,
                           maySend(call), isMuted else { throw CancellationError() }
-                    guard allowed else {
+                    guard allowed, dependencies.microphoneAccessGranted() else {
                         isMuted = true
                         errorMessage = ClientFailure(.microphonePermissionRequired)
                         return
@@ -617,15 +722,17 @@ final class CallController: ObservableObject {
                 }
                 try await call.media?.setMicrophone(enabled: enabled, authorized: { [weak self, weak call] in
                     guard let self, let call else { return false }
-                    return self.maySend(call) && !self.isMuted && call.transportGeneration == epoch && call.group?.groupID == groupID
+                    return self.maySend(call) && !self.isMuted && self.dependencies.microphoneAccessGranted()
+                        && call.microphoneRevision == revision && call.transportGeneration == epoch && call.group?.groupID == groupID
                 })
                 try require(call)
                 guard call.transportGeneration == epoch, call.group?.groupID == groupID else { return }
                 audioProcessingStatus = isMuted ? "已选：\(audioPreset.title)；麦克风已静音" : "已生效：\(audioPreset.title)"
                 record(.microphoneChanged)
             } catch {
-                guard owns(call), !(error is CancellationError), call.transportGeneration == epoch,
+                guard owns(call), !Task.isCancelled, call.microphoneRevision == revision, call.transportGeneration == epoch,
                       call.group?.groupID == groupID else { return }
+                if error is CancellationError { checkRecordingPermission(call); return }
                 if enabled && !maySend(call) { return }
                 isMuted = true; fail(ClientFailure(.microphoneUpdateFailed), call: call)
             }
@@ -862,6 +969,7 @@ extension CallController {
             }
             if let call = current, phase == .active, audioInterruption == nil { queueAudioRecovery(call, resume: false) }
         case .interrupted, .systemSleep:
+            cancelPreparation()
             guard let call = current, audioInterruption == nil || audioInterruption == .resuming else { return }
             if case .interrupted = event {
                 isMuted = true

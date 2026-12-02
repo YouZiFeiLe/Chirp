@@ -22,12 +22,12 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def jwt(identity, secret):
+def jwt(identity, secret, issuer="chat-test", lifetime=300):
     def encode(value):
         return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=")
     now = int(time.time())
     body = b".".join([encode({"alg": "HS256", "typ": "JWT"}), encode({
-        "iss": "chat-test", "sub": identity, "name": identity, "nbf": now - 5, "exp": now + 300,
+        "iss": issuer, "sub": identity, "name": identity, "nbf": now - 5, "exp": now + lifetime,
         "video": {"roomJoin": True, "room": "chat-test", "canPublish": True,
                   "canSubscribe": True, "canPublishData": True, "canPublishSources": ["microphone"]},
     })])
@@ -75,7 +75,7 @@ def main(ios_simulator=None):
             fixture.touch(mode=0o600)
             fixture.write_text(json.dumps(fixture_info))
             env = dict(os.environ, CHIRP_CHAT_TEST_CONFIG=str(fixture))
-            for test in ("subscribedVoiceWaitsForLeaseAcrossRekey", "chatLiveKitTransportIntegration"):
+            for test in ("subscribedVoiceWaitsForLeaseAcrossRekey", "thirdMemberDecryptsBothMicrophonesAfterRekey", "chatLiveKitTransportIntegration"):
                 if ios_simulator:
                     env["TEST_RUNNER_CHIRP_CHAT_TEST_CONFIG"] = str(fixture)
                     subprocess.run(["xcodebuild", "-scheme", "ChirpMediaChecks-Package", "-destination",

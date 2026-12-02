@@ -66,7 +66,7 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as source:
         source.extractall(vendor, filter="data")
     sdk = vendor / f"client-sdk-swift-{VERSION}"
-    for name in ("livekit-no-external-ice", "livekit-group-key-provider", "livekit-ephemeral-chat", "livekit-audio-devices", "livekit-smooth-rotation", "livekit-native-dependencies", "livekit-local-microphone-intent", "livekit-v5-expiry", "livekit-voice-receiver"):
+    for name in ("livekit-no-external-ice", "livekit-group-key-provider", "livekit-ephemeral-chat", "livekit-audio-devices", "livekit-smooth-rotation", "livekit-native-dependencies", "livekit-local-microphone-intent", "livekit-v5-expiry", "livekit-voice-receiver", "livekit-smooth-join"):
         patch = ROOT / f"Client/apple/Patches/{name}.patch"
         # Extracting the upstream archive overwrites original files but leaves
         # files introduced by our previous patches. Remove only those generated

@@ -10,9 +10,10 @@ struct GroupConfiguration: Decodable, Sendable {
     let leaseRefreshMS: Int
     let maxLeaseMS: Int
     var smoothRotation: Bool?
+    var smoothJoin: Bool?
     var identityPolicy: V5RoomPolicy?
     enum CodingKeys: String, CodingKey {
-        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", heartbeatMS = "heartbeat_ms", maxLeaseMS = "max_lease_ms", leaseRefreshMS = "lease_refresh_ms", smoothRotation = "smooth_rotation", identityPolicy = "identity_policy"
+        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", heartbeatMS = "heartbeat_ms", maxLeaseMS = "max_lease_ms", leaseRefreshMS = "lease_refresh_ms", smoothRotation = "smooth_rotation", smoothJoin = "smooth_join", identityPolicy = "identity_policy"
     }
 }
 
@@ -31,15 +32,42 @@ struct GroupSnapshot: Decodable, Sendable {
     let suspended: Bool
     var keyEpoch: UInt64?
     var rotationRevision: UInt64?
+    var joinCandidate: JoinCandidate?
+    var joinSource: UInt64?
+    var firstSlot: Int32?
+    func slot(for epoch: UInt64) -> Int32 { (firstSlot ?? 0) ^ Int32(epoch % 2) }
     var rotation: GroupRotation?
     var identityPolicy: V5RoomPolicy?
     var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
     var roomInformation: GroupRoomInformation?
     var requestStartedAt: ContinuousClock.Instant?
+    var rosterBindings: Set<String> { Set(members.compactMap { $0.binding?.digest }) }
+
+    func isStale(comparedTo previous: GroupSnapshot) throws -> Bool {
+        guard sessionID == previous.sessionID else { throw ClientFailure(.groupMembershipLost) }
+        let stale = revision < previous.revision || (revision == previous.revision && (rotationRevision ?? 0) < (previous.rotationRevision ?? 0))
+        if generation == previous.generation {
+            let phases = ["collecting", "welcoming", "confirming", "ready"]
+            guard (firstSlot ?? 0) == (previous.firstSlot ?? 0), (joinSource ?? 0) == (previous.joinSource ?? 0),
+                  leader == previous.leader, rosterBindings == previous.rosterBindings,
+                  revision != previous.revision || (phase == previous.phase && suspended == previous.suspended),
+                  let stage = phases.firstIndex(of: phase), let priorStage = phases.firstIndex(of: previous.phase),
+                  stale || stage >= priorStage,
+                  stale || previous.confirmation.isEmpty || confirmation == previous.confirmation else {
+                throw ClientFailure(.groupMembershipLost)
+            }
+        } else {
+            guard generation < previous.generation ? revision < previous.revision : revision > previous.revision else {
+                throw ClientFailure(.groupMembershipLost)
+            }
+        }
+        return stale
+    }
     enum CodingKeys: String, CodingKey {
         case generation, phase, leader, members, welcome, confirmation
         case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", revision, suspended
         case keyEpoch = "key_epoch", rotationRevision = "rotation_revision", rotation
+        case joinCandidate = "join_candidate", firstSlot = "first_slot", joinSource = "join_source"
         case identityPolicy = "identity_policy"
         case roomInformation = "room_information"
     }
@@ -52,7 +80,7 @@ struct GroupRotation: Decodable, Sendable {
     let welcome: String
     let confirmation: String
     func groupID(in snapshot: GroupSnapshot) -> String { "\(snapshot.groupID)/key/\(epoch)" }
-    var keyIndex: Int32 { Int32(epoch % 2) }
+
 }
 
 struct GroupRequest: Encodable {
@@ -67,6 +95,9 @@ struct GroupRequest: Encodable {
     var confirmation: String?
     var revision: UInt64?
     var smoothRotation: Bool?
+    var smoothJoin: Bool?
+    var joinGeneration: UInt64?
+    var consent: JoinConsent?
     var keyEpoch: UInt64?
     var binding: V5EntryBinding?
     var offer: V5RoundProof?
@@ -94,12 +125,14 @@ struct GroupRequest: Encodable {
     enum CodingKeys: String, CodingKey {
         case generation, operation, welcome, confirmation, revision, binding, offer, ready
         case roomID = "room_id", entryID = "entry_id", serverID = "server_id", sessionID = "session_id", keyPackage = "key_package"
+        case smoothJoin = "smooth_join", joinGeneration = "join_generation", consent = "join_consent"
         case smoothRotation = "smooth_rotation", keyEpoch = "key_epoch"
     }
 }
 
 enum GroupRequestError: LocalizedError, ClientFailureProviding {
     case conflict(String), unavailable, throttled(Int)
+    var temporarilyUnavailable: Bool { if case .unavailable = self { true } else { false } }
     var clientFailure: ClientFailure {
         switch self {
         case .conflict: ClientFailure(.groupStateChanged)
@@ -142,6 +175,15 @@ struct GroupTransport: Sendable {
         var result = try JSONDecoder().decode(GroupSnapshot.self, from: await response(request, operation: action.logOperation))
         result.requestStartedAt = started
         return result
+    }
+
+    func admissionAction(_ action: GroupRequest) async throws -> JoinReply {
+        let request = try await signedRequest(action, endpoint: "action")
+        let data = try await response(request, operation: action.logOperation)
+        let reply = try JSONDecoder().decode(JoinReply.self, from: data)
+        guard reply.roomID == admission.roomID, reply.protocolName == VoiceRooms.keyProtocol,
+              reply.serverID == action.serverID else { throw ClientFailure(.invalidGroupResponse) }
+        return reply
     }
 
     func pulse(_ action: GroupRequest) async throws -> (GroupPulse, ContinuousClock.Instant) {
@@ -209,13 +251,14 @@ struct GroupPulse: Decodable, Sendable {
     let leaseMS: Int
     var keyEpoch: UInt64?
     var rotationRevision: UInt64?
+    var joinSource: UInt64?
     var roomInformation: GroupRoomInformation?
     var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
     enum CodingKeys: String, CodingKey {
         case generation, revision, phase, suspended
         case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", leaseMS = "lease_ms"
         case keyEpoch = "key_epoch", rotationRevision = "rotation_revision"
-        case roomInformation = "room_information"
+        case joinSource = "join_source", roomInformation = "room_information"
     }
 
     func validate(expected: GroupSnapshot, grantingLease: Bool, expectedKeyEpoch: UInt64 = 0) throws {
@@ -225,7 +268,7 @@ struct GroupPulse: Decodable, Sendable {
               (0...3_000).contains(leaseMS), ["collecting", "welcoming", "confirming", "ready"].contains(phase),
               phase == "ready" || leaseMS == 0, !suspended || leaseMS == 0 else { throw ClientFailure(.invalidGroupResponse) }
         if grantingLease {
-            guard groupID == expected.groupID, revision == expected.revision, phase == "ready", !suspended, leaseMS > 0,
+            guard (joinSource ?? 0) == (expected.joinSource ?? 0), groupID == expected.groupID, revision == expected.revision, phase == "ready", !suspended, leaseMS > 0,
                   (keyEpoch ?? 0) == expectedKeyEpoch else {
                 throw ClientFailure(.invalidMediaLease)
             }

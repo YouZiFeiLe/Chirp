@@ -104,7 +104,7 @@ private final class TestPeer {
             if let room = self?.roomIdentity { return try room.approveRoster(peers) }
             return approve ? V5Crypto.hash(Data("locally verified test roster".utf8)) : nil
         }, authorizationDeadline: { [weak self] in
-            if let room = self?.roomIdentity { return room.social.sendingDeadline }
+            if let room = self?.roomIdentity { return room.sendingDeadline }
             return .now.advanced(by: .seconds(60))
         }, onRoomInformation: { [weak self] information in
             if let information { self?.publicInformation = information }
@@ -469,7 +469,7 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 }
 
 @MainActor
-private func waitUntil(_ description: String, timeout: TimeInterval = 20, _ predicate: () -> Bool) async throws {
+func waitUntil(_ description: String, timeout: TimeInterval = 20, _ predicate: () -> Bool) async throws {
     let started = ProcessInfo.processInfo.systemUptime
     while !predicate() {
         guard ProcessInfo.processInfo.systemUptime - started < timeout else { throw NSError(domain: "GroupSessionTests: \(description)", code: 2) }

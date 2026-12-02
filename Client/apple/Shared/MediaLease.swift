@@ -63,6 +63,14 @@ final class MediaContentGate: Sendable {
         result.1?()
         return result.0
     }
+    func handoff(keyDeadline: ContinuousClock.Instant, lease: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) -> Bool {
+        state.withLock { value in
+            guard !value.revoked, let oldKey = value.keyDeadline, let oldLease = value.deadline,
+                  min(oldKey, oldLease, keyDeadline, lease) > now else { return false }
+            value.keyDeadline = keyDeadline; value.deadline = min(keyDeadline, lease); value.microphone = false
+            return true
+        }
+    }
     func microphone(_ enabled: Bool) { state.withLock { $0.microphone = enabled } }
     private static func close(_ value: inout State) -> (@Sendable () -> Void)? {
         value.revoked = true; value.microphone = false; value.deadline = nil

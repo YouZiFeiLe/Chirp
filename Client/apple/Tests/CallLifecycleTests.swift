@@ -75,6 +75,8 @@ private final class CallFixture {
     var microphoneAccessGate: CallGate?
     var microphoneAccessRequests = 0
     var smoothRotation = false
+    var verifyNativeKeys = false
+    var smoothJoin = false
     var mediaTokenRequests = 0
 
     init(hardware: TestCallAudioHardware? = nil, defaults: UserDefaults = .standard, log: ClientLog = .shared) {
@@ -82,12 +84,13 @@ private final class CallFixture {
         call = CallController(dependencies: dependencies(), defaults: defaults, log: log)
     }
     func dependencies() -> CallDependencies {
-        CallDependencies(authorizeIdentity: { true }, prepare: { [self] in await preparing?.wait() }, makeAPI: { [self] in
+        CallDependencies(supportsSmoothJoin: smoothJoin, authorizeIdentity: { true }, prepare: { [self] in await preparing?.wait() }, makeAPI: { [self] in
             apiCount += 1
             return TestCallAPI(fixture: self, login: $0)
         }, makeMedia: { [self] _, event in
             if hardware?.recording == true || hardware?.isTestPlaying == true { createdMediaWhileTesting = true }
             let media = TestCallMedia(event: event)
+            media.verifyNativeKeys = verifyNativeKeys
             media.supportsSmoothRotation = smoothRotation
             media.connectGate = nextConnectGate; nextConnectGate = nil
             media.installGate = nextInstallGate; nextInstallGate = nil
@@ -104,7 +107,7 @@ private final class CallFixture {
             microphoneAccessRequests += 1
             await microphoneAccessGate?.wait()
             return microphoneAccessAllowed
-        }, now: { [self] in now })
+        }, microphoneAccessGranted: { [self] in microphoneAccessAllowed }, now: { [self] in now })
     }
     func start(_ room: String = "friends") async throws {
         if call.clientSession == nil { call.setClientSession(try callLogin()) }
@@ -146,6 +149,25 @@ private final class TestCallAPI: CallRoomAPI {
 
 @MainActor
 private final class TestCallMedia: CallMedia {
+    var handoffs: [Int32] = []
+    var rotationsAtHandoff = 0
+    var activeSlot: Int32 = 0
+    var suspensions = 0
+    func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws {
+        activeSlot = firstSlot
+        try await installKeys(native, members: members)
+    }
+    func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws {
+        let index = state.slot(for: 0)
+        guard activeSlot == (index ^ 1), authorized() else { throw CancellationError() }
+        var fresh: [String: Data] = [:]
+        for peer in state.members { fresh[peer.identity] = try await native.senderKey(for: peer.identity) }
+        let hard = ContinuousClock.now.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds()))
+        guard authorized(), captureGate?.handoff(keyDeadline: hard, lease: deadline) == true else { throw CancellationError() }
+        captureGate?.microphone(microphoneEnabled)
+        gate.revoke(); gate = CallMediaGate(); senderKeys = fresh; activeSlot = index; handoffs.append(index)
+        rotationsAtHandoff = switchedRotations
+    }
     var supportsSmoothRotation = false
     var preparedRotations = 0
     var switchedRotations = 0
@@ -170,6 +192,7 @@ private final class TestCallMedia: CallMedia {
     var activations = 0
     var verifyNativeKeys = false
     var senderKeys: [String: Data] = [:]
+    private(set) var captureGate: MediaContentGate?
     var gate = CallMediaGate()
     var listening = true
     var volumes: [String: Double] = [:]
@@ -187,20 +210,28 @@ private final class TestCallMedia: CallMedia {
         guard !invalidated, !Task.isCancelled else { throw CancellationError() }
         isConnected = true; event(.connected)
     }
-    func invalidate() { invalidated = true; gate.revoke(); microphoneEnabled = false; isConnected = false; senderKeys = [:] }
-    func suspendSending() { gate.revoke() }
+    func invalidate() { invalidated = true; suspendSending(); isConnected = false; senderKeys = [:] }
+    func suspendSending() { suspensions += 1; gate.revoke(); captureGate?.revoke(); revokeMicrophone() }
+    func authorizeMedia(until deadline: ContinuousClock.Instant?, voiceKeyIndex: Int32?) -> Bool {
+        guard let deadline else { suspendSending(); return true }
+        return captureGate?.authorize(until: deadline) ?? !verifyNativeKeys
+    }
     func stop() async {
         guard !stopped else { return }
         stopped = true; stopCount += 1; invalidate()
         await stopGate?.wait()
     }
-    func pause() async throws { gate.revoke(); microphoneEnabled = false }
+    func pause() async throws { suspendSending() }
     func installKeys(_ native: MLSClient, members: [MLSPeer]) async throws {
         installations += 1
         await installGate?.wait()
         guard !invalidated, !Task.isCancelled else { throw CancellationError() }
         if verifyNativeKeys {
+            senderKeys = [:]
             for member in members { senderKeys[member.identity] = try await native.senderKey(for: member.identity) }
+            let next = MediaContentGate()
+            next.install(keyDeadline: .now.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds())))
+            captureGate = next
         }
         gate.revoke(); gate = CallMediaGate()
     }
@@ -209,14 +240,16 @@ private final class TestCallMedia: CallMedia {
         activations += 1
     }
     func prepareKeys(_ native: MLSClient, members: [MLSPeer], index: Int32) async throws { preparedRotations += 1 }
-    func switchKeys(index: Int32) async throws { switchedRotations += 1; gate.revoke(); gate = CallMediaGate() }
+    func switchKeys(index: Int32) async throws { activeSlot = index; switchedRotations += 1; gate.revoke(); gate = CallMediaGate() }
     func retireKeys(index: Int32) throws {}
+    func revokeMicrophone() { microphoneEnabled = false; captureGate?.microphone(false) }
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
         if enabled { await microphoneGate?.wait() }
         guard !invalidated, !Task.isCancelled, !enabled || authorized() else { throw CancellationError() }
         microphoneChanges.append(enabled)
         if enabled { hasMicrophone = true }
         microphoneEnabled = enabled
+        captureGate?.microphone(enabled)
     }
     func releaseMicrophone() async throws { hasMicrophone = false; microphoneEnabled = false }
     func suspendAudio() { audioSuspended = true; suspendSending() }
@@ -289,6 +322,9 @@ private final class TestCallGroup: CallGroupCoordinating {
     func suspend() async throws {
         suspendCount += 1; maySend = false
         try await callbacks.pause()
+    }
+    func invalidateRosterApproval() async throws {
+        if maySend { try await refresh() }
     }
     func completeRound() async throws {
         maySend = false
@@ -848,6 +884,68 @@ struct CallLifecycleTests {
         gate.release(); try await rekey.value
         #expect(fixture.call.phase == .active && fixture.call.errorMessage == nil)
         #expect(!fixture.call.isMuted && media.microphoneEnabled && media.installations == 2)
+        await fixture.call.shutdown()
+    }
+
+    @Test func microphoneControlsKeepTheirDisplayedActionAndAdmission() async throws {
+        let fixture = CallFixture()
+        try await fixture.active()
+        let call = try #require(fixture.call), group = try #require(fixture.groups.first)
+        let oldUnmute = call.toggleMute
+        try await group.refresh()
+        let unmuteWhileWaiting = call.toggleMute
+        try await group.completeRound()
+        oldUnmute()
+        unmuteWhileWaiting()
+        #expect(call.isMuted && fixture.microphoneAccessRequests == 0)
+
+        call.toggleMute()
+        try await eventually { !call.isChangingMicrophone }
+        let oldMute = call.toggleMute
+        try await group.completeRound()
+        oldMute()
+        oldMute()
+        try await eventually { !call.isChangingMicrophone }
+        #expect(call.isMuted && fixture.medias.first?.microphoneEnabled == false)
+
+        await call.shutdown()
+        try await fixture.active()
+        oldUnmute()
+        #expect(call.isMuted && fixture.microphoneAccessRequests == 1)
+        call.toggleMute()
+        try await eventually { !call.isChangingMicrophone }
+        oldMute()
+        #expect(!call.isMuted && fixture.medias.last?.microphoneEnabled == true)
+        await call.shutdown()
+    }
+
+    @Test func manualMuteCancelsAnUnmuteAlreadyStartingTheDevice() async throws {
+        let fixture = CallFixture(), gate = CallGate()
+        try await fixture.active()
+        let media = try #require(fixture.medias.first)
+        media.microphoneGate = gate
+        fixture.call.toggleMute()
+        try await eventually { gate.entered }
+        #expect(fixture.call.canToggleMicrophone)
+        fixture.call.toggleMute()
+        #expect(fixture.call.isMuted && !media.microphoneEnabled)
+        gate.release()
+        try await eventually { !fixture.call.isChangingMicrophone }
+        #expect(fixture.call.isConnected && !media.microphoneChanges.contains(true))
+        await fixture.call.shutdown()
+    }
+
+    @Test func revokedRecordingPermissionKeepsTheNewRoundListenOnly() async throws {
+        let fixture = CallFixture()
+        try await fixture.active()
+        let group = try #require(fixture.groups.first), media = try #require(fixture.medias.first)
+        fixture.call.toggleMute()
+        try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        try await group.refresh()
+        fixture.microphoneAccessAllowed = false
+        try await group.completeRound()
+        #expect(fixture.call.isConnected && fixture.call.isMuted && !media.microphoneEnabled)
+        #expect(fixture.microphoneAccessRequests == 1 && fixture.call.errorMessage == ClientFailure(.microphonePermissionRequired))
         await fixture.call.shutdown()
     }
 
@@ -1559,6 +1657,137 @@ private final class RealGroupCallAPI: CallRoomAPI {
     nonisolated func close() {}
 }
 
+@MainActor
+private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFixture {
+    let id = String(format: "member%02d", index)
+    let certificate = try V5TestIdentity(id)
+    let identity = try testIdentityStore(id, fixture: certificate)
+    let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "member": ["id": id, "display_name": id], "participant_identity": id + ".login_test",
+        "credential": String(format: "chirp_%02d", index) + String(repeating: "a", count: 41),
+        "expires_at": Int(Date().timeIntervalSince1970) + 3600,
+        "device_identity": JSONSerialization.jsonObject(with: JSONEncoder().encode(certificate.device))
+    ]), connection: ServerConnection(apiURL: endpoint, passkeyOrigin: testServerConnection.passkeyOrigin))
+    try IdentityBusURLProtocol.register(certificate)
+    IdentityBusURLProtocol.state.withLock { $0.accounts[login.credential] = (id, certificate.device) }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [IdentityBusURLProtocol.self]
+    let social = SocialIdentity(identity: identity, persistence: MemoryIdentityPersistence(), configuration: config,
+                                authority: IdentityBusURLProtocol.authorityConfiguration)
+    let room = RoomIdentity(identity: identity, social: social, configuration: config)
+    social.onChange = { [weak room] in room?.localTrustChanged() }
+    let fixture = CallFixture()
+    fixture.verifyNativeKeys = true
+    let api = RealGroupCallAPI(endpoint: endpoint, login: login)
+    var deps = fixture.dependencies()
+    deps.makeAPI = { _ in api }
+    deps.makeGroup = { try GroupSession(login: $0, admission: $1, identity: identity, callbacks: $2) }
+    fixture.call = CallController(dependencies: deps)
+    fixture.call.setClientSession(login)
+    fixture.call.roomIdentity = room
+    social.reset(for: login)
+    return fixture
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
+@MainActor func trustedRoomMicrophoneIntentIntegration() async throws {
+    let endpoint = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
+    let roomID = "mutual-microphone"
+    let a = try microphoneIntentPeer(0, endpoint: endpoint), b = try microphoneIntentPeer(1, endpoint: endpoint)
+    let c = try microphoneIntentPeer(2, endpoint: endpoint), peers = [a, b, c]
+    let joinGate = CallGate(), leaveGate = CallGate()
+    defer {
+        joinGate.release(); leaveGate.release()
+        for peer in peers { peer.call.leave(); peer.call.roomIdentity?.social.reset(for: nil) }
+    }
+    for peer in peers {
+        let social = try #require(peer.call.roomIdentity?.social)
+        try await waitUntil("signed device authorization") { social.voiceAllowed && !social.isRefreshing }
+        for other in peers where other !== peer {
+            let login = try #require(other.call.clientSession), device = try #require(login.deviceIdentity)
+            await social.change(operation: "trust", friendID: login.member.id, device: device, name: login.member.id)
+            try #require(social.hasTrustRecord(accountID: login.member.id, device: device))
+        }
+    }
+    try await a.active(roomID)
+    let micA = try #require(a.medias.last)
+    a.call.toggleMute()
+    try await eventually { micA.microphoneEnabled && !a.call.isChangingMicrophone }
+    let soloKeys = micA.senderKeys
+    try await b.start(roomID)
+    try await waitUntil("A resumes and B joins muted") { a.call.isConnected && b.call.isConnected && a.call.members.count == 2 }
+    let micB = try #require(b.medias.last)
+    #expect(micA.microphoneEnabled && b.call.isMuted && !micB.microphoneEnabled)
+    #expect(micA.senderKeys == micB.senderKeys && micA.senderKeys != soloKeys)
+    b.call.toggleMute()
+    try await eventually { micB.microphoneEnabled && !b.call.isChangingMicrophone }
+    // The capture thread can see expiry before the group worker receives a renewal.
+    let expired = try #require(micA.captureGate)
+    expired.revoke()
+    try await waitUntil("expired capture context replaced") {
+        a.call.isConnected && b.call.isConnected && micA.captureGate !== expired && micA.captureGate?.permitsCapture() == true
+    }
+    #expect(!expired.permitsCapture() && !a.call.isMuted && !b.call.isMuted)
+    let pairKeys = micA.senderKeys
+    let oldA = try #require(micA.captureGate), oldB = try #require(micB.captureGate)
+    micA.installGate = joinGate
+    try await c.start(roomID)
+    try await waitUntil("three-member keys held before activation") { joinGate.entered && !micB.microphoneEnabled }
+    #expect(!a.call.isMuted && !b.call.isMuted && !micA.microphoneEnabled)
+    #expect(!oldA.permitsCapture() && !oldB.permitsCapture())
+    #expect(!a.call.isConnected && !b.call.isConnected && c.call.isMuted)
+    joinGate.release()
+    try await waitUntil("three-member media leases") { peers.allSatisfy { $0.call.isConnected && $0.call.members.count == 3 } }
+    let micC = try #require(c.medias.last)
+    #expect(micA.microphoneEnabled && micB.microphoneEnabled && !micC.microphoneEnabled)
+    #expect(micA.captureGate?.permitsCapture() == true && micB.captureGate?.permitsCapture() == true && micC.captureGate?.permitsCapture() == false)
+    #expect(!oldA.permitsCapture() && !oldB.permitsCapture())
+    #expect(micC.senderKeys.count == 3 && micC.senderKeys == micA.senderKeys && micC.senderKeys == micB.senderKeys)
+    for (sender, oldKey) in pairKeys { #expect(micC.senderKeys[sender] != oldKey) }
+    #expect(a.microphoneAccessRequests == 1 && b.microphoneAccessRequests == 1 && c.microphoneAccessRequests == 0)
+
+    let muteFromTriple = a.call.toggleMute
+    let oldCUnmute = c.call.toggleMute
+    oldCUnmute()
+    try await eventually { micC.microphoneEnabled && !c.call.isChangingMicrophone }
+    micA.installGate = leaveGate
+    await c.call.shutdown()
+    try await waitUntil("two-member rekey") { leaveGate.entered && !micB.microphoneEnabled }
+    muteFromTriple()
+    #expect(a.call.isMuted && !micA.microphoneEnabled)
+    leaveGate.release()
+    try await waitUntil("B resumes after C leaves") { a.call.isConnected && b.call.isConnected && micB.microphoneEnabled }
+    #expect(a.call.isMuted && !micA.microphoneEnabled)
+
+    // C still trusts B but now signs a statement that omits A. B knows both devices locally.
+    let socialC = try #require(c.call.roomIdentity?.social)
+    let loginA = try #require(a.call.clientSession), deviceA = try #require(loginA.deviceIdentity)
+    await socialC.change(operation: "untrust", friendID: loginA.member.id, device: deviceA, name: loginA.member.id)
+    try await c.start(roomID)
+    try await waitUntil("B receives C's negative declaration") { b.call.isMuted && b.call.phase == .verifying }
+    #expect(!micB.microphoneEnabled && !b.call.canToggleMicrophone)
+    await socialC.change(operation: "trust", friendID: loginA.member.id, device: deviceA, name: loginA.member.id)
+    try await waitUntil("restored trust and fresh leases") { peers.allSatisfy { $0.call.isConnected && $0.call.members.count == 3 } }
+    oldCUnmute()
+    #expect(peers.allSatisfy { $0.call.isMuted && $0.medias.last?.microphoneEnabled == false })
+    #expect(c.microphoneAccessRequests == 1)
+
+    await c.call.shutdown()
+    try await waitUntil("trusted pair ready") { b.call.isConnected && b.call.members.count == 2 }
+    let socialB = try #require(b.call.roomIdentity?.social)
+    let loginC = try #require(c.call.clientSession), deviceC = try #require(loginC.deviceIdentity)
+    await socialB.change(operation: "untrust", friendID: loginC.member.id, device: deviceC, name: loginC.member.id)
+    b.call.toggleMute()
+    try await eventually { micB.microphoneEnabled && !b.call.isChangingMicrophone }
+    try await c.start(roomID)
+    try await waitUntil("B finds a device it has not verified") { b.call.isMuted && b.call.phase == .verifying }
+    #expect(!micB.microphoneEnabled)
+    await c.call.shutdown()
+    try await waitUntil("pair recovers after unverified device leaves") { b.call.isConnected && b.call.members.count == 2 }
+    #expect(b.call.isMuted && !micB.microphoneEnabled)
+    for peer in peers { await peer.call.shutdown() }
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
 @MainActor func callLifecycleRealGroupIntegration() async throws {
     guard let value = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let endpoint = URL(string: value) else { return }
@@ -1898,3 +2127,141 @@ struct MacRoomControlLayoutTests {
     }
 }
 #endif
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_SMOOTH_JOIN_FIXTURE"] != nil))
+@MainActor func smoothRoomJoinAdmissionIntegration() async throws {
+    struct Device: Decodable {
+        let account_id: String, credential: String, name: String, identity: String, device: V5Device, seed: String
+        let room_id: String, locked_room_id: String, room_password: String, expires_at: Int64
+    }
+    struct Fixture: Decodable {
+        let url: URL, authorization_key: String, production_flow: Device, production_peer: Device, production_guest: Device
+    }
+    let path = try #require(ProcessInfo.processInfo.environment["CHIRP_SMOOTH_JOIN_FIXTURE"])
+    let config = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+    let roomID = config.production_flow.room_id
+    let actionPath = "/v1/group/rooms/\(roomID)/action"
+    func fault(_ kind: String, operation: String) async throws {
+        var request = URLRequest(url: config.url.appendingPathComponent("test/fault"))
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["method": "POST", "path": actionPath, "operation": operation, "kind": kind, "remaining": 1])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try #require((response as? HTTPURLResponse)?.statusCode == 204)
+    }
+    func count(_ operation: String, fault: String = "") async throws -> Int {
+        let (data, _) = try await URLSession.shared.data(from: config.url.appendingPathComponent("test/requests"))
+        let requests = try JSONDecoder().decode([String: [Int]].self, from: data)
+        return requests[fault + "POST " + actionPath + " " + operation]?.count ?? 0
+    }
+    func waitForHeldPrepare(_ expected: Int) async throws {
+        let timeout = ContinuousClock.now.advanced(by: .seconds(3))
+        while try await count("admit_prepare", fault: "hold_ack ") < expected && ContinuousClock.now < timeout {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try #require(try await count("admit_prepare", fault: "hold_ack ") == expected)
+    }
+    var peers: [CallFixture] = []
+    defer { for peer in peers { peer.call.leave(); peer.call.roomIdentity?.social.reset(for: nil) } }
+    for spec in [config.production_flow, config.production_peer, config.production_guest] {
+        let disk = MemoryIdentityPersistence()
+        let device = try JSONSerialization.jsonObject(with: JSONEncoder().encode(spec.device))
+        let value: [String: Any] = ["version": 5, "privateKey": spec.seed, "device": device, "trust": ["contacts": [], "rooms": []]]
+        disk.data = try JSONSerialization.data(withJSONObject: ["activeScope": "", "identities": ["": value]])
+        let store = DeviceIdentityStore(persistence: disk)
+        try #require(store.requireDevice() == spec.device)
+        let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+            "member": ["id": spec.account_id, "display_name": spec.name], "participant_identity": spec.identity,
+            "credential": spec.credential, "expires_at": spec.expires_at, "device_identity": device
+        ]), connection: ServerConnection(apiURL: config.url, passkeyOrigin: config.url))
+        let authority = AuthorizationConfiguration(origin: ServerAddress.identityOrigin(config.url), url: config.url.appendingPathComponent("authorization"), publicKey: config.authorization_key)
+        let social = SocialIdentity(identity: store, persistence: MemoryIdentityPersistence(), configuration: .ephemeral, authority: authority)
+        let identity = RoomIdentity(identity: store, social: social)
+        social.onChange = { [weak identity] in identity?.localTrustChanged() }
+        let peer = CallFixture()
+        peer.smoothRotation = true; peer.smoothJoin = true; peer.verifyNativeKeys = true
+        var deps = peer.dependencies()
+        deps.makeAPI = { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) }
+        deps.makeGroup = { try GroupSession(login: $0, admission: $1, identity: store, callbacks: $2) }
+        peer.call = CallController(dependencies: deps)
+        peer.call.setClientSession(login); peer.call.roomIdentity = identity; social.reset(for: login)
+        try await waitUntil("signed account history") { !social.isRefreshing && (social.voiceAllowed || social.failure != nil) }
+        let authorized = social.voiceAllowed
+        try #require(authorized, "Signed account history failed: \(social.failure ?? "unknown")")
+        peers.append(peer)
+    }
+    for peer in peers {
+        let social = try #require(peer.call.roomIdentity?.social)
+        for other in peers where other !== peer {
+            let login = try #require(other.call.clientSession), device = try #require(login.deviceIdentity)
+            await social.change(operation: "trust", friendID: login.member.id, device: device, name: login.member.displayName)
+            try #require(social.hasTrustRecord(accountID: login.member.id, device: device))
+        }
+    }
+    let a = peers[0], b = peers[1], c = peers[2]
+    try await a.active(roomID)
+    let micA = try #require(a.medias.first)
+    a.call.toggleMute(); try await waitUntil("A speaks") { micA.microphoneEnabled && !a.call.isChangingMicrophone }
+    let initialPauses = micA.suspensions
+    try await fault("hold_ack", operation: "admit_prepare")
+    let firstApplicant = Task { try await c.start(roomID) }
+    try await waitForHeldPrepare(1)
+    let waitingApplicant = Task { try await b.start(roomID) }
+    try await waitUntil("second applicant waits outside") { b.call.preparationStatus == "正在等待其他成员完成入房" }
+    #expect(!b.call.hasSession && !c.call.hasSession && a.call.members.count == 1 && micA.microphoneEnabled)
+    c.call.cancelPreparation()
+    if case .success = await firstApplicant.result { Issue.record("Cancelled applicant entered the room") }
+    try await waitingApplicant.value
+    try await waitUntil("pair cutover") { a.call.members.count == 2 && a.call.isConnected && b.call.isConnected }
+    let micB = try #require(b.medias.first)
+    try #require(micA.handoffs == [1] && micA.suspensions == initialPauses && micB.activeSlot == 1)
+    b.call.toggleMute(); try await waitUntil("B speaks") { micB.microphoneEnabled && !b.call.isChangingMicrophone }
+    let pairKeys = micA.senderKeys, bPauses = micB.suspensions
+    // Cancel after the server accepted prepare but before C learns the target generation.
+    let oldRoom = config.production_guest.locked_room_id
+    try await c.call.startJoin(room: .loading(id: oldRoom), password: config.production_guest.room_password)
+    try await waitUntil("C's original room") { c.call.isConnected }
+    let originalMic = try #require(c.medias.last)
+    c.call.toggleMute(); try await waitUntil("C speaks in the original room") { originalMic.microphoneEnabled && !c.call.isChangingMicrophone }
+    try await fault("hold_ack", operation: "admit_prepare")
+    let pending = Task { try await c.start(roomID) }
+    try await waitForHeldPrepare(2)
+    #expect(c.call.currentRoomID == oldRoom && c.call.isConnected && c.call.preparingRoomID == roomID && originalMic.microphoneEnabled)
+    #expect(a.call.members.count == 2 && b.call.members.count == 2 && a.call.isConnected && b.call.isConnected)
+    c.call.cancelPreparation()
+    if case .success = await pending.result { Issue.record("Cancelled room reservation completed") }
+    try #require(c.call.currentRoomID == oldRoom && c.call.preparingRoomID == nil && originalMic.microphoneEnabled)
+    // The fixture's scheduled rotation is already staged for A and B when C retries.
+    try await waitUntil("pair's scheduled keys are staged") { micA.preparedRotations > 0 && micB.preparedRotations > 0 }
+    try #require(micA.switchedRotations == 0 && micB.switchedRotations == 0)
+    try await fault("lost_ack", operation: "admit_prepare")
+    try await fault("lost_ack", operation: "admit_commit")
+    try await c.start(roomID)
+    try await waitUntil("three-member cutover") { peers.allSatisfy { $0.call.isConnected && $0.call.members.count == 3 } }
+    let micC = try #require(c.medias.last)
+    #expect(micC !== originalMic)
+    #expect(try await count("admit_prepare", fault: "lost_ack ") == 1)
+    #expect(try await count("admit_commit", fault: "lost_ack ") == 1)
+    // B started on slot 1. A pair rotation that entered switching before prepare must finish first.
+    let firstSlot = Int32(micB.rotationsAtHandoff % 2)
+    #expect(micA.handoffs == [1, firstSlot])
+    #expect(micB.handoffs == [firstSlot])
+    #expect(micC.activeSlot == firstSlot)
+    #expect(micA.suspensions == initialPauses && micB.suspensions == bPauses && micA.microphoneEnabled && micB.microphoneEnabled && c.call.isMuted)
+    #expect(micC.senderKeys.count == 3 && micC.senderKeys == micA.senderKeys && micC.senderKeys == micB.senderKeys)
+    for (id, old) in pairKeys { #expect(micC.senderKeys[id] != old) }
+    try await waitUntil("first scheduled rotation after promotion") {
+        [micA, micB, micC].allSatisfy { $0.switchedRotations > $0.rotationsAtHandoff && $0.activeSlot == (firstSlot ^ 1) }
+    }
+    await c.call.shutdown()
+    try await waitUntil("ordinary leave") { a.call.isConnected && b.call.isConnected && a.call.members.count == 2 }
+    let socialB = try #require(b.call.roomIdentity?.social)
+    let loginC = try #require(c.call.clientSession), deviceC = try #require(loginC.deviceIdentity)
+    await socialB.change(operation: "untrust", friendID: loginC.member.id, device: deviceC, name: loginC.member.displayName)
+    let committed = micA.handoffs.count
+    let packages = try await count("admit_package")
+    try await c.start(roomID)
+    try await waitUntil("untrusted entry falls back to SAS") { peers.allSatisfy { $0.call.phase == .verifying && $0.call.isMuted } }
+    #expect(micA.handoffs.count == committed && !micA.microphoneEnabled && !micB.microphoneEnabled)
+    #expect(try await count("admit_package") == packages)
+    for peer in peers { await peer.call.shutdown() }
+}

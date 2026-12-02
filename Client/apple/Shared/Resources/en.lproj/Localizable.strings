@@ -199,6 +199,7 @@
 "预览选项" = "Preview options";
 "验证并加入" = "Verify and join";
 "麦克风已开启" = "Microphone on";
+"麦克风暂停发送" = "Microphone transmission paused";
 "麦克风已静音" = "Microphone muted";
 "麦克风状态待同步" = "Microphone status pending";
 "房间收听已开启" = "Room playback is on";
@@ -771,7 +772,7 @@
 
 "等待身份核验" = "Waiting for identity verification";
 
-"存在未核验设备，语音、文字和附件均已暂停。" = "An unverified device is present. Voice, messages, and attachments are paused.";
+"正在核对房间设备，语音、文字和附件均已暂停。" = "Verifying room devices. Voice, messages, and attachments are paused.";
 
 "请当面或通过另一条已认证的渠道核对全部三组数字。不要通过本房间或未经核验的聊天核对。" = "Compare all three groups in person or through another authenticated channel. Do not compare using this room or an unverified chat.";
 
@@ -780,7 +781,7 @@
 "语音已停止，请检查授权状态或重新核验。" = "Voice has stopped. Check authorization or verify identities again.";
 "未配置服务端 V5 授权签名公钥，无法开放聊天。请安装包含正确授权公钥的客户端。" = "The server authorization signing key is not configured. Install a client with the correct authorization public key to enable chat.";
 "本机已禁用此设备；授权服务尚未确认撤销，请保持联网重试。" = "This device is blocked locally. The server has not confirmed revocation yet. Stay online and try again.";
-"全员核验完成，正在建立新的加密密钥，保持静音。" = "All devices are verified. Establishing new encryption keys; the microphone remains muted.";
+"全员核验完成，正在建立新的加密密钥，语音发送已暂停。" = "All devices are verified. Voice transmission is paused while new encryption keys are being established.";
 "请当面或通过独立可信渠道完成核验后再发言。" = "Verify in person or through an independent trusted channel before speaking.";
 
 // Room device verification
@@ -987,3 +988,7 @@
 "使用面容 ID 解锁" = "Unlock with Face ID";
 "使用触控 ID 解锁" = "Unlock with Touch ID";
 "改用通行密钥登录" = "Sign in with a passkey instead";
+"正在等待其他成员完成入房" = "Waiting for another member to join";
+"正在核对入房设备" = "Verifying devices for admission";
+"正在确认入房" = "Confirming admission";
+"正在协商房间密钥" = "Preparing room keys";

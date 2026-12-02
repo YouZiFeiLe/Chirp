@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -259,6 +260,9 @@ func main() {
 	h := httpapi.NewWithAttachments(db, media, issuer, signaling, origin, logger, config.DefaultClientEndpoints(origin), files, authority.DeviceRevoked)
 	policy := group.DefaultPolicy()
 	policy.Rotation = 5 * time.Second
+	if os.Getenv("CHIRP_FIXTURE_SMOOTH_JOIN") == "1" {
+		policy.Rotation = 10 * time.Second
+	}
 	groups := group.New(db, policy, logger, origin)
 	go groups.Monitor(ctx)
 	account := registeredAccount(ctx, db, "identityprobe")
@@ -388,6 +392,7 @@ func (p *peerSAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type faultPlan struct {
 	Method    string `json:"method"`
 	Path      string `json:"path"`
+	Operation string `json:"operation"`
 	Kind      string `json:"kind"`
 	Remaining int    `json:"remaining"`
 }
@@ -401,12 +406,14 @@ type faultTransport struct {
 func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/test/fault" && r.Method == "POST" {
 		var p faultPlan
-		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&p) != nil || p.Remaining < 0 || p.Remaining > 20 || !strings.HasPrefix(p.Path, "/v1/rooms/") {
+		err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&p)
+		groupAction := strings.HasPrefix(p.Path, "/v1/group/rooms/") && strings.HasSuffix(p.Path, "/action") && strings.HasPrefix(p.Operation, "admit_")
+		if err != nil || p.Remaining < 0 || p.Remaining > 20 || (!strings.HasPrefix(p.Path, "/v1/rooms/") && !groupAction) {
 			http.Error(w, "invalid fixture plan", 400)
 			return
 		}
 		f.mu.Lock()
-		f.plans[p.Method+" "+p.Path] = &p
+		f.plans[strings.TrimSpace(p.Method+" "+p.Path+" "+p.Operation)] = &p
 		f.mu.Unlock()
 		w.WriteHeader(204)
 		return
@@ -418,6 +425,20 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.Method + " " + r.URL.Path
+	var admission bool
+	if strings.HasPrefix(r.URL.Path, "/v1/group/rooms/") && strings.HasSuffix(r.URL.Path, "/action") {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+		var action struct{ Operation string }
+		if err != nil || json.Unmarshal(body, &action) != nil {
+			http.Error(w, "invalid action", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if strings.HasPrefix(action.Operation, "admit_") {
+			key += " " + action.Operation
+			admission = true
+		}
+	}
 	f.mu.Lock()
 	p := f.plans[key]
 	kind := ""
@@ -425,7 +446,7 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Remaining--
 		kind = p.Kind
 	}
-	if strings.Contains(r.URL.Path, "/chunks/") {
+	if admission || strings.Contains(r.URL.Path, "/chunks/") {
 		f.requests[key] = append(f.requests[key], int(r.ContentLength))
 	}
 	f.mu.Unlock()
@@ -456,10 +477,20 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
 		_, _ = io.WriteString(w, `{"error":{"code":"ATTACHMENTS_UNAVAILABLE"}}`)
 		return
-	case "lost_ack":
+	case "lost_ack", "hold_ack":
 		captured := httptest.NewRecorder()
 		f.next.ServeHTTP(captured, r)
 		if captured.Code >= 200 && captured.Code < 300 {
+			f.mu.Lock()
+			f.requests[kind+" "+key] = append(f.requests[kind+" "+key], captured.Code)
+			f.mu.Unlock()
+			if kind == "hold_ack" {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+				return
+			}
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err == nil {
 				_ = conn.Close()

@@ -19,7 +19,7 @@ final class GroupSession {
     private var readiesVerified = false
     private let approveRoster: (@MainActor @Sendable ([MLSPeer]) throws -> String?)?
     private let authorizationDeadline: (@MainActor @Sendable () -> ContinuousClock.Instant?)?
-    private let authorizeMedia: (@MainActor @Sendable (ContinuousClock.Instant?, Int32?) -> Void)?
+    private let authorizeMedia: (@MainActor @Sendable (ContinuousClock.Instant?, Int32?) -> Bool)?
     private var keyLifetime = KeyLifetime()
     private var candidateLifetime = KeyLifetime()
     private var candidateStarted: ContinuousClock.Instant?
@@ -76,6 +76,12 @@ final class GroupSession {
     private var rotationRetirement: Task<Void, Never>?
     private var activationComplete = false
     private var smoothRotationEnabled = false
+    private var smoothJoin: SmoothJoinCallbacks?
+    private var smoothJoinEnabled = false
+    private var joinRound: SmoothJoinRound?
+    private var rejectedJoin: UInt64?
+    private var promoting = false
+    var firstSlot: Int32 { current?.firstSlot ?? 0 }
     private let wakeups = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
     private var hasCurrentIdentityAuthority: Bool {
@@ -100,11 +106,12 @@ final class GroupSession {
          onReconnect: (@MainActor @Sendable () -> Void)? = nil,
          approveRoster: (@MainActor @Sendable ([MLSPeer]) throws -> String?)? = nil,
          authorizationDeadline: (@MainActor @Sendable () -> ContinuousClock.Instant?)? = nil,
-         authorizeMedia: (@MainActor @Sendable (ContinuousClock.Instant?, Int32?) -> Void)? = nil,
-         onRoomInformation: (@MainActor @Sendable (RoomPublicInformation?) -> Void)? = nil) throws {
+         authorizeMedia: (@MainActor @Sendable (ContinuousClock.Instant?, Int32?) -> Bool)? = nil,
+         onRoomInformation: (@MainActor @Sendable (RoomPublicInformation?) -> Void)? = nil, smoothJoin: SmoothJoinCallbacks? = nil) throws {
         self.baseURL = baseURL; self.login = login; self.admission = admission
         self.identity = identity
-        native = try MLSClient(identity: admission.identity)
+        self.smoothJoin = smoothJoin
+        native = try smoothJoin?.committed?.native ?? MLSClient(identity: admission.identity)
         self.onPause = onPause; self.onInstall = onInstall; self.onReady = onReady; self.onFailure = onFailure
         self.onPrepare = onPrepare; self.onSwitch = onSwitch; self.onRetire = onRetire
         self.onReconnect = onReconnect
@@ -167,7 +174,9 @@ final class GroupSession {
 
     func cancel() {
         onRoomInformation?(nil)
-        stopped = true; lease.revoke(); isReady = false; authorizeMedia?(nil, nil)
+        smoothJoin?.committed?.release(); smoothJoin?.committed = nil
+        joinRound?.release(); joinRound = nil
+        stopped = true; lease.revoke(); isReady = false; _ = authorizeMedia?(nil, nil)
         if closingKeys == nil {
             mediaLifetime &+= 1
             closingKeys = Task { [native] in try? await native.clear() }
@@ -205,6 +214,13 @@ final class GroupSession {
         try await pause(); wake()
     }
 
+    func invalidateRosterApproval() async throws {
+        guard !stopped, !preparedGroupID.isEmpty, preparedGroupID == current?.groupID else { return }
+        rosterApproved = false
+        blockCurrent(); needsRefresh = true
+        try await pause(); wake()
+    }
+
     private func wake() {
         wakeups.continuation.yield(())
         leaseWakeup?.yield(())
@@ -218,10 +234,11 @@ final class GroupSession {
     private func pause() async throws {
         onRoomInformation?(nil)
         mediaLifetime &+= 1
+        joinRound?.release(); joinRound = nil; promoting = false; rejectedJoin = nil
         rotationRetirement?.cancel(); rotationRetirement = nil
         activationComplete = false
         leaseRefreshRequested = false
-        lease.revoke(); isReady = false; installed = false; authorizeMedia?(nil, nil)
+        lease.revoke(); isReady = false; installed = false; _ = authorizeMedia?(nil, nil)
         keyLifetime = KeyLifetime(); candidateLifetime = KeyLifetime(); candidateStarted = nil; rotationRequested = false
         preparedGroupID = ""; confirmation = ""
         candidateEpoch = nil; candidateConfirmation = ""
@@ -289,7 +306,7 @@ final class GroupSession {
 
     private func resynchronize() async throws {
         guard let current, let transport else { throw CancellationError() }
-        do { try accept(await snapshot(makeRequest("snapshot", current))) }
+        do { try await accept(snapshot(makeRequest("snapshot", current))) }
         catch GroupRequestError.conflict(let code) {
             guard code == "GROUP_CHANGED" else { throw ClientFailure(.groupMembershipLost) }
             let next = try await configuration(transport)
@@ -298,30 +315,47 @@ final class GroupSession {
         }
     }
 
-    private func accept(_ snapshot: GroupSnapshot) throws {
+    private func accept(_ snapshot: GroupSnapshot) async throws {
         try Task.checkCancellation()
         if let pendingFailure { throw pendingFailure }
         guard !stopped, snapshot.roomID == admission.roomID, snapshot.protocolName == VoiceRooms.keyProtocol,
               snapshot.serverID == current?.serverID || current == nil,
               !snapshot.serverID.isEmpty, !snapshot.sessionID.isEmpty, snapshot.generation > 0, snapshot.revision > 0,
+              (0...1).contains(snapshot.firstSlot ?? 0), (snapshot.joinSource ?? 0) < snapshot.generation,
+              snapshot.joinSource != nil || (snapshot.firstSlot ?? 0) == 0,
               !snapshot.members.isEmpty, Set(snapshot.members.map(\.identity)).count == snapshot.members.count,
               snapshot.members.contains(where: { $0.identity == admission.identity }),
               snapshot.members.contains(where: { $0.identity == snapshot.leader }),
               ["collecting", "welcoming", "confirming", "ready"].contains(snapshot.phase) else {
             throw ClientFailure(.groupMembershipLost)
         }
-        if let current, snapshot.revision < current.revision ||
-            (snapshot.revision == current.revision && (snapshot.rotationRevision ?? 0) < (current.rotationRevision ?? 0)) { needsSnapshot = true; return }
-        if let current, snapshot.sessionID != current.sessionID || snapshot.generation < current.generation {
-            throw ClientFailure(.groupMembershipLost)
-        }
+        if let current, try snapshot.isStale(comparedTo: current) { needsSnapshot = true; return }
         guard hasCurrentIdentityAuthority, let policy = identityPolicy, snapshot.identityPolicy?.digest == policy.digest,
               let ownBinding, snapshot.members.contains(where: { $0.identity == admission.identity && $0.binding?.digest == ownBinding.digest }) else { throw V5IdentityError.changed }
         let ready = snapshot.phase == "ready"
+        let deadline = try V5Crypto.validateRoster(snapshot.members, policy: policy, groupID: snapshot.groupID, epoch: 0,
+                                                  confirmation: ready ? snapshot.confirmation : nil)
+        if let current, expectsPromotion(snapshot.generation, from: snapshot.joinSource), let joinRound {
+            do { try await promote(snapshot, from: current, round: joinRound); return }
+            catch {
+                // A valid commit can outlive the old lease or RTC connection. Rejoin by ordinary rekey.
+                if maySend && !(error is CancellationError) && !(error is URLError) && !(error is GroupRequestError) { throw error }
+                try await pause()
+                blockedGroupID = snapshot.groupID; needsRefresh = true
+            }
+        }
+        if let current, snapshot.generation != current.generation, !preparedGroupID.isEmpty {
+            // An HTTP snapshot can arrive before the corresponding watch notification.
+            try await pause()
+            try Task.checkCancellation()
+            if let pendingFailure { throw pendingFailure }
+        }
+        if let current, current.generation != snapshot.generation, snapshot.joinSource != nil {
+            // Joining an already-committed target without its candidate would reuse unknown MLS state.
+            blockedGroupID = snapshot.groupID; needsRefresh = true
+        }
         let firstReady = ready && !readiesVerified
-        readiesVerified = false
-        identityDeadline = try V5Crypto.validateRoster(snapshot.members, policy: policy, groupID: snapshot.groupID, epoch: 0,
-                                                       confirmation: ready ? snapshot.confirmation : nil)
+        identityDeadline = deadline
         readiesVerified = ready
         rosterApproved = try approveRoster?(snapshot.members) != nil
         current = snapshot
@@ -341,9 +375,11 @@ final class GroupSession {
                 guard let identity, let policy = config.identityPolicy else { throw V5IdentityError.notEnrolled }
                 let trusted = try identity.acceptRoomPolicy(policy, origin: policy.isMutual ? ServerAddress.identityOrigin(login.connection.passkeyOrigin) : ServerAddress.normalized(login.connection.apiURL), roomID: admission.roomID)
                 identityPolicy = trusted
-                ownBinding = try identity.entryBinding(login: login, admission: admission, mlsKey: publicKey, policy: trusted)
+                let entrant = smoothJoin?.committed.flatMap { $0.target.serverID == config.serverID && current == nil ? $0 : nil }
+                ownBinding = try entrant?.binding ?? identity.entryBinding(login: login, admission: admission, mlsKey: publicKey, policy: trusted)
                 try await native.authorize(policy: trusted, trustedOwner: trusted.isMutual ? "" : identity.roomPolicy(origin: trusted.origin, roomID: trusted.roomID).ownerKey, origin: trusted.origin, roomID: trusted.roomID)
                 smoothRotationEnabled = config.smoothRotation == true && onPrepare != nil && onSwitch != nil && onRetire != nil
+                smoothJoinEnabled = smoothRotationEnabled && config.smoothJoin == true && trusted.isMutual && smoothJoin != nil
                 current = nil; preparedGroupID = ""; confirmation = ""; requestedRevision = 0
                 requestedRotationRevision = 0
                 needsSnapshot = false; streamConnected = false
@@ -353,12 +389,28 @@ final class GroupSession {
                         var join = GroupRequest(roomID: admission.roomID, entryID: admission.entryID, serverID: config.serverID, operation: "join")
                         join.binding = ownBinding
                         if smoothRotationEnabled { join.smoothRotation = true }
+                        if smoothJoinEnabled { join.smoothJoin = true }
+                        if let entrant {
+                            guard smoothJoinEnabled, let smoothJoin else { throw ClientFailure(.groupProtocolMismatch) }
+                            join.operation = "snapshot"; join.sessionID = entrant.target.sessionID; join.generation = entrant.target.generation
+                            let state = try await snapshot(join)
+                            try entrant.validateCommit(state)
+                            try smoothJoin.adopt(state, entrant)
+                            try await accept(state)
+                            keyLifetime = entrant.lifetime; confirmation = entrant.confirmation
+                            preparedGroupID = state.groupID; keyEpoch = 0
+                            try await onInstall(native, state.members)
+                            try Task.checkCancellation()
+                            guard !mediaSuspended, preparedGroupID == state.groupID, pendingFailure == nil else { throw ClientFailure(.groupMembershipLost) }
+                            installed = true; entrant.release(); self.smoothJoin?.committed = nil
+                            break
+                        }
                         let joined = try await snapshot(join)
                         guard joined.serverID == config.serverID,
                               joined.members.contains(where: { $0.identity == admission.identity && $0.publicKey == publicKey }) else {
                             throw ClientFailure(.groupMembershipLost)
                         }
-                        try accept(joined); retriedJoinConfiguration = false; break
+                        try await accept(joined); retriedJoinConfiguration = false; break
                     } catch GroupRequestError.conflict("GROUP_CHANGED") {
                         // The coordinator may restart while the media handshake is in flight.
                         guard !retriedJoinConfiguration else { throw ClientFailure(.groupMembershipLost) }
@@ -383,7 +435,7 @@ final class GroupSession {
             }
         } catch {
             if !stopped && !(error is CancellationError) {
-                stopped = true; lease.revoke(); isReady = false; authorizeMedia?(nil, nil); watchdog?.cancel(); activation?.cancel()
+                stopped = true; lease.revoke(); isReady = false; _ = authorizeMedia?(nil, nil); watchdog?.cancel(); activation?.cancel()
                 try? await native.clear()
                 await onFailure(pendingFailure ?? ClientFailure.capture(error, fallback: .groupCryptoFailed))
             }
@@ -494,12 +546,14 @@ final class GroupSession {
             try await pause(); return true
         }
         guard isReady && activationComplete else { return false }
-        return try await processRotation(state)
+        if state.rotation?.phase == "switching", state.joinCandidate != nil, try await processJoin(state) { return true }
+        if try await processRotation(state) { return true }
+        return state.rotation == nil ? try await processJoin(state) : false
     }
 
     @discardableResult
     private func perform(_ request: GroupRequest) async throws -> Bool {
-        do { try accept(await snapshot(request)); return true }
+        do { try await accept(snapshot(request)); return true }
         catch GroupRequestError.conflict(let code) {
             guard code == "GROUP_CHANGED" || code == "GROUP_CONFLICT" else { throw ClientFailure(.groupMembershipLost) }
             needsSnapshot = true
@@ -513,6 +567,12 @@ final class GroupSession {
         guard smoothRotationEnabled, let onPrepare, let onSwitch, let onRetire else { return false }
         guard let rotation = state.rotation else {
             guard (state.keyEpoch ?? 0) == keyEpoch else { throw ClientFailure(.groupConfirmationMismatch) }
+            if candidateEpoch != nil && !candidateActivated {
+                try await native.discardStaged()
+                if candidateInstalled, let epoch = candidateEpoch { try await onRetire(state.slot(for: epoch)) }
+                candidateEpoch = nil; candidateStarted = nil; candidateLifetime = KeyLifetime()
+                candidateInstalled = false; candidateConfirmed = false; candidateConfirmation = ""
+            }
             if candidateActivated, let epoch = candidateEpoch {
                 let lifetime = mediaLifetime, groupID = state.groupID
                 candidateEpoch = nil; candidateConfirmation = ""
@@ -524,7 +584,7 @@ final class GroupSession {
                         try await Task.sleep(for: .seconds(1))
                         guard let self, !stopped, isReady, mediaLifetime == lifetime,
                               current?.groupID == groupID, keyEpoch == epoch else { return }
-                        try await onRetire(Int32((epoch - 1) % 2))
+                        try await onRetire(state.slot(for: epoch - 1))
                     } catch { if !Task.isCancelled { await self?.workerFailed(error) } }
                 }
             }
@@ -534,8 +594,7 @@ final class GroupSession {
               ["collecting", "welcoming", "confirming", "ready", "switching"].contains(rotation.phase),
               rotation.members.count == state.members.count,
               Set(rotation.members.map(\.identity)).count == rotation.members.count,
-              Dictionary(uniqueKeysWithValues: rotation.members.map { ($0.identity, $0.publicKey) }) ==
-                Dictionary(uniqueKeysWithValues: state.members.map { ($0.identity, $0.publicKey) }) else { throw ClientFailure(.groupConfirmationMismatch) }
+              Set(rotation.members.compactMap { $0.binding?.digest }) == state.rosterBindings else { throw ClientFailure(.groupConfirmationMismatch) }
         guard let policy = identityPolicy else { throw V5IdentityError.untrusted }
         _ = try V5Crypto.validateRoster(rotation.members, policy: policy, groupID: rotation.groupID(in: state), epoch: rotation.epoch)
         guard let approval = try approveRoster?(rotation.members) else { throw V5IdentityError.untrusted }
@@ -573,7 +632,7 @@ final class GroupSession {
             guard valid() else { return false }
             guard candidateConfirmation == rotation.confirmation else { throw ClientFailure(.groupConfirmationMismatch) }
             if !candidateInstalled {
-                do { try await onPrepare(native, rotation.members, rotation.keyIndex) }
+                do { try await onPrepare(native, rotation.members, state.slot(for: rotation.epoch)) }
                 catch {
                     if !valid() { return false }
                     if error is CancellationError { throw ClientFailure(.groupCryptoFailed) }
@@ -589,7 +648,7 @@ final class GroupSession {
         if rotation.phase == "switching", !candidateActivated {
             _ = try V5Crypto.validateRoster(rotation.members, policy: policy, groupID: rotation.groupID(in: state), epoch: rotation.epoch, confirmation: candidateConfirmation)
             guard candidateInstalled, candidateConfirmed, rotation.confirmation == candidateConfirmation else { throw ClientFailure(.groupConfirmationMismatch) }
-            do { try await onSwitch(rotation.keyIndex) }
+            do { try await onSwitch(state.slot(for: rotation.epoch)) }
             catch {
                 if !valid() { return false }
                 if error is CancellationError { throw ClientFailure(.groupCryptoFailed) }
@@ -612,13 +671,96 @@ final class GroupSession {
             keyLifetime = candidateLifetime; candidateStarted = nil; rotationRequested = false
             // Capture can use the remaining membership lease. Only the reply
             // to a lease for this epoch can open its voice receive slot.
-            authorizeMedia?(sendingDeadline, nil)
+            guard grantMediaLease(voiceKeyIndex: nil) else { try await networkLost(); return true }
             candidateActivated = true; leaseRefreshRequested = true; leaseWakeup?.yield(())
             // An old-epoch HTTP response must not block the first new lease.
             leaseRequest?.cancel()
             return true
         }
         return false
+    }
+
+    private func expectsPromotion(_ generation: UInt64?, from source: UInt64?) -> Bool {
+        guard let p = joinRound, p.acknowledged, let current else { return false }
+        return generation == p.target.generation && source == current.generation && source == p.target.base
+    }
+
+    private func discardJoin() async throws {
+        guard let round = joinRound else { return }
+        joinRound = nil; round.release()
+        if !round.package.isEmpty { try await native.discardStaged() }
+    }
+
+    private func processJoin(_ state: GroupSnapshot) async throws -> Bool {
+        guard smoothJoinEnabled, let smoothJoin, let policy = identityPolicy, let binding = ownBinding,
+              let identity, let transport else { return false }
+        guard let c = state.joinCandidate, c.phase != "fallback" else { try await discardJoin(); return false }
+        guard rejectedJoin != c.generation else { return false }
+        if joinRound?.target.generation != c.generation { try await discardJoin() }
+        let lifetime = mediaLifetime
+        let next: GroupRequest?
+        do {
+            if joinRound == nil {
+                rotationRetirement?.cancel(); rotationRetirement = nil
+                joinRound = try SmoothJoinRound(roomID: state.roomID, serverID: state.serverID, sessionID: state.sessionID, base: state.generation,
+                                                candidate: c, policy: policy, binding: binding, native: native, social: smoothJoin.social, device: identity, resident: true)
+            }
+            guard let round = joinRound else { return false }
+            next = try await round.step(c, entryID: admission.entryID, current: state)
+        } catch {
+            guard mediaLifetime == lifetime, !stopped else { return false }
+            rejectedJoin = c.generation
+            try await discardJoin()
+            var abort = makeRequest("admit_abort", state); abort.joinGeneration = c.generation
+            _ = try? await transport.admissionAction(abort)
+            needsSnapshot = true; return true
+        }
+        guard mediaLifetime == lifetime, maySend, !needsRefresh, let next else { return false }
+        do { _ = try await transport.admissionAction(next) }
+        catch is URLError { }
+        catch GroupRequestError.conflict { }
+        needsSnapshot = true; return true
+    }
+
+    private func promote(_ next: GroupSnapshot, from old: GroupSnapshot, round: SmoothJoinRound) async throws {
+        guard let transport, let smoothJoin, !promoting, maySend else { throw CancellationError() }
+        promoting = true
+        defer { promoting = false }
+        let lifetime = mediaLifetime
+        let validOld: @MainActor () -> Bool = { self.joinRound === round && self.mediaLifetime == lifetime && self.current?.groupID == old.groupID
+            && self.maySend && self.requestedRevision <= next.revision && !self.needsRefresh }
+        try round.validateCommit(next)
+        var request = makeRequest("lease", next)
+        request.confirmation = next.confirmation; request.revision = next.revision; request.keyEpoch = 0
+        let (pulse, started) = try await transport.pulse(request)
+        try pulse.validate(expected: next, grantingLease: true, expectedKeyEpoch: 0)
+        try round.validateCommit(next)
+        var newLease = MediaLease()
+        try newLease.renew(requestStartedAt: started, milliseconds: pulse.leaseMS)
+        let hard = ContinuousClock.now.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds(staged: true)))
+        let identityExpiry = try V5Crypto.validateRoster(next.members, policy: round.policy, groupID: next.groupID, epoch: 0, confirmation: next.confirmation)
+        guard let expiry = round.consents.values.map(\.expires).min(),
+              let authority = round.social.sendingDeadline, let newDeadline = newLease.deadline else { throw V5IdentityError.expired }
+        let deadline = min(newDeadline, hard, authority, .now.advanced(by: .seconds(min(Double(min(expiry, identityExpiry)), login.expiresAt.timeIntervalSince1970) - Date().timeIntervalSince1970)))
+        let valid: @MainActor () -> Bool = { validOld() && deadline > .now && (try? round.locallyApproved(next.members)) == true }
+        guard valid() else { throw CancellationError() }
+        try await native.activateStaged(groupID: next.groupID)
+        guard valid() else { throw CancellationError() }
+        try await smoothJoin.handoff(native, next, deadline, valid)
+        guard valid() else { throw CancellationError() }
+        try smoothJoin.adopt(next, round)
+        mediaLifetime &+= 1; current = next; preparedGroupID = next.groupID
+        identityDeadline = identityExpiry; rosterApproved = true; readiesVerified = true
+        keyEpoch = 0; keyLifetime = round.lifetime; lease = newLease; confirmation = round.confirmation
+        installed = true; isReady = true; activationComplete = true; rotationRequested = false
+        rotationRetirement?.cancel(); rotationRetirement = nil
+        joinRound = nil; rejectedJoin = nil; round.release()
+        leaseRefreshRequested = true; leaseRequest?.cancel()
+        needsSnapshot = requestedRevision > next.revision || requestedRotationRevision > (next.rotationRevision ?? 0)
+        smoothJoin.didHandoff(next)
+        activate(next.members)
+        publishInformation(next.roomInformation, state: next, started: next.requestStartedAt ?? started)
+        wake()
     }
 
     private func startWorkers(_ config: GroupConfiguration, publicKey: String) {
@@ -644,7 +786,7 @@ final class GroupSession {
                 do {
                     guard let self, !stopped, !Task.isCancelled else { return }
                     guard ContinuousClock.now >= next || leaseRefreshRequested else { continue }
-                    guard pendingFailure == nil, streamConnected, !mediaSuspended, !needsRefresh,
+                    guard pendingFailure == nil, !promoting, streamConnected, !mediaSuspended, !needsRefresh,
                           installed, readiesVerified, let state = current, state.phase == "ready", !state.suspended, blockedGroupID != state.groupID,
                           requestedRevision <= state.revision, let transport else { continue }
                     leaseRefreshRequested = false
@@ -655,12 +797,17 @@ final class GroupSession {
                     if smoothRotationEnabled { request.keyEpoch = requestedEpoch }
                     let (reply, started) = try await retry { try await requestLease(request, transport: transport) }
                     try Task.checkCancellation()
+                    guard !promoting, lifetime == mediaLifetime, current?.groupID == state.groupID, requestedEpoch == keyEpoch else { continue }
+                    if reply.leaseMS == 0, expectsPromotion(reply.generation, from: reply.joinSource) {
+                        try await observe(reply, expected: state, grantingLease: false, requestStartedAt: started); continue
+                    }
                     try await observe(reply, expected: state, grantingLease: true, expectedKeyEpoch: requestedEpoch, requestStartedAt: started)
-                    guard lifetime == mediaLifetime, pendingFailure == nil, hasCurrentIdentityAuthority, identityDeadline > Int64(Date().timeIntervalSince1970),
+                    guard !promoting, lifetime == mediaLifetime, pendingFailure == nil, hasCurrentIdentityAuthority, identityDeadline > Int64(Date().timeIntervalSince1970),
                           requestedEpoch == keyEpoch, current?.groupID == state.groupID, current?.revision == reply.revision,
                           readiesVerified, rosterApproved, !needsRefresh, blockedGroupID != state.groupID,
                           requestedRevision <= reply.revision, !mediaSuspended, streamConnected,
                           installed, !reply.suspended, reply.phase == "ready", reply.leaseMS > 0 else { continue }
+                    if isReady && !lease.isValid() { try await networkLost(); continue }
                     try lease.renew(requestStartedAt: started, milliseconds: reply.leaseMS)
                     guard lease.isValid() else { try await networkLost(); continue }
                     // Rotation can truncate a lease below the usual 3 seconds.
@@ -669,7 +816,7 @@ final class GroupSession {
                     next = min(next, started.advanced(by: .milliseconds(reply.leaseMS / 3)))
                     let firstLease = !isReady
                     isReady = true; transitionStarted = nil
-                    authorizeMedia?(sendingDeadline, Int32(requestedEpoch % 2))
+                    guard grantMediaLease(voiceKeyIndex: state.slot(for: requestedEpoch)) else { try await networkLost(); continue }
                     if firstLease { activate(state.members) }
                 } catch GroupRequestError.conflict {
                     self?.needsSnapshot = true; self?.wake()
@@ -691,12 +838,12 @@ final class GroupSession {
                         try Task.checkCancellation()
                         if event.name == "revoked" { throw ClientFailure(.groupMembershipLost) }
                         guard event.name == "state" else { throw ClientFailure(.invalidGroupResponse) }
-                        struct Change: Decodable { let room_id: String; let server_id: String; let revision: UInt64; let rotation_revision: UInt64? }
+                        struct Change: Decodable { let room_id: String; let server_id: String; let revision: UInt64; let rotation_revision: UInt64?; let generation: UInt64?; let join_source: UInt64? }
                         let change = try JSONDecoder().decode(Change.self, from: event.data)
                         guard change.room_id == admission.roomID, change.server_id == state.serverID, change.revision > 0 else { throw ClientFailure(.invalidGroupResponse) }
                         if failures > 0 { onReconnect?() }
                         failures = 0; streamConnected = true
-                        try await changed(change.revision, rotationRevision: change.rotation_revision ?? 0); wake()
+                        try await changed(change.revision, rotationRevision: change.rotation_revision ?? 0, generation: change.generation, source: change.join_source); wake()
                     }
                     throw URLError(.networkConnectionLost)
                 } catch {
@@ -729,7 +876,7 @@ final class GroupSession {
            (reply.rotationRevision ?? 0) == (current.rotationRevision ?? 0) {
             publishInformation(reply.roomInformation, state: current, started: requestStartedAt)
         }
-        try await changed(reply.revision, rotationRevision: reply.rotationRevision ?? 0)
+        try await changed(reply.revision, rotationRevision: reply.rotationRevision ?? 0, generation: reply.generation, source: reply.joinSource)
     }
 
     private func publishInformation(_ information: GroupRoomInformation?, state: GroupSnapshot, started: ContinuousClock.Instant) {
@@ -740,13 +887,13 @@ final class GroupSession {
                                                 unavailable: state.suspended))
     }
 
-    private func changed(_ revision: UInt64, rotationRevision: UInt64 = 0) async throws {
+    private func changed(_ revision: UInt64, rotationRevision: UInt64 = 0, generation: UInt64? = nil, source: UInt64? = nil) async throws {
         guard let current else { return }
         let authorizationChanged = revision > current.revision
         guard authorizationChanged || rotationRevision > (current.rotationRevision ?? 0) else { return }
         requestedRevision = max(requestedRevision, revision)
         requestedRotationRevision = max(requestedRotationRevision, rotationRevision); needsSnapshot = true
-        if isReady && authorizationChanged { blockCurrent(); try await pause() }
+        if isReady && authorizationChanged && !expectsPromotion(generation, from: source) { blockCurrent(); try await pause() }
         wake()
     }
 
@@ -754,7 +901,7 @@ final class GroupSession {
         guard !Task.isCancelled, !stopped else { return }
         if case GroupRequestError.conflict = error { needsSnapshot = true; wake(); return }
         if pendingFailure == nil { pendingFailure = ClientFailure.capture(error, fallback: .groupConnectionLost) }
-        lease.revoke(); isReady = false; authorizeMedia?(nil, nil); wake()
+        lease.revoke(); isReady = false; _ = authorizeMedia?(nil, nil); wake()
         if failurePause == nil {
             // Retire actual media immediately, even while the coordinator is
             // awaiting an untrusted server. A separate task avoids waiting for
@@ -812,7 +959,13 @@ final class GroupSession {
                 try Task.checkCancellation(); try await onReady(members)
                 try Task.checkCancellation(); activationComplete = true; wake()
             }
+            catch is CancellationError where !maySend { /* The retired round will be rebuilt. */ }
             catch { await workerFailed(error) }
         }
+    }
+
+    private func grantMediaLease(voiceKeyIndex: Int32?) -> Bool {
+        guard let deadline = sendingDeadline else { return false }
+        return authorizeMedia?(deadline, voiceKeyIndex) ?? true
     }
 }

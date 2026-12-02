@@ -14,9 +14,10 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     private var mediaReady = false
     private var keyLifetime: UInt64 = 0
     var supportsSmoothRotation: Bool { true }
+    private var changingMembership = false
     private var identities = Set<String>()
     private var gate = CallMediaGate()
-    private let contentGate = MediaContentGate()
+    private var contentGate = MediaContentGate()
     private var pendingProvider: BaseKeyProvider?
     private var stagedDeadline: ContinuousClock.Instant?
     private var microphoneRequested = false
@@ -78,14 +79,15 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 
-    func authorizeMedia(until deadline: ContinuousClock.Instant?, voiceKeyIndex: Int32?) {
-        if deadline == nil { contentGate.revoke(); return }
+    func authorizeMedia(until deadline: ContinuousClock.Instant?, voiceKeyIndex: Int32?) -> Bool {
+        if deadline == nil { suspendSending(); return true }
         guard contentGate.authorize(until: deadline) else {
-            gate.revoke(); event(.failed(ClientFailure(.invalidMediaLease))); return
+            suspendSending(); return false
         }
         if let voiceKeyIndex {
             (pendingProvider ?? room.e2eeManager?.keyProvider)?.chirpAuthorizeVoiceKeyIndex(voiceKeyIndex)
         }
+        return true
     }
 
     func invalidate() {
@@ -101,7 +103,12 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         mixing?.cancel(); encryption = [:]; failedSubscriptions = []
     }
 
-    func suspendSending() { mediaReady = false; gate.revoke(); contentGate.revoke() }
+    func suspendSending() {
+        mediaReady = false
+        contentGate.revoke()
+        gate.revoke()
+        revokeMicrophone()
+    }
 
     func stop() async {
         if let stopping { await stopping.value; return }
@@ -122,9 +129,8 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     func pause() async throws {
         try check()
         keyLifetime &+= 1
-        mediaReady = false; gate.revoke(); contentGate.revoke()
+        suspendSending()
         pendingProvider = nil; stagedDeadline = nil
-        captureProcessor?.resetGate()
         // Retire cryptographic sending before any device/signaling operation
         // that can fail or wait. Muting alone cannot be the security boundary.
         guard let manager = room.e2eeManager else {
@@ -136,10 +142,13 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         collectVoiceTiming()
         await manager.chirpReplaceKeyProvider(Self.emptyKeyProvider(contentGate))
         try check()
-        _ = try await room.localParticipant.setMicrophone(enabled: false)
+        try await releaseMicrophone()
     }
 
     func installKeys(_ native: MLSClient, members: [MLSPeer]) async throws {
+        try await installKeys(native, members: members, firstSlot: 0)
+    }
+    func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws {
         try check()
         keyLifetime &+= 1
         let lifetime = keyLifetime
@@ -148,19 +157,23 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         encryption = [:]
         let started = ContinuousClock.now
         let hardDeadline = started.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds()))
-        let provider = Self.emptyKeyProvider(contentGate)
+        // Old capture callbacks and their DSP history remain bound to the revoked gate.
+        let nextGate = MediaContentGate()
+        let provider = Self.emptyKeyProvider(nextGate)
+        provider.setCurrentKeyIndex(firstSlot)
         defer { if pendingProvider !== provider { provider.chirpRetireKeys() } }
         for member in members {
             var key = try await native.senderKey(for: member.identity)
             defer { key.resetBytes(in: 0..<key.count) }
             try check()
             guard keyLifetime == lifetime else { throw CancellationError() }
-            provider.setKey(keyData: key, participantId: member.identity, index: 0)
+            provider.setKey(keyData: key, participantId: member.identity, index: firstSlot)
         }
         guard room.e2eeManager != nil, hardDeadline > .now else { throw ClientFailure(.secureConnectionNotReady) }
         // The SDK retains existing subscriptions through rekey. Keep the new
         // provider off their receivers until the first verified lease arrives.
         pendingProvider = provider
+        contentGate = nextGate
         gate.revoke(); gate = CallMediaGate()
         identities = Set(members.map(\.identity))
         contentGate.install(keyDeadline: hardDeadline) { provider.chirpRetireKeys() }
@@ -228,28 +241,79 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         self.stagedDeadline = nil
     }
 
+    func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws {
+        try check()
+        let next = Set(state.members.map(\.identity)), additional = next.subtracting(identities)
+        guard !changingMembership, !changingAudio, isConnected, identities.isSubset(of: next), additional.count == 1, let entrant = additional.first,
+              let manager = room.e2eeManager, mediaReady, authorized(), let oldLease = contentGate.leaseDeadline else { throw CancellationError() }
+        let provider = manager.keyProvider, previous = provider.getCurrentKeyIndex(), index = state.slot(for: 0)
+        guard index == (previous ^ 1) else { throw ClientFailure(.groupConfirmationMismatch) }
+        changingMembership = true
+        defer { changingMembership = false }
+        let began = ContinuousClock.now
+        let hard = began.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds()))
+        var keys: [String: Data] = [:]
+        defer { for id in Array(keys.keys) { keys[id]?.resetBytes(in: 0..<32) } }
+        for peer in state.members { keys[peer.identity] = try await native.senderKey(for: peer.identity) }
+        let publication = room.localParticipant.audioTracks.first as? LocalTrackPublication
+        let track = publication?.track as? LocalAudioTrack
+        let recording = microphoneRequested
+        do {
+            guard authorized(), contentGate.permitsReceiving() else { throw CancellationError() }
+            gate.revoke(); contentGate.microphone(false)
+            captureProcessor?.retire()
+            if recording {
+                guard track != nil, let captureProcessor else { throw CancellationError() }
+                try await captureProcessor.waitForRetiredCapture(until: min(oldLease, deadline))
+            }
+            if let track { try await track.chirpSetMembershipEncoding(false, recording: recording) }
+            guard authorized(), manager.chirpStageKeys(keys, index: index, using: provider, adding: entrant),
+                  await manager.chirpActivateKeyIndex(index, using: provider, replacing: publication) else { throw CancellationError() }
+            provider.chirpExpireKeyIndex(previous, at: min(oldLease, began.advanced(by: .seconds(1))))
+            guard authorized(), contentGate.handoff(keyDeadline: hard, lease: deadline) else { throw CancellationError() }
+            provider.chirpAuthorizeVoiceKeyIndex(index)
+            configureCaptureProcessing(preset)
+            if let track {
+                try await track.chirpSetMembershipEncoding(true, recording: microphoneRequested && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+            }
+            guard authorized(), contentGate.permitsReceiving() else { throw CancellationError() }
+            identities = next; gate = CallMediaGate()
+            contentGate.microphone(microphoneRequested && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        } catch { suspendSending(); throw error }
+    }
+
     func retireKeys(index: Int32) throws {
         try check()
         guard mediaReady, let manager = room.e2eeManager,
               manager.chirpRetireKeyIndex(index, using: manager.keyProvider) else { throw CancellationError() }
     }
 
+    func revokeMicrophone() {
+        microphoneRequested = false
+        contentGate.microphone(false)
+        captureProcessor?.resetGate()
+    }
+
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
         try check()
         if !enabled {
-            microphoneRequested = false
-            contentGate.microphone(false)
-            captureProcessor?.resetGate()
+            revokeMicrophone()
             _ = try await room.localParticipant.setMicrophone(enabled: false)
             publishParticipants()
             return
         }
-        guard mediaReady, !audioSuspended, authorized() else { throw ClientFailure(.secureConnectionNotReady) }
+        let captureGate = contentGate
+        let canCapture: @MainActor () -> Bool = {
+            self.mediaReady && !self.changingMembership && !self.audioSuspended && captureGate === self.contentGate
+                && captureGate.permitsReceiving() && authorized()
+        }
+        guard canCapture() else { throw CancellationError() }
+        if microphoneRequested && captureGate.permitsCapture() { return }
         do {
-            try await enableMicrophone(authorized: authorized)
+            try await enableMicrophone(authorized: canCapture)
         } catch {
-            microphoneRequested = false
-            contentGate.microphone(false)
+            captureGate.microphone(false)
+            guard !Task.isCancelled, canCapture() else { throw CancellationError() }
             #if os(iOS)
             if let interruption = Self.audioInterruption(for: error) {
                 emit(.audioSystem(interruption))
@@ -261,8 +325,6 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     }
 
     private func enableMicrophone(authorized: @MainActor () -> Bool) async throws {
-        microphoneRequested = true
-        contentGate.microphone(true)
         changingAudio = true
         defer { changingAudio = false }
         configureCaptureProcessing(preset)
@@ -275,6 +337,8 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             try check()
             guard authorized() else { throw CancellationError() }
             try await track.mute()
+            try check()
+            guard authorized() else { throw CancellationError() }
             publication = try await room.localParticipant.publish(audioTrack: track)
         }
         do {
@@ -294,6 +358,8 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             try await AudioPresetRuntime.waitUntilApplied(preset)
             try check()
             guard mediaReady, authorized() else { throw CancellationError() }
+            microphoneRequested = true
+            contentGate.microphone(true)
             emit(.audioStatus("已生效：\(preset.title)"))
             publishParticipants()
         } catch {
@@ -671,7 +737,7 @@ extension CallDependencies {
     }
 
     static func liveKit(identity: DeviceIdentityStore) -> CallDependencies {
-        return CallDependencies(identity: identity, validateRoomIdentity: { login, roomID in
+        return CallDependencies(identity: identity, supportsSmoothJoin: true, validateRoomIdentity: { login, roomID in
             let device = try identity.requireDevice()
             guard login.deviceIdentity == device else { throw V5IdentityError.wrongDevice }
             try V5RoomPolicy.mutual(origin: ServerAddress.identityOrigin(login.connection.passkeyOrigin), roomID: roomID).allows(device)
@@ -681,14 +747,10 @@ extension CallDependencies {
         }, makeAPI: { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) },
         makeMedia: { LiveKitCallMedia(preset: $0, event: $1) },
         makeGroup: { login, admission, callbacks in
-            try GroupSession(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission,
-                identity: identity,
-                onPause: callbacks.pause, onInstall: callbacks.install, onReady: callbacks.ready, onFailure: callbacks.failed,
-                onPrepare: callbacks.prepare, onSwitch: callbacks.switchKeys, onRetire: callbacks.retireKeys, onReconnect: callbacks.reconnected,
-                approveRoster: callbacks.approveRoster, authorizationDeadline: callbacks.authorizationDeadline, authorizeMedia: callbacks.authorizeMedia,
-                onRoomInformation: callbacks.roomInformation)
+            try GroupSession(login: login, admission: admission, identity: identity, callbacks: callbacks)
         }, validateAudioPreset: { try await AudioPresetRuntime.validate($0) }, makeAudio: { LiveKitAudioHardware() },
-        requestMicrophoneAccess: { await MicrophoneAuthorization.request() })
+        requestMicrophoneAccess: { await MicrophoneAuthorization.request() },
+        microphoneAccessGranted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized })
     }
 }
 

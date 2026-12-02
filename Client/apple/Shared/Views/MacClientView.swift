@@ -140,7 +140,7 @@ struct MacClientView: View {
                 if call.hasSession || call.isBusy {
                     Button { selection = .room(call.currentRoomID ?? directory.defaultRoomID) } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            ConnectionStatusLabel(call: call)
+                            ConnectionStatusLabel(call: call, roomID: call.currentRoomID)
                             Text(call.roomDisplayName).font(.caption).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -216,9 +216,11 @@ struct MacClientView: View {
     private var callStatus: some View {
         HStack(alignment: .firstTextBaseline, spacing: ChirpTheme.Space.sm) {
             if call.hasSession || call.isBusy || call.preparingRoomID != nil {
-                ConnectionStatusLabel(call: call)
-                MessageText(!isCurrent ? "正在与\(call.roomDisplayName)通话" : call.microphoneSummary)
-                    .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                ConnectionStatusLabel(call: call, roomID: selectedRoom.roomID)
+                if call.hasSession {
+                    MessageText(!isCurrent ? "正在与\(call.roomDisplayName)通话" : call.microphoneSummary)
+                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                }
             } else {
                 MessageLabel("以静音状态加入", systemImage: "mic.slash")
                     .font(.caption).foregroundStyle(ChirpTheme.secondary)

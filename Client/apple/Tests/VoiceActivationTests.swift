@@ -69,3 +69,56 @@ import Testing
         }
     }
 }
+
+#if !SWIFT_PACKAGE
+@Test @MainActor func pausedSamplesAndRetiredCaptureCallbacksStaySilentAfterRekey() async throws {
+    let control = VoiceActivationControl()
+    func processor(for gate: MediaContentGate, reusing previous: CaptureAudioProcessor? = nil) -> CaptureAudioProcessor {
+        let processor = CaptureAudioProcessor.configure(for: .appleOnly, voiceActivation: control, reusing: previous,
+                                                        authorization: gate) { failure in Issue.record("Capture failed: \(failure)") }
+        processor.audioProcessingInitialize(sampleRate: 48_000, channels: 1)
+        return processor
+    }
+    func frame(_ sample: Float, through processor: CaptureAudioProcessor) -> Set<Float> {
+        var pcm = [Float](repeating: sample, count: 480)
+        pcm.withUnsafeMutableBufferPointer { buffer in
+            processor.process(frames: buffer.count, channels: 1) { _ in buffer.baseAddress! }
+        }
+        return Set(pcm)
+    }
+    let old = MediaContentGate()
+    old.install(keyDeadline: .now.advanced(by: .seconds(120)))
+    let first = processor(for: old)
+    defer { CaptureAudioProcessor.remove(first) }
+    try #require(old.authorize(until: .now.advanced(by: .seconds(3))))
+    old.microphone(true)
+    #expect(frame(100, through: first) == [100])
+    old.revoke()
+    #expect(frame(200, through: first) == [0])
+
+    let current = MediaContentGate()
+    current.install(keyDeadline: .now.advanced(by: .seconds(120)))
+    let resumed = processor(for: current, reusing: first)
+    defer { CaptureAudioProcessor.remove(resumed) }
+    #expect(resumed !== first)
+    #expect(frame(200, through: resumed) == [0])
+    try #require(current.authorize(until: .now.advanced(by: .seconds(3))))
+    #expect(frame(200, through: resumed) == [0])
+    current.microphone(true)
+    #expect(frame(200, through: first) == [0])
+    #expect(frame(300, through: resumed) == [300])
+
+    // A membership handoff keeps the receive gate and installs a fresh capture delegate.
+    resumed.retire()
+    await #expect(throws: CancellationError.self) { try await resumed.waitForRetiredCapture(until: .now) }
+    #expect(frame(350, through: resumed) == [0])
+    try await resumed.waitForRetiredCapture(until: .now.advanced(by: .seconds(1)))
+    try #require(current.handoff(keyDeadline: .now.advanced(by: .seconds(120)), lease: .now.advanced(by: .seconds(3))))
+    let promoted = processor(for: current, reusing: resumed)
+    defer { CaptureAudioProcessor.remove(promoted) }
+    #expect(promoted !== resumed && current.permitsReceiving() && !current.permitsCapture())
+    current.microphone(true)
+    #expect(frame(400, through: resumed) == [0])
+    #expect(frame(500, through: promoted) == [500])
+}
+#endif
