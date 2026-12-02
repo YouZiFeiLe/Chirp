@@ -68,20 +68,23 @@ func TestDefaultClientPoliciesRequireCurrentBuild(t *testing.T) {
 	db := openTestStore(t)
 	for _, platform := range []string{"ios", "macos", WindowsClientPlatform, AndroidClientPlatform} {
 		t.Run(platform, func(t *testing.T) {
-			current := latestTestClient(t, db, platform)
+			current := ClientIdentity{Platform: platform, Version: "2026.12.2", Build: 5}
 			policy, err := db.CheckClientVersion(t.Context(), current)
-			if err != nil || policy.MinimumVersion != current.Version || policy.MinimumBuild != current.Build {
-				t.Fatal("fresh policy must start at the current release", policy, err)
+			if err != nil {
+				t.Fatalf("default policy rejected %+v: %v", current, err)
 			}
-			previous := current
-			if previous.Build > 1 {
-				previous.Build--
-			} else {
-				previous.Version = "0.0.0"
+			if policy.MinimumVersion != current.Version || policy.MinimumBuild != current.Build ||
+				policy.LatestVersion != current.Version || policy.LatestBuild != current.Build {
+				t.Fatalf("want latest and minimum %+v, got %+v", current, policy)
 			}
-			_, err = db.CheckClientVersion(t.Context(), previous)
-			if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy != policy {
-				t.Fatalf("expected update for %+v, got %v", previous, err)
+			for _, older := range []ClientIdentity{
+				{Platform: platform, Version: current.Version, Build: current.Build - 1},
+				{Platform: platform, Version: "2026.12.1", Build: MaxClientBuild},
+			} {
+				_, err := db.CheckClientVersion(t.Context(), older)
+				if update, ok := errors.AsType[*ClientUpdateRequired](err); !ok || update.Policy != policy {
+					t.Fatalf("expected update for %+v, got %v", older, err)
+				}
 			}
 		})
 	}
