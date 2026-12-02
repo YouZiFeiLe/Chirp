@@ -244,9 +244,9 @@ private struct RoomPublicInformationContent: View {
         #if os(iOS)
         if audioInterruption != nil { return "收听恢复后，可手动打开麦克风。" }
         #endif
-        if trust == .rebuilding { return "全员核验完成，正在建立新的加密密钥，保持静音。" }
+        if trust == .rebuilding { return "全员核验完成，正在建立新的加密密钥，语音发送已暂停。" }
         guard fresh else { return "暂时无法确认最新进度，正在重新同步。" }
-        guard locallyReady else { return "全员核验完成，正在建立新的加密密钥，保持静音。" }
+        guard locallyReady else { return "全员核验完成，正在建立新的加密密钥，语音发送已暂停。" }
         return trust == .solo ? "这里暂时只有你，朋友加入后就能开聊。" : "当前所有参与设备已互认，可信加密语音已就绪。"
     }
 

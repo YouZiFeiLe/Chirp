@@ -13,7 +13,8 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
                           reusing processor: CaptureAudioProcessor?, authorization: MediaContentGate? = nil,
                           onFailure: @escaping @MainActor @Sendable (ClientFailure) -> Void) -> CaptureAudioProcessor {
         let next: CaptureAudioProcessor
-        if let processor, processor.usesRNNoise == preset.usesRNNoise, processor.voiceActivation === voiceActivation, processor.authorization === authorization {
+        if let processor, !processor.retired.load(ordering: .acquiring), processor.usesRNNoise == preset.usesRNNoise,
+           processor.voiceActivation === voiceActivation, processor.authorization === authorization {
             next = processor
         } else {
             next = CaptureAudioProcessor(usesRNNoise: preset.usesRNNoise, voiceActivation: voiceActivation, authorization: authorization, onFailure: onFailure)
@@ -51,6 +52,17 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
     private let usesRNNoise: Bool
     private let voiceActivation: VoiceActivationControl
     private let authorization: MediaContentGate?
+    private let retired = Atomic(false)
+    private let drained = Atomic(false)
+    func retire() { retired.store(true, ordering: .releasing) }
+
+    func waitForRetiredCapture(until deadline: ContinuousClock.Instant) async throws {
+        while !drained.load(ordering: .acquiring) {
+            guard .now < deadline else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     private let resetGeneration = Atomic<UInt64>(0)
     private var appliedResetGeneration: UInt64 = 0
     private var pipeline: CaptureAudioPipeline?
@@ -91,13 +103,26 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
     }
 
     func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        process(frames: audioBuffer.frames, channels: audioBuffer.channels, channelData: audioBuffer.rawBuffer(forChannel:))
+    }
+
+    func process(frames: Int, channels: Int, channelData: (Int) -> UnsafeMutablePointer<Float>) {
+        func silence() {
+            for channel in 0..<channels { channelData(channel).update(repeating: 0, count: frames) }
+        }
         // A blocked MainActor or sleeping device cannot keep capturing speech
         // under expired authorization. Local microphone tests have no network
         // publisher and deliberately use a separate processor with no gate.
-        if let authorization, !authorization.permitsCapture() { silence(audioBuffer); return }
+        if retired.load(ordering: .acquiring) {
+            silence()
+            // WebRTC serializes capture callbacks. This callback follows every old voiced buffer.
+            drained.store(true, ordering: .releasing)
+            return
+        }
+        if authorization?.permitsCapture() == false { silence(); return }
         guard !didReportFailure, let pipeline,
-              audioBuffer.channels == channelCount, audioBuffer.frames == frameCount else {
-            silence(audioBuffer)
+              channels == channelCount, frames == frameCount else {
+            silence()
             reportFailure(ClientFailure(usesRNNoise ? .noiseFormatInvalid : .audioProcessingFailed))
             return
         }
@@ -106,14 +131,13 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
             pipeline.resetGate(); appliedResetGeneration = generation
         }
         let settings = voiceActivation.settings
-        guard let reading = pipeline.process(frames: audioBuffer.frames, channels: audioBuffer.channels,
-                                              enabled: settings.enabled, thresholdDBFS: settings.thresholdDBFS,
-                                              channelData: { audioBuffer.rawBuffer(forChannel: $0) }) else {
-            silence(audioBuffer)
+        guard let reading = pipeline.process(frames: frames, channels: channels, enabled: settings.enabled,
+                                             thresholdDBFS: settings.thresholdDBFS, channelData: channelData) else {
+            silence()
             reportFailure(ClientFailure(usesRNNoise ? .noiseProcessingFailed : .audioProcessingFailed))
             return
         }
-        if let authorization, !authorization.permitsCapture() { silence(audioBuffer); return }
+        if retired.load(ordering: .acquiring) || authorization?.permitsCapture() == false { silence(); return }
         voiceActivation.publish(inputDBFS: reading.inputDBFS, isOpen: reading.isOpen)
     }
 
@@ -123,12 +147,6 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
         voiceActivation.resetMeter()
         channelCount = 0
         frameCount = 0
-    }
-
-    private func silence(_ buffer: LKAudioBuffer) {
-        for channel in 0..<buffer.channels {
-            buffer.rawBuffer(forChannel: channel).update(repeating: 0, count: buffer.frames)
-        }
     }
 
     private func reportFailure(_ message: ClientFailure) {

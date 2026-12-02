@@ -6,8 +6,6 @@ extension EnvironmentValues {
 }
 
 extension CallController {
-    var canToggleMicrophone: Bool { (isConnected || (hasSession && !isMuted)) && preparingRoomID == nil && !isChangingMicrophone && !isChangingAudioPreset }
-
     var roomSummary: LocalizedMessage {
         if isConnected { return "\(members.count) 位成员在线" }
         if isBusy || hasSession { return status }
@@ -15,6 +13,7 @@ extension CallController {
     }
 
     var microphoneSummary: LocalizedMessage {
+        if !isMuted && !isConnected { return "麦克风暂停发送" }
         if isChangingMicrophone { return "正在更新麦克风" }
         return isMuted ? "麦克风已静音" : "麦克风已开启"
     }
@@ -226,16 +225,18 @@ struct DirectoryMemberCard: View {
 
 struct ConnectionStatusLabel: View {
     @ObservedObject var call: CallController
+    var roomID: String? = nil
+    private var preparing: Bool { call.preparingRoomID != nil && (roomID == nil || roomID == call.preparingRoomID) }
 
     var body: some View {
         Label {
-            MessageText(call.preparingRoomID != nil ? "正在验证入房" : call.status)
+            MessageText(preparing ? call.preparationStatus : call.status)
         } icon: {
             if call.canResumeAudio {
                 Image(systemName: "pause.circle")
             } else if call.phase == .verifying {
                 Image(systemName: "exclamationmark.shield")
-            } else if call.preparingRoomID != nil || call.isBusy || (call.hasSession && !call.isConnected) {
+            } else if preparing || call.isBusy || (call.hasSession && !call.isConnected) {
                 ProgressView().controlSize(.mini)
             } else {
                 Circle().fill(call.isConnected ? ChirpTheme.accent : ChirpTheme.secondary.opacity(0.6))
@@ -283,7 +284,7 @@ struct CallControlsView: View {
 
     var body: some View {
         Group {
-            if call.currentRoomID == room.roomID && call.preparingRoomID == nil && (!call.isBusy || call.audioInterruption != nil) {
+            if call.currentRoomID == room.roomID && (!call.isBusy || !call.isMuted || call.audioInterruption != nil) {
                 #if os(macOS)
                 MacRoomCallActions(call: call, showAudioSettings: showAudioSettings)
                 #else
@@ -309,10 +310,15 @@ struct CallControlsView: View {
     }
 
     @ViewBuilder private var entryButtons: some View {
-        if call.preparingRoomID != nil {
+        if call.preparingRoomID == room.roomID {
             #if os(iOS)
-            progressBadge("正在验证入房")
+            progressBadge(call.preparationStatus)
             #endif
+            Button(action: call.cancelPreparation) {
+                MessageLabel("取消连接", systemImage: "xmark").modifier(CallControlLabelStyle())
+            }
+            .buttonStyle(.glass)
+            .accessibilityIdentifier("cancel-join")
         } else if call.isBusy {
             #if os(iOS)
             progressBadge(call.status)
@@ -330,7 +336,7 @@ struct CallControlsView: View {
             }
             .buttonStyle(.glassProminent)
             .tint(ChirpTheme.accent)
-            .disabled(call.isChangingAudioPreset)
+            .disabled(call.isChangingAudioPreset || call.preparingRoomID != nil)
             .accessibilityIdentifier("join-call")
             .keyboardShortcut(.return, modifiers: .command)
         }

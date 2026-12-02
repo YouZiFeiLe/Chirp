@@ -113,6 +113,17 @@ struct APIClient: Sendable {
         struct Check: Encodable { let join_sequence: Int64; let password: String? }
         return try await request("v1/rooms/\(roomID)/preflight", body: JSONEncoder().encode(Check(join_sequence: sequence, password: password)))
     }
+    func groupConfiguration(roomID: String, login: ClientSession) async throws -> GroupConfiguration {
+        var request = URLRequest(url: login.connection.endpoints.groupBaseURL.appendingPathComponent("rooms/\(roomID)/config"))
+        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request, maxBytes: 256 * 1024)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ClientFailure(.groupUnavailable) }
+        return try JSONDecoder().decode(GroupConfiguration.self, from: data)
+    }
+    func reserve(roomID: String, sequence: Int64, proof: String) async throws -> RoomReservation {
+        struct Body: Encodable { let join_sequence: Int64; let preflight_proof: String }
+        return try await request("v1/rooms/\(roomID)/reserve", body: JSONEncoder().encode(Body(join_sequence: sequence, preflight_proof: proof)))
+    }
     func join(roomID: String, sequence: Int64, proof: String) async throws -> JoinResponse {
         struct Join: Encodable { let join_sequence: Int64; let preflight_proof: String }
         return try await request("v1/rooms/\(roomID)/join", body: JSONEncoder().encode(Join(join_sequence: sequence, preflight_proof: proof)))

@@ -77,9 +77,14 @@ struct IOSRoomView: View {
             VStack(spacing: 12) {
                 if call.hasSession && !isCurrent {
                     MessageText("当前通话：\(call.roomDisplayName)").font(.caption).foregroundStyle(ChirpTheme.secondary)
-                } else if call.isBusy || call.hasSession || call.preparingRoomID != nil {
-                    ConnectionStatusLabel(call: call)
-                } else {
+                } else if call.preparingRoomID != roomID && (call.isBusy || call.hasSession) {
+                    HStack {
+                        ConnectionStatusLabel(call: call, roomID: roomID)
+                        if isCurrent && !call.isMuted && !call.isConnected {
+                            MessageText(call.microphoneSummary).font(.caption).foregroundStyle(ChirpTheme.secondary)
+                        }
+                    }
+                } else if call.preparingRoomID != roomID {
                     MessageLabel("以静音状态加入，准备好后再开麦", systemImage: "mic.slash")
                         .font(.caption).foregroundStyle(ChirpTheme.secondary)
                 }

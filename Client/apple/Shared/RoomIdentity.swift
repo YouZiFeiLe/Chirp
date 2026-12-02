@@ -45,8 +45,9 @@ struct SASVerificationPresentation: Identifiable {
 @MainActor @Observable
 final class RoomIdentity {
     enum VoiceTrust: Equatable { case solo, pending, rebuilding, trusted, stopped }
+    private enum MutualTrust { case waiting, denied, verified(until: ContinuousClock.Instant) }
     typealias Security = @MainActor @Sendable (MLSClient, [String: String]) async throws -> Data
-    private let identity: DeviceIdentityStore
+    let identity: DeviceIdentityStore
     private let configuration: URLSessionConfiguration?
     private let security: Security
     let social: SocialIdentity
@@ -55,7 +56,8 @@ final class RoomIdentity {
     private var api: APIClient?
     private var roster: [MLSPeer] = []
     private var rosterDigest = ""
-    private var statements: [String: (MutualTrustStatement, Int64)] = [:]
+    private var statements: [String: (MutualTrustStatement, ContinuousClock.Instant)] = [:]
+    private var trustDenied = false
     private var task: Task<Void, Never>?
     private var native: MLSClient?
     private var lifetime = UUID()
@@ -72,7 +74,7 @@ final class RoomIdentity {
     private(set) var verificationPresentation: SASVerificationPresentation?
     private(set) var failure: String?
     var onStop: (@MainActor (ClientFailure) -> Void)?
-    var onMute: (@MainActor () -> Void)?
+    var onSuspendSending: (@MainActor (_ clearMicrophoneIntent: Bool) -> Void)?
     var onChange: (@MainActor () -> Void)?
     init(identity: DeviceIdentityStore, social: SocialIdentity, configuration: URLSessionConfiguration? = nil,
          verificationTimeout: Duration = .seconds(120),
@@ -138,26 +140,35 @@ final class RoomIdentity {
         lifetime = UUID(); task?.cancel(); task = nil; pollDelay?.cancel(); pollDelay = nil; api?.close(); api = nil
         verificationTimer?.cancel(); verificationTimer = nil; native = nil; login = nil; admission = nil
         roster = []; rosterDigest = ""; statements = [:]; seenSignals = []; verification = nil; verificationPresentation = nil
-        trust = .solo; trustedRoster = ""; failure = nil; onChange?()
+        trust = .solo; trustDenied = false; trustedRoster = ""; failure = nil; onChange?()
     }
     private func requestSignalSync() {
         syncRequested = true
         fastPollUntil = .now.advanced(by: .seconds(2))
         pollDelay?.cancel()
     }
-    func updateRoster(_ peers: [MLSPeer], reconnected: Bool = false) throws {
+    func updateRoster(_ peers: [MLSPeer], reconnected: Bool = false, smoothJoin: SmoothJoinRound? = nil) throws {
         guard let login else { return }
         for peer in peers {
             guard let binding = peer.binding, !social.blocked(accountID: MemberProfile.memberID(for: peer.identity), device: binding.device) else { throw IdentitySetupError.invalid("房间包含已撤销的身份。") }
             try binding.device.validate()
         }
-        guard peers.contains(where: { $0.binding?.device == login.deviceIdentity }) else { throw V5IdentityError.wrongDevice }
+        guard peers.contains(where: { $0.identity == admission?.identity && $0.binding?.device == login.deviceIdentity }) else { throw V5IdentityError.wrongDevice }
         if roster != peers {
             roster = peers; social.observe(peers)
             let digest = V5Crypto.hash(V5Crypto.message("Chirp mutual trust roster v5", peers.compactMap { $0.binding?.digest }.sorted()))
             if digest != rosterDigest {
                 rosterDigest = digest; statements = [:]; cancelVerification(reason: .roomChanged); trustedRoster = ""
                 if verificationPresentation?.phase == .preparation { verificationPresentation?.phase = .ended(.roomChanged) }
+                if let round = smoothJoin {
+                    let keys = peers.compactMap { $0.binding?.device.leafKey }
+                    let now = Date().timeIntervalSince1970
+                    for (entry, consent) in round.consents {
+                        let proof = MutualTrustStatement(roster: digest, version: consent.version, trustedKeys: keys)
+                        statements[entry] = (proof, .now.advanced(by: .seconds(Double(consent.expires) - now)))
+                    }
+                    trustedRoster = digest
+                }
                 requestSignalSync()
             }
         }
@@ -165,12 +176,11 @@ final class RoomIdentity {
     }
     func approveRoster(_ peers: [MLSPeer]) throws -> String? {
         try updateRoster(peers)
-        guard social.voiceAllowed, peers.allSatisfy({ $0.binding.map { social.deviceAuthorized($0.device) } == true }),
-              peers.count == 1 || allMutuallyTrusted else { return nil }
+        guard sendingDeadline != nil else { return nil }
         return try social.authorizationHash(for: peers)
     }
     func keysReady() throws {
-        guard social.voiceAllowed, roster.count == 1 || allMutuallyTrusted else { throw V5IdentityError.untrusted }
+        guard sendingDeadline != nil else { throw V5IdentityError.untrusted }
         trustedRoster = rosterDigest; evaluate()
     }
     func localTrustChanged() {
@@ -190,13 +200,30 @@ final class RoomIdentity {
         if peer.identity == admission?.identity { return true }
         return social.trusts(accountID: MemberProfile.memberID(for: peer.identity), device: device)
     }
-    private var allMutuallyTrusted: Bool {
-        guard roster.count > 1, roster.allSatisfy(locallyTrusted), let admission else { return false }
+    private func hasTrustRecord(for peer: MLSPeer) -> Bool {
+        guard let device = peer.binding?.device else { return false }
+        return social.hasTrustRecord(accountID: MemberProfile.memberID(for: peer.identity), device: device)
+    }
+    private var mutualTrust: MutualTrust {
+        guard let admission, !roster.isEmpty, var deadline = social.sendingDeadline else { return .waiting }
         let keys = Set(roster.compactMap { $0.binding?.device.leafKey })
-        return roster.filter { $0.identity != admission.identity }.allSatisfy { peer in
-            guard let (statement, expires) = statements[peer.identity], expires > Int64(Date().timeIntervalSince1970), statement.roster == rosterDigest else { return false }
-            return keys.isSubset(of: Set(statement.trustedKeys))
+        let now = ContinuousClock.now
+        var waiting = false
+        for peer in roster where peer.identity != admission.identity {
+            let account = MemberProfile.memberID(for: peer.identity)
+            guard let device = peer.binding?.device,
+                  !social.blocked(accountID: account, device: device),
+                  hasTrustRecord(for: peer) else { return .denied }
+            guard social.deviceAuthorized(device) else { waiting = true; continue }
+            guard let (statement, expires) = statements[peer.identity], expires > now else { waiting = true; continue }
+            guard keys.isSubset(of: statement.trustedKeys) else { return .denied }
+            deadline = min(deadline, expires)
         }
+        return waiting ? .waiting : .verified(until: deadline)
+    }
+    var sendingDeadline: ContinuousClock.Instant? {
+        guard case let .verified(deadline) = mutualTrust else { return nil }
+        return deadline
     }
     private func evaluate() {
         guard login != nil else { return }
@@ -206,24 +233,38 @@ final class RoomIdentity {
             verificationPresentation?.phase = .completed
         }
         let previous = trust
-        if !social.voiceAllowed { trust = .stopped; onMute?(); onStop?(ClientFailure(.authorizationStale)); onChange?(); return }
-        for peer in roster { if let d = peer.binding?.device, social.blocked(accountID: MemberProfile.memberID(for: peer.identity), device: d) { trust = .stopped; onMute?(); onStop?(ClientFailure(.identityBlacklisted)); onChange?(); return } }
-        if roster.count <= 1 { trust = .solo }
-        else if allMutuallyTrusted {
-            trust = trustedRoster == rosterDigest ? .trusted : .rebuilding
+        if !social.voiceAllowed { trust = .stopped; onStop?(ClientFailure(.authorizationStale)); onChange?(); return }
+        for peer in roster { if let d = peer.binding?.device, social.blocked(accountID: MemberProfile.memberID(for: peer.identity), device: d) { trust = .stopped; onStop?(ClientFailure(.identityBlacklisted)); onChange?(); return } }
+        let wasDenied = trustDenied
+        trustDenied = false
+        if roster.count <= 1 {
+            trust = .solo
         } else {
-            // Waiting is a control-only state. It has no microphone/chat exception.
-            trust = .pending; trustedRoster = ""
+            let mutual = mutualTrust
+            if case .verified = mutual {
+                trust = trustedRoster == rosterDigest ? .trusted : .rebuilding
+            } else {
+                trust = .pending; trustedRoster = ""
+                if case .denied = mutual { trustDenied = true }
+            }
         }
-        if previous != trust && trust != .trusted && trust != .solo { onMute?() }
+        if (previous != trust && (trust == .pending || trust == .rebuilding)) || (trustDenied && !wasDenied) {
+            onSuspendSending?(trustDenied)
+        }
         onChange?()
     }
-    private func broadcastTrust() async throws {
-        guard let admission else { return }
+    private func broadcastTrust(to recipients: [MLSPeer]? = nil) async throws {
+        guard let admission, social.voiceAllowed else { return }
+        // A newly observed account may still be missing from the authority snapshot.
+        // Wait to attest rather than telling peers that a previously verified device is unknown.
+        for peer in roster where peer.identity != admission.identity {
+            guard let device = peer.binding?.device else { return }
+            if hasTrustRecord(for: peer), !social.deviceAuthorized(device) { return }
+        }
         let lifetime = self.lifetime, digest = rosterDigest
         let statement = MutualTrustStatement(roster: rosterDigest, version: social.socialVersion, trustedKeys: roster.filter(locallyTrusted).compactMap { $0.binding?.device.leafKey }.sorted())
         let payload = String(decoding: try JSONEncoder().encode(statement), as: UTF8.self)
-        for peer in roster where peer.identity != admission.identity {
+        for peer in recipients ?? roster where peer.identity != admission.identity {
             guard self.lifetime == lifetime, rosterDigest == digest, !Task.isCancelled else { return }
             try await send(kind: "trust", payload: payload, to: peer)
         }
@@ -248,11 +289,11 @@ final class RoomIdentity {
 
     var peersNeedingVerification: [MLSPeer] {
         guard trust == .pending, let admission else { return [] }
-        return roster.filter { $0.identity != admission.identity && $0.binding != nil && !locallyTrusted($0) }
+        return roster.filter { $0.identity != admission.identity && $0.binding != nil && !hasTrustRecord(for: $0) }
     }
 
     func presentPendingVerification(for entry: String) {
-        guard trust == .pending, let peer = remotePeer(for: entry), !locallyTrusted(peer) else { return }
+        guard trust == .pending, let peer = remotePeer(for: entry), !hasTrustRecord(for: peer) else { return }
         presentVerification(peer)
     }
 
@@ -415,10 +456,15 @@ final class RoomIdentity {
         seenSignals.insert(signal.id); if seenSignals.count > 8192 { seenSignals = [signal.id] }
         if signal.kind == "trust" {
             let value = try JSONDecoder().decode(MutualTrustStatement.self, from: Data(signal.payload.utf8))
-            if value.roster == rosterDigest {
-                if let old = statements[peer.identity], value.version < old.0.version { return }
-                statements[peer.identity] = (value, signal.expiresAt)
-            }; return
+            guard value.roster == rosterDigest, value.version >= (statements[peer.identity]?.0.version ?? 0) else { return }
+            let remaining = TimeInterval(signal.expiresAt) - Date().timeIntervalSince1970
+            guard remaining > 0 else { return }
+            let first = statements[peer.identity] == nil
+            statements[peer.identity] = (value, .now.advanced(by: .seconds(remaining)))
+            evaluate()
+            // The peer may have received our first statement before installing this roster.
+            if first, locallyTrusted(peer) { try await broadcastTrust(to: [peer]) }
+            return
         }
         guard signal.kind == "sas" else { return }
         struct Envelope: Decodable { let transaction: String; let message: String }

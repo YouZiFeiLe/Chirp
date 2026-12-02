@@ -98,6 +98,22 @@ final class SocialIdentity {
     private var authorizationDeadline: ContinuousClock.Instant?
     private var authorized: [String: AuthorizedAccount] = [:]
     private var observedRoots: Set<String> = []
+    private var candidateRoots: [UUID: Set<String>] = [:]
+    private var requestedRoots: Set<String> { candidateRoots.values.reduce(observedRoots) { $0.union($1) } }
+
+    func observeCandidate(_ id: UUID, members: [MLSPeer]) async throws {
+        let roots = Set(members.compactMap { $0.binding?.device.accountKey })
+        candidateRoots[id] = roots
+        while isRefreshing { try await Task.sleep(for: .milliseconds(15)) }
+        try Task.checkCancellation()
+        guard candidateRoots[id] == roots else { throw CancellationError() }
+        await refresh()
+        try Task.checkCancellation()
+        guard candidateRoots[id] == roots, voiceAllowed, failure == nil,
+              roots.allSatisfy({ authorized[$0] != nil }) else { throw V5IdentityError.untrusted }
+    }
+    func releaseCandidate(_ id: UUID) { candidateRoots[id] = nil }
+
     private let authorityConfiguration: AuthorizationConfiguration?
     private var refreshID: UUID?
     private(set) var devices: [RegisteredIdentityDevice] = []
@@ -107,7 +123,8 @@ final class SocialIdentity {
     private(set) var revision: UInt64 = 0
     var onChange: (@MainActor () -> Void)?
     var onRevoked: (@MainActor () -> Void)?
-    var socialVersion: Int64 { vault.accounts[scope]?.pending?.version ?? vault.accounts[scope]?.version ?? 0 }
+    var verifiedSocialVersion: Int64 { vault.accounts[scope]?.version ?? 0 }
+    var socialVersion: Int64 { vault.accounts[scope]?.pending?.version ?? verifiedSocialVersion }
     var hasPendingTrustWrite: Bool { vault.accounts[scope]?.pending?.operation == "trust" }
     var friends: [IdentityFriend] { vault.accounts[scope]?.friends ?? [] }
     var blacklist: [BlacklistRecord] { vault.blacklists[origin] ?? [] }
@@ -123,7 +140,7 @@ final class SocialIdentity {
     }
     private func persist() throws { try persistence.save(JSONEncoder().encode(vault)); revision &+= 1; onChange?() }
     func reset(for session: ClientSession?) {
-        task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; hasSocialSnapshot = false; login = session; devices = []
+        task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; candidateRoots = [:]; hasSocialSnapshot = false; login = session; devices = []
         guard let session else { onChange?(); return }
         origin = ServerAddress.identityOrigin(session.connection.passkeyOrigin); scope = origin + "|" + session.member.id
         if configuration == nil {
@@ -175,19 +192,19 @@ final class SocialIdentity {
     }
     func refresh() async {
         guard refreshID == nil, let login, let device = login.deviceIdentity, !storageCorrupt else { return }
-        let id = UUID(), startingRoots = observedRoots
+        let id = UUID(), startingRoots = requestedRoots
         refreshID = id
         defer {
             if refreshID == id {
                 refreshID = nil
                 // A roster change during a snapshot needs a challenge covering the new roots.
-                if observedRoots != startingRoots { Task { await self.refresh() } }
+                if requestedRoots != startingRoots { Task { await self.refresh() } }
             }
         }
         do {
             let api = try authorizationAPI()
             let pendingRoots = vault.accounts[scope]?.pending.map { [$0.friendKey] } ?? []
-            let roots = Array(observedRoots.union(pendingRoots).union([device.accountKey])).sorted()
+            let roots = Array(requestedRoots.union(pendingRoots).union([device.accountKey])).sorted()
             var response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
             guard self.login?.credential == login.credential, refreshID == id else { return }
             guard var own = response.accounts[device.accountKey] else { throw V5IdentityError.untrusted }
@@ -314,7 +331,10 @@ final class SocialIdentity {
         blacklist.contains { ($0.kind == "account" && ($0.subject == accountID || $0.accountKey == device.accountKey)) || ($0.kind == "device" && $0.subject == device.leafKey) }
     }
     func trusts(accountID: String, device: V5Device) -> Bool {
-        hasSocialSnapshot && deviceAuthorized(device) && !blocked(accountID: accountID, device: device) && friends.contains { $0.accountID == accountID && $0.accountKey == device.accountKey && $0.trustedDevices.contains(device.leafKey) }
+        deviceAuthorized(device) && !blocked(accountID: accountID, device: device) && hasTrustRecord(accountID: accountID, device: device)
+    }
+    func hasTrustRecord(accountID: String, device: V5Device) -> Bool {
+        hasSocialSnapshot && friends.contains { $0.accountID == accountID && $0.accountKey == device.accountKey && $0.trustedDevices.contains(device.leafKey) }
     }
     private func apply(_ event: SocialIdentityEvent, to value: inout SocialAccountState) throws {
         _ = try V5Crypto.bytes(event.friendKey, count: 32)
@@ -327,5 +347,5 @@ final class SocialIdentity {
         default: throw V5IdentityError.invalid
         }
     }
-    func clearAll() throws { task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; login = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; hasSocialSnapshot = false; try persistence.clear(); vault = SocialVault(); storageCorrupt = false; failure = nil; devices = []; revision &+= 1 }
+    func clearAll() throws { task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; login = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; candidateRoots = [:]; hasSocialSnapshot = false; try persistence.clear(); vault = SocialVault(); storageCorrupt = false; failure = nil; devices = []; revision &+= 1 }
 }

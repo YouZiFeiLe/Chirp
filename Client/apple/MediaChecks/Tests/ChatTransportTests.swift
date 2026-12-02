@@ -33,13 +33,14 @@ private final class ChatTransportPeer: NSObject, RoomDelegate {
         print("Chat fixture connected: \(identity)")
     }
 
-    func install(_ members: [MLSPeer]) async throws {
-        let next = Self.emptyKeys()
+    func install(_ members: [MLSPeer], index: Int32 = 0, audioAuthorized: @escaping @Sendable () -> Bool = { true }) async throws {
+        let next = Self.emptyKeys(authorized: audioAuthorized)
         for peer in members {
             var bytes = try await native.senderKey(for: peer.identity)
-            next.setKey(keyData: bytes, participantId: peer.identity, index: 0)
+            next.setKey(keyData: bytes, participantId: peer.identity, index: index)
             bytes.resetBytes(in: 0..<bytes.count)
         }
+        next.setCurrentKeyIndex(index)
         try await replaceKeys(next)
     }
 
@@ -48,6 +49,31 @@ private final class ChatTransportPeer: NSObject, RoomDelegate {
         next.chirpAuthorizeVoiceKeyIndex(next.getCurrentKeyIndex())
         await manager.chirpReplaceKeyProvider(next)
         keys = next
+    }
+
+    func publishMicrophone() async throws -> LocalTrackPublication {
+        let track = await LocalAudioTrack.createTrack(options: .noProcessing)
+        try await track.mute()
+        let publication = try await room.localParticipant.publish(audioTrack: track, options: AudioPublishOptions(dtx: false, red: false))
+        let manager = try #require(room.e2eeManager)
+        try #require(await manager.chirpPrepareLocalTrack(publication, identity: Participant.Identity(from: identity)))
+        try await track.unmute()
+        return publication
+    }
+
+    func listen(to speaker: ChatTransportPeer, publication: LocalTrackPublication, sink: ProbeAudioSink) async throws -> RemoteAudioTrack {
+        let id = Participant.Identity(from: speaker.identity)
+        try await waitForChat { self.room.remoteParticipants[id]?.trackPublications[publication.sid] != nil }
+        let received = try #require(room.remoteParticipants[id]?.trackPublications[publication.sid] as? RemoteTrackPublication)
+        try #require(received.encryptionType == .gcm)
+        try await received.set(subscribed: true)
+        // The SDK attaches the receiver and its cryptor after assigning publication.track.
+        try await waitForChat { received.track is RemoteAudioTrack && received.track?.trackState == .started }
+        let manager = try #require(room.e2eeManager)
+        try #require(await manager.chirpPrepareRemoteTrack(received, identity: id))
+        let track = try #require(received.track as? RemoteAudioTrack)
+        track.add(audioRenderer: sink)
+        return track
     }
 
     func send(_ text: String, to peers: [ChatTransportPeer]) async throws {
@@ -90,14 +116,20 @@ private final class ChatTransportPeer: NSObject, RoomDelegate {
 }
 
 @MainActor
-private func chatRound(_ peers: [ChatTransportPeer], id: String) async throws {
+private func chatRound(_ peers: [ChatTransportPeer], id: String, audioAuthorized: @escaping @Sendable () -> Bool = { true }) async throws {
+    let members = try await establishGroup(peers, id: id)
+    for peer in peers { try await peer.install(members, audioAuthorized: audioAuthorized) }
+}
+
+@MainActor
+private func establishGroup(_ peers: [ChatTransportPeer], id: String) async throws -> [MLSPeer] {
     let members = try await V5TestIdentity.peers(peers.map(\.native), groupID: id)
     let leader = peers[0]
     let welcome = try await leader.native.create(groupID: id, members: members)
     for peer in peers.dropFirst() {
         #expect(try await peer.native.join(groupID: id, members: members, welcome: welcome.welcome) == welcome.confirmation)
     }
-    for peer in peers { try await peer.install(members) }
+    return members
 }
 
 @MainActor
@@ -175,9 +207,10 @@ func chatLiveKitTransportIntegration() async throws {
 private final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable {
     private let lock = NSLock()
     private let threshold: Float
+    private let frequency: Double?
     private var count = 0
     private var firstSignal: ContinuousClock.Instant?
-    init(threshold: Float = 0.025) { self.threshold = threshold }
+    init(threshold: Float = 0.025, frequency: Double? = nil) { self.threshold = threshold; self.frequency = frequency }
     var firstSignalAt: ContinuousClock.Instant? { lock.withLock { firstSignal } }
     var voicedBuffers: Int { lock.withLock { count } }
     var hasSignal: Bool { voicedBuffers > 0 }
@@ -185,12 +218,25 @@ private final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable
     func render(pcmBuffer: AVAudioPCMBuffer) {
         let count = Int(pcmBuffer.frameLength)
         let stride = pcmBuffer.stride
+        func containsSignal(_ sample: (Int) -> Float) -> Bool {
+            guard let frequency else { return (0..<count).contains { abs(sample($0)) > threshold } }
+            guard count > 0, pcmBuffer.format.sampleRate > 0 else { return false }
+            // Goertzel power identifies the marker even if the codec or the device adjusts its gain.
+            let coefficient = 2 * cos(2 * .pi * frequency / pcmBuffer.format.sampleRate)
+            var previous = 0.0, earlier = 0.0, energy = 0.0
+            for index in 0..<count {
+                let x = Double(sample(index)), next = x + coefficient * previous - earlier
+                energy += x * x
+                earlier = previous; previous = next
+            }
+            let n = Double(count), power = previous * previous + earlier * earlier - coefficient * previous * earlier
+            return energy > n * Double(threshold * threshold) && 2 * power > 0.6 * n * energy
+        }
         let detected: Bool
         if let floats = pcmBuffer.floatChannelData {
-            detected = (0..<count).contains { abs(floats[0][$0 * stride]) > threshold }
+            detected = containsSignal { floats[0][$0 * stride] }
         } else if let samples = pcmBuffer.int16ChannelData {
-            let level = Int(threshold * 32_768)
-            detected = (0..<count).contains { abs(Int(samples[0][$0 * stride])) > level }
+            detected = containsSignal { Float(samples[0][$0 * stride]) / 32_768 }
         } else { detected = false }
         if detected {
             lock.withLock {
@@ -202,7 +248,7 @@ private final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable
 }
 
 @MainActor
-private func syntheticVoice(amplitude: Float = 0.3) throws -> Task<Void, Error> {
+private func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528) throws -> Task<Void, Error> {
     let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
     return Task {
         var frame = 0
@@ -211,7 +257,7 @@ private func syntheticVoice(amplitude: Float = 0.3) throws -> Task<Void, Error> 
             buffer.frameLength = 480
             let samples = try #require(buffer.floatChannelData?[0])
             for index in 0..<480 {
-                samples[index] = Float(sin(Double(frame + index) * 2 * .pi * 528 / 48_000)) * amplitude
+                samples[index] = Float(sin(Double(frame + index) * 2 * .pi * frequency / 48_000)) * amplitude
             }
             frame += 480
             AudioManager.shared.mixer.capture(appAudio: buffer)
@@ -309,12 +355,7 @@ func windowsMediaInteroperability() async throws {
         }
         try await chatRound([sender, listener], id: "voice/local/1")
         let microphoneStart = ContinuousClock.now
-        let local = await LocalAudioTrack.createTrack(options: .noProcessing)
-        try await local.mute()
-        let publication = try await sender.room.localParticipant.publish(audioTrack: local, options: AudioPublishOptions(dtx: false, red: false))
-        let manager = try #require(sender.room.e2eeManager)
-        try #require(await manager.chirpPrepareLocalTrack(publication, identity: senderID))
-        try await local.unmute()
+        _ = try await sender.publishMicrophone()
         tone = try syntheticVoice()
         try await waitForChat { listener.room.remoteParticipants[senderID]?.audioTracks.first != nil }
         let subscribed = try #require(listener.room.remoteParticipants[senderID]?.audioTracks.first as? RemoteTrackPublication)
@@ -391,4 +432,136 @@ func windowsMediaInteroperability() async throws {
     }
     tone?.cancel(); _ = await tone?.result
     await listener.close(); await sender.close()
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_CHAT_TEST_CONFIG"] != nil))
+@MainActor func thirdMemberDecryptsBothMicrophonesAfterRekey() async throws {
+    struct Configuration: Decodable { let url: String; let tokens: [String: String] }
+    let path = try #require(ProcessInfo.processInfo.environment["CHIRP_CHAT_TEST_CONFIG"])
+    let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+    let a = try ChatTransportPeer("a.login.entry1"), b = try ChatTransportPeer("b.login.entry1"), c = try ChatTransportPeer("c.login.entry1")
+    let speakers = [a, b]
+    try AudioManager.shared.setManualRenderingMode(true)
+    defer { try? AudioManager.shared.setManualRenderingMode(false) }
+    try AudioManager.shared.setEngineAvailability(.default)
+    AudioManager.shared.mixer.appVolume = 1
+    var tone: Task<Void, Error>?
+    var observations: [(RemoteAudioTrack, ProbeAudioSink)] = []
+    do {
+        defer { for (track, sink) in observations { track.remove(audioRenderer: sink) } }
+        for peer in speakers { try await peer.connect(url: config.url, token: try #require(config.tokens[peer.identity])) }
+        try await chatRound(speakers, id: "voice/pair")
+        let oldA = try await a.publishMicrophone(), oldB = try await b.publishMicrophone()
+        tone = try syntheticVoice()
+        for (listener, speaker, publication) in [(a, b, oldB), (b, a, oldA)] {
+            let sink = ProbeAudioSink()
+            observations.append((try await listener.listen(to: speaker, publication: publication, sink: sink), sink))
+        }
+        try await waitForChat { observations.allSatisfy { $0.1.hasSignal } }
+
+        try await c.connect(url: config.url, token: try #require(config.tokens[c.identity]))
+        for (speaker, publication) in zip(speakers, [oldA, oldB]) {
+            try await speaker.replaceKeys(ChatTransportPeer.emptyKeys { false })
+            try await speaker.room.localParticipant.unpublish(publication: publication)
+        }
+        let lease = Mutex(false)
+        try await chatRound([a, b, c], id: "voice/triple") { lease.withLock { $0 } }
+        var receivedByC: [ProbeAudioSink] = []
+        for speaker in speakers {
+            let publication = try await speaker.publishMicrophone()
+            let sink = ProbeAudioSink()
+            observations.append((try await c.listen(to: speaker, publication: publication, sink: sink), sink))
+            receivedByC.append(sink)
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(receivedByC.allSatisfy { !$0.hasSignal })
+        lease.withLock { $0 = true }
+        try await waitForChat { receivedByC.allSatisfy { $0.voicedBuffers >= 3 } }
+        #expect(c.room.localParticipant.audioTracks.isEmpty)
+    } catch {
+        tone?.cancel(); _ = await tone?.result
+        for peer in [c, b, a] { await peer.close() }
+        throw error
+    }
+    tone?.cancel(); _ = await tone?.result
+    for peer in [c, b, a] { await peer.close() }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_CHAT_TEST_CONFIG"] != nil))
+@MainActor func smoothJoinKeepsBothPublishedMicrophones() async throws {
+    struct Configuration: Decodable { let url: String; let tokens: [String: String] }
+    let path = try #require(ProcessInfo.processInfo.environment["CHIRP_CHAT_TEST_CONFIG"])
+    let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+    let a = try ChatTransportPeer("a.login.entry1"), b = try ChatTransportPeer("b.login.entry1"), c = try ChatTransportPeer("c.login.entry1")
+    try AudioManager.shared.setManualRenderingMode(true)
+    defer { try? AudioManager.shared.setManualRenderingMode(false) }
+    try AudioManager.shared.setEngineAvailability(.default)
+    AudioManager.shared.mixer.appVolume = 1
+    var tone: Task<Void, Error>?
+    var observations: [(RemoteAudioTrack, ProbeAudioSink)] = []
+    do {
+        defer { for (track, sink) in observations { track.remove(audioRenderer: sink) } }
+        for peer in [a, b] { try await peer.connect(url: config.url, token: try #require(config.tokens[peer.identity])) }
+        try await chatRound([a, b], id: "smooth/pair")
+        let publications = try await [a.publishMicrophone(), b.publishMicrophone()]
+        let oldTone = 600.0, newTone = 1500.0
+        tone = try syntheticVoice(frequency: oldTone)
+        for (listener, speaker, publication) in [(a, b, publications[1]), (b, a, publications[0])] {
+            let sink = ProbeAudioSink(frequency: oldTone)
+            observations.append((try await listener.listen(to: speaker, publication: publication, sink: sink), sink))
+        }
+        try await waitForChat { observations.allSatisfy { $0.1.voicedBuffers >= 5 } }
+        let fresh = try await establishGroup([a, b, c], id: "smooth/triple")
+        let before = observations.map { $0.1.voicedBuffers }
+        try await waitForChat { zip(observations, before).allSatisfy { $0.0.1.voicedBuffers >= $0.1 + 3 } }
+
+        try await c.connect(url: config.url, token: try #require(config.tokens[c.identity]))
+        let lease = Mutex(false)
+        try await c.install(fresh, index: 1) { lease.withLock { $0 } }
+        var oldSignal: [ProbeAudioSink] = []
+        for (speaker, publication) in zip([a, b], publications) {
+            let sink = ProbeAudioSink()
+            let track = try await c.listen(to: speaker, publication: publication, sink: sink)
+            observations.append((track, sink))
+            let marker = ProbeAudioSink(frequency: oldTone)
+            track.add(audioRenderer: marker); oldSignal.append(marker)
+        }
+        defer { for ((track, _), marker) in zip(observations.suffix(2), oldSignal) { track.remove(audioRenderer: marker) } }
+        lease.withLock { $0 = true }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(observations.suffix(2).allSatisfy { !$0.1.hasSignal })
+        tone?.cancel(); _ = await tone?.result
+        for (speaker, publication) in zip([a, b], publications) {
+            let track = try #require(publication.track as? LocalAudioTrack)
+            let manager = try #require(speaker.room.e2eeManager)
+            var keys: [String: Data] = [:]
+            for member in fresh { keys[member.identity] = try await speaker.native.senderKey(for: member.identity) }
+            try await track.chirpSetMembershipEncoding(false, recording: true)
+            try #require(manager.chirpStageKeys(keys, index: 1, using: speaker.keys, adding: c.identity))
+            try #require(await manager.chirpActivateKeyIndex(1, using: speaker.keys, replacing: publication))
+            speaker.keys.chirpExpireKeyIndex(0, at: ContinuousClock.now.advanced(by: .seconds(1)))
+            speaker.keys.chirpAuthorizeVoiceKeyIndex(1)
+            try await track.chirpSetMembershipEncoding(true, recording: true)
+            #expect(speaker.room.localParticipant.trackPublications[publication.sid] === publication && publication.track === track)
+        }
+        let newSignal = observations.map { track, _ in
+            let marker = ProbeAudioSink(frequency: newTone)
+            track.add(audioRenderer: marker)
+            return (track, marker)
+        }
+        defer { for (track, marker) in newSignal { track.remove(audioRenderer: marker) } }
+        tone = try syntheticVoice(frequency: newTone)
+        try await waitForChat { newSignal.allSatisfy { $0.1.voicedBuffers >= 5 } }
+        #expect(oldSignal.allSatisfy { !$0.hasSignal })
+        tone?.cancel(); _ = await tone?.result
+        tone = try syntheticVoice(frequency: oldTone)
+        try await waitForChat { oldSignal.allSatisfy(\.hasSignal) }
+        #expect(c.room.localParticipant.audioTracks.isEmpty)
+    } catch {
+        tone?.cancel(); _ = await tone?.result
+        for peer in [c, b, a] { await peer.close() }
+        throw error
+    }
+    tone?.cancel(); _ = await tone?.result
+    for peer in [c, b, a] { await peer.close() }
 }

@@ -41,7 +41,7 @@ def stop_process(process):
 
 
 @contextmanager
-def local_livekit(executable, work):
+def local_livekit(executable, work, *, node_ip="10.0.2.2"):
     if not executable:
         yield {}
         return
@@ -53,7 +53,7 @@ def local_livekit(executable, work):
     # Signaling uses adb reverse; ICE must be reachable independently of ADB.
     config.write_text(json.dumps({
         "port": port, "bind_addresses": ["127.0.0.1"], "keys": {"fixture": secret},
-        "rtc": {"node_ip": "10.0.2.2", "udp_port": loopback_port(socket.SOCK_DGRAM), "tcp_port": 0,
+        "rtc": {"node_ip": node_ip, "udp_port": loopback_port(socket.SOCK_DGRAM), "tcp_port": 0,
                 "ips": {"includes": ["127.0.0.1/32"]}, "enable_loopback_candidate": True,
                 "use_external_ip": False, "allow_tcp_fallback": False, "allow_udp_unstable_fallback": False},
         "turn": {"enabled": False},

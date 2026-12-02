@@ -726,6 +726,7 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         try await identityCondition { IdentityBusURLProtocol.state.withLock { $0.heldSocialRead != nil } }
         await social.change(operation: operation, friendID: "member_friend", device: friend.device, name: "Friend")
         #expect(!social.trusts(accountID: "member_friend", device: friend.device))
+        #expect(social.verifiedSocialVersion == 1 && social.socialVersion == 2)
         let held = IdentityBusURLProtocol.state.withLock { state in
             let held = state.heldSocialRead; state.heldSocialRead = nil; state.holdSocialReads = false; return held
         }

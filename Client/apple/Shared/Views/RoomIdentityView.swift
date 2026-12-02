@@ -187,7 +187,7 @@ struct RoomIdentityStatusCard: View {
         switch trust {
         case .solo: "这里暂时只有你，朋友加入后就能开聊。"
         case .pending: "完成设备互认后，可恢复语音、聊天和附件发送。"
-        case .rebuilding: "全员核验完成，正在建立新的加密密钥，保持静音。"
+        case .rebuilding: "全员核验完成，正在建立新的加密密钥，语音发送已暂停。"
         case .trusted: "当前所有参与设备已互认，可信加密语音已就绪。"
         case .stopped: "语音已停止，请检查授权状态或重新核验。"
         }

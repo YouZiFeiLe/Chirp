@@ -27,7 +27,7 @@ def main():
             # global fixture availability and must not overlap the call scenario.
             tests = ("groupSteadyStateTraffic",) if env.get("CHIRP_GROUP_MEASURE") else (
                 "changedServerDuringMediaConnectRequiresFreshGroupConfiguration", "groupPauseErasesBothRoundsWhileMediaIsBlocked", "groupResumesOnlyAfterEveryReadyAndFirstLease",
-                "groupWithoutLocalIdentityApprovalNeverInstallsContentKeys", "groupWaitsForHumanVerificationThenEstablishesFreshMutualKeys", "groupMutualContextNeedsNoOwnerInvitationAndStillRekeys", "groupTerminalFailureCannotBeClearedByALateRestartConfiguration", "groupLocallyKnownRevocationCannotBeHiddenByOldServerSnapshots", "groupIdentityExpiryRetiresMediaWhileServerSnapshotIsStalled", "groupEventRecoveryIntegration", "groupCoordinatorIntegration", "callLifecycleRealGroupIntegration",
+                "groupWithoutLocalIdentityApprovalNeverInstallsContentKeys", "groupWaitsForHumanVerificationThenEstablishesFreshMutualKeys", "groupMutualContextNeedsNoOwnerInvitationAndStillRekeys", "groupTerminalFailureCannotBeClearedByALateRestartConfiguration", "groupLocallyKnownRevocationCannotBeHiddenByOldServerSnapshots", "groupIdentityExpiryRetiresMediaWhileServerSnapshotIsStalled", "groupEventRecoveryIntegration", "groupCoordinatorIntegration", "callLifecycleRealGroupIntegration", "trustedRoomMicrophoneIntentIntegration",
                 "groupSmoothRotationKeepsPermissionWhilePreparingAndAcrossRepeatedCutovers", "groupSmoothRotationRevocationRejectsLatePreparedInstall",
                 "groupSmoothRotationRenewsPermissionAfterDelayedActivation",
                 "groupCompletedRotationSurvivesALateNextLease",
