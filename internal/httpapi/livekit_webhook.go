@@ -28,8 +28,7 @@ func LiveKitWebhook(db *store.Store, media sessionMedia, directory *room.Directo
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		event, err := webhook.ReceiveWebhookEvent(r, provider)
 		if err != nil {
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 			} else {
 				w.WriteHeader(http.StatusUnauthorized)

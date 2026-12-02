@@ -31,7 +31,10 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun RoomInformationSheet(room: RoomInfo, call: CallState?, close: () -> Unit) {
     LogScreen(LogEvent.roomInformation)
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheet = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val info = call?.information

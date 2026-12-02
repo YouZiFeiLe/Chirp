@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -146,6 +145,9 @@ func TestRecoveryFileValidatesAppleMetadata(t *testing.T) {
 	key, err := valid.rootKey(valid.Origin, valid.Account, valid.Root)
 	ok(t, err)
 	clear(key)
+	if _, err := valid.rootKey(valid.Origin, valid.Account, ""); err == nil {
+		t.Fatal("accepted a recovery file without an expected root")
+	}
 	for name, change := range map[string]func(*recoveryPayload){
 		"version":     func(v *recoveryPayload) { v.Version++ },
 		"algorithm":   func(v *recoveryPayload) { v.Algorithm = "other" },
@@ -177,7 +179,10 @@ func TestDiscoveryEditsInvalidateLiveLoginAndStagedAddress(t *testing.T) {
 	if e.conn != nil || e.flow != nil {
 		t.Fatal("edited server address retained a live login")
 	}
-	_, err = call("discover", args{Address: second.origin, Action: "stage", ID: "check-1"})
+	if _, err := call("discover", args{Address: second.origin}); err == nil {
+		t.Fatal("discovery accepted without a confirmation ID")
+	}
+	_, err = call("discover", args{Address: second.origin, ID: "check-1"})
 	ok(t, err)
 	if e.conn != nil || e.vault.Connection.Origin != first.origin {
 		t.Fatal("unconfirmed discovery replaced the saved server")
@@ -192,7 +197,7 @@ func TestDiscoveryEditsInvalidateLiveLoginAndStagedAddress(t *testing.T) {
 	if e.conn.origin != first.origin {
 		t.Fatal("restart lost the last confirmed address")
 	}
-	_, err = call("discover", args{Address: second.origin, Action: "stage", ID: "check-2"})
+	_, err = call("discover", args{Address: second.origin, ID: "check-2"})
 	ok(t, err)
 	_, err = call("confirmConnection", args{ID: "check-2"})
 	ok(t, err)
@@ -299,20 +304,27 @@ func TestPairingWaitsForTheCurrentWindowToAccept(t *testing.T) {
 			state, _ := result.(obj)
 			return state
 		}
-		begin := call(fresh, "pairNew", args{Action: "deferLogin"})
+		begin := call(fresh, "pairNew", args{ID: fresh.flow.state})
 		initialKey := fresh.pairing.req.DeviceKey
 		call(fresh, "pairCancel", args{ID: begin["id"].(string)})
-		begin = call(fresh, "pairNew", args{Action: "deferLogin"})
+		begin = call(fresh, "pairNew", args{ID: fresh.flow.state})
 		if fresh.pairing.req.DeviceKey != initialKey {
 			t.Fatal("restarting this unfinished pairing replaced its pending device key")
 		}
 		id := begin["id"].(string)
-		call(old, "pairOld", args{Code: begin["code"].(string), Action: "import"})
+		for _, op := range []string{"pairNew", "pairPoll", "pairConfirm", "pairCancel"} {
+			if _, err := fresh.handle(f.ctx, command{Op: op}); err == nil || fresh.pairing == nil || fresh.pairing.req.Nonce != id {
+				t.Fatal("unbound command affected pairing", op)
+			}
+		}
+		call(old, "pairOld", args{ID: old.session.Member.ID, Code: begin["code"].(string), Action: "camera"})
 		digits := call(fresh, "pairPoll", args{ID: id})["digits"].([]int)
-		call(old, "pairPoll", args{})
-		call(old, "pairCheckCode", args{Code: fmt.Sprintf("%04d%04d%04d", digits[0], digits[1], digits[2])})
+		if shown := call(old, "pairPoll", args{ID: id})["digits"].([]int); len(shown) != 3 || !slices.Equal(digits, shown) {
+			t.Fatal("camera pairing did not show matching codes")
+		}
+		call(old, "pairCheckCode", args{ID: id})
 		call(fresh, "pairConfirm", args{ID: id})
-		call(old, "pairConfirm", args{Enabled: true})
+		call(old, "pairConfirm", args{ID: id, Enabled: true})
 		result := call(fresh, "pairPoll", args{ID: id})
 		if result["step"] != "paired" || fresh.session != nil || fresh.account.Candidate != nil {
 			t.Fatal("late pairing response activated the device before its window accepted")

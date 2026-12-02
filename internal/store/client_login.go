@@ -15,8 +15,8 @@ import (
 )
 
 const ClientCredentialTTL = 20 * time.Hour
-const ClientRedirectURI = "cn.youzifeile.chirp://auth/callback"
-const ClientID = "chirp-apple"
+const AppleClientRedirectURI = "cn.youzifeile.chirp://auth/callback"
+const AppleClientID = "chirp-apple"
 const WindowsClientRedirectURI = "cn.youzifeile.chirp.windows://auth/callback"
 const WindowsClientID = "chirp-windows"
 const AndroidClientID = "chirp-android"
@@ -44,8 +44,8 @@ func ValidClientRedirect(clientID, redirect string) bool {
 
 func clientRedirectURI(clientID string) string {
 	switch clientID {
-	case ClientID:
-		return ClientRedirectURI
+	case AppleClientID:
+		return AppleClientRedirectURI
 	case WindowsClientID:
 		return WindowsClientRedirectURI
 	case AndroidClientID:
@@ -55,10 +55,11 @@ func clientRedirectURI(clientID string) string {
 	}
 }
 
-func clientIDForPlatform(platform string) string {
-	switch platform {
+// ClientID returns the native client identifier for the platform, or an empty string for an unknown platform.
+func (c ClientIdentity) ClientID() string {
+	switch c.Platform {
 	case "ios", "macos":
-		return ClientID
+		return AppleClientID
 	case WindowsClientPlatform:
 		return WindowsClientID
 	case AndroidClientPlatform:
@@ -82,52 +83,37 @@ type ClientLogin struct {
 	ResumeToken string          `json:"resume_token,omitempty"`
 }
 
-// After assertion verification, the Passkey credential update and one-time code
-// are committed under the shared write lock. Client credentials are replaced
-// only on code exchange; ordinary website cookies cannot mint codes.
+// CreateClientAuthorization commits an assertion update and a single-use code.
+// Redeeming the code starts identity setup. Only activation replaces a login.
 func (s *Store) CreateClientAuthorization(ctx context.Context, account PasskeyAccount, credentialJSON []byte, authorization ClientAuthorization) (string, error) {
 	if !authorization.Valid() {
 		return "", ErrInvalidAuthorization
 	}
-	code, err := randomID("", 32)
-	if err != nil {
-		return "", err
-	}
+	code := randomID("", 32)
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	var memberID string
-	var enabled bool
-	err = tx.QueryRowContext(ctx, "SELECT m.id, m.enabled FROM passkey_accounts a JOIN members m ON m.id = a.member_id WHERE a.id = ?", account.ID).Scan(&memberID, &enabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotApproved
-	}
+	member, err := recordPasskeyAssertion(ctx, tx, account, credentialJSON)
 	if err != nil {
 		return "", err
 	}
-	if err = accountAllowed(ctx, tx, memberID); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM client_authorizations WHERE member_id = ? OR expires_at <= ?", member.ID, time.Now().Unix()); err != nil {
 		return "", err
 	}
-	result, err := tx.ExecContext(ctx, "UPDATE passkey_credentials SET credential_json = ? WHERE id = ? AND account_id = ? AND credential_json = ?", credentialJSON, account.CredentialID, account.ID, account.CredentialJSON)
-	if err = changed(result, err); errors.Is(err, ErrNotFound) {
-		return "", ErrPasskeyChanged
-	} else if err != nil {
-		return "", err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM client_authorizations WHERE member_id = ? OR expires_at <= ?", memberID, time.Now().Unix()); err != nil {
-		return "", err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO client_authorizations(code_hash, member_id, client_id, code_challenge, expires_at) VALUES(?, ?, ?, ?, ?)", tokenHash(code), memberID, authorization.ClientID, authorization.CodeChallenge, time.Now().Add(time.Minute).Unix()); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT INTO client_authorizations(code_hash, member_id, client_id, code_challenge, expires_at) VALUES(?, ?, ?, ?, ?)", tokenHash(code), member.ID, authorization.ClientID, authorization.CodeChallenge, time.Now().Add(time.Minute).Unix()); err != nil {
 		return "", err
 	}
 	return code, tx.Commit()
 }
 
 func validCodeChallenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
 	decoded, err := base64.RawURLEncoding.Strict().DecodeString(challenge)
-	return err == nil && len(decoded) == 32 && len(challenge) == 43
+	return err == nil && len(decoded) == 32
 }
 
 func verifyPKCE(challenge, verifier string) bool {
@@ -174,94 +160,42 @@ func (s *Store) WindowsLoginReceived(ctx context.Context, code string) (bool, er
 	return received, err
 }
 
-func (s *Store) ExchangeClientAuthorization(ctx context.Context, code, verifier, clientID, redirectURI string, client ClientIdentity, deviceProof ...identity.LoginProof) (ClientLogin, error) {
-	var login ClientLogin
-	redirect := clientRedirectURI(clientID)
-	if len(code) != 43 || len(verifier) < 43 || len(verifier) > 128 || !pkceText(verifier) || redirect == "" || redirectURI != redirect {
-		return login, ErrInvalidAuthorization
-	}
-	if !client.Valid() {
-		return login, ErrInvalidClientVersion
-	}
-	if clientID != clientIDForPlatform(client.Platform) {
-		return login, ErrInvalidAuthorization
-	}
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return login, err
-	}
-	defer tx.Rollback()
-	if _, err := checkClientVersion(ctx, tx, client); err != nil {
-		return login, err
-	}
-	memberID, challenge, err := readPendingClientAuthorization(ctx, tx, code, clientID)
-	if err != nil {
-		return login, err
-	}
-	if !verifyPKCE(challenge, verifier) {
-		return login, ErrInvalidAuthorization
-	}
-	if len(deviceProof) != 1 {
-		return login, ErrDeviceIdentity
-	}
-	if err = bindLoginDevice(ctx, tx, memberID, deviceProof[0], clientID, code, verifier); err != nil {
-		return login, err
-	}
-	login, err = issueClientLogin(ctx, tx, memberID)
-	if err != nil {
-		return login, err
-	}
-	if err = consumeClientAuthorization(ctx, tx, code, clientID); err != nil {
-		return login, err
-	}
-	return login, s.commitChange(tx, "member/"+memberID)
-}
-
-// Both login transports commit credential replacement and the last-login time
-// only when the originating client redeems its authorization.
-func issueClientLogin(ctx context.Context, tx *sql.Tx, memberID string) (ClientLogin, error) {
-	var login ClientLogin
-	err := tx.QueryRowContext(ctx, "SELECT id, display_name, enabled, created_at, updated_at FROM members WHERE id = ?", memberID).Scan(&login.Member.ID, &login.Member.DisplayName, &login.Member.Enabled, &login.Member.CreatedAt, &login.Member.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return login, ErrInvalidAuthorization
-	}
-	if err != nil {
-		return login, err
-	}
-	if !login.Member.Enabled {
-		return login, ErrMemberDisabled
-	}
-	var deviceJSON []byte
-	if err = tx.QueryRowContext(ctx, "SELECT device_identity FROM member_identities WHERE member_id = ?", memberID).Scan(&deviceJSON); err != nil {
-		return login, ErrDeviceIdentity
-	}
-	if err = json.Unmarshal(deviceJSON, &login.Device); err != nil {
-		return login, err
-	}
-	if login.Device.Validate(time.Now()) != nil {
-		return login, ErrDeviceIdentity
-	}
-	token, hash, err := newCredential()
-	if err != nil {
-		return login, err
-	}
-	loginID, err := randomID("login_", 12)
-	if err != nil {
-		return login, err
-	}
+// issueClientLogin binds a verified device and a fresh login generation in
+// the same transaction as enrollment. Only CompleteIdentitySetup calls it.
+func issueClientLogin(ctx context.Context, tx *sql.Tx, memberID string, device identity.Device) (ClientLogin, error) {
 	now := time.Now().UTC()
-	login.Credential, login.ExpiresAt = token, min(now.Add(ClientCredentialTTL).Unix(), login.Device.Certificates[len(login.Device.Certificates)-1].NotAfter)
-	login.Member.LastLoginAt = now.Format(time.RFC3339)
-	login.Member.LoginID, login.Member.CredentialExpiresAt = loginID, login.ExpiresAt
-	if _, err = tx.ExecContext(ctx, "UPDATE members SET credential_hash = ?, login_id = ?, room_join_sequence = 0, credential_expires_at = ?, last_login_at = ?, updated_at = ? WHERE id = ?", hash, loginID, login.ExpiresAt, login.Member.LastLoginAt, login.Member.LastLoginAt, memberID); err != nil {
-		return login, err
+	stamp := now.Format(time.RFC3339)
+	login := ClientLogin{
+		Credential: randomID("chirp_", 32),
+		Device:     device,
+		ExpiresAt:  min(now.Add(ClientCredentialTTL).Unix(), device.Certificates[len(device.Certificates)-1].NotAfter),
 	}
-
-	if _, err = tx.ExecContext(ctx, "UPDATE registered_devices SET last_login_at = ? WHERE member_id = ? AND device_key = ?", now.Unix(), memberID, login.Device.LeafKey()); err != nil {
-		return login, err
+	m := &login.Member
+	m.ID, m.LoginID = memberID, randomID("login_", 12)
+	m.Enabled, m.CredentialExpiresAt = true, login.ExpiresAt
+	m.LastLoginAt, m.UpdatedAt = stamp, stamp
+	err := tx.QueryRowContext(ctx, `UPDATE members SET credential_hash=?, login_id=?, room_join_sequence=0,
+		credential_expires_at=?, last_login_at=?, updated_at=? WHERE id=? AND enabled=1
+		RETURNING display_name,created_at`, tokenHash(login.Credential), m.LoginID, login.ExpiresAt,
+		stamp, stamp, memberID).Scan(&m.DisplayName, &m.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ClientLogin{}, ErrInvalidAuthorization
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE member_identities SET login_id = ? WHERE member_id = ?", loginID, memberID); err != nil {
-		return login, err
+	if err != nil {
+		return ClientLogin{}, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE registered_devices SET last_login_at=? WHERE member_id=? AND device_key=?", now.Unix(), memberID, device.LeafKey()); err != nil {
+		return ClientLogin{}, err
+	}
+	data, err := json.Marshal(device)
+	if err != nil {
+		return ClientLogin{}, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO member_identities(member_id,account_key,device_identity,login_id)
+		VALUES(?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET device_identity=excluded.device_identity, login_id=excluded.login_id`,
+		memberID, device.AccountKey, data, m.LoginID)
+	if err != nil {
+		return ClientLogin{}, err
 	}
 	return login, nil
 }
@@ -284,18 +218,6 @@ func (s *Store) RevokeClientCredential(ctx context.Context, credential string) e
 }
 
 func (m Member) ParticipantIdentity() string { return m.ID + "." + m.LoginID }
-
-// ParticipantAllowed checks a member/login identity, not a room admission.
-// Media and group access require AdmissionAllowed for the exact room entry.
-func (s *Store) ParticipantAllowed(ctx context.Context, identity string) (bool, error) {
-	memberID, loginID, found := strings.Cut(identity, ".")
-	if !found || loginID == "" {
-		return false, nil
-	}
-	var allowed bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM members WHERE id = ? AND login_id = ? AND enabled = 1 AND credential_expires_at > ?)", memberID, loginID, time.Now().Unix()).Scan(&allowed)
-	return allowed, err
-}
 
 func ParticipantMemberID(identity string) string {
 	memberID, _, _ := strings.Cut(identity, ".")

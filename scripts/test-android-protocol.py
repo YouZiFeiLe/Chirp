@@ -6,8 +6,7 @@ The selected device must already have the current Debug app and test APK install
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager
-import json
+from contextlib import ExitStack
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -16,68 +15,8 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import time
-import urllib.error
-import urllib.request
-import zipfile
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def loopback_port(kind):
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def stop_process(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-
-
-@contextmanager
-def local_livekit(executable, work, *, node_ip="10.0.2.2"):
-    if not executable:
-        yield {}
-        return
-    port = loopback_port(socket.SOCK_STREAM)
-    secret = secrets.token_hex(32)
-    config = work / "livekit.yaml"
-    config.touch(mode=0o600)
-    # Android's virtual router maps 10.0.2.2 to the host loopback for UDP.
-    # Signaling uses adb reverse; ICE must be reachable independently of ADB.
-    config.write_text(json.dumps({
-        "port": port, "bind_addresses": ["127.0.0.1"], "keys": {"fixture": secret},
-        "rtc": {"node_ip": node_ip, "udp_port": loopback_port(socket.SOCK_DGRAM), "tcp_port": 0,
-                "ips": {"includes": ["127.0.0.1/32"]}, "enable_loopback_candidate": True,
-                "use_external_ip": False, "allow_tcp_fallback": False, "allow_udp_unstable_fallback": False},
-        "turn": {"enabled": False},
-    }), encoding="utf-8")
-    log = work / "livekit.log"
-    with log.open("wb") as output, subprocess.Popen([str(executable), "--config", str(config)],
-            cwd=work, stdout=output, stderr=subprocess.STDOUT) as media:
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            for _ in range(100):
-                if media.poll() is not None:
-                    raise RuntimeError("LiveKit exited during startup: " + log.read_text(errors="replace")[-2000:])
-                try:
-                    with opener.open(f"http://127.0.0.1:{port}/", timeout=1) as response:
-                        if response.status == 200:
-                            break
-                except OSError:
-                    pass
-                time.sleep(0.1)
-            else:
-                raise RuntimeError("Local LiveKit did not become ready")
-            yield {"CHIRP_FIXTURE_LIVEKIT_PORT": str(port), "CHIRP_FIXTURE_LIVEKIT_SECRET": secret}
-        finally:
-            stop_process(media)
+from protocol_fixtures import build_go, go_fixture, local_livekit, loopback_port, write_config
 
 
 def main():
@@ -89,10 +28,8 @@ def main():
     mode.add_argument("--production-only", action="store_true", help="Run only the Activity flow against the local SFU")
     mode.add_argument("--paired", action="store_true", help="Run the two-emulator peer flow in the same room on a local SFU")
     mode.add_argument("--microphone-intent", action="store_true", help="Verify microphone intent and encrypted audio on three emulators")
-    mode.add_argument("--authorization-history", choices=["current", "d670487"],
-        help="Verify incremental reads, encrypted checkpoints and denial after a process restart against this Go service")
-    mode.add_argument("--upgrade-authorization-from", type=Path, metavar="APK_DIR",
-        help="On a disposable emulator, install the previous debug/test APK pair, then upgrade to the locally built pair")
+    mode.add_argument("--authorization-history", action="store_true",
+        help="Verify signed history, device revocation, and restart against the current service")
     mode.add_argument("--startup-repeats", type=int, metavar="N",
         help="Time one first verification and N trusted rejoins with two emulators (joining talker first)")
     args = parser.parse_args()
@@ -107,80 +44,45 @@ def main():
     livekit = args.livekit_server.resolve(strict=True) if args.livekit_server else None
     sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Library/Android/sdk")))
     adb = shutil.which("adb") or str(sdk / "platform-tools/adb")
-    go = ["go"] if os.name == "nt" else ["sh", str(ROOT / "scripts/go.sh")]
     with tempfile.TemporaryDirectory(prefix="chirp-android-protocol-") as temporary:
         work = Path(temporary)
-        binary = work / ("fixture.exe" if os.name == "nt" else "fixture")
-        source = ROOT
-        if args.authorization_history == "d670487":
-            source = work / "baseline"
-            archive = work / "baseline.zip"
-            subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), args.authorization_history,
-                "go.mod", "go.sum", "internal", "scripts/attachment-fixture"], cwd=ROOT, check=True)
-            with zipfile.ZipFile(archive) as baseline:
-                baseline.extractall(source)
-        subprocess.run(go + ["build", "-o", str(binary), "./scripts/attachment-fixture"], cwd=source, check=True)
+        binary = build_go(work, "./scripts/api-fixture")
         runs = [args.serial] if paired else [[serial] for serial in args.serial]
         for index, serials in enumerate(runs):
             print("Running Android fixture on " + ", ".join(serials), flush=True)
             directory = work / str(index)
             directory.mkdir()
-            with local_livekit(livekit, directory) as media_env:
+            with local_livekit(livekit, directory, node_ip="10.0.2.2") as media_env:
                 if args.microphone_intent:
                     media_env["CHIRP_FIXTURE_MICROPHONE_INTENT"] = "1"
                 devices = [[adb, "-s", serial] for serial in serials]
                 run_fixture(devices, binary, directory, media_env, args.production_only, paired, args.startup_repeats,
-                            args.authorization_history, args.upgrade_authorization_from)
+                            args.authorization_history)
 
 
-def run_fixture(devices, binary, work, media_env, production_only, paired, startup_repeats, history_server=None, old_apks=None):
-    # On Windows terminating the fixture skips its Go defers. Keep all its data inside this run.
-    env = dict(os.environ, TMPDIR=str(work), TEMP=str(work), TMP=str(work))
-    env.pop("CHIRP_FIXTURE_LIVEKIT_PORT", None)
-    env.pop("CHIRP_FIXTURE_LIVEKIT_SECRET", None)
-    env.update(media_env)
-    with subprocess.Popen([str(binary)], stdout=subprocess.PIPE, text=True, cwd=ROOT, env=env) as server, ExitStack() as cleanup:
-        cleanup.callback(stop_process, server)
-        fixture = json.loads(server.stdout.readline())
+def run_fixture(devices, binary, work, media_env, production_only, paired, startup_repeats, authorization_history=False):
+    with go_fixture(binary, work, **media_env) as fixture, ExitStack() as cleanup:
         if media_env and "production_flow" not in fixture:
             reason = fixture.get("production_flow_skipped")
             if not reason:
                 raise RuntimeError("The fixture did not initialize the requested Activity flow")
-            print(f"Skipping the default-key Activity flow. {reason}", flush=True)
-            if startup_repeats is not None or len(devices) == 3:
-                raise RuntimeError("This test requires the production Activity flow")
             if production_only or paired:
-                return
+                raise RuntimeError(f"This mode requires the production Activity flow. {reason}")
+            print(f"Skipping the optional Activity flow. {reason}", flush=True)
         if paired and ("production_peer" not in fixture or "peer_comparison_key" not in fixture):
             raise RuntimeError("The fixture did not initialize the receiver and out-of-band SAS comparison")
         ports = [fixture["url"].rsplit(":", 1)[1]]
         if "production_flow" in fixture:
             ports.append(media_env["CHIRP_FIXTURE_LIVEKIT_PORT"])
         path = work / f"android-attachment-fixture-{secrets.token_hex(8)}.json"
-        path.touch(mode=0o600)
-        path.write_text(json.dumps(fixture), encoding="utf-8")
+        write_config(path, fixture)
         remote = PurePosixPath("/sdcard/Android/data/cn.youzifeile.chirp.android/files") / path.name
         for device in devices:
             prepare_device(device, ports, path, remote, cleanup)
-        if old_apks:
-            device, = devices
-            current = ROOT / "Client/android/app/build/outputs/apk"
-            names = ["app-debug.apk", "app-debug-androidTest.apk"]
-            earlier = [(old_apks / name).resolve(strict=True) for name in names]
-            updated = [(current / path / name).resolve(strict=True) for path, name in zip(["debug", "androidTest/debug"], names)]
-            try:
-                for apk in earlier:
-                    subprocess.run(device + ["install", "-r", "-t", "-d", str(apk)], check=True)
-                instrument(device, remote, "cn.youzifeile.chirp.media.GroupProtocolTest#realHttpCoordinatorAndNativeMlsRotateRepeatedlyWithoutReplacingMedia", 1)
-            finally:
-                for apk in updated:
-                    subprocess.run(device + ["install", "-r", "-t", str(apk)], check=True)
-            instrument(device, remote, "cn.youzifeile.chirp.data.AuthorizationHistoryInteropTest#opensPreviousClientVault",
-                       1, extra=["-e", "history_server", "current"])
-        elif history_server:
+        if authorization_history:
             device, = devices
             suite = "cn.youzifeile.chirp.data.AuthorizationHistoryInteropTest"
-            extra = ["-e", "history_server", history_server]
+            extra = ["-e", "authorization_history", "true"]
             instrument(device, remote, suite + "#signedReadsAndRevocationSurviveStorageFailure", 1, extra=extra)
             subprocess.run(device + ["shell", "am", "force-stop", "cn.youzifeile.chirp.android"], check=True)
             instrument(device, remote, suite + "#deniesBeforeReadingOrEnrollingAfterProcessRestart", 1, extra=extra)

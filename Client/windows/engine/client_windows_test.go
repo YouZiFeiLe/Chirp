@@ -70,6 +70,10 @@ func requireNative(t *testing.T) {
 
 const testRoster = "fixture-roster"
 
+func (e *engine) joinRoom(ctx context.Context, id, password string) error {
+	return e.prepareRoom(ctx, ctx, id, password, "")
+}
+
 func (m *mediaSession) grant(group string, index byte, until int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -95,7 +99,7 @@ func TestAppleVoiceFramesAndLease(t *testing.T) {
 	m.stage("first", testRoster, 0, map[string]*senderKey{"alice": alice, "bob": bob})
 	check := func(from string, packet []byte, audible bool) {
 		t.Helper()
-		p, until := m.openVoice(from, packet)
+		p, until, _ := m.decryptVoice(from, packet, nil)
 		if audible != bytes.Equal(p, []byte{0xf8, 0xff, 0xfe}) || audible != (until > ticks()) {
 			t.Fatal("unexpected playout decision", from, audible)
 		}
@@ -201,6 +205,7 @@ func TestDirectoryHintAndCancellation(t *testing.T) {
 
 type mediaDirectory struct{}
 
+func (mediaDirectory) ListRooms(context.Context) ([]string, error) { return nil, nil }
 func (mediaDirectory) Participants(context.Context, string) ([]room.Participant, error) {
 	return []room.Participant{}, nil
 }
@@ -248,11 +253,15 @@ func serviceWithHTTP(t *testing.T, rtc string, sign ed25519.PrivateKey, wrap fun
 	}
 	sfu := group.New(db, policy, logger, origin)
 	go sfu.Monitor(ctx)
-	passkey, err := passkeyhttp.New(db, config.PasskeyConfig{RPID: "localhost", Origins: []string{origin}}, logger)
+	passkey, err := passkeyhttp.New(db, config.Config{PublicOrigin: origin}.Passkey(), logger)
 	ok(t, err)
 	files, err := httpapi.NewAttachmentStorage(db, filepath.Join(dir, "attachments"))
 	ok(t, err)
-	api := httpapi.NewWithAttachments(db, mediaDirectory{}, room.Issuer{APIKey: "chirp-test", APISecret: strings.Repeat("sample-", 8), TTL: 2 * time.Minute}, rtc, origin, logger, config.DefaultClientEndpoints(origin), files, auth.DeviceRevoked)
+	api := httpapi.New(db, mediaDirectory{}, httpapi.Services{
+		Issuer:     room.Issuer{APIKey: "chirp-test", APISecret: strings.Repeat("sample-", 8), TTL: 2 * time.Minute},
+		LiveKitURL: rtc, PublicOrigin: origin, Directory: room.NewDirectory(mediaDirectory{}, sfu.LiveIdentities, logger),
+		Attachments: files, DeviceRevoked: auth.DeviceRevoked,
+	}, logger)
 	mux.Handle("/v1/", api)
 	mux.Handle("/v1/group/", sfu)
 	mux.Handle("/api/", passkey)
@@ -266,8 +275,7 @@ func serviceWithHTTP(t *testing.T, rtc string, sign ed25519.PrivateKey, wrap fun
 }
 func (f fixture) account(t *testing.T, name string) store.PasskeyAccount {
 	t.Helper()
-	id, err := store.NewPasskeyID()
-	ok(t, err)
+	id := store.NewPasskeyID()
 	a := store.PasskeyAccount{ID: id, Nickname: name, CredentialID: random(16), CredentialJSON: []byte(`{"fixture":true}`)}
 	req, err := f.db.RegisterPasskey(f.ctx, a)
 	ok(t, err)
@@ -286,7 +294,9 @@ func (f fixture) client(t *testing.T) (*engine, chan notice) {
 		default:
 		}
 	}}
-	_, err = e.handle(f.ctx, command{Op: "discover", Args: args{Address: f.origin}})
+	_, err = e.handle(f.ctx, command{Op: "discover", Args: args{Address: f.origin, ID: "connect"}})
+	ok(t, err)
+	_, err = e.handle(f.ctx, command{Op: "confirmConnection", Args: args{ID: "connect"}})
 	ok(t, err)
 	t.Cleanup(func() { e.reset(f.ctx) })
 	return e, events
@@ -295,29 +305,33 @@ func (f fixture) exchange(t *testing.T, e *engine, a store.PasskeyAccount, phone
 	t.Helper()
 	result, err := e.begin(f.ctx, phone)
 	ok(t, err)
-	callback := ""
-	if phone {
-		pending, err := e.exchange(f.ctx, "")
+	call := func(op string, a args) obj {
+		t.Helper()
+		reply, err := e.handle(f.ctx, command{Op: op, Args: a})
 		ok(t, err)
-		if pending["step"] != "waiting" {
-			t.Fatal(pending["step"])
+		return reply.(obj)
+	}
+	if phone {
+		attempt := args{ID: result["id"].(string)}
+		if step := call("pollPhone", attempt)["step"]; step != "waiting" {
+			t.Fatal(step)
 		}
 		ok(t, f.db.ApproveDeviceAuthorization(f.ctx, e.flow.requestID, a, a.CredentialJSON))
-	} else {
-		u, err := url.Parse(result["url"].(string))
-		ok(t, err)
-		q := u.Query()
-		auth := store.ClientAuthorization{ClientID: q.Get("client_id"), RedirectURI: q.Get("redirect_uri"), State: q.Get("state"), CodeChallenge: q.Get("code_challenge"), CodeChallengeMethod: q.Get("code_challenge_method")}
-		code, err := f.db.CreateClientAuthorization(f.ctx, a, a.CredentialJSON, auth)
-		ok(t, err)
-		if _, err = e.exchange(f.ctx, store.WindowsClientRedirectURI+"?state=stale&code="+code); err == nil {
-			t.Fatal("unbound callback accepted")
+		if step := call("pollPhone", attempt)["step"]; step != "claimed" {
+			t.Fatal(step)
 		}
-		callback = store.WindowsClientRedirectURI + "?state=" + auth.State + "&code=" + code
+		return call("finishPhone", attempt)
 	}
-	result, err = e.exchange(f.ctx, callback)
+	u, err := url.Parse(result["url"].(string))
 	ok(t, err)
-	return result
+	q := u.Query()
+	auth := store.ClientAuthorization{ClientID: q.Get("client_id"), RedirectURI: q.Get("redirect_uri"), State: q.Get("state"), CodeChallenge: q.Get("code_challenge"), CodeChallengeMethod: q.Get("code_challenge_method")}
+	code, err := f.db.CreateClientAuthorization(f.ctx, a, a.CredentialJSON, auth)
+	ok(t, err)
+	if _, err := e.handle(f.ctx, command{Op: "exchange", Args: args{URL: store.WindowsClientRedirectURI + "?state=stale&code=" + code}}); err == nil {
+		t.Fatal("unbound callback accepted")
+	}
+	return call("exchange", args{URL: store.WindowsClientRedirectURI + "?state=" + auth.State + "&code=" + code})
 }
 
 const password = "A public test recovery password"
@@ -337,7 +351,13 @@ func (f fixture) enroll(t *testing.T, e *engine, a store.PasskeyAccount, phone b
 	if continued["step"] != "resumeBackup" || !bytes.Equal(file, continued["file"].([]byte)) {
 		t.Fatal("interrupted recovery did not retain the original root and encrypted export")
 	}
-	signed, err := e.recover(f.ctx, file, password, true)
+	arg := args{ID: continued["id"].(string), Key: continued["key"].(string), Password: password}
+	_, err = e.backupAction(f.ctx, "unlockBackup", arg)
+	ok(t, err)
+	arg.Password, arg.Enabled = "", true
+	_, err = e.backupAction(f.ctx, "backupExported", arg)
+	ok(t, err)
+	signed, err := e.backupAction(f.ctx, "finishBackup", arg)
 	ok(t, err)
 	if signed["step"] != "signedIn" {
 		t.Fatal("backup confirmation did not activate")
@@ -358,7 +378,7 @@ func TestWindowsIdentitySetupRecoveryAndPairing(t *testing.T) {
 	if f.exchange(t, two, a, true)["step"] != "recover" {
 		t.Fatal("missing existing account")
 	}
-	signed, err := two.recover(f.ctx, backup, password, false)
+	signed, err := two.recover(f.ctx, backup, password)
 	ok(t, err)
 	if signed["step"] != "signedIn" {
 		t.Fatal("recovery failed")
@@ -367,27 +387,32 @@ func TestWindowsIdentitySetupRecoveryAndPairing(t *testing.T) {
 	if f.exchange(t, three, a, false)["step"] != "recover" {
 		t.Fatal("missing existing account")
 	}
-	start, err := three.devicePair(f.ctx, "pairNew", args{})
+	start, err := three.devicePair(f.ctx, "pairNew", args{ID: three.flow.state})
 	ok(t, err)
-	_, err = two.devicePair(f.ctx, "pairOld", args{Code: start.(obj)["code"].(string)})
+	attempt := args{ID: start.(obj)["id"].(string)}
+	_, err = two.devicePair(f.ctx, "pairOld", args{ID: two.session.Member.ID, Action: "import", Code: start.(obj)["code"].(string)})
 	ok(t, err)
-	_, err = three.devicePair(f.ctx, "pairPoll", args{})
+	_, err = three.devicePair(f.ctx, "pairPoll", attempt)
 	ok(t, err)
-	_, err = two.devicePair(f.ctx, "pairPoll", args{})
+	_, err = two.devicePair(f.ctx, "pairPoll", attempt)
 	ok(t, err)
 	digits := three.pairing.digits
 	if len(digits) != 3 {
 		t.Fatal("missing SAS digits")
 	}
 	code := fmt.Sprintf("%04d%04d%04d", digits[0], digits[1], digits[2])
-	if _, err = two.devicePair(f.ctx, "pairConfirm", args{Code: "0000"}); err == nil {
-		t.Fatal("incorrect SAS accepted")
+	if _, err = two.devicePair(f.ctx, "pairConfirm", args{ID: attempt.ID, Code: code, Enabled: true}); err == nil || two.pairing.local {
+		t.Fatal("confirmed an imported request without a separate code check")
 	}
-	_, err = three.devicePair(f.ctx, "pairConfirm", args{})
+	_, err = two.devicePair(f.ctx, "pairCheckCode", args{ID: attempt.ID, Code: code})
 	ok(t, err)
-	_, err = two.devicePair(f.ctx, "pairConfirm", args{Code: code, Enabled: true})
+	_, err = three.devicePair(f.ctx, "pairConfirm", attempt)
 	ok(t, err)
-	last, err := three.devicePair(f.ctx, "pairPoll", args{})
+	_, err = two.devicePair(f.ctx, "pairConfirm", args{ID: attempt.ID, Enabled: true})
+	ok(t, err)
+	_, err = three.devicePair(f.ctx, "pairPoll", attempt)
+	ok(t, err)
+	last, err := three.devicePair(f.ctx, "finishPair", attempt)
 	ok(t, err)
 	if last.(obj)["step"] != "signedIn" {
 		t.Fatal("paired device failed to sign in")
@@ -585,10 +610,10 @@ func TestTrustedRoomMicrophoneIntent(t *testing.T) {
 	if _, ok := any(lk.NewRoom(nil)).(channels); !ok {
 		t.Skip("Run Build-Native.ps1 -Test for the pinned LiveKit media build")
 	}
-	// The original join path must still close the media gate on a roster change.
+	// Ordinary admission must close the media gate on a roster change.
 	_, signer, err := ed25519.GenerateKey(nil)
 	ok(t, err)
-	f := serviceWithHTTP(t, startSFU(t), signer, withoutSmoothJoin)
+	f := serviceWithHTTP(t, startSFU(t), signer, ordinaryAdmission)
 	a, _ := f.client(t)
 	b, _ := f.client(t)
 	c, incoming := f.client(t)
@@ -833,10 +858,14 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 		t.Fatal("joining a room published a microphone before the user enabled it")
 	}
 	checkTrustStatementArrivalOrder(t, f, left, right)
+	sendChat := func(e *engine, text string) error {
+		_, err := e.handle(f.ctx, command{Op: "chat", Args: args{Entry: e.room.join.Identity, Group: groupID(e.room.snap), Text: text}})
+		return err
+	}
 	dataSent := false
 	drive(func() bool {
 		if !dataSent {
-			dataSent = left.room.media.send("both microphones off", nil) == nil
+			dataSent = sendChat(left, "both microphones off") == nil
 		}
 		for len(events) > 0 {
 			event := <-events
@@ -847,7 +876,7 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 		return false
 	})
 	checkSlowRoomCommand(t, f, left, right)
-	checkQueuedRTCWrite(t, left.room.media)
+	checkQueuedRTCWrite(t, left.room.media, groupID(left.room.snap))
 	drive(func() bool { return left.room.media.ready() && right.room.media.ready() })
 	sent := false
 	gotText, gotVoice := false, false
@@ -862,7 +891,7 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 	audio := []byte{0xf8, 0xff, 0xfe}
 	drive(func() bool {
 		if !sent {
-			sent = left.room.media.send("native transport", nil) == nil
+			sent = sendChat(left, "native transport") == nil
 		}
 		left.room.media.capture(groupID(left.room.snap), audio, nil)
 		for len(events) > 0 {
@@ -970,7 +999,7 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 	sent = false
 	drive(func() bool {
 		if !sent {
-			sent = right.room.media.send("after rotation", nil) == nil
+			sent = sendChat(right, "after rotation") == nil
 		}
 		for len(sentEvents) > 0 {
 			event := <-sentEvents
@@ -1035,7 +1064,7 @@ func TestNativeTwoPartyRoom(t *testing.T) {
 		}
 	}
 	left.room.media.pause()
-	if left.room.media.ready() || left.room.media.send("expired", nil) == nil {
+	if left.room.media.ready() || sendChat(left, "expired") == nil {
 		t.Fatal("paused lease accepted content")
 	}
 	right.leaveRoom(f.ctx)

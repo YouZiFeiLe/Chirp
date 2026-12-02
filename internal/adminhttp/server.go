@@ -1,12 +1,9 @@
 package adminhttp
 
 import (
-	"bytes"
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"mime"
@@ -14,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
@@ -27,28 +26,21 @@ var adminFiles embed.FS
 type Server struct {
 	store        *store.Store
 	media        room.AdminBackend
+	origin       string
 	wsURL        string
 	logger       *slog.Logger
 	groupControl group.Control
 	directory    *room.Directory
 }
 
-func New(db *store.Store, media room.AdminBackend, wsURL string, logger *slog.Logger, controls ...group.Control) http.Handler {
-	return NewWithDirectory(db, media, wsURL, logger, room.NewDirectory(media, nil, logger), controls...)
-}
-
-func NewWithDirectory(db *store.Store, media room.AdminBackend, wsURL string, logger *slog.Logger, directory *room.Directory, controls ...group.Control) http.Handler {
-	s := &Server{store: db, media: media, wsURL: wsURL, logger: logger, directory: directory}
-	if len(controls) > 0 {
-		s.groupControl = controls[0]
-	}
+func New(db *store.Store, media room.AdminBackend, cfg config.Config, logger *slog.Logger, directory *room.Directory, control group.Control) http.Handler {
+	s := &Server{store: db, media: media, origin: cfg.PublicOrigin, wsURL: cfg.LiveKitWSURL, logger: logger, directory: directory, groupControl: control}
 	mux := http.NewServeMux()
 	assets, err := fs.Sub(adminFiles, "web")
 	if err != nil {
 		panic(err)
 	}
 	mux.Handle("/", http.NotFoundHandler())
-	mux.HandleFunc("GET /admin/healthz", httpresponse.Health(db, "admin"))
 	mux.HandleFunc("GET /admin/{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, assets, "index.html")
 	})
@@ -148,9 +140,9 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 		memberStates = append(memberStates, state)
 	}
 	httpresponse.JSON(w, http.StatusOK, struct {
-		Members            []adminMember               `json:"members"`
-		Rooms              []room.Overview             `json:"rooms"`
-		MaxMembers         int                         `json:"max_members"`
+		Members []adminMember   `json:"members"`
+		Rooms   []room.Overview `json:"rooms"`
+
 		Participants       []room.Participant          `json:"participants"`
 		MediaStatus        string                      `json:"media_status"`
 		SQLiteVersion      string                      `json:"sqlite_version"`
@@ -159,7 +151,7 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 		E2EERequired       bool                        `json:"e2ee_required"`
 		Registrations      []store.RegistrationRequest `json:"registrations"`
 		RegistrationClosed bool                        `json:"registration_closed"`
-	}{memberStates, rooms, 0, participants, mediaStatus, engine.Version, s.wsURL, "udp", true, registrations, registrationClosed})
+	}{memberStates, rooms, participants, mediaStatus, engine.Version, s.wsURL, "udp", true, registrations, registrationClosed})
 }
 
 func (s *Server) adminUpdateRegistrationSettings(w http.ResponseWriter, r *http.Request) {
@@ -282,7 +274,7 @@ func (s *Server) adminRemoveParticipant(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.audit(r, "admin.admission_revoked", "room_id", roomID, "participant_id", identity)
-	groupErr := s.controlGroup(ctx, "remove", roomID, identity)
+	groupErr := s.groupControl.Send(ctx, "remove", roomID, identity)
 	mediaErr := s.media.RemoveParticipant(ctx, roomID, identity)
 	if groupErr != nil || mediaErr != nil {
 		logging.Request(r, s.logger).Warn("Admission revoked but cleanup incomplete", "event", "admin.admission_cleanup_pending", "room_id", roomID, "participant_id", identity, "group_error", groupErr, "media_error", mediaErr)
@@ -300,7 +292,7 @@ func (s *Server) removeLogin(w http.ResponseWriter, r *http.Request, identity st
 		return
 	}
 	s.audit(r, "admin.login_revoked", "participant_id", identity)
-	cleanupErr := s.controlGroup(ctx, "remove", "", identity)
+	cleanupErr := s.groupControl.Send(ctx, "remove", "", identity)
 	ids, err := s.media.ListRooms(ctx)
 	if err != nil {
 		cleanupErr = err
@@ -350,7 +342,7 @@ func (s *Server) adminEndRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "admin.room_ended", "room_id", roomID)
-	groupErr := s.controlGroup(ctx, "end", roomID, "")
+	groupErr := s.groupControl.Send(ctx, "end", roomID, "")
 	mediaErr := s.media.EndRoom(ctx, roomID)
 	if groupErr != nil || mediaErr != nil {
 		logging.Request(r, s.logger).Warn("Room admissions revoked but end incomplete", "event", "admin.room_end_pending", "room_id", roomID, "group_error", groupErr, "media_error", mediaErr)
@@ -366,20 +358,8 @@ func readAdminJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 		httpresponse.Error(w, http.StatusUnsupportedMediaType, "JSON_REQUIRED", "请使用 application/json 提交")
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	var raw json.RawMessage
-	if err := decoder.Decode(&raw); err != nil || len(raw) == 0 || raw[0] != '{' {
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 4096), target) {
 		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请提交有效的 JSON 对象")
-		return false
-	}
-	object := json.NewDecoder(bytes.NewReader(raw))
-	object.DisallowUnknownFields()
-	if err := object.Decode(target); err != nil {
-		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请求字段不正确")
-		return false
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "只允许一个 JSON 请求对象")
 		return false
 	}
 	return true
@@ -400,13 +380,6 @@ func (s *Server) adminStoreError(w http.ResponseWriter, r *http.Request, err err
 	default:
 		s.internalError(w, r, err)
 	}
-}
-
-func (s *Server) controlGroup(ctx context.Context, operation, roomID, identity string) error {
-	if s.groupControl == nil {
-		return nil
-	}
-	return s.groupControl.Send(ctx, operation, roomID, identity)
 }
 
 func (s *Server) audit(r *http.Request, event string, attrs ...any) {

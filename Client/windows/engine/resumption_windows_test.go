@@ -99,7 +99,7 @@ func TestWindowsColdLogin(t *testing.T) {
 			path := r.URL.Path
 			if path == "/api/client/identity/complete" {
 				requested.Store(r.Header.Get("X-Chirp-Login-Resumption") == "1")
-				if mode.Load() == "oldServer" {
+				if mode.Load() == "missingGrant" {
 					r.Header.Del("X-Chirp-Login-Resumption")
 				}
 			}
@@ -164,7 +164,7 @@ func TestWindowsColdLogin(t *testing.T) {
 	ok(t, err)
 	public, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	ok(t, err)
-	signIn := func(wrappingKey []byte) obj {
+	activate := func(wrappingKey []byte) (any, error) {
 		t.Helper()
 		client.reset(f.ctx)
 		_, err := client.handle(f.ctx, command{Op: "phone"})
@@ -173,7 +173,11 @@ func TestWindowsColdLogin(t *testing.T) {
 		id := client.flow.state
 		_, err = client.handle(f.ctx, command{Op: "pollPhone", Args: args{ID: id}})
 		ok(t, err)
-		result, err := client.handle(f.ctx, command{Op: "finishPhone", Args: args{ID: id, Enabled: true, File: wrappingKey}})
+		return client.handle(f.ctx, command{Op: "finishPhone", Args: args{ID: id, Enabled: true, File: wrappingKey}})
+	}
+	signIn := func(wrappingKey []byte) obj {
+		t.Helper()
+		result, err := activate(wrappingKey)
 		ok(t, err)
 		step := result.(obj)
 		if step["step"] != "signedIn" || !requested.Load() {
@@ -182,13 +186,15 @@ func TestWindowsColdLogin(t *testing.T) {
 		return step
 	}
 	passkey := func() { signIn(public) }
-	mode.Store("oldServer")
-	step := signIn(nil)
-	if hint, err := client.readSavedLogin(); err != nil || hint != nil || client.session == nil || step["resumption"] != "unavailable" {
-		t.Fatal("an older server must permit a memory-only sign-in")
+	mode.Store("missingGrant")
+	if _, err := activate(public); !errors.Is(err, invalid) || client.session != nil || client.pendingLoginGrant != "" || !requested.Load() {
+		t.Fatal("accepted a login without the requested grant", err)
+	}
+	if hint, err := client.readSavedLogin(); err != nil || hint != nil {
+		t.Fatal("invalid login wrote a saved record")
 	}
 	mode.Store("")
-	step = signIn(nil)
+	step := signIn(nil)
 	if step["resumption"] != "available" || step["login"] != client.session.Identity || client.pendingLoginGrant == "" {
 		t.Fatal("a fresh login did not offer optional enrollment in settings")
 	}
@@ -369,12 +375,11 @@ func TestInterruptedWindowsHelloClear(t *testing.T) {
 	if e.pendingLoginGrant != "" {
 		t.Fatal("clear retained the current login's pending grant")
 	}
-	// Restart before key deletion, then try a new Passkey login with a legacy
-	// public key. Neither a cold unlock nor an automatic save is permitted.
+	// An interrupted key deletion blocks both cold unlock and automatic save.
 	cold := &engine{loginPath: path}
 	hint, err := cold.handle(ctx, command{Op: "savedLogin"})
 	ok(t, err)
-	if hint.(obj)["clearPending"] != true || cold.receiveLoginGrant(&loginFlow{offerResumption: true}, nil) != "clearPending" {
+	if hint.(obj)["clearPending"] != true || cold.receiveLoginGrant(&loginFlow{}, "") != "clearPending" {
 		t.Fatal("restart bypassed the pending clear")
 	}
 	ok(t, os.WriteFile(filepath.Join(cache, ".login-stale"), []byte("partial"), 0600))

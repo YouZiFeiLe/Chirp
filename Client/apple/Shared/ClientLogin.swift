@@ -68,13 +68,13 @@ struct ClientSession: Sendable {
     let credential: String
     let expiresAt: Date
     let participantIdentity: String
-    let deviceIdentity: V5Device?
+    let deviceIdentity: V5Device
     struct Response: Decodable {
         let member: MemberInfo
         let credential: String
         let expiresAt: Double
         let participantIdentity: String
-        let deviceIdentity: V5Device?
+        let deviceIdentity: V5Device
         let resumeToken: String?
         enum CodingKeys: String, CodingKey {
             case member, credential
@@ -84,25 +84,19 @@ struct ClientSession: Sendable {
         }
     }
 
-    init(data: Data, connection: ServerConnection, expectedDevice: V5Device? = nil) throws {
-        try self.init(response: JSONDecoder().decode(Response.self, from: data), connection: connection, expectedDevice: expectedDevice)
-    }
-
-    init(response: Response, connection: ServerConnection, expectedDevice: V5Device? = nil, sessionDeadline: Date? = nil) throws {
+    init(response: Response, connection: ServerConnection, expectedDevice: V5Device) throws {
         self.connection = connection
         member = response.member
         credential = response.credential
-        let serverExpiry = Date(timeIntervalSince1970: response.expiresAt)
-        expiresAt = min(serverExpiry, sessionDeadline ?? serverExpiry)
+        expiresAt = Date(timeIntervalSince1970: response.expiresAt)
         participantIdentity = response.participantIdentity
         deviceIdentity = response.deviceIdentity
-        if let expectedDevice {
-            guard deviceIdentity == expectedDevice else { throw V5IdentityError.wrongDevice }
-            try expectedDevice.validate()
-        }
-        guard credential.hasPrefix("chirp_"), credential.count == 49,
+        guard deviceIdentity == expectedDevice else { throw V5IdentityError.wrongDevice }
+        try deviceIdentity.validate()
+        guard credential.range(of: #"^chirp_[A-Za-z0-9_-]{43}\z"#, options: .regularExpression) != nil,
+              !member.id.isEmpty, participantIdentity.utf8.count > member.id.utf8.count + 7,
               participantIdentity.hasPrefix(member.id + ".login_"),
-              expiresAt > Date(), serverExpiry.timeIntervalSinceNow <= Self.maximumReportedLifetime else {
+              expiresAt > Date(), response.expiresAt <= Double(deviceIdentity.notAfter), expiresAt.timeIntervalSinceNow <= Self.maximumReportedLifetime else {
             throw ClientFailure(.invalidLoginSession)
         }
     }

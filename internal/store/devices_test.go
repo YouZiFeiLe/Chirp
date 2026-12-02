@@ -67,30 +67,30 @@ func TestDeviceTimestampsFollowSuccessfulLogins(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertUnchanged(root.Device.LeafKey(), registeredAt, previousLoginAt)
-	client, verifier := clientAuthorization()
-	code, err := db.CreateClientAuthorization(t.Context(), account, account.CredentialJSON, client)
-	if err != nil {
+	setup, verifier := beginSetup(t, db, account)
+	if _, err := db.BindIdentityChallenge(t.Context(), setup.Token, verifier, setupTestOrigin, mac, root.Device); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.ExchangeClientAuthorization(t.Context(), code, verifier, ClientID, ClientRedirectURI, mac, root.Login(ClientID, "wrong-authorization", verifier)); !errors.Is(err, ErrDeviceIdentity) {
-		t.Fatal("mismatched login proof was accepted", err)
+	if _, err := db.CompleteIdentitySetup(t.Context(), setup.Token, verifier, setupTestOrigin, "", mac, root.Device, IdentitySetupOptions{DeviceName: "Mac"}); !errors.Is(err, ErrDeviceIdentity) {
+		t.Fatal("missing activation proof was accepted", err)
 	}
 	assertUnchanged(root.Device.LeafKey(), registeredAt, previousLoginAt)
 	assertUnchanged(child.Device.LeafKey(), childRecord.CreatedAt, childRecord.LastLoginAt)
-	third, err := db.ExchangeClientAuthorization(t.Context(), code, verifier, ClientID, ClientRedirectURI, mac, root.Login(ClientID, code, verifier))
+	third, err := finishSetup(t, db, setup, verifier, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertLoginTime(read(root.Device.LeafKey()), third)
-	if read(root.Device.LeafKey()).CreatedAt != registeredAt {
-		t.Fatal("signing in again changed the first registration time")
+	if d := read(root.Device.LeafKey()); d.CreatedAt != registeredAt || d.Name != "Renamed device" {
+		t.Fatal("signing in again changed the first registration time or renamed device")
 	}
 	assertUnchanged(child.Device.LeafKey(), childRecord.CreatedAt, childRecord.LastLoginAt)
 	rootRecord := read(root.Device.LeafKey())
 	if _, err = db.db.Exec("UPDATE registered_devices SET last_login_at = ? WHERE device_key = ?", previousLoginAt, child.Device.LeafKey()); err != nil {
 		t.Fatal(err)
 	}
-	request, err := db.BeginDeviceAuthorization(t.Context(), client.CodeChallenge, ClientID)
+	client, verifier := clientAuthorization()
+	request, err := db.BeginDeviceAuthorization(t.Context(), client.CodeChallenge, AppleClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,11 @@ func TestDeviceTimestampsFollowSuccessfulLogins(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertUnchanged(child.Device.LeafKey(), childRecord.CreatedAt, previousLoginAt)
-	fourth, err := db.PollDeviceAuthorization(t.Context(), request.RequestID, verifier, mac, child.Login(ClientID, request.RequestID, verifier))
+	setup, err = db.BeginIdentitySetup(t.Context(), request.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fourth, err := finishSetup(t, db, setup, verifier, child)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +164,7 @@ func TestAdminLastDeviceBanReservesUsernameAndOriginalRoot(t *testing.T) {
 	account := approvedAccount(t, db)
 	root := testidentity.New("last-device")
 	login := activateIdentity(t, db, account, root)
-	if err := db.AdminRevokeDevice(t.Context(), root.Device.LeafKey()); err != nil {
+	if err := db.AdminRevokeDevice(t.Context(), login.Member.ID, root.Device.LeafKey()); err != nil {
 		t.Fatal(err)
 	}
 	member, err := db.MemberByCredential(t.Context(), login.Credential)
@@ -181,6 +185,52 @@ func TestAdminLastDeviceBanReservesUsernameAndOriginalRoot(t *testing.T) {
 		t.Fatal("blacklist lost on account deletion", records, err)
 	}
 }
+
+func TestRevokingLastAdministratorDeviceLeavesAccountAndSessionsIntact(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t)
+	account, registration := administratorRegistration(t, db, "FirstAdmin")
+	member, err := db.BootstrapAdministrator(ctx, registration.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := testidentity.New(t.Name())
+	login := activateIdentity(t, db, account, device)
+	browser := randomID("", 32)
+	if _, err := db.FinishPasskeyLogin(ctx, account, account.CredentialJSON, browser, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	key := device.Device.LeafKey()
+	if err := db.AdminRevokeDevice(ctx, "another-member", key); !errors.Is(err, ErrNotFound) {
+		t.Fatal("wrong member's device was targeted", err)
+	}
+	if err := db.AdminRevokeDevice(ctx, member.ID, key); !errors.Is(err, ErrLastAdministrator) {
+		t.Fatal("last administrator could be banned", err)
+	}
+	if entries, err := db.Blacklist(ctx); err != nil || len(entries) != 0 {
+		t.Fatal("failed ban left permanent blacklist entries", entries, err)
+	}
+	if got, err := db.MemberByCredential(ctx, login.Credential); err != nil || !got.Enabled || got.LoginID != login.Member.LoginID {
+		t.Fatal("failed ban invalidated the native login", err)
+	}
+	if got, _, err := db.PasskeySession(ctx, browser); err != nil || !got.IsAdmin {
+		t.Fatal("failed ban invalidated the administrator session", err)
+	}
+	if _, err := db.BeginClientResumption(ctx, login.ResumeToken, setupTestOrigin, latestTestClient(t, db, "macos")); err != nil {
+		t.Fatal("failed ban invalidated resumption", err)
+	}
+	_, second := administratorRegistration(t, db, "OtherAdmin")
+	if _, err := db.GrantAdministratorRegistration(ctx, second.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AdminRevokeDevice(ctx, member.ID, key); err != nil {
+		t.Fatal("another administrator is active", err)
+	}
+	if _, _, err := db.PasskeySession(ctx, browser); !errors.Is(err, ErrNotFound) {
+		t.Fatal("banned administrator retained browser access", err)
+	}
+}
+
 func TestRecoveryRegistersANewDeviceButCannotRestoreRevokedKeys(t *testing.T) {
 	db := openTestStore(t)
 	account := approvedAccount(t, db)

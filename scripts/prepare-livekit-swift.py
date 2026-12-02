@@ -11,11 +11,11 @@ import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.19.0"
-SHA256 = "9d8f17e6432f31bf103ba1389a55d5c0120c8d5d518ecf8b2922c398ef200c90"
+VERSION = "2.20.1"
+SHA256 = "0e4589aec9b4e7923ef464986e397895eccb8aa41751cdb2be8e887f4a0178eb"
 
-# C++ interfaces of LiveKitWebRTC 150.7871.08 and its Chromium Abseil revision.
-WEBRTC = ("webrtc-sdk/webrtc", "7c1a802ab4e0d74f28ee997678346b3e753ef42a", "0bc9115936e1e88e8065f80eadd0940d7c32ea7c1d84c1edbf2900e719665718")
+# C++ interfaces of LiveKitWebRTC 150.7871.09 and its Chromium Abseil revision.
+WEBRTC = ("webrtc-sdk/webrtc", "bcc1cac333ec91dde4fbc7ae5bc92008ed76c85e", "bf033edabf378b68d06e5f0817ab4d3ccbcccc0f18568ea232d48b4a64cd67f8")
 ABSEIL = ("abseil/abseil-cpp", "8fb4507d10a24a1204e98f77ad19c27c291e13e9", "e06bcb6dd3520e17087d4c7d403543d74fb741cc682dfd7ab1a3962e6ea02dc0")
 
 
@@ -66,7 +66,19 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as source:
         source.extractall(vendor, filter="data")
     sdk = vendor / f"client-sdk-swift-{VERSION}"
-    for name in ("livekit-no-external-ice", "livekit-group-key-provider", "livekit-ephemeral-chat", "livekit-audio-devices", "livekit-smooth-rotation", "livekit-native-dependencies", "livekit-local-microphone-intent", "livekit-v5-expiry", "livekit-voice-receiver", "livekit-smooth-join"):
+    for name in (
+        "livekit-no-external-ice",
+        "livekit-group-key-provider",
+        "livekit-ephemeral-chat",
+        "livekit-audio-devices",
+        "livekit-smooth-rotation",
+        "livekit-native-dependencies",
+        "livekit-local-microphone-intent",
+        "livekit-v5-expiry",
+        "livekit-voice-receiver",
+        "livekit-smooth-join",
+        "livekit-nanopb-runtime",
+    ):
         patch = ROOT / f"Client/apple/Patches/{name}.patch"
         # Extracting the upstream archive overwrites original files but leaves
         # files introduced by our previous patches. Remove only those generated

@@ -124,7 +124,9 @@ func (s *Store) skipAttachmentRecipients(ctx context.Context, condition string, 
 		if err != nil {
 			return nil, err
 		}
-		if n, _ := result.RowsAffected(); n == 0 {
+		if n, err := result.RowsAffected(); err != nil {
+			return nil, err
+		} else if n == 0 {
 			continue
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE room_attachments SET revision=revision+1,updated_at=? WHERE id=?", time.Now().Unix(), id); err != nil {

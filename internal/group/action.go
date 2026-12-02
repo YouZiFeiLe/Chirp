@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -19,9 +19,6 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-func ProofMessage(identity, roomID, timestamp, nonce string, body []byte) []byte {
-	return proofMessage(identity, roomID, "action", timestamp, nonce, body)
-}
 func proofMessage(identity, roomID, endpoint, timestamp, nonce string, body []byte) []byte {
 	digest := sha256.Sum256(body)
 	return []byte("Chirp group request v5\n" + identity + "\nPOST\n/v1/group/rooms/" + roomID + "/" + endpoint + "\n" + timestamp + "\n" + nonce + "\n" + hex.EncodeToString(digest[:]))
@@ -46,9 +43,8 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		return
 	}
 	var request Request
-	decoder := json.NewDecoder(strings.NewReader(string(body)))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.RoomID != hub.roomID || !store.ValidEntryID(request.EntryID) {
+	if err := json.Unmarshal(body, &request, json.RejectUnknownMembers(true)); err != nil ||
+		request.RoomID != hub.roomID || !store.ValidEntryID(request.EntryID) {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "无效的房间或入房请求")
 		return
 	}
@@ -56,8 +52,19 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 	if stream {
 		endpoint = "events"
 	}
-	if stream && request.Operation != "watch" || !stream && request.Operation == "watch" {
+	if stream != (request.Operation == "watch") {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "事件订阅操作无效")
+		return
+	}
+	var reservedOp bool
+	switch request.Operation {
+	case "join", "leave", "heartbeat", "lease", "snapshot", "watch", "refresh", "package", "publish", "ack",
+		"rotation_package", "rotation_publish", "rotation_ack", "rotation_activate":
+	case "admit_prepare", "admit_status", "admit_cancel", "admit_abort", "admit_consent",
+		"admit_package", "admit_publish", "admit_ack", "admit_commit":
+		reservedOp = true
+	default:
+		httpresponse.Error(w, 400, "BAD_REQUEST", "不支持此群组操作")
 		return
 	}
 	identity := store.AdmissionIdentity(m, request.EntryID)
@@ -70,24 +77,26 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		httpresponse.Error(w, 403, "INVALID_PROOF", "客户端签名或请求时效无效")
 		return
 	}
+	if (request.Operation == "join" || request.Operation == "admit_prepare") && (!request.SmoothJoin || !request.SmoothRotation) {
+		httpresponse.Error(w, 400, "BAD_REQUEST", "入房必须支持平滑入房和平滑换钥")
+		return
+	}
 	if request.Operation == "admit_status" && request.Revision != 0 {
 		hub.waitAdmission(r.Context(), identity, base64.StdEncoding.EncodeToString(key), request)
 	}
-	reservedOp := strings.HasPrefix(request.Operation, "admit_")
-	reservations, canReserve := s.db.(reservationStore)
 	allowed, err := s.db.AdmissionAllowed(r.Context(), hub.roomID, identity)
-	if err == nil && !allowed && reservedOp && canReserve {
-		allowed, err = reservations.ReservationAllowed(r.Context(), hub.roomID, m, request.EntryID)
+	if err == nil && !allowed && reservedOp {
+		allowed, err = s.db.ReservationAllowed(r.Context(), hub.roomID, m, request.EntryID)
 	}
 	if err != nil {
 		logging.Request(r, s.logger).Warn("Admission authority unavailable", "event", "group.admission_failed", "error", err)
-		hub.Reconcile(nil, false)
+		hub.reconcile(nil, false)
 		// Only already-bound peers can observe paused state. Neither notifications
 		// nor an authority outage renew persistent admission or grant a media lease.
 		if request.Operation == "snapshot" || request.Operation == "heartbeat" || request.Operation == "lease" {
-			state, applyErr := hub.Apply(m, key, identity+"|"+nonce, request)
+			state, applyErr := hub.apply(m, key, identity+"|"+nonce, request)
 			if applyErr == nil && state.LeaseMS == 0 {
-				s.reply(w, request.Operation, state)
+				reply(w, request, state)
 				return
 			}
 		}
@@ -102,12 +111,12 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		return
 	}
 	var state Snapshot
-	if reservedOp && canReserve {
+	if reservedOp {
 		state, err = hub.applyAdmission(m, key, identity+"|"+nonce, request, func(residents []string) error {
-			return reservations.CommitReservation(r.Context(), hub.roomID, m, request.EntryID, residents)
+			return s.db.CommitReservation(r.Context(), hub.roomID, m, request.EntryID, residents)
 		})
 	} else {
-		state, err = hub.Apply(m, key, identity+"|"+nonce, request)
+		state, err = hub.apply(m, key, identity+"|"+nonce, request)
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrAdmissionChanged) {
@@ -136,10 +145,10 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		if err := s.db.TouchAdmission(r.Context(), hub.roomID, identity); err != nil {
 			logging.Request(r, s.logger).Warn("Admission renewal failed", "event", "group.renewal_failed", "error", err)
 			if errors.Is(err, store.ErrAdmissionChanged) {
-				hub.Remove(identity)
+				hub.remove(identity)
 				httpresponse.Error(w, 409, "ADMISSION_EXPIRED", "本次入房已失效，请重新加入")
 			} else if paused, ok := hub.suspendSnapshot(identity); ok {
-				s.reply(w, request.Operation, paused)
+				reply(w, request, paused)
 			} else {
 				httpresponse.Error(w, 503, "UNAVAILABLE", "无法续期入房授权")
 			}
@@ -150,7 +159,7 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		s.stream(w, r, hub, m, key, request)
 		return
 	}
-	s.reply(w, request.Operation, state, request.KeyEpoch)
+	reply(w, request, state)
 }
 
 type pulse struct {
@@ -169,15 +178,12 @@ type pulse struct {
 	RoomInformation  *RoomInformation `json:"room_information,omitempty"`
 }
 
-func (s *Server) reply(w http.ResponseWriter, operation string, state Snapshot, epochs ...uint64) {
-	if operation == "heartbeat" || operation == "lease" {
-		lease := int64(0)
-		if operation == "lease" {
-			lease = state.LeaseMS
-		}
-		epoch := state.KeyEpoch
-		if operation == "lease" && len(epochs) > 0 {
-			epoch = epochs[0]
+func reply(w http.ResponseWriter, request Request, state Snapshot) {
+	if request.Operation == "heartbeat" || request.Operation == "lease" {
+		lease, epoch := int64(0), state.KeyEpoch
+		if request.Operation == "lease" {
+			// A sender may already have activated the next epoch while peers switch.
+			lease, epoch = state.LeaseMS, request.KeyEpoch
 		}
 		httpresponse.JSON(w, 200, pulse{RoomID: state.RoomID, Protocol: Protocol, ServerID: state.ServerID, SessionID: state.SessionID,
 			Generation: state.Generation, Revision: state.Revision, Phase: state.Phase, Suspended: state.Suspended,
@@ -187,7 +193,7 @@ func (s *Server) reply(w http.ResponseWriter, operation string, state Snapshot, 
 	httpresponse.JSON(w, 200, state)
 }
 
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *Hub, m store.Member, key ed25519.PublicKey, request Request) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *roomHub, m store.Member, key ed25519.PublicKey, request Request) {
 	identity := store.AdmissionIdentity(m, request.EntryID)
 	stop, unregister := hub.registerStream(identity)
 	defer unregister()
@@ -211,7 +217,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *Hub, m stor
 			return
 		}
 		if err != nil {
-			hub.Reconcile(nil, false)
+			hub.reconcile(nil, false)
 			deadline = time.Now().Add(store.RecheckInterval)
 		}
 		state, changed, ok := hub.watch(identity, publicKey, request.SessionID)

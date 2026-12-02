@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
 func TestProfilePersistsAcrossPoolsWithoutChangingLoginOrAdmission(t *testing.T) {
@@ -17,10 +18,7 @@ func TestProfilePersistsAcrossPoolsWithoutChangingLoginOrAdmission(t *testing.T)
 		t.Fatal(err)
 	}
 	defer one.Close()
-	m, token, err := one.AddMember(ctx, "Oliver")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, token := addTestMember(t, one, "Oliver")
 	admission, err := one.JoinRoom(ctx, m, "friends", 1, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +26,7 @@ func TestProfilePersistsAcrossPoolsWithoutChangingLoginOrAdmission(t *testing.T)
 	if _, err := one.UpdateOwnDisplayName(ctx, m, "朋友 😀"); err != nil {
 		t.Fatal(err)
 	}
-	data := bytes.Repeat([]byte{0, 1, 127, 255}, 20000) // Exceeds ordinary BLOB capacity.
+	data := bytes.Repeat([]byte{0, 1, 127, 255}, 20000)
 	p, err := one.SetOwnAvatar(ctx, m, data)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +42,7 @@ func TestProfilePersistsAcrossPoolsWithoutChangingLoginOrAdmission(t *testing.T)
 	}
 	image, err := two.MemberAvatar(ctx, m.ID, p.AvatarRevision)
 	if err != nil || !bytes.Equal(data, image) {
-		t.Fatal("MEDIUMBLOB bytes changed", err)
+		t.Fatal("avatar bytes changed", err)
 	}
 	current, err := two.MemberByCredential(ctx, token)
 	if err != nil || current.LoginID != m.LoginID || current.JoinSequence != 1 || current.CredentialExpiresAt != m.CredentialExpiresAt {
@@ -71,14 +69,10 @@ func TestProfilePersistsAcrossPoolsWithoutChangingLoginOrAdmission(t *testing.T)
 func TestLateProfileWritesCannotUseReplacedDisabledOrRevokedLogin(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	m, _, err := s.AddMember(ctx, "Oliver")
-	if err != nil {
-		t.Fatal(err)
-	}
-	newToken, err := s.ResetCredential(ctx, m.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	account := approvedAccount(t, s)
+	device := testidentity.New("profile-replacement")
+	m := activateIdentity(t, s, account, device).Member
+	newToken := activateIdentity(t, s, account, device).Credential
 	assertRejected := func(member Member) {
 		t.Helper()
 		_, renameErr := s.UpdateOwnDisplayName(ctx, member, "late request")

@@ -1,6 +1,6 @@
 package cn.youzifeile.chirp.ui
 
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.MainActivity
 import cn.youzifeile.chirp.data.*

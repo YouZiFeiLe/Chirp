@@ -30,7 +30,6 @@
     <string name="avatar_remove_detail">在你设置新头像之前，房间和个人资料将显示昵称的首字符。</string>
     <string name="avatar_preparing">正在处理头像…</string>
     <string name="attachment_access_ended">本次通话的附件访问已结束。重新加入房间后可发送新的附件。</string>
-    <string name="room_listening_active">正在收听房间</string>
     <string name="device_name_rules">请输入 1–80 个字符，且不要包含控制字符。</string>
     <string name="return_to_latest">跳到最新消息</string>
     <string name="directory_retry_title">房间列表暂时无法同步</string>

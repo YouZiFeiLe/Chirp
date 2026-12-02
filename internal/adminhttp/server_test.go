@@ -2,7 +2,6 @@ package adminhttp
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -54,6 +55,15 @@ func (m *fakeMedia) EndRoom(_ context.Context, name string) error {
 	return m.err
 }
 
+func testAdmin(db *store.Store, media *fakeMedia, ws string, control group.Control) http.Handler {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if control == nil {
+		control = group.New(db, group.DefaultPolicy(), logger, "https://fixture.test:443")
+	}
+	cfg := config.Config{PublicOrigin: "https://" + strings.TrimPrefix(ws, "wss://"), LiveKitWSURL: ws}
+	return New(db, media, cfg, logger, room.NewDirectory(media, nil, logger), control)
+}
+
 func newAdminTestServer(t *testing.T) (*store.Store, *fakeMedia, http.Handler) {
 	t.Helper()
 	dsn := testdb.Path(t)
@@ -64,7 +74,7 @@ func newAdminTestServer(t *testing.T) (*store.Store, *fakeMedia, http.Handler) {
 	t.Cleanup(func() { db.Close() })
 	testdb.SeedRooms(t, dsn)
 	media := &fakeMedia{}
-	return db, media, authenticatedAdmin(t, db, New(db, media, "wss://rtc.example.com", slog.New(slog.NewTextHandler(io.Discard, nil))), "https://rtc.example.com")
+	return db, media, authenticatedAdmin(t, db, testAdmin(db, media, "wss://rtc.example.com", nil), "https://rtc.example.com")
 }
 
 func adminRequest(t *testing.T, handler http.Handler, method, path, body string, status int) *httptest.ResponseRecorder {
@@ -93,39 +103,29 @@ func decodeAdmin[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	return value
 }
 
-func approvedLogin(t *testing.T, db *store.Store, handler http.Handler, nickname string) (store.Member, string) {
+func approveAccount(t *testing.T, db *store.Store, handler http.Handler, nickname string) func() (store.Member, string) {
 	t.Helper()
-	ctx := context.Background()
-	id, err := store.NewPasskeyID()
+	id := store.NewPasskeyID()
+	account := store.PasskeyAccount{ID: id, Nickname: nickname, CredentialID: []byte(id), CredentialJSON: []byte("{}")}
+	request, err := db.RegisterPasskey(t.Context(), account)
 	if err != nil {
 		t.Fatal(err)
 	}
-	account := store.PasskeyAccount{ID: id, Nickname: nickname, CredentialID: []byte(id), CredentialJSON: []byte(`{}`)}
-	requestID, err := db.RegisterPasskey(ctx, account)
-	if err != nil {
-		t.Fatal(err)
+	adminRequest(t, handler, "POST", "/admin/api/registrations/"+request.RequestID+"/approve", "{}", 200)
+	device := testidentity.New(id)
+	return func() (store.Member, string) {
+		t.Helper()
+		login, err := testclient.Login(t.Context(), db, account, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return login.Member, login.Credential
 	}
-	adminRequest(t, handler, "POST", "/admin/api/registrations/"+requestID.RequestID+"/approve", `{}`, 200)
-	verifier := strings.Repeat("v", 43)
-	hash := sha256.Sum256([]byte(verifier))
-	code, err := db.CreateClientAuthorization(ctx, account, []byte(`{}`), store.ClientAuthorization{
-		ClientID: store.ClientID, RedirectURI: store.ClientRedirectURI, State: strings.Repeat("s", 32),
-		CodeChallenge: base64.RawURLEncoding.EncodeToString(hash[:]), CodeChallengeMethod: "S256",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mac := testclient.MustLatest(t, db, "macos")
-	login, err := db.ExchangeClientAuthorization(ctx, code, verifier, store.ClientID, store.ClientRedirectURI, mac, testidentity.New("existing-login-fixture").Login(store.ClientID, code, verifier))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return login.Member, login.Credential
 }
 
 func TestAdminDeviceRoutesPermanentlyBanTheLastDevice(t *testing.T) {
 	db, media, handler := newAdminTestServer(t)
-	member, credential := approvedLogin(t, db, handler, "DeviceUser")
+	member, credential := approveAccount(t, db, handler, "DeviceUser")()
 	path := "/admin/api/members/" + member.ID + "/devices"
 	devices := decodeAdmin[[]store.RegisteredDevice](t, adminRequest(t, handler, "GET", path, "", 200))
 	if len(devices) != 1 || devices[0].Revoked || devices[0].AccountID != member.ID {
@@ -135,7 +135,7 @@ func TestAdminDeviceRoutesPermanentlyBanTheLastDevice(t *testing.T) {
 	if err != nil || devices[0].CreatedAt <= 0 || devices[0].LastLoginAt != lastLogin.Unix() {
 		t.Fatal("admin device timestamps were not returned", devices, err)
 	}
-	client := httpapi.New(db, media, room.Issuer{}, "wss://rtc.example.com", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	client := httpapi.New(db, media, httpapi.Services{Directory: room.NewDirectory(media, nil, slog.Default())}, slog.Default())
 	r := httptest.NewRequest("GET", "/v1/identity/devices", nil)
 	r.Header.Set("Authorization", "Bearer "+credential)
 	response := httptest.NewRecorder()
@@ -153,6 +153,7 @@ func TestAdminDeviceRoutesPermanentlyBanTheLastDevice(t *testing.T) {
 	}
 	devicePath := "/" + base64.RawURLEncoding.EncodeToString(key)
 	adminRequest(t, handler, "DELETE", "/admin/api/members/wrong-account/devices"+devicePath, "", 404)
+	adminRequest(t, handler, "DELETE", path+"/"+url.PathEscape(devices[0].DeviceKey), "", 400)
 	adminRequest(t, handler, "DELETE", path+devicePath, "", 204)
 	current, err := db.MemberByCredential(t.Context(), credential)
 	if err != nil || current.Enabled {
@@ -172,7 +173,8 @@ func TestAdminDeviceRoutesPermanentlyBanTheLastDevice(t *testing.T) {
 
 func TestAdminPasskeyMembersAndLoginRevocation(t *testing.T) {
 	db, media, handler := newAdminTestServer(t)
-	member, credential := approvedLogin(t, db, handler, "FriendA")
+	login := approveAccount(t, db, handler, "FriendA")
+	member, credential := login()
 	id := member.ID
 	identity := member.ParticipantIdentity()
 	a, err := db.JoinRoom(context.Background(), member, "friends", 1, 0)
@@ -209,10 +211,7 @@ func TestAdminPasskeyMembersAndLoginRevocation(t *testing.T) {
 		t.Fatal("revocation did not clean up exact media identity")
 	}
 	// A stale administrator snapshot must never revoke a newer login.
-	newCredential, err := db.ResetCredential(context.Background(), id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, newCredential := login()
 	adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/revoke-login", `{"participant_identity":"`+identity+`"}`, 204)
 	if _, err := db.MemberByCredential(context.Background(), newCredential); err != nil {
 		t.Fatal("stale action revoked new login", err)
@@ -251,27 +250,26 @@ func TestAdminRoomAndMediaFailure(t *testing.T) {
 	}
 	const description = "周六晚八点见！"
 	adminRequest(t, handler, "PUT", "/admin/api/rooms/room-2/description", `{"description":"周六晚八点见！"}`, 200)
-	_, credential := approvedLogin(t, db, handler, "FriendB")
+	_, credential := approveAccount(t, db, handler, "FriendB")()
 	media.err = errors.New("private infrastructure failure")
-	offlineHandler := authenticatedAdmin(t, db, New(db, media, "wss://rtc.example.com", slog.New(slog.NewTextHandler(io.Discard, nil))), "https://rtc.example.com")
+	offlineHandler := authenticatedAdmin(t, db, testAdmin(db, media, "wss://rtc.example.com", nil), "https://rtc.example.com")
 	state := decodeAdmin[overviewResponse](t, adminRequest(t, offlineHandler, "GET", "/admin/api/overview", "", 200))
 	if state.MediaStatus != "unavailable" || state.Rooms[1].Participants != nil || state.Rooms[1].DisplayName != saved.DisplayName || state.Rooms[1].Description != description {
 		t.Fatal("invalid degraded overview")
 	}
 	adminRequest(t, offlineHandler, "PUT", "/admin/api/rooms/room-2", `{"display_name":"新的大厅"}`, 200)
-	client := httpapi.New(db, media, room.Issuer{APIKey: "test", APISecret: strings.Repeat("x", 32), TTL: time.Minute}, "wss://rtc.example.com", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	for _, path := range []string{"/v1/rooms", "/v1/state"} {
-		r := httptest.NewRequest("GET", path, nil)
-		r.Header.Set("Authorization", "Bearer "+credential)
-		response := httptest.NewRecorder()
-		client.ServeHTTP(response, r)
-		if response.Code != 200 || strings.Contains(response.Body.String(), media.err.Error()) {
-			t.Fatal("directory unavailable during SFU outage", response.Body.String())
-		}
-		rooms := decodeAdmin[overviewResponse](t, response).Rooms
-		if len(rooms) != 5 || rooms[1].RoomID != "room-2" || rooms[1].DisplayName != "新的大厅" || rooms[1].Description != description {
-			t.Fatalf("%s lost room metadata after a name-only update: %+v", path, rooms)
-		}
+	client := httpapi.New(db, media, httpapi.Services{Directory: room.NewDirectory(media, nil, slog.Default())}, slog.Default())
+	const path = "/v1/state"
+	r := httptest.NewRequest("GET", path, nil)
+	r.Header.Set("Authorization", "Bearer "+credential)
+	response := httptest.NewRecorder()
+	client.ServeHTTP(response, r)
+	if response.Code != 200 || strings.Contains(response.Body.String(), media.err.Error()) {
+		t.Fatal("directory unavailable during SFU outage", response.Body.String())
+	}
+	rooms := decodeAdmin[overviewResponse](t, response).Rooms
+	if len(rooms) != 5 || rooms[1].RoomID != "room-2" || rooms[1].DisplayName != "新的大厅" || rooms[1].Description != description {
+		t.Fatalf("%s lost room metadata after a name-only update: %+v", path, rooms)
 	}
 	ending := adminRequest(t, handler, "POST", "/admin/api/rooms/room-2/end", `{}`, 503)
 	if !strings.Contains(ending.Body.String(), "ROOM_END_INCOMPLETE") {
@@ -282,7 +280,7 @@ func TestAdminRoomAndMediaFailure(t *testing.T) {
 func TestRoomKickRevokesOnlyExactAdmissionBeforeControls(t *testing.T) {
 	db, media, _ := newAdminTestServer(t)
 	ctx := context.Background()
-	member, credential, err := db.AddMember(ctx, "Group member")
+	member, credential, err := testclient.AddMember(ctx, db, "Group member")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +296,7 @@ func TestRoomKickRevokesOnlyExactAdmissionBeforeControls(t *testing.T) {
 		controls <- operation
 		return nil
 	})
-	handler := authenticatedAdmin(t, db, New(db, media, "wss://rtc.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)), control), "https://rtc.example.com")
+	handler := authenticatedAdmin(t, db, testAdmin(db, media, "wss://rtc.example.com", control), "https://rtc.example.com")
 	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends/participants/"+a.Identity(), "", 204)
 	if _, err := db.MemberByCredential(ctx, credential); err != nil {
 		t.Fatal("room kick revoked account login", err)
@@ -366,10 +364,7 @@ func TestAdminValidationAndOrigins(t *testing.T) {
 
 func TestAdminEmbeddedPages(t *testing.T) {
 	_, _, handler := newAdminTestServer(t)
-	health := adminRequest(t, handler, "GET", "/admin/healthz", "", 200)
-	if !strings.Contains(health.Body.String(), `"service":"admin"`) {
-		t.Fatal("health check does not identify the independent administrator service")
-	}
+	adminRequest(t, handler, "GET", "/admin/healthz", "", 404)
 	for _, path := range []string{"/admin/", "/admin/assets/app.js", "/admin/assets/styles.css"} {
 		w := adminRequest(t, handler, "GET", path, "", 200)
 		if w.Body.Len() == 0 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {

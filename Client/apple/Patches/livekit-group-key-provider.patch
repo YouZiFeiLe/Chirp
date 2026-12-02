@@ -1,8 +1,8 @@
 diff --git a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
-index 7045d22..2e721e1 100644
+index 77ba85b..5c9ab2d 100644
 --- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
 +++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
-@@ -110,9 +110,8 @@ extension Room: SignalClientDelegate {
+@@ -109,9 +109,8 @@ extension Room: SignalClientDelegate {
          if case let .join(joinResponse) = connectResponse {
              log("\(joinResponse.serverInfo)", .info)
  
@@ -15,10 +15,10 @@ index 7045d22..2e721e1 100644
              _state.mutate {
                  $0.apply(roomInfo: joinResponse.room)
 diff --git a/Sources/LiveKit/Core/Transport.swift b/Sources/LiveKit/Core/Transport.swift
-index 226857a..6a400f3 100644
+index e9c6b0d..85d6cb1 100644
 --- a/Sources/LiveKit/Core/Transport.swift
 +++ b/Sources/LiveKit/Core/Transport.swift
-@@ -685,6 +685,9 @@ extension Transport: LKRTCPeerConnectionDelegate {
+@@ -780,6 +780,9 @@ extension Transport: LKRTCPeerConnectionDelegate {
              return
          }
  
@@ -29,10 +29,10 @@ index 226857a..6a400f3 100644
          let receiver = RTCReceiver(rtpReceiver)
          let mediaTrack = RTCMediaTrack(track)
 diff --git a/Sources/LiveKit/E2EE/E2EEManager.swift b/Sources/LiveKit/E2EE/E2EEManager.swift
-index bb1fd4f..8fff8ec 100644
+index 2af2237..09173d7 100644
 --- a/Sources/LiveKit/E2EE/E2EEManager.swift
 +++ b/Sources/LiveKit/E2EE/E2EEManager.swift
-@@ -44,7 +44,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -43,7 +43,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
      public let options: EncryptionOptions?
  
      public var keyProvider: BaseKeyProvider {
@@ -41,7 +41,7 @@ index bb1fd4f..8fff8ec 100644
      }
  
      public var frameEncryptionType: EncryptionType {
-@@ -78,14 +78,28 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -77,14 +77,28 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
  
      private struct State: Equatable {
          var enabled: Bool = true
@@ -70,7 +70,7 @@ index bb1fd4f..8fff8ec 100644
      /// Building a frame cryptor has to hop to the RTC executor, so an attach cannot complete
      /// synchronously inside a room delegate callback. Requests are queued here instead and applied
      /// one at a time in the order they arrived, which is what keeps a detach from overtaking the
-@@ -93,7 +107,10 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -92,7 +106,10 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
      private enum Request: Sendable {
          case attach(LocalTrackPublication, Participant.Identity)
          case attachRemote(RemoteTrackPublication, Participant.Identity)
@@ -82,7 +82,7 @@ index bb1fd4f..8fff8ec 100644
      }
  
      private let requestContinuation: AsyncStream<Request>.Continuation
-@@ -130,8 +147,15 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -129,8 +146,15 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
      }
  
      private func observeKeyIndex() {
@@ -100,7 +100,7 @@ index bb1fd4f..8fff8ec 100644
          }
      }
  
-@@ -157,7 +181,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -156,7 +180,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
              $0.trackPublications[frameCryptor] = publication
              frameCryptor.enabled = $0.enabled
              if publication is LocalTrackPublication {
@@ -109,7 +109,7 @@ index bb1fd4f..8fff8ec 100644
                  frameCryptor.keyIndex = current.index
                  Self.apply(current.index, generation: current.generation, to: &$0)
              }
-@@ -167,11 +191,70 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -166,11 +190,70 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
      private func apply(_ request: Request) async {
          switch request {
          case let .attach(publication, participantIdentity):
@@ -181,7 +181,7 @@ index bb1fd4f..8fff8ec 100644
          }
      }
  
-@@ -179,8 +262,9 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -178,8 +261,9 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
          _state.mutate {
              guard let frameCryptor = $0.frameCryptors.removeValue(forKey: key) else { return }
              frameCryptor.delegate = nil
@@ -192,7 +192,7 @@ index bb1fd4f..8fff8ec 100644
          }
      }
  
-@@ -211,6 +295,40 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -210,6 +294,40 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
          addDataChannelCryptor()
      }
  
@@ -233,7 +233,7 @@ index bb1fd4f..8fff8ec 100644
      public func enableE2EE(enabled: Bool) {
          _state.mutate {
              $0.enabled = enabled
-@@ -220,65 +338,55 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -219,65 +337,55 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
          }
      }
  
@@ -320,7 +320,7 @@ index bb1fd4f..8fff8ec 100644
          }
      }
  
-     private func addDataChannelCryptor() {
+     func addDataChannelCryptor() {
 -        _state.mutate {
 -            $0.dataCryptor = LKRTCDataPacketCryptor(algorithm: .aesGcm, keyProvider: keyProvider.rtcKeyProvider)
 +        _state.mutate { state in
@@ -329,7 +329,7 @@ index bb1fd4f..8fff8ec 100644
          }
      }
  
-@@ -287,12 +395,15 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -286,12 +394,15 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
      }
  
      func cleanUp(isFullReconnect: Bool) {
@@ -345,7 +345,7 @@ index bb1fd4f..8fff8ec 100644
              // The data cryptor is key-provider-scoped (not bound to a transport), and its users —
              // encrypted data payloads and the data-track subsystem — survive a full reconnect, so
              // keep it: nothing re-runs setup() until the next explicit connect.
-@@ -333,7 +444,7 @@ extension E2EEManager: RoomDelegate {
+@@ -332,7 +443,7 @@ extension E2EEManager: RoomDelegate {
  
      public func room(_: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
          guard let participantIdentity = participant.identity else { return }
@@ -354,7 +354,7 @@ index bb1fd4f..8fff8ec 100644
      }
  
      public func room(_: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
-@@ -343,7 +454,7 @@ extension E2EEManager: RoomDelegate {
+@@ -342,7 +453,7 @@ extension E2EEManager: RoomDelegate {
  
      public func room(_: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
          guard let participantIdentity = participant.identity else { return }
@@ -364,18 +364,18 @@ index bb1fd4f..8fff8ec 100644
  }
  
 diff --git a/Sources/LiveKit/E2EE/KeyProvider.swift b/Sources/LiveKit/E2EE/KeyProvider.swift
-index efa58ef..db6152a 100644
+index dbff347..cdd9c5d 100644
 --- a/Sources/LiveKit/E2EE/KeyProvider.swift
 +++ b/Sources/LiveKit/E2EE/KeyProvider.swift
-@@ -15,6 +15,7 @@
+@@ -14,6 +14,7 @@
+  * limitations under the License.
   */
  
- import Foundation
-+import CryptoKit
- 
++internal import CryptoKit
  internal import LiveKitWebRTC
+ import Foundation
  
-@@ -113,6 +114,8 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
+@@ -154,6 +155,8 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
  
      struct State {
          var currentKeyIndex: Int32 = 0
@@ -384,7 +384,7 @@ index efa58ef..db6152a 100644
          var keyIndexGeneration: UInt64 = 0
          var keyIndexObservers = [ObjectIdentifier: @Sendable (Int32, UInt64) -> Void]()
      }
-@@ -167,19 +170,37 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
+@@ -210,19 +213,37 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
      ///   - index: The key index to set. Defaults to the current key index.
      public func setKey(keyData: Data, participantId: String? = nil, index: Int32? = nil) {
          let targetIndex = index ?? getCurrentKeyIndex()
@@ -433,10 +433,10 @@ index efa58ef..db6152a 100644
  
      public func ratchetKey(participantId: String? = nil, index: Int32? = nil) -> Data? {
 diff --git a/Sources/LiveKit/Participant/LocalParticipant.swift b/Sources/LiveKit/Participant/LocalParticipant.swift
-index c19b43d..196edb5 100644
+index ba01bcc..b8b4ea3 100644
 --- a/Sources/LiveKit/Participant/LocalParticipant.swift
 +++ b/Sources/LiveKit/Participant/LocalParticipant.swift
-@@ -34,7 +34,8 @@ public class LocalParticipant: Participant, @unchecked Sendable {
+@@ -33,7 +33,8 @@ public class LocalParticipant: Participant, @unchecked Sendable {
  
      private var trackPermissions: [ParticipantTrackPermission] = []
  
@@ -446,7 +446,7 @@ index c19b43d..196edb5 100644
      @discardableResult
      public func publish(audioTrack: LocalAudioTrack, options: AudioPublishOptions? = nil) async throws -> LocalTrackPublication {
          let result = try await _publishSerialRunner.run {
-@@ -756,6 +757,12 @@ extension LocalParticipant {
+@@ -755,6 +756,12 @@ extension LocalParticipant {
              throw LiveKitError(.invalidState, message: "Unknown LocalTrack type")
          }
  
@@ -459,7 +459,7 @@ index c19b43d..196edb5 100644
          // Try to start the Track
          try await track.start()
          // Starting the Track could be time consuming especially for camera etc.
-@@ -950,6 +957,18 @@ extension LocalParticipant {
+@@ -955,6 +962,18 @@ extension LocalParticipant {
  
              add(publication: publication)
  
@@ -479,10 +479,10 @@ index c19b43d..196edb5 100644
              delegates.notify(label: { "localParticipant.didPublish \(publication)" }) {
                  $0.participant?(self, didPublishTrack: publication)
 diff --git a/Sources/LiveKit/Participant/RemoteParticipant.swift b/Sources/LiveKit/Participant/RemoteParticipant.swift
-index 7dee9cd..4a1ef8e 100644
+index 6cc373a..7b375e1 100644
 --- a/Sources/LiveKit/Participant/RemoteParticipant.swift
 +++ b/Sources/LiveKit/Participant/RemoteParticipant.swift
-@@ -167,6 +167,13 @@ public class RemoteParticipant: Participant, @unchecked Sendable {
+@@ -166,6 +166,13 @@ public class RemoteParticipant: Participant, @unchecked Sendable {
  
          add(publication: publication)
  

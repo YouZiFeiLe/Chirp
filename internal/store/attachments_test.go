@@ -11,22 +11,22 @@ import (
 func TestAttachmentQuotaExpiryAndRecipientIsolation(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	m, _, _ := s.AddMember(ctx, "sender")
+	m, _ := addTestMember(t, s, "sender")
 	a, _ := s.JoinRoom(ctx, m, "friends", 1, 0)
 	for _, id := range []string{"../escape", strings.Repeat("A", 32), strings.Repeat("x", 32)} {
-		if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, id, 32, strings.Repeat("0", 64), nil); !errors.Is(err, ErrAttachmentInvalid) {
+		if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, id, 32, strings.Repeat("0", 64), nil, nil); !errors.Is(err, ErrAttachmentInvalid) {
 			t.Fatal("unsafe ID accepted", id, err)
 		}
 	}
-	if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("a", 32), MaxAttachmentBytes+1, strings.Repeat("0", 64), nil); !errors.Is(err, ErrAttachmentInvalid) {
+	if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("a", 32), MaxAttachmentBytes+1, strings.Repeat("0", 64), nil, nil); !errors.Is(err, ErrAttachmentInvalid) {
 		t.Fatal(err)
 	}
 	for _, digit := range []string{"1", "2", "3", "4", "5"} {
-		if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat(digit, 32), MaxAttachmentBytes, strings.Repeat("0", 64), nil); err != nil {
+		if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat(digit, 32), MaxAttachmentBytes, strings.Repeat("0", 64), nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("6", 32), MaxAttachmentBytes, strings.Repeat("0", 64), nil); !errors.Is(err, ErrAttachmentQuota) {
+	if _, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("6", 32), MaxAttachmentBytes, strings.Repeat("0", 64), nil, nil); !errors.Is(err, ErrAttachmentQuota) {
 		t.Fatal("quota not reserved", err)
 	}
 	if _, err := s.db.ExecContext(ctx, "UPDATE room_attachments SET expires_at=?", time.Now().Add(-16*time.Minute).Unix()); err != nil {
@@ -47,7 +47,7 @@ func TestAttachmentQuotaExpiryAndRecipientIsolation(t *testing.T) {
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM attachment_recipients").Scan(&recipients); err != nil || recipients != 0 {
 		t.Fatal("recipient cascade failed", err)
 	}
-	f, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("7", 32), 32, strings.Repeat("0", 64), nil)
+	f, err := s.CreateAttachment(ctx, m, "friends", a.EntryID, strings.Repeat("7", 32), 32, strings.Repeat("0", 64), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

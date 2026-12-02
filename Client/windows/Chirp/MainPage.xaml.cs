@@ -54,7 +54,7 @@ public sealed partial class MainPage : Page
         UpdatePaneChrome();
         UpdateLanguage();
         ApplyTheme();
-        SetAddressText(Preference("address"));
+        SetAddressText(GetString("address"));
         Address.LostFocus += (_, _) => editingAddress = false;
         refresh.Tick += async (_, _) => await Run(Refresh);
         SizeChanged += (_, args) =>
@@ -122,8 +122,8 @@ public sealed partial class MainPage : Page
     private string T(string zh, string en) => english ? en : zh;
     private string L(string key) => SharedCopy.Text(key, english);
     private CultureInfo DisplayCulture => CultureInfo.GetCultureInfo(english ? "en-US" : "zh-CN");
-    private string Preference(string name, string fallback = "") => settings.Values.TryGetValue(name, out var value) ? value?.ToString() ?? fallback : fallback;
-    private int GetInt(string key, int fallback) => int.TryParse(Preference(key), out int n) ? n : fallback;
+    private string GetString(string key) => settings.Values.TryGetValue(key, out var value) && value is string s ? s : "";
+    private int GetInt(string key, int fallback) => settings.Values.TryGetValue(key, out var value) && value is int n ? n : fallback;
     private void Set(string key, object value)
     {
         if (settings.Values.TryGetValue(key, out var previous) && Equals(value, previous)) return;
@@ -336,7 +336,7 @@ public sealed partial class MainPage : Page
         ApplyAddressEdit();
         var generation = ++authGeneration;
         var id = Guid.NewGuid().ToString("N");
-        await Rpc("discover", new { address = lastAddressText, action = "stage", id });
+        await Rpc("discover", new { address = lastAddressText, id });
         if (generation != authGeneration || closed) return;
         var result = await Rpc("confirmConnection", new { id });
         if (generation != authGeneration) return;
@@ -805,7 +805,7 @@ public sealed partial class MainPage : Page
         "AUTHORIZATION_KEY_MISSING" => T("安装包的授权公钥缺失或无效。请重新安装包含此服务授权公钥的 Chirp 客户端。", "The app's authorization public key is missing or invalid. Reinstall Chirp with the public key for this service."),
         "LOG_STORAGE_UNAVAILABLE" => T("无法访问本机日志。请检查可用磁盘空间后重试。", "Could not access local logs. Check the available disk space and try again."),
         "PROTOCOL_STOPPED" or "PROTOCOL_START_FAILED" => T("无法打开本机身份服务。请关闭并重新打开 Chirp。", "The local identity service is unavailable. Close and reopen Chirp."),
-        "IDENTITY_STORE_UNAVAILABLE" => T("无法读取本机身份库。可以清空本地数据后，通过恢复文件或其他授权设备重新登录。", "The local identity store could not be read. Clear local data and sign in using a recovery file or another authorized device."),
+        "IDENTITY_STORE_UNAVAILABLE" => T("本机身份库无法读取或格式不受支持，原文件已保留。清空本地数据会影响本机所有账号。请先确认每个账号都有可用的恢复文件和密码，或另一台能授权的设备。", "The local identity store is unreadable or unsupported. The file is unchanged. Clearing local data affects every account on this installation. First make sure each has a working recovery file and password or another device that can authorize it."),
         "CHAT_BUSY" or "TRANSFER_BUSY" => T("请等待当前传输完成后重试。", "Wait for the current transfer, then try again."),
         "CONTENT_PAUSED" => T("内容已暂停，正在等待安全连接。", "Content is paused while the secure connection is established."),
         "ATTACHMENT_PREPARATION_FAILED" => T("文件准备失败，请重新选择原文件。", "File preparation failed. Select the original file again."),

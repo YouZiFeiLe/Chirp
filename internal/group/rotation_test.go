@@ -6,21 +6,18 @@ import (
 	"time"
 )
 
-func rotationFixture(t *testing.T) (*Hub, []hubPeer, *time.Time, Snapshot) {
+func rotationFixture(t *testing.T) (*roomHub, []hubPeer, *time.Time, Snapshot) {
 	t.Helper()
-	h := NewHub("friends", DefaultPolicy())
+	h := newHub("friends", DefaultPolicy(), testOrigin, nil)
 	now := time.Now()
 	h.now = func() time.Time { return now }
 	h.policy.HeartbeatTimeout = time.Hour
 	peers := []hubPeer{peer("a"), peer("b")}
-	for _, p := range peers {
-		apply(t, h, p, Request{Operation: "join", SmoothRotation: true})
-	}
 	s := complete(t, h, peers...)
 	return h, peers, &now, s
 }
 
-func prepareRotation(t *testing.T, h *Hub, peers []hubPeer, s Snapshot) Snapshot {
+func prepareRotation(t *testing.T, h *roomHub, peers []hubPeer, s Snapshot) Snapshot {
 	t.Helper()
 	for _, p := range peers {
 		r := roundRequest(s, "rotation_package")
@@ -45,7 +42,7 @@ func prepareRotation(t *testing.T, h *Hub, peers []hubPeer, s Snapshot) Snapshot
 			early := roundRequest(s, "rotation_activate")
 			early.KeyEpoch = s.Rotation.Epoch
 			early.Confirmation = s.Rotation.Confirmation
-			if _, err := h.Apply(p.member, p.key, randomID(), early); !errors.Is(err, ErrConflict) {
+			if _, err := h.apply(p.member, p.key, randomID(), early); !errors.Is(err, ErrConflict) {
 				t.Fatal("activated before every installer confirmed", err)
 			}
 		}
@@ -83,7 +80,7 @@ func TestSmoothRotationKeepsAdmissionAndLeasesAndWaitsForEveryInstaller(t *testi
 			t.Fatal("switched participant lost permission")
 		}
 		lease.KeyEpoch = 0
-		if _, err := h.Apply(p.member, p.key, randomID(), lease); !errors.Is(err, ErrStale) {
+		if _, err := h.apply(p.member, p.key, randomID(), lease); !errors.Is(err, ErrStale) {
 			t.Fatal("retired epoch granted a lease", err)
 		}
 		if i == 0 && s.Rotation == nil {
@@ -101,7 +98,7 @@ func TestSmoothRotationRevocationDiscardsPreparedKeys(t *testing.T) {
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	s = prepareRotation(t, h, peers, s)
 	old := s
-	h.Remove(peers[1].identity())
+	h.remove(peers[1].identity())
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	if s.Generation <= old.Generation || s.Rotation != nil || s.LeaseMS != 0 || s.KeyEpoch != 0 {
 		t.Fatal("membership change retained candidate", s)
@@ -109,7 +106,7 @@ func TestSmoothRotationRevocationDiscardsPreparedKeys(t *testing.T) {
 	r := roundRequest(old, "rotation_activate")
 	r.KeyEpoch = 1
 	r.Confirmation = old.Rotation.Confirmation
-	if _, err := h.Apply(peers[0].member, peers[0].key, randomID(), r); !errors.Is(err, ErrStale) {
+	if _, err := h.apply(peers[0].member, peers[0].key, randomID(), r); !errors.Is(err, ErrStale) {
 		t.Fatal("stale candidate activated", err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,7 +38,7 @@ func (testMedia) EnsureRoom(context.Context, string) error                { retu
 func (testMedia) RemoveParticipant(context.Context, string, string) error { return nil }
 func (testMedia) EndRoom(context.Context, string) error                   { return nil }
 
-func testApplicationConfig(t *testing.T) config.Config {
+func testApplicationConfig(t *testing.T) (config.Config, ed25519.PublicKey) {
 	t.Helper()
 	t.Setenv("CHIRP_DATABASE_PATH", filepath.Join(t.TempDir(), "chirp.db"))
 	t.Setenv("CHIRP_PUBLIC_ORIGIN", "https://chirp.youzifeile.cn")
@@ -47,22 +48,43 @@ func testApplicationConfig(t *testing.T) config.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authorization.GenerateKeyFile(cfg.AuthorizationKeyFile); err != nil {
+	public, err := authorization.GenerateKeyFile(cfg.AuthorizationKeyFile)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return cfg
+	return cfg, public
+}
+
+func openTestApplication(t *testing.T, db *store.Store, cfg config.Config) (*Application, error) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if runtime.GOOS != "windows" {
+		return New(db, testMedia{}, cfg, logger)
+	}
+	// Windows cannot represent the required POSIX mode. Exercise the full handler
+	// with the test seed. The production constructor still rejects this file.
+	data, err := os.ReadFile(cfg.AuthorizationKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	seed, ok := identity.Bytes(string(data), ed25519.SeedSize)
+	if !ok {
+		t.Fatal("invalid fixture key")
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	defer clear(key)
+	return newApplication(db, testMedia{}, cfg, logger, key)
 }
 
 func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg := testApplicationConfig(t)
+	ctx := t.Context()
+	cfg, pub := testApplicationConfig(t)
 	db, err := store.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	app, err := New(db, testMedia{}, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	app, err := openTestApplication(t, db, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +138,7 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 	request("GET", "/admin/assets/app.js", "", "", nil, 401)
 	cookie := testadmin.Session(t, db)
 	request("GET", "/admin/", "", "", cookie, 200)
+	request("GET", "/admin/healthz", "", "", cookie, 404)
 	asset := request("GET", "/admin/assets/app.js", "", "", cookie, 200)
 	if !strings.Contains(asset.Body.String(), "/admin/api") {
 		t.Fatal("admin asset collided with login asset")
@@ -123,7 +146,7 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 	request("GET", "/admin/api/overview", "", "", cookie, 200)
 	request("POST", "/api/auth/logout", `{}`, "", cookie, 204)
 	request("GET", "/admin/api/overview", "", "", cookie, 401)
-	member, token, err := db.AddMember(ctx, "Voice member")
+	member, token, err := testclient.AddMember(ctx, db, "Voice member")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +154,14 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", "/v1/me", "", token, nil, 200)
+	request("GET", "/v1/state", "", token, nil, 200)
+	for _, path := range []string{"/v1/rooms", "/v1/members", "/v1/identity/social/0", "/v1/group/healthz"} {
+		request("GET", path, "", token, nil, 404)
+	}
+	request("POST", "/v1/identity/social", `{}`, token, nil, 404)
+	for _, body := range []string{`{"display_name":"new","retired":1}`, `{"display_name":"one","display_name":"two"}`, `{"Display_Name":"new"}`} {
+		request("PATCH", "/v1/me", body, token, nil, 400)
+	}
 	request("GET", "/v1/group/rooms/friends/config", "", token, nil, 200)
 	request("GET", "/v1/group/rooms/friends/config", "", "", cookie, 401)
 	for _, path := range []string{"/internal/group/end", "/internal/group/remove"} {
@@ -149,12 +180,7 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 	event.Signature = identity.Sign(owner.Key, event.Message())
 	body, _ := json.Marshal(event)
 	request("POST", "/authorization/v5/append", string(body), "", nil, 204)
-	key, err := authorization.ReadKeyFile(cfg.AuthorizationKeyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	public := base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
-	clear(key)
+	public := base64.StdEncoding.EncodeToString(pub)
 	checkSnapshot := func() {
 		t.Helper()
 		nonce := identity.Hash([]byte("unified snapshot request"))
@@ -177,7 +203,7 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 	if err := app.Close(); err != nil {
 		t.Fatal(err)
 	}
-	app, err = New(db, testMedia{}, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	app, err = openTestApplication(t, db, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,13 +227,13 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 
 func TestSelfServiceDeviceRevocationRequiresMatchingSignedHistory(t *testing.T) {
 	ctx := t.Context()
-	cfg := testApplicationConfig(t)
+	cfg, _ := testApplicationConfig(t)
 	db, err := store.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	app, err := New(db, testMedia{}, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	app, err := openTestApplication(t, db, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +251,7 @@ func TestSelfServiceDeviceRevocationRequiresMatchingSignedHistory(t *testing.T) 
 		t.Helper()
 		verifier := strings.Repeat("v", 43)
 		digest := sha256.Sum256([]byte(verifier))
-		request, err := db.BeginDeviceAuthorization(ctx, base64.RawURLEncoding.EncodeToString(digest[:]), store.ClientID)
+		request, err := db.BeginDeviceAuthorization(ctx, base64.RawURLEncoding.EncodeToString(digest[:]), store.AppleClientID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +259,7 @@ func TestSelfServiceDeviceRevocationRequiresMatchingSignedHistory(t *testing.T) 
 			t.Fatal(err)
 		}
 		client := testclient.MustLatest(t, db, "macos")
-		login, err := db.PollDeviceAuthorization(ctx, request.RequestID, verifier, client, device.Login(store.ClientID, request.RequestID, verifier))
+		login, err := testclient.Activate(ctx, db, client, device, cfg.PublicOrigin, request.RequestID, verifier, true)
 		if err != nil {
 			t.Fatal(err)
 		}

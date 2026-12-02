@@ -24,10 +24,7 @@ func TestAdmissionRenewalsCoalesceAcrossPoolsAndDoNotExtendCredentials(t *testin
 		t.Fatal(err)
 	}
 	defer two.Close()
-	m, _, err := one.AddMember(ctx, "renewal")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, _ := addTestMember(t, one, "renewal")
 	a, err := one.JoinRoom(ctx, m, DefaultRoomID, 1, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -123,10 +120,7 @@ func TestBatchAdmissionAuthoritySeesCrossPoolRevocation(t *testing.T) {
 	var members []Member
 	var admissions []RoomAdmission
 	for i, name := range []string{"disabled", "replaced", "expired", "deleted room", "valid"} {
-		m, _, err := one.AddMember(ctx, name)
-		if err != nil {
-			t.Fatal(err)
-		}
+		m, _ := addTestMember(t, one, name)
 		a, err := one.JoinRoom(ctx, m, []string{"friends", "friends", "friends", "room-2", "room-3"}[i], 1, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -141,7 +135,7 @@ func TestBatchAdmissionAuthoritySeesCrossPoolRevocation(t *testing.T) {
 	if err := two.DisableMember(ctx, members[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := two.ResetCredential(ctx, members[1].ID); err != nil {
+	if _, err := two.db.ExecContext(ctx, "UPDATE members SET login_id=? WHERE id=?", randomID("login_", 12), members[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := two.db.ExecContext(ctx, "UPDATE room_admissions SET expires_at=? WHERE member_id=?", time.Now().Add(-time.Second).Unix(), members[2].ID); err != nil {
@@ -160,10 +154,7 @@ func TestAdmissionRenewalCannotReviveEntryExpiredWhileWaitingForWriter(t *testin
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	s := openTestStore(t)
-	m, _, err := s.AddMember(ctx, "waiting renewal")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, _ := addTestMember(t, s, "waiting renewal")
 	a, err := s.JoinRoom(ctx, m, DefaultRoomID, 1, 0)
 	if err != nil {
 		t.Fatal(err)

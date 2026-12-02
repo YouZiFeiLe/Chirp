@@ -2,11 +2,10 @@ package room
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,26 +25,18 @@ type Overview struct {
 }
 
 type Directory struct {
-	mu      sync.Mutex
-	fetched time.Time
-	loading chan struct{}
-	dirty   map[string]bool
-	media   interface {
-		Participants(context.Context, string) ([]Participant, error)
-	}
+	mu                  sync.Mutex
+	fetched             time.Time
+	loading             chan struct{}
+	dirty               map[string]bool
+	media               DirectoryBackend
 	liveGroupIdentities func(string) []string
 	cached              map[string][]Participant
 	cacheKey            string
 	health              logging.FailureTracker
 }
 
-func NewDirectory(media interface {
-	Participants(context.Context, string) ([]Participant, error)
-}, liveGroupIdentities func(string) []string, loggers ...*slog.Logger) *Directory {
-	logger := slog.Default()
-	if len(loggers) > 0 {
-		logger = loggers[0]
-	}
+func NewDirectory(media DirectoryBackend, liveGroupIdentities func(string) []string, logger *slog.Logger) *Directory {
 	return &Directory{media: media, liveGroupIdentities: liveGroupIdentities, health: logging.FailureTracker{Logger: logger, Event: "media.directory"}}
 }
 
@@ -115,20 +106,16 @@ func (d *Directory) refresh(ctx context.Context, ids []string, full bool, previo
 	var open map[string]bool
 	if full {
 		snapshot = make(map[string][]Participant, len(ids))
-		// The application requires ListRooms. Standalone directory adapters
-		// that only implement Participants retain their per-config lookup.
-		if lister, ok := d.media.(RoomLister); ok {
-			names, err := lister.ListRooms(ctx)
-			if err != nil {
-				for _, id := range ids {
-					snapshot[id] = nil
-				}
-				return snapshot, fmt.Errorf("list open media rooms: %w", err)
+		names, err := d.media.ListRooms(ctx)
+		if err != nil {
+			for _, id := range ids {
+				snapshot[id] = nil
 			}
-			open = make(map[string]bool, len(names))
-			for _, id := range names {
-				open[id] = true
-			}
+			return snapshot, fmt.Errorf("list open media rooms: %w", err)
+		}
+		open = make(map[string]bool, len(names))
+		for _, id := range names {
+			open[id] = true
 		}
 	} else {
 		snapshot = maps.Clone(previous)
@@ -140,16 +127,13 @@ func (d *Directory) refresh(ctx context.Context, ids []string, full bool, previo
 		if !full && !dirty[id] {
 			continue
 		}
-		if full && open != nil && !open[id] {
+		if full && !open[id] {
 			mu.Lock()
 			snapshot[id] = []Participant{}
 			mu.Unlock()
 			continue
 		}
 		group.Go(func() error {
-			if d.media == nil {
-				return errors.New("media directory unavailable")
-			}
 			list, err := d.media.Participants(ctx, id)
 			if err != nil {
 				list = nil
@@ -204,7 +188,7 @@ func (d *Directory) Rooms(ctx context.Context, db *store.Store, protocol string)
 					r.Participants = append(r.Participants, Participant{ID: id, DisplayName: m.DisplayName})
 				}
 			}
-			sort.Slice(r.Participants, func(i, j int) bool { return r.Participants[i].ID < r.Participants[j].ID })
+			slices.SortFunc(r.Participants, func(a, b Participant) int { return strings.Compare(a.ID, b.ID) })
 		}
 		result = append(result, r)
 	}

@@ -52,6 +52,8 @@ func newNative(name string) (*native, error) {
 	return &native{handle: h, call: procs[1], release: procs[2], freeString: procs[3], export: procs[4], exportStaged: procs[5]}, nil
 }
 
+// Recovery RPC bodies may contain passwords or plaintext identity seeds. Keep
+// diagnostics limited to the operation and its outcome.
 func (n *native) request(body any, result any) (resultErr error) {
 	if span := installationLog.begin(); span.generation != 0 {
 		if object, ok := body.(obj); ok {
@@ -78,7 +80,7 @@ func (n *native) request(body any, result any) (resultErr error) {
 		return errors.New("MLS unavailable")
 	}
 	defer n.freeString.Call(ptr)
-	// The ABI returns a borrowed C string in the pointer-sized result slot.
+	// freeString wipes the Rust-allocated response after we finish decoding it.
 	cString := *(**byte)(unsafe.Pointer(&ptr))
 	raw := []byte(windows.BytePtrToString(cString))
 	defer clear(raw)

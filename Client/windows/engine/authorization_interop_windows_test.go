@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,18 +16,10 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
 
-// This test also runs unchanged against the archived full-snapshot reader or
-// server. Select the corresponding expectation when substituting that source.
-var interopMode = flag.String("chirp-history-interop", "changes", "expected V5 transport: changes, old-reader or old-server")
-
 type observedRead struct {
-	kind, nonce string
-	roots       []string
-	cursors     map[string]struct {
-		Version int64
-		Receipt string
-		Private bool
-	}
+	kind, nonce    string
+	roots          []string
+	cursors        map[string]historyCursor
 	accounts       []authorization.Account
 	records, bytes int
 }
@@ -67,7 +58,7 @@ func observeHistory(t *testing.T, f fixture) <-chan observedRead {
 		for _, a := range body.Accounts {
 			read.records += len(a.Records)
 		}
-		if header := r.Header.Get("Chirp-Authorization-Cursors"); header != "" {
+		if header := r.Header.Get(cursorHeader); header != "" {
 			data, err := base64.StdEncoding.Strict().DecodeString(header)
 			if err != nil || b64(data) != header || len(header) > 2048 || json.Unmarshal(data, &read.cursors) != nil {
 				t.Error("invalid cursor header")
@@ -109,29 +100,25 @@ func TestWindowsAuthorizationInterop(t *testing.T) {
 	ok(t, owner.appendEvent(f.ctx, owner.auth.states[od.AccountKey], "social", "", &trust))
 	second, third := refresh(), refresh()
 	counts := []int{4, 1, 0}
-	if *interopMode != "changes" {
-		counts = []int{4, 5, 5}
-	}
 	seen := map[string]bool{}
 	for i, read := range []observedRead{first, second, third} {
-		wantCursor := i > 0 && *interopMode != "old-reader"
-		wantChanges := i > 0 && *interopMode == "changes"
+		wantChanges := i > 0
 		if len(read.roots) != 2 || !slices.IsSorted(read.roots) || !slices.Contains(read.roots, od.AccountKey) || !slices.Contains(read.roots, pd.AccountKey) {
 			t.Fatal("read proof did not bind the two requested roots in order")
 		}
-		if (read.cursors != nil) != wantCursor || (read.kind == "changes") != wantChanges || read.records != counts[i] {
+		if (read.cursors != nil) != wantChanges || (read.kind == "changes") != wantChanges || read.records != counts[i] {
 			t.Fatalf("read %d: cursors=%v kind=%q records=%d", i, read.cursors != nil, read.kind, read.records)
 		}
 		if _, ok := identity.Bytes(read.nonce, 32); !ok || seen[read.nonce] {
 			t.Fatal("missing or repeated challenge")
 		}
 		seen[read.nonce] = true
-		if wantCursor && (len(read.cursors) != 2 || !read.cursors[od.AccountKey].Private || read.cursors[pd.AccountKey].Private) {
+		if wantChanges && (len(read.cursors) != 2 || !read.cursors[od.AccountKey].Private || read.cursors[pd.AccountKey].Private) {
 			t.Fatal("cursor lost the reader's view")
 		}
 		t.Logf("read %d: records=%d envelope=%d B", i+1, read.records, read.bytes)
 	}
-	if *interopMode == "changes" && (third.bytes >= second.bytes || second.bytes >= first.bytes) {
+	if third.bytes >= second.bytes || second.bytes >= first.bytes {
 		t.Fatal("suffix reads did not reduce transmitted bytes")
 	}
 	check := func() {

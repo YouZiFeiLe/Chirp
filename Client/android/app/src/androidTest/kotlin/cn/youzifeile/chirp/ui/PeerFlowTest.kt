@@ -2,7 +2,7 @@ package cn.youzifeile.chirp.ui
 
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.content.FileProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.MainActivity

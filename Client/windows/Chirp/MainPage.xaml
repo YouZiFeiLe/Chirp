@@ -140,7 +140,7 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
-          <Grid x:Name="WorkspaceHeader" Background="{ThemeResource PanelBrush}"
+          <Grid Background="{ThemeResource PanelBrush}"
                 CornerRadius="7,7,0,0" BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="0,0,0,1">
             <Border x:Name="RoomCover" CornerRadius="7,7,0,0" Background="{ThemeResource RoomCoverBrush}"/>
             <Grid x:Name="HeaderContent" Padding="24,18" ColumnSpacing="8">

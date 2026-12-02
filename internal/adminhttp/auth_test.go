@@ -2,8 +2,6 @@ package adminhttp
 
 import (
 	"context"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +15,7 @@ import (
 
 func TestAdminChecksSessionRoleOriginAndRevocation(t *testing.T) {
 	db, media, _ := newAdminTestServer(t)
-	h := New(db, media, "wss://chirp.youzifeile.cn", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := testAdmin(db, media, "wss://chirp.youzifeile.cn", nil)
 	request := func(method, path string, cookie *http.Cookie, origin string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://chirp.youzifeile.cn"+path, strings.NewReader(`{}`))

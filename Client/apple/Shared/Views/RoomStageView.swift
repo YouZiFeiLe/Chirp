@@ -98,7 +98,7 @@ struct RoomHeader<Accessory: View>: View {
                     .foregroundStyle(ChirpTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
-                Text(verbatim: room.displayDescription(in: locale))
+                Text(verbatim: room.description)
                     .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let status {

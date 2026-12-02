@@ -18,7 +18,7 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.Modifier
@@ -267,7 +267,10 @@ class RoomParityUiTest {
         for (lang in listOf("en", "zh-CN")) {
             compose.runOnIdle { tag = lang; failure = ClientFailure("ATTACHMENT_QUOTA", 37) }
             val catalog = localized(lang).resources.getStringArray(R.array.client_error_messages)
-            assertEquals(149, catalog.map { it.substringBefore('=') }.toSet().size)
+            val codes = catalog.map { it.substringBefore('=') }.toSet()
+            assertEquals(150, codes.size)
+            assertEquals(catalog.size, codes.size)
+            assertTrue("CLIENT_AUDIO_TAKEN_OVER" in codes)
             val quota = catalog.single { it.startsWith("ATTACHMENT_QUOTA=") }.substringAfter('=')
             compose.onNodeWithText(quota + localized(lang).getString(R.string.retry_after, 37)).assertExists()
             val tooLarge = catalog.single { it.startsWith("ATTACHMENT_TOO_LARGE=") }.substringAfter('=')

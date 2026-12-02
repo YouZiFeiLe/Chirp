@@ -31,7 +31,7 @@ type pairing struct {
 	digits                                []int
 	local, peer, complete, issued, permit bool
 	imported, checked                     bool
-	deferLogin, approved                  bool
+	approved                              bool
 	mismatches                            int
 	until                                 int64
 }
@@ -90,19 +90,6 @@ func (e *engine) savedIssuer(scope string) *deviceKey {
 	}
 	return account.Active
 }
-func (e *engine) savedIssuers() []obj {
-	list := []obj{}
-	if e.conn == nil {
-		return list
-	}
-	for scope := range e.vault.Accounts {
-		if d := e.savedIssuer(scope); d != nil {
-			list = append(list, obj{"id": strings.TrimPrefix(scope, e.conn.origin+"|"), "root": d.Device.AccountKey, "key": d.Device.LeafKey()})
-		}
-	}
-	slices.SortFunc(list, func(a, b obj) int { return strings.Compare(a["id"].(string), b["id"].(string)) })
-	return list
-}
 
 func (e *engine) savedAccounts() []obj {
 	list := []obj{}
@@ -159,19 +146,28 @@ func validatePairingRequest(req identity.DevicePairingRequest, now time.Time) er
 }
 
 func (e *engine) devicePair(ctx context.Context, op string, a args) (result any, err error) {
-	if e.conn == nil || op == "finishPair" && a.ID == "" {
+	if e.conn == nil || a.ID == "" {
 		return nil, invalid
 	}
 	p := e.pairing
-	if op != "pairNew" && op != "pairOld" && a.ID != "" && (p == nil || p.req.Nonce != a.ID) {
-		if op == "pairCancel" {
-			return nil, nil
+	switch op {
+	case "pairNew":
+		if e.flow == nil || e.account == nil || e.flow.setup.AccountKey == "" || a.ID != e.flow.state {
+			return nil, invalid
 		}
-		return nil, invalid
-	}
-	if op == "pairCancel" {
-		e.endPairing(ctx)
+	case "pairOld":
+		if e.session != nil && a.ID != e.session.Member.ID || a.Action != "import" && a.Action != "camera" {
+			return nil, invalid
+		}
+	case "pairCancel":
+		if p != nil && p.req.Nonce == a.ID {
+			e.endPairing(ctx)
+		}
 		return nil, nil
+	default:
+		if p == nil || p.req.Nonce != a.ID {
+			return nil, invalid
+		}
 	}
 	if op == "pairNew" || op == "pairOld" {
 		e.endPairing(ctx)
@@ -180,7 +176,7 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 		if err != nil {
 			return nil, err
 		}
-		p = &pairing{n: n, new: op == "pairNew", deferLogin: a.Action == "deferLogin", seen: map[string]string{}, issuer: identity.Device{Certificates: []identity.Certificate{}}}
+		p = &pairing{n: n, new: op == "pairNew", seen: map[string]string{}, issuer: identity.Device{Certificates: []identity.Certificate{}}}
 		e.pairing = p
 		defer func() {
 			if err != nil && e.pairing == p {
@@ -188,9 +184,6 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 			}
 		}()
 		if p.new {
-			if e.flow == nil || e.account == nil || e.flow.setup.AccountKey == "" || a.ID != "" && a.ID != e.flow.state {
-				return nil, invalid
-			}
 			s := e.flow.setup
 			seed := e.account.PairSeed
 			if len(seed) != ed25519.SeedSize || e.flow.deviceRejected || e.account.Candidate != nil {
@@ -239,9 +232,7 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 			if err := validatePairingRequest(p.req, time.Now()); err != nil {
 				return nil, err
 			}
-			id := a.ID
 			if e.session != nil {
-				id = e.session.Member.ID
 				if err := e.refreshAuth(ctx, e.roomRoots(), true); err != nil {
 					return nil, err
 				}
@@ -249,10 +240,10 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 			if p.req.Origin != e.conn.origin {
 				return nil, errors.New("PAIRING_SERVER_MISMATCH")
 			}
-			if id == "" || id != p.req.AccountID {
+			if a.ID != p.req.AccountID {
 				return nil, errors.New("PAIRING_ACCOUNT_MISMATCH")
 			}
-			issuer := e.savedIssuer(e.conn.origin + "|" + id)
+			issuer := e.savedIssuer(e.conn.origin + "|" + a.ID)
 			if issuer == nil {
 				return nil, errors.New("DEVICE_APPROVAL_NOT_ALLOWED")
 			}
@@ -263,7 +254,7 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 				return nil, errInvalidPairingRequest
 			}
 			p.key, p.issuer = issuer, issuer.Device
-			p.imported = a.Action != "camera"
+			p.imported = a.Action == "import"
 			v, err := p.sas("sas_accept", obj{"commitment": p.req.Commitment, "context": p.req.Context()})
 			if err != nil {
 				return nil, err
@@ -297,8 +288,11 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 		if len(p.digits) != 3 || p.local {
 			return nil, invalid
 		}
-		if p.imported && (op == "pairCheckCode" || !p.checked) {
-			if !pairingCodeMatches(a.Code, p.digits) {
+		if op == "pairCheckCode" {
+			if p.new || !p.imported && a.Code != "" {
+				return nil, invalid
+			}
+			if p.imported && !pairingCodeMatches(a.Code, p.digits) {
 				p.checked = false
 				p.mismatches++
 				if p.mismatches >= 3 {
@@ -308,9 +302,10 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 				return nil, errors.New("PAIRING_CODE_MISMATCH")
 			}
 			p.checked = true
-		}
-		if op == "pairCheckCode" {
 			return nil, nil
+		}
+		if !p.new && !p.checked || a.Code != "" {
+			return nil, invalid
 		}
 		v, err := p.sas("sas_confirm", obj{})
 		if err != nil {
@@ -388,10 +383,7 @@ func (e *engine) devicePair(ctx context.Context, op string, a args) (result any,
 				if p.new {
 					p.key.Device = result.Device
 					p.approved = true
-					if p.deferLogin {
-						return obj{"step": "paired", "id": p.req.Nonce}, nil
-					}
-					return e.finishPairedLogin(ctx, p)
+					return obj{"step": "paired", "id": p.req.Nonce}, nil
 				}
 				p.n.close()
 				e.pairing = nil

@@ -710,7 +710,7 @@ class GroupProtocolTest {
                 assertEquals(views[0].verification!!.numbers, views[1].verification!!.numbers)
                 trusts[0]!!.act("confirm"); trusts[1]!!.act("confirm")
                 withTimeout(20000) {
-                    while (media.any { it?.ready != true || (it?.gate?.remaining() ?: 0) <= 0 } || media[0]?.gate?.groupID != media[1]?.gate?.groupID) {
+                    while (media.any { it?.ready != true || it.gate.remaining() <= 0 } || media[0]?.gate?.groupID != media[1]?.gate?.groupID) {
                         if (failures.isNotEmpty()) throw failures.first()
                         delay(25)
                     }

@@ -1,8 +1,8 @@
 diff --git a/Sources/LiveKit/Core/Room+Engine.swift b/Sources/LiveKit/Core/Room+Engine.swift
-index b9b1d1f..536a5d3 100644
+index bff6c94..c2f306b 100644
 --- a/Sources/LiveKit/Core/Room+Engine.swift
 +++ b/Sources/LiveKit/Core/Room+Engine.swift
-@@ -162,6 +162,8 @@ extension Room {
+@@ -161,6 +161,8 @@ extension Room {
  // MARK: - Internal
  
  extension Room {
@@ -11,7 +11,7 @@ index b9b1d1f..536a5d3 100644
      /// Builds the peer connection configuration.
      ///
      /// - Parameter connectResponse: The JOIN/RECONNECT response, or `nil` before the socket has
-@@ -174,19 +176,11 @@ extension Room {
+@@ -173,19 +175,11 @@ extension Room {
          // Make a copy, instead of modifying the user-supplied RTCConfiguration object.
          let rtcConfiguration = LKRTCConfiguration.liveKitDefault()
  

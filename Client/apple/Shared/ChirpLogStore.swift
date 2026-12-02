@@ -113,6 +113,19 @@ private final class LogDatabase {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     var changes: Int { Int(sqlite3_changes(handle)) }
 
+    private static let schemaSQL = LogCategory.allCases.flatMap { category -> [String] in
+        let table = category.rawValue
+        return [
+            """
+            CREATE TABLE \(table) (
+                time_ms INTEGER NOT NULL, event TEXT NOT NULL, outcome TEXT, error_code TEXT,
+                duration_us INTEGER, http_status INTEGER, details TEXT, segment TEXT NOT NULL, seq INTEGER NOT NULL
+            )
+            """,
+            "CREATE INDEX \(table)_time ON \(table)(time_ms)"
+        ]
+    }
+
     init(url: URL, initialize: Bool = false) throws {
         var pointer: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | (initialize ? SQLITE_OPEN_CREATE : 0)
@@ -122,22 +135,12 @@ private final class LogDatabase {
         }
         handle = pointer
         try exec("PRAGMA secure_delete=ON")
-        let version = try scalar("PRAGMA user_version")
-        if version == 0, initialize, try scalar("PRAGMA application_id") == 0 {
-            try exec("PRAGMA journal_mode=DELETE")
+        if initialize, try scalar("PRAGMA user_version") == 0, try scalar("PRAGMA application_id") == 0 {
             try transaction {
+                guard try scalar("SELECT count(*) FROM sqlite_schema") == 0 else { throw ChirpLogError.storage }
                 try exec("PRAGMA application_id=1128813136") // 0x43485250, CHRP
                 try exec("PRAGMA user_version=1")
-                for category in LogCategory.allCases {
-                    let table = category.rawValue
-                    try exec("""
-                        CREATE TABLE \(table) (
-                            time_ms INTEGER NOT NULL, event TEXT NOT NULL, outcome TEXT, error_code TEXT,
-                            duration_us INTEGER, http_status INTEGER, details TEXT, segment TEXT NOT NULL, seq INTEGER NOT NULL
-                        );
-                        CREATE INDEX \(table)_time ON \(table)(time_ms)
-                        """)
-                }
+                for statement in Self.schemaSQL { try exec(statement) }
             }
         } else { try validate(schema: "main") }
     }
@@ -157,6 +160,18 @@ private final class LogDatabase {
     private func validate(schema: String) throws {
         guard try scalar("PRAGMA \(schema).application_id") == 1128813136,
               try scalar("PRAGMA \(schema).user_version") == 1 else { throw ChirpLogError.storage }
+        // These private shards are created by this writer. Check the definitions
+        // before positional INSERT / SELECT * or retention deletes can run.
+        let stmt = try prepare("SELECT sql FROM \(schema).sqlite_schema")
+        defer { sqlite3_finalize(stmt) }
+        var expected = Set(Self.schemaSQL)
+        var result = sqlite3_step(stmt)
+        while result == SQLITE_ROW {
+            guard let sql = sqlite3_column_text(stmt, 0),
+                  expected.remove(String(cString: sql)) != nil else { throw ChirpLogError.storage }
+            result = sqlite3_step(stmt)
+        }
+        guard result == SQLITE_DONE, expected.isEmpty else { throw ChirpLogError.storage }
     }
 
     deinit {

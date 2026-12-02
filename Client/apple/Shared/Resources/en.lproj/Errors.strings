@@ -28,7 +28,6 @@
 "CLIENT_INVALID_DEVICE_AUTHORIZATION" = "The QR sign-in information is invalid. Please try again.";
 "CLIENT_DEVICE_LOGIN_UNSUPPORTED" = "The server does not support QR sign-in. Use your passkey or contact the administrator.";
 "CLIENT_DEVICE_REQUEST_FAILED" = "The server could not create a valid QR sign-in request.";
-"CLIENT_DEVICE_STATUS_INVALID" = "The QR sign-in status is invalid.";
 "CLIENT_QR_GENERATION_FAILED" = "The QR code could not be generated. Please try again.";
 "CLIENT_CALL_BUSY" = "A call operation is in progress. Please try again shortly.";
 "CLIENT_SECURE_TRANSPORT_MISSING" = "Required secure transport support is missing from this client.";
@@ -48,7 +47,6 @@
 "CLIENT_AUDIO_ENCRYPTION_UNKNOWN" = "Audio encryption could not be verified. Please rejoin.";
 "CLIENT_APPLE_AUDIO_UNAVAILABLE" = "Apple audio processing is unavailable with the current audio policy. Select WebRTC echo cancellation + RNNoise.";
 "CLIENT_AUDIO_PRESET_UNCONFIRMED" = "The audio preset could not be verified. Rejoin the room or select another preset.";
-"CLIENT_NOISE_SUPPRESSION_FAILED" = "RNNoise failed. Microphone transmission has stopped; please rejoin.";
 "CLIENT_NOISE_INITIALIZATION_FAILED" = "RNNoise could not be initialized. Microphone transmission has stopped.";
 "CLIENT_NOISE_FORMAT_INVALID" = "RNNoise received an unsupported audio format. Microphone transmission has stopped; please rejoin.";
 "CLIENT_NOISE_PROCESSING_FAILED" = "RNNoise could not process audio. Microphone transmission has stopped; please rejoin.";
@@ -65,7 +63,6 @@
 "CLIENT_GROUP_MEMBERSHIP_LOST" = "This device is no longer in the secure group. Please rejoin.";
 "CLIENT_GROUP_AUTHORIZATION_LOST" = "Group membership authorization could not be restored. Please rejoin.";
 "CLIENT_GROUP_CONFIRMATION_MISMATCH" = "Group key confirmation does not match. Voice transmission has stopped.";
-"CLIENT_GROUP_LEASE_RESPONSE_EXPIRED" = "The secure connection authorization response has expired.";
 "CLIENT_GROUP_UPDATE_TIMED_OUT" = "The secure group update timed out. Please rejoin.";
 "CLIENT_GROUP_CRYPTO_FAILED" = "A secure group encryption operation failed. Voice transmission has stopped; please rejoin.";
 "CLIENT_INVALID_MEDIA_LEASE" = "The server returned an invalid media authorization lifetime.";
@@ -90,7 +87,6 @@
 "MEDIA_SERVICE_UNAVAILABLE" = "The voice service is unavailable. Please try again later.";
 "DEVICE_AUTHORIZATION_EXPIRED" = "The QR code has expired, been cancelled, or already been used. Refresh it and scan again.";
 "INVALID_AUTHORIZATION" = "This sign-in request is invalid or expired. Please sign in again.";
-"LOGIN_NOT_ALLOWED" = "This account is not approved for sign-in. Contact the administrator.";
 "RETRY_LOGIN" = "Your sign-in information has changed. Please sign in again.";
 "TRY_LATER" = "New requests cannot be accepted right now. Please try again later.";
 "UNAVAILABLE" = "The service is unavailable. Please try again later.";
@@ -147,12 +143,11 @@
 "ATTACHMENT_INTEGRITY" = "Attachment integrity verification failed. Transfer and opening are blocked.";
 "CLIENT_AUDIO_PROCESSING_FAILED" = "Microphone audio processing failed. Transmission has stopped; please rejoin the room.";
 
-"DEVICE_IDENTITY_REQUIRED" = "Approve this device with a trusted old device, or create your first identity, before signing in. Your old sign-in stays active until then.";
+"DEVICE_IDENTITY_REQUIRED" = "Complete identity setup. For an existing identity, pair with another device or use your recovery file and password.";
 "V5_IDENTITY_INVALID" = "The device identity, signature, or authorization proof could not be verified. Check your device identity and try again. Verified identities will not be reset automatically.";
-"ROOM_IDENTITY_REQUIRED" = "Verify the contact and room owner fingerprints through an independent trusted channel, then import a valid room invitation.";
-"ROOM_AUTHORIZATION_INVALID" = "The signed room permission, identity, or version is invalid. Verify the owner identity and latest permission.";
-"CLIENT_IDENTITY_CHANGED" = "A verified identity or room permission conflicts with trusted records. The call has stopped. Verify the identity and complete permission history.";
-"CLIENT_IDENTITY_EXPIRED" = "The device certificate or signed room permission has expired. The call has stopped. Ask the authorizer to renew it.";
+"ROOM_IDENTITY_REQUIRED" = "Compare all three groups of digits with the other member in person or over an independent trusted channel.";
+"CLIENT_IDENTITY_CHANGED" = "The identity or authorization history conflicts with verified records. Check the devices and authorization history.";
+"CLIENT_IDENTITY_EXPIRED" = "The identity credential has expired. Sign in again. If needed, restore your identity by pairing or using your recovery file and password.";
 
 "IDENTITY_BLACKLISTED" = "This account or device is permanently revoked. A recovery file cannot remove a ban.";
 "REGISTRATION_PENDING" = "Your registration is waiting for administrator approval.";
@@ -160,7 +155,6 @@
 "IDENTITY_CONFLICT" = "The account is bound to a different root. Authorize from an existing device or use the correct recovery file.";
 "CURRENT_DEVICE" = "You cannot revoke the current device yourself.";
 "LAST_DEVICE" = "Keep at least one valid device.";
-"SOCIAL_CONFLICT" = "Sync the latest friend state and try again.";
 "CLIENT_AUTHORIZATION_STALE" = "Authorization is missing or expired. Chat has stopped.";
 
 "DEVICE_PAIRING_INVALID" = "Device pairing expired, was cancelled, or conflicts with another exchange. Generate a new QR code.";

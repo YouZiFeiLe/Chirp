@@ -6,9 +6,9 @@ public enum V5IdentityError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalid: "身份签名或授权证明无效"
-        case .untrusted: "请先通过可信渠道核验联系人和房间邀请"
+        case .untrusted: "请先核验房间成员的设备身份"
         case .changed: "已验证的身份或房间授权发生冲突，通话已暂停"
-        case .expired: "身份或房间授权已到期，请由授权者更新"
+        case .expired: "身份凭证已过期，请重新登录并核验设备"
         case .notEnrolled: "请先创建首次身份或由可信旧设备授权本设备"
         case .wrongDevice: "此授权不属于当前设备"
         }
@@ -19,7 +19,6 @@ public enum V5Crypto {
     public static let protocolName = "chirp-mls-authenticated-v5"
     public static let maxChain = 8
     public static let deviceLifetime: Int64 = 5 * 365 * 24 * 3600
-    public static let policyLifetime: Int64 = 24 * 3600
     public static let entryLifetime: Int64 = 20 * 3600
 
     public static func record(_ domain: String, _ fields: [Data]) -> Data {
@@ -81,7 +80,7 @@ public enum V5Crypto {
                 try verify(key: peer.publicKey, signature: ready.signature, message: ready.message)
             }
         }
-        return min(policy.notAfter, policy.isMutual ? Int64.max : policy.signer.notAfter, bindings.map { min($0.notAfter, $0.device.notAfter) }.min() ?? 0)
+        return min(policy.notAfter, bindings.map { min($0.notAfter, $0.device.notAfter) }.min() ?? 0)
     }
 }
 
@@ -130,16 +129,6 @@ public struct V5Device: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case accountKey = "account_key", certificates }
 }
 
-public struct V5LoginProof: Codable, Sendable {
-    public let device: V5Device
-    public let nonce: String
-    public var signature: String
-    public init(device: V5Device, nonce: String, signature: String = "") { self.device = device; self.nonce = nonce; self.signature = signature }
-    public func message(client: String, authorization: String, verifier: String) -> Data {
-        V5Crypto.message("Chirp login activation v5", [client, V5Crypto.hash(Data(authorization.utf8)), V5Crypto.hash(Data(verifier.utf8)), device.digest, nonce])
-    }
-}
-
 public struct V5RoomPolicy: Codable, Equatable, Sendable {
     public var origin: String
     public var roomID: String
@@ -153,41 +142,17 @@ public struct V5RoomPolicy: Codable, Equatable, Sendable {
     public var notAfter: Int64
     public var signer: V5Device
     public var signature: String
-    public init(origin: String, roomID: String, trustID: String, ownerKey: String, version: Int64, previousHash: String, members: [String], revokedDevices: [String], notBefore: Int64, notAfter: Int64, signer: V5Device, signature: String = "") {
-        self.origin = origin; self.roomID = roomID; self.trustID = trustID; self.ownerKey = ownerKey; self.version = version; self.previousHash = previousHash
-        self.members = members; self.revokedDevices = revokedDevices; self.notBefore = notBefore; self.notAfter = notAfter; self.signer = signer; self.signature = signature
-    }
-    public var isMutual: Bool { ownerKey.isEmpty }
     public static func mutual(origin: String, roomID: String) -> Self {
-        Self(origin: origin, roomID: roomID, trustID: V5Crypto.hash(V5Crypto.message("Chirp mutual room v5", [origin, roomID])), ownerKey: "", version: 1, previousHash: "", members: [], revokedDevices: [], notBefore: 1, notAfter: 253402300799, signer: V5Device(accountKey: "", certificates: []))
+        Self(origin: origin, roomID: roomID, trustID: V5Crypto.hash(V5Crypto.message("Chirp mutual room v5", [origin, roomID])), ownerKey: "", version: 1, previousHash: "", members: [], revokedDevices: [], notBefore: 1, notAfter: 253402300799, signer: V5Device(accountKey: "", certificates: []), signature: "")
     }
     public var message: Data {
         V5Crypto.message("Chirp room policy v5", [origin, roomID, trustID, ownerKey, String(version), previousHash, String(members.count)] + members + [String(revokedDevices.count)] + revokedDevices + [String(notBefore), String(notAfter), signer.digest])
     }
     public var digest: String { V5Crypto.hash(V5Crypto.record("Chirp room policy digest v5", [message, Data(signature.utf8)])) }
-    public func allows(_ device: V5Device, now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
-        try device.validate(now: now)
-        if isMutual { try validate(now: now); return }
-        guard members.contains(device.accountKey) else { throw V5IdentityError.untrusted }
-        guard try !revokedDevices.contains(V5Crypto.hash(V5Crypto.bytes(device.leafKey, count: 32))) else { throw V5IdentityError.untrusted }
-    }
-    public func validate(now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
-        if isMutual {
-            guard !origin.isEmpty, !roomID.isEmpty, self == Self.mutual(origin: origin, roomID: roomID) else { throw V5IdentityError.invalid }; return
+    public func validate() throws {
+        guard !origin.isEmpty, !roomID.isEmpty, self == .mutual(origin: origin, roomID: roomID) else {
+            throw V5IdentityError.invalid
         }
-        guard !origin.isEmpty, origin.utf8.count <= 2048, !roomID.isEmpty, roomID.utf8.count <= 64, version > 0,
-              !members.isEmpty, members.count <= 1024, revokedDevices.count <= 1024,
-              members == members.sorted(), Set(members).count == members.count,
-              revokedDevices == revokedDevices.sorted(), Set(revokedDevices).count == revokedDevices.count,
-              members.contains(ownerKey), signer.accountKey == ownerKey else { throw V5IdentityError.invalid }
-        _ = try V5Crypto.bytes(trustID, count: 32)
-        if version == 1 { guard previousHash.isEmpty else { throw V5IdentityError.invalid } }
-        else { _ = try V5Crypto.bytes(previousHash, count: 32) }
-        for root in members { _ = try V5Crypto.bytes(root, count: 32) }
-        for id in revokedDevices { _ = try V5Crypto.bytes(id, count: 32) }
-        try V5Crypto.checkTime(notBefore, notAfter, limit: V5Crypto.policyLifetime, now: now)
-        try allows(signer, now: now)
-        try V5Crypto.verify(key: signer.leafKey, signature: signature, message: message)
     }
     enum CodingKeys: String, CodingKey {
         case origin, roomID = "room_id", trustID = "trust_id", ownerKey = "owner_key", version, previousHash = "previous_hash", members,
@@ -217,7 +182,8 @@ public struct V5EntryBinding: Codable, Equatable, Sendable {
         _ = try V5Crypto.bytes(mlsKey, count: 32); _ = try V5Crypto.bytes(nonce, count: 32)
         guard origin == policy.origin, roomID == policy.roomID, trustID == policy.trustID, policyHash == policy.digest,
               !identity.isEmpty, identity.utf8.count <= 192, !identity.contains(where: { $0 == "\0" || $0 == "\n" || $0 == "\r" }) else { throw V5IdentityError.invalid }
-        try policy.allows(device, now: now)
+        try policy.validate()
+        try device.validate(now: now)
         try V5Crypto.checkTime(notBefore, notAfter, limit: V5Crypto.entryLifetime, now: now)
         try V5Crypto.verify(key: device.leafKey, signature: signature, message: message)
     }

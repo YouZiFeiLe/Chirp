@@ -105,7 +105,7 @@ class AttachmentProtocolTest {
                     try { sender.send(uri, senderAccess) { value -> cancelled = value.info; receiver.accept(value) } }
                     catch (_: java.io.IOException) { }
                 }
-                withTimeout(6000) { while (cancelled == null || (sent[cancelled?.id]?.progress ?: 0) == 0) delay(25) }
+                withTimeout(6000) { while (cancelled == null || (sent[cancelled.id]?.progress ?: 0) == 0) delay(25) }
                 val cancelledInfo = requireNotNull(cancelled)
                 sender.cancelUpload(cancelledInfo.id)
                 withTimeout(6000) { while (sent[cancelledInfo.id]?.phase != TransferPhase.Cancelled) delay(25) }

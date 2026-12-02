@@ -4,6 +4,7 @@ import cn.youzifeile.chirp.media.CommittedJoin
 import cn.youzifeile.chirp.media.EntryBinding
 import cn.youzifeile.chirp.media.GroupTransport
 import cn.youzifeile.chirp.media.MlsNative
+import cn.youzifeile.chirp.media.requireGroupCapabilities
 import java.io.IOException
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -13,11 +14,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.supervisorScope
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -53,7 +54,7 @@ internal data class RoomInfo(
     @SerialName("max_participants") val maxParticipants: Int,
     @SerialName("media_status") val mediaStatus: String,
     val participants: List<DirectoryMember>?,
-    val description: String? = null,
+    @Required val description: String = "",
 )
 
 @Serializable
@@ -167,7 +168,7 @@ internal class SessionRepository(
             directory.members.map { it.id }.toSet().size == directory.members.size)
         directory.members.forEach(Profile::validate)
         directory.rooms.forEach { room ->
-            verify(roomIDPattern.matches(room.id) && validName(room.name) &&
+            verify(roomIDPattern.matches(room.id) && validName(room.name) && room.description.isNotBlank() &&
                 room.isDefault == (room.id == connection.defaultRoom) && room.keyProtocol == GROUP_PROTOCOL &&
                 room.maxParticipants == 0)
             val participants = room.participants
@@ -216,6 +217,7 @@ internal class SessionRepository(
         verify(policy.text("room_id") == room.id && policy.text("protocol") == GROUP_PROTOCOL &&
             policy.obj("identity_policy") == cn.youzifeile.chirp.media.MutualRoom(connection.passkeyOrigin.identityOrigin, room.id).wire,
             "IDENTITY_INVALID")
+        requireGroupCapabilities(policy)
         // The profile response is bound to login.memberID before a previous room can be replaced.
         profile()
         val sequence = reserveJoinSequence(validateLogin())
@@ -234,13 +236,11 @@ internal class SessionRepository(
         val body = buildJsonObject { put("join_sequence", sequence); put("preflight_proof", proof) }
         val request = api("rooms", room.id, "join").authorized().jsonPost(body).build()
         checkDevice()
-        if (policy["smooth_join"] == JsonPrimitive(true) && policy["smooth_rotation"] == JsonPrimitive(true)) {
-            coordinating(true)
-            val smooth = try { prepareJoin(room, sequence, expires, body, policy) } finally { coordinating(false) }
-            if (smooth != null) return smooth
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            checkDevice()
-        }
+        coordinating(true)
+        val smooth = try { prepareJoin(room, sequence, expires, body, policy) } finally { coordinating(false) }
+        if (smooth != null) return smooth
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        checkDevice()
         val admission = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             commitJoin(room, sequence, expires, request)
         }
@@ -267,7 +267,7 @@ internal class SessionRepository(
             val client = MlsNative(reserved.identity).also { native = it }
             val transport = GroupTransport(this, reserved, client)
             val position = transport.configure(policy)
-            val prepared = requireNotNull(transport.admissions).prepareEntry(position) ?: return null
+            val prepared = transport.admissions.prepareEntry(position) ?: return null
             val join = CommittedJoin(client, prepared).also { committed = it }
             val entry = reserved.copy(access = refreshMedia(reserved), binding = transport.localBinding)
             entry.attach(join)

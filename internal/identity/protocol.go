@@ -17,7 +17,6 @@ import (
 const Protocol = "chirp-mls-authenticated-v5"
 const MaxChain = 8
 const MaxDeviceLifetime = 5 * 365 * 24 * time.Hour
-const MaxPolicyLifetime = 24 * time.Hour
 const MaxEntryLifetime = 20 * time.Hour
 
 var ErrInvalid = errors.New("invalid V5 identity or authorization proof")
@@ -124,23 +123,7 @@ func (d Device) Validate(now time.Time) error {
 	return nil
 }
 
-type LoginProof struct {
-	Device    Device `json:"device"`
-	Nonce     string `json:"nonce"`
-	Signature string `json:"signature"`
-}
-
-func (p LoginProof) Message(client, authorization, verifier string) []byte {
-	return Message("Chirp login activation v5", client, Hash([]byte(authorization)), Hash([]byte(verifier)), p.Device.Hash(), p.Nonce)
-}
-
-func (p LoginProof) Validate(client, authorization, verifier string, now time.Time) error {
-	if _, ok := Bytes(p.Nonce, 32); !ok || p.Device.Validate(now) != nil || !Verify(p.Device.LeafKey(), p.Signature, p.Message(client, authorization, verifier)) {
-		return ErrInvalid
-	}
-	return nil
-}
-
+// RoomPolicy is the V5 wire format. Every field contributes to the context digest.
 type RoomPolicy struct {
 	Origin         string   `json:"origin"`
 	RoomID         string   `json:"room_id"`
@@ -169,59 +152,19 @@ func (p RoomPolicy) Hash() string {
 	return Hash(Message("Chirp room policy digest v5", string(p.Message()), p.Signature))
 }
 
-func sortedUnique(values []string) bool {
-	return slices.IsSorted(values) && len(slices.Compact(slices.Clone(values))) == len(values)
-}
-
-func (p RoomPolicy) Validate(now time.Time) error {
-	if p.IsMutual() {
-		if p.Origin == "" || p.RoomID == "" || len(p.Origin) > 2048 || len(p.RoomID) > 64 || p.Hash() != MutualRoom(p.Origin, p.RoomID).Hash() {
-			return ErrInvalid
-		}
-		return nil
-	}
-	if p.Origin == "" || len(p.Origin) > 2048 || p.RoomID == "" || len(p.RoomID) > 64 || p.Version < 1 || len(p.Members) == 0 || len(p.Members) > 1024 || len(p.RevokedDevices) > 1024 || !sortedUnique(p.Members) || !sortedUnique(p.RevokedDevices) || !slices.Contains(p.Members, p.OwnerKey) || p.OwnerKey != p.Signer.AccountKey || p.Signer.Validate(now) != nil || !validTime(p.NotBefore, p.NotAfter, MaxPolicyLifetime, now) || !Verify(p.Signer.LeafKey(), p.Signature, p.Message()) {
-		return ErrInvalid
-	}
-	if _, ok := Bytes(p.TrustID, 32); !ok {
-		return ErrInvalid
-	}
-	if p.Version == 1 && p.PreviousHash != "" {
-		return ErrInvalid
-	}
-	if p.Version > 1 {
-		if _, ok := Bytes(p.PreviousHash, 32); !ok {
-			return ErrInvalid
-		}
-	}
-	for _, root := range p.Members {
-		if _, ok := Bytes(root, 32); !ok {
-			return ErrInvalid
-		}
-	}
-	for _, id := range p.RevokedDevices {
-		if _, ok := Bytes(id, 32); !ok {
-			return ErrInvalid
-		}
-	}
-	return p.Allows(p.Signer, now)
-}
-
-func (p RoomPolicy) Allows(device Device, now time.Time) error {
-	if device.Validate(now) != nil {
-		return ErrInvalid
-	}
-	if p.IsMutual() {
-		return p.Validate(now)
-	}
-	if !slices.Contains(p.Members, device.AccountKey) {
-		return ErrInvalid
-	}
-	key, _ := Bytes(device.LeafKey(), 32)
-	if slices.Contains(p.RevokedDevices, Hash(key)) {
+// Validate accepts only the public mutual-trust context.
+func (p RoomPolicy) Validate() error {
+	if !p.IsMutual() {
 		return ErrInvalid
 	}
 	return nil
+}
+
+func (p RoomPolicy) Allows(device Device, now time.Time) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	return device.Validate(now)
 }
 
 type EntryBinding struct {

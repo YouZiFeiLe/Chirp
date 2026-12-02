@@ -51,11 +51,7 @@ func (s *Store) BeginDevicePairing(ctx context.Context, token, verifier, origin 
 	if setup.memberID != request.AccountID || setup.origin != request.Origin {
 		return result, ErrDevicePairing
 	}
-	var setupExpires int64
-	if err = tx.QueryRowContext(ctx, "SELECT expires_at FROM identity_setups WHERE token_hash = ?", tokenHash(token)).Scan(&setupExpires); err != nil {
-		return result, err
-	}
-	if request.ExpiresAt > setupExpires {
+	if request.ExpiresAt > setup.expiresAt {
 		return result, ErrDevicePairing
 	}
 	if err = pairingAccountAllowed(ctx, tx, request); err != nil {
@@ -292,10 +288,7 @@ func (s *Store) ApplyDevicePairing(ctx context.Context, origin string, client Cl
 	}
 	if slot != nil {
 		if *slot != nil {
-			if (*slot).Payload != action.Payload || (*slot).Issuer.Hash() != action.Issuer.Hash() {
-				return result, ErrDevicePairing
-			}
-			return result, tx.Commit()
+			return result, ErrDevicePairing // An identical retry returned above.
 		}
 		*slot = &action
 	}

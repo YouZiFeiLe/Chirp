@@ -8,7 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +35,7 @@ type Policy struct {
 }
 
 func DefaultPolicy() Policy {
-	return Policy{Lease: 3 * time.Second, HeartbeatTimeout: 6 * time.Second, TransitionTimeout: 12 * time.Second, Rotation: 2 * time.Minute}
+	return Policy{Lease: 3 * time.Second, HeartbeatTimeout: 6 * time.Second, TransitionTimeout: 12 * time.Second, Rotation: time.Minute}
 }
 
 type Member struct {
@@ -50,11 +50,9 @@ type Member struct {
 
 type participant struct {
 	Member
-	lastSeen       time.Time
-	confirmation   string
-	smoothJoin     bool
-	smoothRotation bool
-	keyEpoch       uint64
+	lastSeen     time.Time
+	confirmation string
+	keyEpoch     uint64
 }
 
 type Request struct {
@@ -104,7 +102,7 @@ type Snapshot struct {
 	LeaseMS int64 `json:"-"`
 }
 
-type Hub struct {
+type roomHub struct {
 	// Server.mu protects request references across config, actions and SSE.
 	requests          int
 	lastRequest       time.Time
@@ -146,25 +144,26 @@ type Hub struct {
 
 func randomID() string {
 	var id [24]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		panic("system random source unavailable")
-	}
+	rand.Read(id[:])
 	return base64.RawURLEncoding.EncodeToString(id[:])
 }
 
-func NewHub(roomID string, policy Policy, loggers ...*slog.Logger) *Hub {
-	h := &Hub{roomID: roomID, serverID: randomID(), members: make(map[string]*participant), used: make(map[string]map[string]time.Time), policy: policy, now: time.Now, phase: "empty", revision: 1, changed: make(chan struct{}), streams: make(map[string]chan struct{})}
-	if len(loggers) > 0 {
-		h.logger = loggers[0].With("room_id", roomID, "group_server_id", h.serverID)
+func newHub(roomID string, policy Policy, origin string, logger *slog.Logger) *roomHub {
+	identityPolicy := v5.MutualRoom(origin, roomID)
+	h := &roomHub{
+		roomID: roomID, serverID: randomID(), policy: policy, identityPolicy: &identityPolicy,
+		members: make(map[string]*participant), used: make(map[string]map[string]time.Time),
+		now: time.Now, phase: "empty", revision: 1, changed: make(chan struct{}), streams: make(map[string]chan struct{}),
+	}
+	if logger != nil {
+		h.logger = logger.With("room_id", roomID, "group_server_id", h.serverID)
 	}
 	return h
 }
 
-func (h *Hub) ServerID() string { return h.serverID }
-
-// Apply consumes a signed request nonce even if its operation subsequently fails.
+// apply consumes a signed request nonce even if its operation subsequently fails.
 // The HTTP layer authenticates the current login and verifies proof of possession.
-func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Request) (Snapshot, error) {
+func (h *roomHub) apply(m store.Member, key ed25519.PublicKey, nonce string, r Request) (Snapshot, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
@@ -193,7 +192,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 			if h.sessionID == "" {
 				h.sessionID = randomID()
 			}
-			p = &participant{Member: Member{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding}, lastSeen: now, smoothRotation: r.SmoothRotation, smoothJoin: r.SmoothJoin}
+			p = &participant{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding, lastSeen: now}
 			h.members[identity] = p
 			h.rosterChangedLocked(now, "member_joined")
 		}
@@ -246,7 +245,7 @@ func (h *Hub) Apply(m store.Member, key ed25519.PublicKey, nonce string, r Reque
 	return h.snapshotLocked(identity, now), nil
 }
 
-func (h *Hub) applyMLSLocked(identity string, p *participant, r Request, now time.Time) error {
+func (h *roomHub) applyMLSLocked(identity string, p *participant, r Request, now time.Time) error {
 	switch r.Operation {
 	case "package":
 		if h.phase != "collecting" || !validBase64(r.KeyPackage, 32, 16384) {
@@ -266,9 +265,7 @@ func (h *Hub) applyMLSLocked(identity string, p *participant, r Request, now tim
 			h.phase = "welcoming"
 			// Human identity verification may precede package collection.
 			// Start the mutual room's MLS timer once every peer is ready.
-			if h.identityPolicy != nil && h.identityPolicy.IsMutual() {
-				h.started = now
-			}
+			h.started = now
 		}
 		if changed {
 			h.changedLocked()
@@ -307,13 +304,13 @@ func (h *Hub) applyMLSLocked(identity string, p *participant, r Request, now tim
 	return nil
 }
 
+func compareMembers(a, b Member) int {
+	return strings.Compare(a.Identity, b.Identity)
+}
+
 func memberID(identity string) string {
-	for i, c := range identity {
-		if c == '.' {
-			return identity[:i]
-		}
-	}
-	return ""
+	member, _, _ := strings.Cut(identity, ".")
+	return member
 }
 
 func validBase64(s string, min, max int) bool {
@@ -324,14 +321,14 @@ func validBase64(s string, min, max int) bool {
 	return err == nil && len(b) >= min && len(b) <= max
 }
 
-func (h *Hub) rosterChangedLocked(now time.Time, reason string) {
+func (h *roomHub) rosterChangedLocked(now time.Time, reason string) {
 	h.restartLocked(now, reason)
 	if h.presenceChanged != nil {
 		h.presenceChanged()
 	}
 }
 
-func (h *Hub) restartLocked(now time.Time, reason string) {
+func (h *roomHub) restartLocked(now time.Time, reason string) {
 	defer h.logState(reason)
 	h.updateReason = publicUpdateReason(reason, h.phase == "empty")
 	h.establishedAt, h.lastRotationAt = time.Time{}, time.Time{}
@@ -360,7 +357,7 @@ func (h *Hub) restartLocked(now time.Time, reason string) {
 	}
 }
 
-func (h *Hub) maybeReadyLocked(now time.Time) {
+func (h *roomHub) maybeReadyLocked(now time.Time) {
 	for _, p := range h.members {
 		if p.confirmation != h.confirmation {
 			return
@@ -374,11 +371,11 @@ func (h *Hub) maybeReadyLocked(now time.Time) {
 	}
 }
 
-func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
+func (h *roomHub) snapshotLocked(identity string, now time.Time) Snapshot {
 	s := Snapshot{RoomID: h.roomID, Protocol: Protocol, ServerID: h.serverID, SessionID: h.sessionID, Generation: h.generation, Revision: h.revision, Suspended: h.suspended, Phase: h.phase, Leader: h.leader, Members: []Member{}}
 	s.KeyEpoch = h.keyEpoch
 	s.JoinSource, s.FirstSlot = h.joinSource, h.firstSlot
-	if p := h.members[identity]; p != nil && p.smoothJoin && h.pending != nil {
+	if h.members[identity] != nil && h.pending != nil {
 		s.Join = h.pending.view(identity)
 		if h.rotation != nil && s.Join.Phase == "collecting" {
 			s.Join.Phase = "finishing_rotation"
@@ -386,9 +383,7 @@ func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
 	}
 	s.IdentityPolicy = h.identityPolicy
 	s.RoomInformation = h.roomInformationLocked(now)
-	if p := h.members[identity]; p != nil && p.smoothRotation {
-		s.RotationRevision = h.rotationRevision
-	}
+	s.RotationRevision = h.rotationRevision
 	s.Rotation = h.rotationSnapshotLocked(identity)
 	for _, p := range h.members {
 		member := p.Member
@@ -397,7 +392,7 @@ func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
 		}
 		s.Members = append(s.Members, member)
 	}
-	sort.Slice(s.Members, func(i, j int) bool { return s.Members[i].Identity < s.Members[j].Identity })
+	slices.SortFunc(s.Members, compareMembers)
 	if p := h.members[identity]; p != nil && identity != h.leader && p.confirmation != h.confirmation && (h.phase == "confirming" || h.phase == "ready") {
 		s.Welcome = h.welcome
 	}
@@ -414,7 +409,7 @@ func (h *Hub) snapshotLocked(identity string, now time.Time) Snapshot {
 	return s
 }
 
-func (h *Hub) expireLocked(now time.Time) {
+func (h *roomHub) expireLocked(now time.Time) {
 	if h.pending != nil && !now.Before(h.pending.deadline) {
 		h.pending = nil
 		h.rotationChangedLocked()
@@ -434,28 +429,22 @@ func (h *Hub) expireLocked(now time.Time) {
 		return
 	}
 	if h.phase == "ready" {
-		if h.pending != nil && h.rotation == nil && !h.suspended {
-			return
-		}
-		if !h.suspended && h.smoothRotationLocked(now) {
-			return
-		}
-		if now.Sub(h.readyAt) >= h.policy.Rotation {
-			h.restartLocked(now, "scheduled_rotation")
+		if !h.suspended && (h.pending == nil || h.rotation != nil) {
+			h.smoothRotationLocked(now)
 		}
 		return
 	}
 	// Mutual-trust clients withhold packages until their users have verified
 	// every device. Keep that control-only wait separate from MLS timeouts;
 	// absent members still expire through the heartbeat check above.
-	if h.phase == "collecting" && h.identityPolicy != nil && h.identityPolicy.IsMutual() {
+	if h.phase == "collecting" {
 		return
 	}
 	if now.Sub(h.started) < h.policy.TransitionTimeout {
 		return
 	}
 	for id, p := range h.members {
-		missing := (h.phase == "collecting" && p.KeyPackage == "") || (h.phase == "welcoming" && id == h.leader) || (h.phase == "confirming" && p.confirmation != h.confirmation)
+		missing := (h.phase == "welcoming" && id == h.leader) || (h.phase == "confirming" && p.confirmation != h.confirmation)
 		if missing {
 			delete(h.members, id)
 		}
@@ -463,7 +452,7 @@ func (h *Hub) expireLocked(now time.Time) {
 	h.rosterChangedLocked(now, "transition_timeout")
 }
 
-func (h *Hub) Identities() []string {
+func (h *roomHub) identities() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ids := make([]string, 0, len(h.members))
@@ -473,8 +462,8 @@ func (h *Hub) Identities() []string {
 	return ids
 }
 
-// Reconcile also suspends lease issuance when the membership authority is down.
-func (h *Hub) Reconcile(allowed map[string]bool, authorityAvailable bool) {
+// reconcile also suspends lease issuance when the membership authority is down.
+func (h *roomHub) reconcile(allowed map[string]bool, authorityAvailable bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// Authority recovery must never renew a round whose native media keys
@@ -500,14 +489,14 @@ func (h *Hub) Reconcile(allowed map[string]bool, authorityAvailable bool) {
 	h.expireLocked(h.now())
 }
 
-func (h *Hub) End() {
+func (h *roomHub) end() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	clear(h.members)
 	h.rosterChangedLocked(h.now(), "room_ended")
 }
 
-func (h *Hub) Remove(identity string) {
+func (h *roomHub) remove(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.pending != nil && h.pending.entrant == identity {
@@ -521,7 +510,7 @@ func (h *Hub) Remove(identity string) {
 }
 
 // Login revocation is deliberately separate from removing one room entry.
-func (h *Hub) RemoveLogin(identity string) {
+func (h *roomHub) removeLogin(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.pending != nil && strings.HasPrefix(h.pending.entrant, identity+".") {
@@ -530,7 +519,7 @@ func (h *Hub) RemoveLogin(identity string) {
 	}
 	changed := false
 	for id := range h.members {
-		if id == identity || strings.HasPrefix(id, identity+".") {
+		if strings.HasPrefix(id, identity+".") {
 			delete(h.members, id)
 			changed = true
 		}
@@ -541,8 +530,8 @@ func (h *Hub) RemoveLogin(identity string) {
 }
 
 // A previously bound peer may receive only a paused public snapshot while the
-// authority is unavailable. Recovery always rebuilds the round in Reconcile.
-func (h *Hub) suspendSnapshot(identity string) (Snapshot, bool) {
+// authority is unavailable. Recovery always rebuilds the round in reconcile.
+func (h *roomHub) suspendSnapshot(identity string) (Snapshot, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.suspended {
@@ -557,7 +546,7 @@ func (h *Hub) suspendSnapshot(identity string) (Snapshot, bool) {
 	return h.snapshotLocked(identity, h.now()), true
 }
 
-func (h *Hub) changedLocked() {
+func (h *roomHub) changedLocked() {
 	h.revision++
 	close(h.changed)
 	h.changed = make(chan struct{})
@@ -565,7 +554,7 @@ func (h *Hub) changedLocked() {
 
 // Only phase metadata is logged; MLS packages, confirmations and keys stay out
 // of operational logs. All callers hold mu.
-func (h *Hub) logState(reason string) {
+func (h *roomHub) logState(reason string) {
 	if h.logger == nil {
 		return
 	}
@@ -585,7 +574,7 @@ func (h *Hub) logState(reason string) {
 // room's complete replay ledger by flooding requests or repeatedly rejoining.
 const nonceLifetime = 2 * time.Minute
 
-func (h *Hub) pruneNoncesLocked(now time.Time) {
+func (h *roomHub) pruneNoncesLocked(now time.Time) {
 	for id, values := range h.used {
 		for nonce, deadline := range values {
 			if !now.Before(deadline) {
@@ -600,7 +589,7 @@ func (h *Hub) pruneNoncesLocked(now time.Time) {
 	h.lastPruned = now
 }
 
-func (h *Hub) consumeNonceLocked(member, nonce string, now time.Time) error {
+func (h *roomHub) consumeNonceLocked(member, nonce string, now time.Time) error {
 	if h.lastPruned.IsZero() || now.Sub(h.lastPruned) >= time.Second || h.usedCount >= 16384 {
 		h.pruneNoncesLocked(now)
 	}
@@ -622,7 +611,7 @@ func (h *Hub) consumeNonceLocked(member, nonce string, now time.Time) error {
 
 // Watchers retain one wake-up channel, never a queue of snapshots. Replacing
 // a stream closes its predecessor without extending the heartbeat or lease.
-func (h *Hub) watch(identity, publicKey, session string) (Snapshot, <-chan struct{}, bool) {
+func (h *roomHub) watch(identity, publicKey, session string) (Snapshot, <-chan struct{}, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.expireLocked(h.now())
@@ -633,7 +622,7 @@ func (h *Hub) watch(identity, publicKey, session string) (Snapshot, <-chan struc
 	return h.snapshotLocked(identity, h.now()), h.changed, true
 }
 
-func (h *Hub) registerStream(identity string) (<-chan struct{}, func()) {
+func (h *roomHub) registerStream(identity string) (<-chan struct{}, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if previous := h.streams[identity]; previous != nil {

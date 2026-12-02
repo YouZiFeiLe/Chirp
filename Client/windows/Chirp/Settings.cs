@@ -116,7 +116,7 @@ public sealed partial class MainPage
             ? T("与另一台设备核对安全码", "Compare a security code with the other device")
             : T("请在拥有授权权限的设备上操作", "Use a device with approval permission"), "\uE8D7", () => Run(async () =>
         {
-            if ((await Pair(false)).Str("step") == "complete") Show(() => T("新设备已获授权", "New device approved"), InfoBarSeverity.Success);
+            if ((await Pair(false, id)).Str("step") == "complete") Show(() => T("新设备已获授权", "New device approved"), InfoBarSeverity.Success);
         }, requiresClock: true));
         approveDeviceButton.IsEnabled = canEnroll && ClockReady;
         var account = SettingsGroup(T("账号与安全", "Account and security"),
@@ -411,14 +411,16 @@ public sealed partial class MainPage
         }
         await Dialogs.Box(XamlRoot, T("黑名单", "Blacklist"), new ScrollViewer { Content = panel, MaxHeight = 400 }, T("关闭", "Close")).ShowAsync();
     }
-    private async Task<JsonNode?> Pair(bool newDevice, string? accountID = null)
+    private async Task<JsonNode?> Pair(bool newDevice, string targetID)
     {
         RequireNetworkClock();
         using var screen = LogScreen("devicePairing");
         var title = T("授权新设备", "Pair a new device");
         var entry = newDevice ? null : await PairingCode();
         if (!newDevice && string.IsNullOrWhiteSpace(entry?.Code)) return null;
-        var state = await Rpc(newDevice ? "pairNew" : "pairOld", new { code = entry?.Code, id = accountID, action = newDevice ? "deferLogin" : entry?.Imported == true ? "import" : "camera" });
+        var state = newDevice
+            ? await Rpc("pairNew", new { id = targetID })
+            : await Rpc("pairOld", new { id = targetID, code = entry!.Code, action = entry.Imported ? "import" : "camera" });
         var id = state.Str("id");
         var feedback = "";
         var allowEnrollment = true;
@@ -530,7 +532,7 @@ public sealed partial class MainPage
     }
     private void LoadAudio()
     {
-        audio.InputId = Preference("input"); audio.OutputId = Preference("output");
+        audio.InputId = GetString("input"); audio.OutputId = GetString("output");
         audio.Master = Math.Clamp(GetInt("volume", 100), 0, 200); audio.InputGain = Math.Clamp(GetInt("gain", 100), 0, 200); audio.Listen = true;
         audio.Activation = GetInt("activation", 0) == 1; audio.Threshold = Math.Clamp(GetInt("threshold", -45), -80, -10);
         audio.Preset = GetInt("preset", AudioService.SystemCommunicationsPreset);

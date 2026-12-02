@@ -108,9 +108,7 @@ func (s *Store) SetRoomPassword(ctx context.Context, roomID, password string) (R
 		return RoomConfig{}, ErrInvalidRoomPassword
 	}
 	var salt [16]byte
-	if _, err := rand.Read(salt[:]); err != nil {
-		return RoomConfig{}, err
-	}
+	rand.Read(salt[:])
 	hash, err := roomPasswordHash(ctx, password, salt[:])
 	if err != nil {
 		return RoomConfig{}, err

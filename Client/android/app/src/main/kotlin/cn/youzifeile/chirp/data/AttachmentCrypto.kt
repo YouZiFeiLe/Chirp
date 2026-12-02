@@ -9,6 +9,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 internal const val RECORD_BYTES = 256 * 1024
@@ -21,7 +22,7 @@ private val imageTypes = setOf("image/jpeg", "image/png", "image/heic", "image/h
 
 @Serializable
 internal data class AttachmentInfo(
-    val version: Int = 1,
+    @Required val version: Int = 1,
     val id: String,
     val roomID: String,
     val sender: String,
@@ -29,7 +30,7 @@ internal data class AttachmentInfo(
     val mimeType: String,
     val size: Long,
     val digest: String,
-    val hasThumbnail: Boolean = false,
+    @Required val hasThumbnail: Boolean = false,
 ) {
     val image: Boolean get() = mimeType in imageTypes
     val recordCount: Int get() = ((size + RECORD_BYTES - 1) / RECORD_BYTES).toInt().coerceAtLeast(1)

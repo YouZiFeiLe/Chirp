@@ -30,7 +30,6 @@
     <string name="avatar_remove_detail">Your initials will appear in rooms and on your profile until you set another photo.</string>
     <string name="avatar_preparing">Preparing your photo…</string>
     <string name="attachment_access_ended">Attachment access ended for this call. Rejoin the room to send new files.</string>
-    <string name="room_listening_active">Listening is on</string>
     <string name="device_name_rules">Use 1–80 characters with no control characters.</string>
     <string name="return_to_latest">Jump to latest messages</string>
     <string name="directory_retry_title">Couldn’t sync rooms</string>

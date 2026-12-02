@@ -4,7 +4,7 @@ import LocalAuthentication
 import Security
 
 /// This handle is accepted only by the resumption endpoints, with proof from the original device.
-struct SavedLogin: Codable, Sendable {
+struct SavedLogin: Codable, Equatable, Sendable {
     let token: String
     let connection: ServerConnection
     let accountID: String
@@ -13,34 +13,20 @@ struct SavedLogin: Codable, Sendable {
     let expiresAt: Date
 
     init?(session: ClientSession, token: String?) {
-        guard let token, token.range(of: #"^resume(-v1)?_[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil,
-              let device = session.deviceIdentity else { return nil }
+        guard let token, token.range(of: #"^resume-v1_[A-Za-z0-9_-]{43}\z"#, options: .regularExpression) != nil else { return nil }
         self.token = token
         connection = session.connection
         accountID = session.member.id
         participant = session.participantIdentity
-        deviceDigest = device.digest
+        deviceDigest = session.deviceIdentity.digest
         expiresAt = session.expiresAt
-    }
-
-    // A previous Keychain format saved the original business expiry in a separate field.
-    private enum LegacyKeys: String, CodingKey { case sessionExpiresAt }
-
-    init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        token = try fields.decode(String.self, forKey: .token)
-        connection = try fields.decode(ServerConnection.self, forKey: .connection)
-        accountID = try fields.decode(String.self, forKey: .accountID)
-        participant = try fields.decode(String.self, forKey: .participant)
-        deviceDigest = try fields.decode(String.self, forKey: .deviceDigest)
-        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
-        expiresAt = try legacy.decodeIfPresent(Date.self, forKey: .sessionExpiresAt) ?? fields.decode(Date.self, forKey: .expiresAt)
     }
 
     @MainActor
     func restore(identity: DeviceIdentityStore, clock: NetworkClock, discovery: ServerConnectionAPI = ServerConnectionAPI(),
                  configuration: URLSessionConfiguration? = nil) async throws -> ClientSession {
-        guard expiresAt > Date() else { throw ClientFailure(.loginExpired) }
+        guard token.range(of: #"^resume-v1_[A-Za-z0-9_-]{43}\z"#, options: .regularExpression) != nil,
+              expiresAt > Date() else { throw ClientFailure(.loginExpired) }
         async let refreshed = discovery.refresh(connection)
         await clock.check(manual: true)
         try clock.requireReady()
@@ -57,18 +43,17 @@ struct SavedLogin: Codable, Sendable {
         try Task.checkCancellation()
         try clock.requireReady()
         guard expiresAt > Date(), identity.device == device,
-              reply.challenge.range(of: #"^[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil else {
+              reply.challenge.range(of: #"^[A-Za-z0-9_-]{43}\z"#, options: .regularExpression) != nil else {
             throw ClientFailure(.invalidLoginSession)
         }
-        let domain = token.hasPrefix("resume-v1_") ? "Chirp login resumption v1" : "Chirp Apple login resumption v1"
-        let proof = V5Crypto.message(domain, [origin, current.client.platform, participant,
+        let proof = V5Crypto.message("Chirp login resumption v1", [origin, current.client.platform, participant,
             V5Crypto.hash(Data(token.utf8)), reply.challenge, deviceDigest])
         let response: ClientSession.Response = try await IdentitySetupAPI.post("api/client/resume/complete", connection: current,
             body: JSONEncoder().encode(["resume_token": token, "signature": try identity.signIdentityMessage(proof)]), configuration: configuration)
         try Task.checkCancellation()
         guard expiresAt > Date() else { throw ClientFailure(.loginExpired) }
-        let session = try ClientSession(response: response, connection: current, expectedDevice: device, sessionDeadline: expiresAt)
-        guard session.member.id == accountID, session.participantIdentity == participant else { throw ClientFailure(.invalidLoginSession) }
+        let session = try ClientSession(response: response, connection: current, expectedDevice: device)
+        guard session.member.id == accountID, session.participantIdentity == participant, session.expiresAt == expiresAt else { throw ClientFailure(.invalidLoginSession) }
         return session
     }
 }
@@ -100,20 +85,16 @@ enum LocalAuthenticationPrompt {
 // Publish only the item name and scheduling hint before reporting sign-in success.
 // The grant and authoritative deadline remain in the access-controlled Keychain item.
 struct LoginReferenceStore {
-    struct Reference: Codable { let account: UUID; let expiresAt: Date; let usesSessionExpiry: Bool? }
+    struct Reference: Codable { let account: UUID; let expiresAt: Date }
     private let directory: URL
-    private let defaults: UserDefaults
-    private let legacyKey = "chirp.savedLogin.reference.v1"
     private var file: URL { directory.appending(path: "reference.json") }
 
-    init(directory: URL = URL.applicationSupportDirectory.appending(path: "Chirp/Login"), defaults: UserDefaults = .standard) {
+    init(directory: URL = URL.applicationSupportDirectory.appending(path: "Chirp/Login")) {
         self.directory = directory
-        self.defaults = defaults
     }
 
     func load() -> Reference? {
-        let data = (try? Data(contentsOf: file)) ?? defaults.data(forKey: legacyKey)
-        return data.flatMap { try? JSONDecoder().decode(Reference.self, from: $0) }
+        try? JSONDecoder().decode(Reference.self, from: Data(contentsOf: file))
     }
 
     func save(_ reference: Reference) throws {
@@ -128,12 +109,10 @@ struct LoginReferenceStore {
         #else
         try data.write(to: file, options: .atomic)
         #endif
-        defaults.removeObject(forKey: legacyKey)
     }
 
     func clear() {
         try? FileManager.default.removeItem(at: file)
-        defaults.removeObject(forKey: legacyKey)
     }
 }
 
@@ -141,11 +120,7 @@ struct LoginReferenceStore {
 final class KeychainLoginVault: LoginVault {
     private let references = LoginReferenceStore()
     var hasSavedLogin: Bool { references.load() != nil }
-    // Earlier public markers scheduled a different cutoff. Read the protected item after authentication.
-    var expiration: Date? {
-        guard let ref = references.load(), ref.usesSessionExpiry == true else { return nil }
-        return ref.expiresAt
-    }
+    var expiration: Date? { references.load()?.expiresAt }
     private var context: LAContext?
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "cn.youzifeile.chirp.login.resume.v1",
@@ -164,7 +139,7 @@ final class KeychainLoginVault: LoginVault {
         guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, protection, nil) else {
             throw ClientFailure(.secureLoginFailed)
         }
-        let ref = LoginReferenceStore.Reference(account: UUID(), expiresAt: login.expiresAt, usesSessionExpiry: true)
+        let ref = LoginReferenceStore.Reference(account: UUID(), expiresAt: login.expiresAt)
         var item = query
         item[kSecAttrAccount as String] = ref.account.uuidString
         item[kSecAttrAccessControl as String] = acl
@@ -179,7 +154,7 @@ final class KeychainLoginVault: LoginVault {
 
     func open() async throws -> SavedLogin {
         guard let ref = references.load() else { throw ClientFailure(.loginExpired) }
-        if ref.usesSessionExpiry == true, ref.expiresAt <= Date() { throw ClientFailure(.loginExpired) }
+        if ref.expiresAt <= Date() { throw ClientFailure(.loginExpired) }
         let auth = LAContext()
         auth.touchIDAuthenticationAllowableReuseDuration = 0
         #if os(iOS)
@@ -208,11 +183,7 @@ final class KeychainLoginVault: LoginVault {
             throw ClientFailure(.invalidLoginSession)
         }
         guard login.expiresAt > Date() else { throw ClientFailure(.loginExpired) }
-        if ref.usesSessionExpiry != true {
-            try references.save(.init(account: ref.account, expiresAt: login.expiresAt, usesSessionExpiry: true))
-        } else if login.expiresAt != ref.expiresAt {
-            throw ClientFailure(.invalidLoginSession)
-        }
+        guard login.expiresAt == ref.expiresAt else { throw ClientFailure(.invalidLoginSession) }
         return login
     }
 

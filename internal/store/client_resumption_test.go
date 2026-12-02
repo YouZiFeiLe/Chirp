@@ -149,35 +149,34 @@ func TestClientResumptionWorksInFinalHourAndSharesBearerCutoff(t *testing.T) {
 	}
 }
 
-func TestClientResumptionUpgradePreservesOnlineLoginAndPendingSetup(t *testing.T) {
+func TestRestartPreservesOnlineLoginAndPendingSetup(t *testing.T) {
 	db := openTestStore(t)
 	account := approvedAccount(t, db)
-	device := testidentity.New("upgrade")
+	device := testidentity.New("restart")
 	setup, verifier := beginSetup(t, db, account)
 	online, err := finishSetup(t, db, setup, verifier, device)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pending, verifier := beginSetup(t, db, account)
-	// Recreate the previous schema-23 layout with a live account and an in-flight setup.
-	if _, err = db.db.Exec("DROP TABLE client_login_resumptions"); err != nil {
-		t.Fatal(err)
-	}
 	path := db.Path()
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	upgraded, err := Open(t.Context(), path)
+	reopened, err := Open(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer upgraded.Close()
-	if _, err = upgraded.MemberByCredential(t.Context(), online.Credential); err != nil {
-		t.Fatal("upgrade lost the existing login", err)
+	defer reopened.Close()
+	if _, err = reopened.MemberByCredential(t.Context(), online.Credential); err != nil {
+		t.Fatal("restart lost the existing login", err)
 	}
-	next, err := finishSetup(t, upgraded, pending, verifier, device)
+	if _, err = reopened.BeginClientResumption(t.Context(), online.ResumeToken, setupTestOrigin, latestTestClient(t, reopened, "macos")); err != nil {
+		t.Fatal("restart lost the active resumption", err)
+	}
+	next, err := finishSetup(t, reopened, pending, verifier, device)
 	if err != nil || next.ResumeToken == "" || next.ExpiresAt > time.Now().Add(ClientCredentialTTL).Unix() {
-		t.Fatal("upgrade lost or extended the pending authorization", err)
+		t.Fatal("restart lost or extended the pending authorization", err)
 	}
 }
 
@@ -194,61 +193,52 @@ func TestClientResumptionRespectsAnEarlierCertificateExpiry(t *testing.T) {
 	}
 }
 
-func TestLegacyResumptionMigration(t *testing.T) {
-	for _, layout := range []string{"shared expiry", "separate expiry", "expired grant"} {
-		t.Run(layout, func(t *testing.T) {
-			db := openTestStore(t)
-			ctx := t.Context()
-			device := testidentity.New("legacy-grant")
-			client := latestTestClient(t, db, "macos")
-			setup, verifier := beginSetup(t, db, approvedAccount(t, db))
-			login, err := finishSetup(t, db, setup, verifier, device)
-			if err != nil {
-				t.Fatal(err)
-			}
-			legacy, err := randomID("resume_", 32)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = db.db.Exec("ALTER TABLE client_login_resumptions RENAME TO apple_login_resumptions"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err = db.db.Exec("UPDATE apple_login_resumptions SET token_hash=?,challenge='old' WHERE member_id=?", tokenHash(legacy), login.Member.ID); err != nil {
-				t.Fatal(err)
-			}
-			if layout != "shared expiry" {
-				if _, err = db.db.Exec("ALTER TABLE apple_login_resumptions ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"); err != nil {
-					t.Fatal(err)
-				}
-				if layout == "separate expiry" {
-					if _, err = db.db.Exec("UPDATE apple_login_resumptions SET expires_at=unixepoch()+60"); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if err = db.initialize(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if m, err := db.MemberByCredential(ctx, login.Credential); err != nil || m.CredentialExpiresAt != login.ExpiresAt {
-				t.Fatal("migration changed the original business credential", err)
-			}
-			challenge, err := db.BeginClientResumption(ctx, legacy, setupTestOrigin, client)
-			if layout == "expired grant" {
-				if !errors.Is(err, ErrInvalidAuthorization) {
-					t.Fatal("migration revived an expired grant", err)
-				}
-				return
-			}
-			if err != nil || challenge == "old" {
-				t.Fatal("migration did not issue a fresh challenge", err)
-			}
-			legacyProof := identity.Message("Chirp Apple login resumption v1", setupTestOrigin, client.Platform,
-				login.Member.ParticipantIdentity(), identity.Hash([]byte(legacy)), challenge, device.Device.Hash())
-			resumed, err := db.CompleteClientResumption(ctx, legacy, setupTestOrigin, identity.Sign(device.Key, legacyProof), client)
-			if err != nil || resumed.ExpiresAt != login.ExpiresAt {
-				t.Fatal("legacy receipt lost its login", err)
-			}
-		})
+func TestResumptionRequiresVersionedHandle(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	mac := latestTestClient(t, db, "macos")
+	login := activateIdentity(t, db, approvedAccount(t, db), testidentity.New("token-version"))
+	token := "resume_" + strings.TrimPrefix(login.ResumeToken, identity.ResumptionTokenPrefix)
+	if _, err := db.db.ExecContext(ctx, "UPDATE client_login_resumptions SET token_hash=? WHERE member_id=?", tokenHash(token), login.Member.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginClientResumption(ctx, token, setupTestOrigin, mac); !errors.Is(err, ErrInvalidAuthorization) {
+		t.Fatal("unversioned token obtained a challenge", err)
+	}
+}
+
+func TestActivationWithoutResumptionClearsPreviousLoginGrants(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	account := approvedAccount(t, db)
+	device := testidentity.New(t.Name())
+	previous := activateIdentity(t, db, account, device)
+	if _, err := db.JoinRoom(ctx, previous.Member, DefaultRoomID, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReserveRoom(ctx, previous.Member, DefaultRoomID, 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	mac := latestTestClient(t, db, "macos")
+	setup, verifier := beginSetup(t, db, account)
+	challenge, err := db.BindIdentityChallenge(ctx, setup.Token, verifier, setupTestOrigin, mac, device.Device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := identity.Sign(device.Key, identity.ActivationMessage(setupTestOrigin, setup.AccountID, mac.ClientID(),
+		setup.Token, verifier, challenge, device.Device))
+	login, err := db.CompleteIdentitySetup(ctx, setup.Token, verifier, setupTestOrigin, signature, mac, device.Device, IdentitySetupOptions{DeviceName: "Mac"})
+	if err != nil || login.ResumeToken != "" {
+		t.Fatal("unexpected resumption grant", err)
+	}
+	if _, err := db.BeginClientResumption(ctx, previous.ResumeToken, setupTestOrigin, mac); !errors.Is(err, ErrInvalidAuthorization) {
+		t.Fatal("previous login retained its resumption grant", err)
+	}
+	for _, table := range []string{"client_login_resumptions", "room_join_reservations", "room_admissions", "identity_setups"} {
+		var count int
+		if err := db.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE member_id=?", login.Member.ID).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s retained %d obsolete rows: %v", table, count, err)
+		}
 	}
 }
 

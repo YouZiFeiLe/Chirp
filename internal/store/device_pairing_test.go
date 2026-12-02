@@ -222,7 +222,7 @@ func TestDevicePairingConcurrentOffersPinExactlyOneApprover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = registerDevice(t.Context(), tx, f.setup.AccountID, other.Device, "macos"); err != nil {
+	if err = registerDevice(t.Context(), tx, f.setup.AccountID, other.Device, "macos", "Mac"); err != nil {
 		tx.Rollback()
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestDevicePairingRevokedAfterApprovalCannotReplaceAnExistingLogin(t *testin
 		t.Fatal(err)
 	}
 	f.apply(t, "approve", string(payload), nil)
-	if err = f.db.AdminRevokeDevice(t.Context(), f.old.Device.LeafKey()); err != nil {
+	if err = f.db.AdminRevokeDevice(t.Context(), f.setup.AccountID, f.old.Device.LeafKey()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = finishSetup(t, f.db, f.setup, f.verifier, f.candidate); !errors.Is(err, ErrBlacklisted) {

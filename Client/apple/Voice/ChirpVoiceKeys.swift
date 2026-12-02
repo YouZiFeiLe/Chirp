@@ -1,4 +1,4 @@
-import CryptoKit
+internal import CryptoKit
 import Foundation
 
 /// Shared by every receiver for this MLS provider, including resubscriptions.

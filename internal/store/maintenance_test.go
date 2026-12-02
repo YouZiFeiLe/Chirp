@@ -23,10 +23,7 @@ func TestPruneExpiredKeepsLiveRecordsAndAdmissionSequence(t *testing.T) {
 	var members []Member
 	var admissions []RoomAdmission
 	for i, name := range []string{"expired", "current"} {
-		m, _, err := s.AddMember(ctx, name)
-		if err != nil {
-			t.Fatal(err)
-		}
+		m, _ := addTestMember(t, s, name)
 		a, err := s.JoinRoom(ctx, m, DefaultRoomID, 1, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -34,11 +31,10 @@ func TestPruneExpiredKeepsLiveRecordsAndAdmissionSequence(t *testing.T) {
 		members = append(members, m)
 		admissions = append(admissions, a)
 		hash := tokenHash(name)
-		exec("INSERT INTO passkey_accounts(id,nickname,request_id,member_id,created_at) VALUES(?,?,?,?,?)", name, name, name, m.ID, "")
 		exec("INSERT INTO passkey_ceremonies VALUES(?, 'login', x'01', ?)", hash, expires[i])
-		exec("INSERT INTO passkey_sessions VALUES(?,?,?)", hash, name, expires[i])
+		exec("INSERT INTO passkey_sessions VALUES(?,?,?)", hash, m.ID, expires[i])
 		exec("INSERT INTO client_authorizations VALUES(?,?,'chirp-windows','',?)", tokenHash(strings.Repeat(name[:1], 43)), m.ID, expires[i])
-		exec("INSERT INTO identity_setups(token_hash,member_id,client_id,origin,code_challenge,expires_at,completed) VALUES(?,?,'chirp-apple','https://example.com','pkce',?,1)", hash, m.ID, expires[i])
+		exec("INSERT INTO identity_setups(token_hash,member_id,client_id,origin,code_challenge,expires_at) VALUES(?,?,'chirp-apple','https://example.com','pkce',?)", hash, m.ID, expires[i])
 		exec("INSERT INTO identity_signals(sender,recipient,document,expires_at) VALUES(?,?,x'01',?)", m.ID, m.ID, expires[i])
 		exec("UPDATE room_admissions SET expires_at=? WHERE member_id=?", expires[i], m.ID)
 	}
@@ -93,18 +89,15 @@ func TestPruneExpiredKeepsLiveRecordsAndAdmissionSequence(t *testing.T) {
 func TestPruneExpiredBatchesRollbackAndRetry(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
-	m, _, err := s.AddMember(ctx, "member")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = s.db.ExecContext(ctx, `WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+	m, _ := addTestMember(t, s, "member")
+	if _, err := s.db.ExecContext(ctx, `WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
 		INSERT INTO passkey_ceremonies SELECT randomblob(32),'login',x'01',1 FROM ids`, expiryBatchSize+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.ExecContext(ctx, "INSERT INTO identity_signals(sender,recipient,document,expires_at) VALUES(?,?,x'01',1)", m.ID, m.ID); err != nil {
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO identity_signals(sender,recipient,document,expires_at) VALUES(?,?,x'01',1)", m.ID, m.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.ExecContext(ctx, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON identity_signals BEGIN SELECT RAISE(ABORT,'retry'); END"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON identity_signals BEGIN SELECT RAISE(ABORT,'retry'); END"); err != nil {
 		t.Fatal(err)
 	}
 	count := func(want int) {
@@ -118,7 +111,7 @@ func TestPruneExpiredBatchesRollbackAndRetry(t *testing.T) {
 		t.Fatal("partial cleanup accepted")
 	}
 	count(expiryBatchSize + 1)
-	if _, err = s.db.ExecContext(ctx, "DROP TRIGGER fail_cleanup"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TRIGGER fail_cleanup"); err != nil {
 		t.Fatal(err)
 	}
 	if more, err := s.pruneExpired(ctx); err != nil || !more {
@@ -157,7 +150,7 @@ func TestPassiveCheckpointPreservesReaderAndReclaimsReusedWAL(t *testing.T) {
 		}
 	}
 	checkReader()
-	if _, err = s.db.ExecContext(ctx, "INSERT INTO checkpoint_fixture VALUES(zeroblob(?))", walRetentionBytes+(1<<20)); err != nil {
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO checkpoint_fixture VALUES(zeroblob(?))", walRetentionBytes+(1<<20)); err != nil {
 		t.Fatal(err)
 	}
 	stats, err := s.maintainSQLite(ctx)
@@ -184,7 +177,7 @@ func TestPassiveCheckpointPreservesReaderAndReclaimsReusedWAL(t *testing.T) {
 	if err != nil || stats.busy != 0 || stats.checkpointed != stats.frames {
 		t.Fatal("checkpoint did not catch up", stats, err)
 	}
-	if _, err = s.db.ExecContext(ctx, "INSERT INTO checkpoint_fixture VALUES(x'01')"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO checkpoint_fixture VALUES(x'01')"); err != nil {
 		t.Fatal(err)
 	}
 	after := walSize()
@@ -195,37 +188,17 @@ func TestPassiveCheckpointPreservesReaderAndReclaimsReusedWAL(t *testing.T) {
 	assertSQLiteIntegrity(t, s)
 }
 
-func TestExpiryIndexesInstalledWhenReopeningExistingSchema(t *testing.T) {
+func TestExpiryQueriesUseIndexes(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
-	tables := []string{"identity_setups", "identity_signals", "room_admissions"}
-	for _, table := range tables {
-		if _, err := s.db.ExecContext(ctx, "DROP INDEX "+table+"_expiry"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, token, err := s.AddMember(ctx, "Existing member")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	upgraded, err := Open(ctx, s.Path())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upgraded.Close()
+	tables := []string{"passkey_ceremonies", "passkey_sessions", "client_authorizations", "identity_setups", "identity_signals", "room_admissions"}
 	for _, table := range tables {
 		var id, parent, unused int
 		var detail string
 		query := "EXPLAIN QUERY PLAN SELECT rowid FROM " + table + " WHERE expires_at<=? ORDER BY expires_at LIMIT ?"
-		if err := upgraded.db.QueryRowContext(ctx, query, time.Now().Unix(), expiryBatchSize).Scan(&id, &parent, &unused, &detail); err != nil || !strings.Contains(detail, "COVERING INDEX "+table+"_expiry") {
+		if err := s.db.QueryRowContext(ctx, query, time.Now().Unix(), expiryBatchSize).Scan(&id, &parent, &unused, &detail); err != nil || !strings.Contains(detail, "COVERING INDEX "+table+"_expiry") {
 			t.Fatalf("%s expiry query plan: %s, %v", table, detail, err)
 		}
-	}
-	if loaded, err := upgraded.MemberByCredential(ctx, token); err != nil || loaded.LoginID != m.LoginID {
-		t.Fatal("upgrading expired the original credential", err)
 	}
 }
 
@@ -237,10 +210,7 @@ func TestCleanupAndConcurrentReplacementAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	m, _, err := s.AddMember(ctx, "Concurrent join")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, _ := addTestMember(t, s, "Concurrent join")
 	old, err := s.JoinRoom(ctx, m, DefaultRoomID, 1, 0)
 	if err != nil {
 		t.Fatal(err)

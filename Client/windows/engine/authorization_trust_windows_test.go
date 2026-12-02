@@ -208,7 +208,7 @@ func TestAuthorizationReaderAndBatchScope(t *testing.T) {
 	}
 	newDevice, _ := f.client(t)
 	f.exchange(t, newDevice, account, false)
-	_, err = newDevice.recover(f.ctx, backup, password, false)
+	_, err = newDevice.recover(f.ctx, backup, password)
 	ok(t, err)
 	ok(t, newDevice.refreshAuth(f.ctx, []string{other}, true))
 	unregistered, enrolled := <-reads, <-reads
@@ -292,6 +292,9 @@ func TestAuthorizationSignedFallbackAfterRestart(t *testing.T) {
 	ok(t, e.refreshAuth(f.ctx, nil, false))
 	if e.account.Heads[root].Version != 2 || len(e.auth.friends) != 1 {
 		t.Fatal("save retry lost the verified suffix")
+	}
+	if err := e.refreshAuth(f.ctx, nil, false); !errors.Is(err, invalid) || e.auth.until != 0 || e.account.Heads[root].Version != 2 {
+		t.Fatal("an unchanged view accepted a full response that ignored the cursor", err)
 	}
 	mode.Store(2)
 	if err = e.refreshAuth(f.ctx, nil, true); err == nil || e.auth.until != 0 || e.account.Denied[device.Device.LeafKey()] {

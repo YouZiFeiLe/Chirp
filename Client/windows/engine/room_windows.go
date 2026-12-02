@@ -145,9 +145,6 @@ func (e *engine) api(ctx context.Context, method, path string, body, out any) er
 	_, err := request(ctx, apiLogName(method, path), method, e.conn.api(path), body, e.session.Credential, nil, out, 2<<20)
 	return err
 }
-func (e *engine) joinRoom(ctx context.Context, id, password string) error {
-	return e.prepareRoom(ctx, ctx, id, password, "")
-}
 func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemptKey string) (resultErr error) {
 	epoch := installationLog.epoch()
 	installationLog.lifecycle(epoch, "authorizationStarted", "authorizing", nil, nil)
@@ -215,7 +212,8 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	if _, err = request(ctx, "groupConfig", "GET", r.base+"/config", nil, r.credential, nil, &cfg, 65536); err != nil {
 		return err
 	}
-	if cfg.Room != id || cfg.Protocol != identity.Protocol || cfg.Server == "" || cfg.Lease != 3000 || cfg.Heartbeat != 2000 || cfg.Refresh != 1000 || cfg.Policy.Hash() != r.policy.Hash() || !cfg.Policy.IsMutual() {
+	if cfg.Room != id || cfg.Protocol != identity.Protocol || cfg.Server == "" || !cfg.SmoothJoin || !cfg.SmoothRotation ||
+		cfg.Lease != 3000 || cfg.Heartbeat != 2000 || cfg.Refresh != 1000 || cfg.Policy.Hash() != r.policy.Hash() || !cfg.Policy.IsMutual() {
 		return invalid
 	}
 	if err = e.refreshAuth(ctx, e.roomRoots(), true); err != nil {
@@ -226,12 +224,8 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	if ctx.Err() != nil {
 		return errJoinCancelled
 	}
-	var j admission
-	var committed bool
-	if cfg.SmoothJoin && cfg.SmoothRotation {
-		r.snap.ServerID = cfg.Server
-		j, committed, err = e.tryPreparedJoin(ctx, lifetime, r, path, seq, pre.Proof)
-	}
+	r.snap.ServerID = cfg.Server
+	j, committed, err := e.tryPreparedJoin(ctx, lifetime, r, path, seq, pre.Proof)
 	if err == nil && !committed {
 		j, err = claimAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, pre.Proof)
 	}
@@ -274,7 +268,6 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 			return err
 		}
 	}
-	r.snap.ServerID = cfg.Server
 	// The group considers an entry live as soon as it accepts join. Finish
 	// RTC negotiation before starting that heartbeat obligation.
 	installationLog.lifecycle(epoch, "mediaConnectStarted", "connecting", nil, nil)
@@ -285,8 +278,8 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	installationLog.lifecycle(epoch, "groupStarted", "securing", nil, nil)
 	first := r.action("join")
 	first.Binding = &r.binding
-	first.SmoothRotation = cfg.SmoothRotation
-	first.SmoothJoin = cfg.SmoothJoin
+	first.SmoothRotation = true
+	first.SmoothJoin = true
 	if committed {
 		first = r.action("snapshot")
 	}

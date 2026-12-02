@@ -81,12 +81,22 @@ struct AuthorizationAccount: Codable, Sendable {
 struct AuthorizationCheckpoint: Codable, Sendable, Equatable {
     let version: Int64
     let hash: String
-    var receipt: String? = nil // Older Keychain checkpoints contain only the event hash.
+    let receipt: String
+
+    func validate() throws {
+        guard (0...8192).contains(version) else { throw V5IdentityError.changed }
+        if version == 0 {
+            guard hash.isEmpty, receipt.isEmpty else { throw V5IdentityError.changed }
+        } else {
+            _ = try V5Crypto.bytes(hash, count: 32)
+            _ = try V5Crypto.bytes(receipt, count: 32)
+        }
+    }
 }
 
 struct AuthorizedAccount: Sendable {
     let root: String
-    private(set) var checkpoint = AuthorizationCheckpoint(version: 0, hash: "")
+    private(set) var checkpoint = AuthorizationCheckpoint(version: 0, hash: "", receipt: "")
     private(set) var devices: [String: V5Device] = [:]
     private(set) var revoked: Set<String> = []
     private(set) var social: [SocialIdentityEvent] = []
@@ -97,7 +107,7 @@ struct AuthorizedAccount: Sendable {
     private var lastAcceptedAt: Int64 = 0
     fileprivate var canResumeView: Bool { privateView ? hasCompleteSocial : social.isEmpty }
     var cursor: AuthorizationCursor {
-        AuthorizationCursor(version: checkpoint.version, receipt: checkpoint.receipt ?? "", privateView: privateView)
+        AuthorizationCursor(version: checkpoint.version, receipt: checkpoint.receipt, privateView: privateView)
     }
     private var socialVersion: Int64 = 0
     private var socialHead = ""
@@ -116,12 +126,8 @@ struct AuthorizedAccount: Sendable {
         _ = try V5Crypto.bytes(account.root, count: 32)
         guard account.records.count <= 8192 else { throw V5IdentityError.invalid }
         if let previous {
-            guard previous.version >= 0, previous.version <= account.records.count else { throw V5IdentityError.changed }
-            if previous.version == 0 {
-                guard previous.hash.isEmpty, (previous.receipt ?? "").isEmpty else { throw V5IdentityError.changed }
-            } else {
-                guard account.records[Int(previous.version) - 1].event.digest == previous.hash else { throw V5IdentityError.changed }
-            }
+            try previous.validate()
+            guard previous.version <= account.records.count else { throw V5IdentityError.changed }
         }
         if let prior, issuedAt < prior.verifiedAt { throw V5IdentityError.changed }
         return try Self(root: account.root).applying(account.records, origin: origin, issuedAt: issuedAt, checking: previous)
@@ -181,9 +187,9 @@ struct AuthorizedAccount: Sendable {
             }
             let hash = e.digest
             let receipt = V5Crypto.hash(V5Crypto.message("Chirp authorization receipt v5",
-                [state.checkpoint.receipt ?? "", hash, String(record.acceptedAt)]))
-            if previous?.version == e.version, let pinned = previous?.receipt, receipt != pinned { throw V5IdentityError.changed }
+                [state.checkpoint.receipt, hash, String(record.acceptedAt)]))
             state.checkpoint = AuthorizationCheckpoint(version: e.version, hash: hash, receipt: receipt)
+            if let previous, previous.version == e.version, state.checkpoint != previous { throw V5IdentityError.changed }
             state.lastAcceptedAt = record.acceptedAt
         }
         // A rolled-back local wall clock cannot make a certificate older than
@@ -266,6 +272,7 @@ struct AuthorizationEnvelope: Codable, Sendable {
                 state.verifiedOrigin = configuration.origin
                 state.verificationKey = configuration.publicKey
                 state.privateView = isPrivate(state)
+                guard state.canResumeView else { throw V5IdentityError.changed }
                 verified[account.root] = state
             }
         }
@@ -323,7 +330,7 @@ final class AuthorizationAPI: Sendable {
                 [configuration.origin, nonce, device.digest, String(signedAt)] + roots.sorted()))
         }
         // Only a fully verified in-memory state can serve as a base. A persisted
-        // event hash alone still requires reading and verifying the whole log.
+        // checkpoint alone still requires reading and verifying the whole log.
         var bases: [String: AuthorizedAccount] = [:]
         for root in roots {
             if let state = prior[root], state.canResumeView, state.root == root, state.verifiedOrigin == configuration.origin,
@@ -336,6 +343,11 @@ final class AuthorizationAPI: Sendable {
         let envelope = try JSONDecoder().decode(AuthorizationEnvelope.self, from: data)
         let accounts = try envelope.verify(configuration: configuration, nonce: nonce, roots: roots, checkpoints: checkpoints,
             prior: bases, reader: signer == nil ? nil : device)
+        // With cursors the only full-batch response is a change in reader permissions.
+        if cursors != nil, envelope.kind == nil,
+           !accounts.contains(where: { bases[$0.key]?.privateView != $0.value.privateView }) {
+            throw V5IdentityError.changed
+        }
         let deadline = started.advanced(by: .seconds(60))
         guard deadline > now() else { throw V5IdentityError.expired }
         return (accounts, deadline)

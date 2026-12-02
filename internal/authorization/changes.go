@@ -1,9 +1,10 @@
 package authorization
 
 import (
-	"bytes"
 	"encoding/base64"
+	jsonv2 "encoding/json/v2"
 	"net/http"
+	"slices"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
@@ -33,8 +34,8 @@ func changesMessage(origin, nonce string, payload []byte) []byte {
 	return identity.Message("Chirp authorization changes v5", origin, nonce, identity.Hash(payload))
 }
 
-// The header is an optional transport hint. Original V5 servers ignore it.
-// A signed changes response repeats the exact base under a separate domain.
+// A cursor requests changes after a verified prefix. The signed response
+// repeats that prefix. Visibility is always derived from the read proof.
 func parseCursors(header http.Header, roots []string) (map[string]historyCursor, error) {
 	values := header.Values(cursorHeader)
 	if len(values) == 0 {
@@ -47,16 +48,27 @@ func parseCursors(header http.Header, roots []string) (map[string]historyCursor,
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	var cursors map[string]historyCursor
-	if !decodeJSON(bytes.NewReader(data), &cursors) || len(cursors) != len(roots) {
+	// Every field is required, even for an empty public history.
+	var entries map[string]struct {
+		Version *int64  `json:"version"`
+		Receipt *string `json:"receipt"`
+		Private *bool   `json:"private"`
+	}
+	if jsonv2.Unmarshal(data, &entries, jsonv2.RejectUnknownMembers(true)) != nil || len(entries) != len(roots) {
 		return nil, ErrInvalid
 	}
+	cursors := make(map[string]historyCursor, len(roots))
 	for _, root := range roots {
-		c, ok := cursors[root]
-		_, hashOK := identity.Bytes(c.Receipt, 32)
-		if !ok || c.Version < 0 || c.Version > MaxRecords || (c.Version == 0 && c.Receipt != "") || (c.Version > 0 && !hashOK) {
+		entry := entries[root]
+		if entry.Version == nil || entry.Receipt == nil || entry.Private == nil {
 			return nil, ErrInvalid
 		}
+		c := historyCursor{Version: *entry.Version, Receipt: *entry.Receipt, Private: *entry.Private}
+		_, hashOK := identity.Bytes(c.Receipt, 32)
+		if c.Version < 0 || c.Version > MaxRecords || (c.Version == 0 && c.Receipt != "") || (c.Version > 0 && !hashOK) {
+			return nil, ErrInvalid
+		}
+		cursors[root] = c
 	}
 	return cursors, nil
 }
@@ -66,8 +78,7 @@ func (h *history) recordsSince(version int64, private bool) []Record {
 	if private {
 		return records
 	}
-	redacted := make([]Record, len(records))
-	copy(redacted, records)
+	redacted := slices.Clone(records)
 	for i := range redacted {
 		e := &redacted[i].Event
 		if e.Social != nil {

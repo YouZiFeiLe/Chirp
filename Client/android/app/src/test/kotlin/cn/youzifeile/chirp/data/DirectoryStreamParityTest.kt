@@ -23,17 +23,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DirectoryStreamParityTest {
-    @Test fun roomDescriptionsAreOptionalAndVerbatimOnTheWire() {
-        val legacy = wireJson.parseToJsonElement("""{
+    @Test fun roomDescriptionsAreRequiredAndVerbatimOnTheWire() {
+        val room = wireJson.parseToJsonElement("""{
             "room_id":"main","display_name":"Main room","password_required":false,"is_default":true,
             "key_protocol":"$GROUP_PROTOCOL","max_participants":0,"media_status":"available","participants":[]
         }""").jsonObject
         fun decode(fields: JsonObject) = wireJson.decodeFromJsonElement(RoomInfo.serializer(), fields).description
 
-        assertNull(decode(legacy))
-        assertNull(decode(JsonObject(legacy + ("description" to JsonNull))))
-        for (value in listOf("", " \n ", "一个房间，几个朋友，随时聊聊。", " 🎵\n<朋友> %@ **歌单** ")) {
-            assertEquals(value, decode(JsonObject(legacy + ("description" to JsonPrimitive(value)))))
+        assertThrows(kotlinx.serialization.SerializationException::class.java) { decode(room) }
+        assertThrows(kotlinx.serialization.SerializationException::class.java) {
+            decode(JsonObject(room + ("description" to JsonNull)))
+        }
+        for (value in listOf("一个房间，几个朋友，随时聊聊。", " 🎵\n<朋友> %@ **歌单** ")) {
+            assertEquals(value, decode(JsonObject(room + ("description" to JsonPrimitive(value)))))
         }
     }
 
@@ -43,7 +45,7 @@ class DirectoryStreamParityTest {
         val listening = CountDownLatch(1)
         val firstStream = Pipe(4096)
         val events = firstStream.sink.buffer()
-        val room = RoomInfo("main", "Main room", false, true, GROUP_PROTOCOL, 0, "available", emptyList())
+        val room = RoomInfo("main", "Main room", false, true, GROUP_PROTOCOL, 0, "available", emptyList(), "Main room description")
         val garden = room.copy(id = "garden", name = "Garden", isDefault = false, description = "Meet in the garden.")
         val updatedDescription = "周五听歌 🎵\n欢迎带上朋友。"
         val serverID = "a".repeat(48)

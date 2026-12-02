@@ -670,10 +670,6 @@ func (m *mediaSession) play(track *webrtc.TrackRemote, id string, state *voiceTr
 		}
 	}
 }
-func (m *mediaSession) openVoice(id string, frame []byte) ([]byte, int64) {
-	p, d, _ := m.decryptVoice(id, frame, nil)
-	return p, d
-}
 func (m *mediaSession) decryptVoice(id string, frame []byte, measured *voiceMeasurement) ([]byte, int64, string) {
 	if len(frame) < 31 || len(frame) > 1500 || frame[len(frame)-2] != 12 || m.closed || ticks() >= m.until {
 		return nil, 0, ""
@@ -733,15 +729,6 @@ func validText(s string) bool {
 
 var errChatBusy = errors.New("CHAT_BUSY")
 
-func (m *mediaSession) send(text string, file *descriptor) error {
-	return m.sendTo(context.Background(), "", text, file)
-}
-func (m *mediaSession) sendFile(group string, file *descriptor) error {
-	return m.sendFileContext(context.Background(), group, file)
-}
-func (m *mediaSession) sendFileContext(ctx context.Context, group string, file *descriptor) error {
-	return m.sendTo(ctx, group, "", file)
-}
 func (m *mediaSession) sendTo(ctx context.Context, group, text string, file *descriptor) error {
 	if file == nil && !validText(text) {
 		return errors.New("INVALID_MESSAGE")
@@ -750,7 +737,7 @@ func (m *mediaSession) sendTo(ctx context.Context, group, text string, file *des
 	currentChannel := any(m.room).(channels).ChirpReliable
 	pub, _ := currentChannel()
 	permit := m.sendPermitLocked()
-	if !permit.validLocked(m) || group != "" && group != permit.group {
+	if !permit.validLocked(m) || group != permit.group {
 		m.mu.Unlock()
 		return errContentPaused
 	}

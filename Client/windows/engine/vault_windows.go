@@ -21,6 +21,16 @@ type checkpoint struct {
 	Hash    string
 	Receipt string `json:",omitempty"`
 }
+
+func (p checkpoint) validAuthorization() bool {
+	if p.Version == 0 {
+		return p.Hash == "" && p.Receipt == ""
+	}
+	_, hashOK := identity.Bytes(p.Hash, 32)
+	_, receiptOK := identity.Bytes(p.Receipt, 32)
+	return p.Version > 0 && p.Version <= authorization.MaxRecords && hashOK && receiptOK
+}
+
 type deviceKey struct {
 	Seed   []byte
 	Device identity.Device
@@ -37,8 +47,9 @@ type storedAccount struct {
 	PendingRevocation string
 	Friends           []friend
 	SocialHead        checkpoint
-	Blacklist         []store.BlacklistEntry
 	PairSeed          []byte
+	// Reject account-scoped bans so a subsequent save cannot silently drop them.
+	Blacklist *json.RawMessage `json:",omitempty"`
 }
 type vault struct {
 	Accounts    map[string]*storedAccount
@@ -54,8 +65,7 @@ type historyPins struct {
 	versions map[int64]checkpoint
 }
 
-// An older installation can have a higher event hash while another account
-// already pins acceptance times at a lower version. Full replay checks both.
+// Full replay must match every version observed by accounts at this origin.
 func (v *vault) knownHead(origin, root string) (historyPins, error) {
 	pins := historyPins{versions: make(map[int64]checkpoint)}
 	for scope, account := range v.Accounts {
@@ -66,27 +76,14 @@ func (v *vault) knownHead(origin, root string) (historyPins, error) {
 		if !exists {
 			continue
 		}
-		if next.Version < 0 || next.Version > authorization.MaxRecords || next.Version == 0 && (next.Hash != "" || next.Receipt != "") {
+		if !next.validAuthorization() {
 			return historyPins{}, invalid
 		}
-		if next.Version > 0 {
-			if _, ok := identity.Bytes(next.Hash, 32); !ok {
-				return historyPins{}, invalid
-			}
-			if _, ok := identity.Bytes(next.Receipt, 32); next.Receipt != "" && !ok {
-				return historyPins{}, invalid
-			}
-		}
-		if other, ok := pins.versions[next.Version]; ok {
-			if other.Hash != next.Hash || other.Receipt != "" && next.Receipt != "" && other.Receipt != next.Receipt {
-				return historyPins{}, invalid
-			}
-			if next.Receipt == "" {
-				next.Receipt = other.Receipt
-			}
+		if other, ok := pins.versions[next.Version]; ok && other != next {
+			return historyPins{}, invalid
 		}
 		pins.versions[next.Version] = next
-		if next.Version >= pins.head.Version {
+		if next.Version > pins.head.Version {
 			pins.head = next
 		}
 	}
@@ -148,9 +145,10 @@ func loadVault(dir string) (*vault, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	v := &vault{Accounts: map[string]*storedAccount{}, path: filepath.Join(dir, "identities.v5")}
+	v := &vault{path: filepath.Join(dir, "identities.v5")}
 	data, err := os.ReadFile(v.path)
 	if os.IsNotExist(err) {
+		v.Accounts = map[string]*storedAccount{}
 		return v, nil
 	}
 	if err != nil {
@@ -164,23 +162,21 @@ func loadVault(dir string) (*vault, error) {
 	if json.Unmarshal(plain, v) != nil || v.Accounts == nil {
 		return nil, errors.New("invalid identity store")
 	}
-	for scope, account := range v.Accounts {
-		if account == nil {
+	for _, account := range v.Accounts {
+		if account == nil || account.Blacklist != nil {
 			return nil, identity.ErrInvalid
 		}
-		// Earlier Windows versions saved permanent administrator bans with the
-		// account that happened to observe them. Preserve all observed records.
-		if len(account.Blacklist) > 0 {
-			origin, _, _ := strings.Cut(scope, "|")
-			if v.Blacklists == nil {
-				v.Blacklists = make(map[string][]store.BlacklistEntry)
+		for _, head := range account.Heads {
+			if !head.validAuthorization() {
+				return nil, identity.ErrInvalid
 			}
-			for _, record := range account.Blacklist {
-				if !slices.Contains(v.Blacklists[origin], record) {
-					v.Blacklists[origin] = append(v.Blacklists[origin], record)
-				}
+		}
+		if len(account.Backup) > 0 {
+			if _, ok := identity.Bytes(account.BackupRoot, 32); !ok || account.BackupConfirmed && !account.BackupExported {
+				return nil, identity.ErrInvalid
 			}
-			account.Blacklist = nil
+		} else if account.BackupRoot != "" || account.BackupExported || account.BackupConfirmed {
+			return nil, identity.ErrInvalid
 		}
 		for _, d := range []*deviceKey{account.Active, account.Candidate} {
 			if d != nil && (len(d.Seed) != 32 || b64(ed25519.NewKeyFromSeed(d.Seed).Public().(ed25519.PublicKey)) != d.Device.LeafKey()) {

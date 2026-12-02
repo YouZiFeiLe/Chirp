@@ -61,7 +61,7 @@ final class ClientDeviceLoginAPI: Sendable {
     let connection: ServerConnection
     private let session: HTTPDataSession
 
-    init(connection: ServerConnection, configuration: URLSessionConfiguration? = nil, identity: DeviceIdentityStore? = nil) {
+    init(connection: ServerConnection, configuration: URLSessionConfiguration? = nil) {
         self.connection = connection
         let configuration = configuration ?? .ephemeral
         configuration.httpCookieStorage = nil
@@ -85,6 +85,7 @@ final class ClientDeviceLoginAPI: Sendable {
         guard authorization.connection == connection else { throw ClientFailure(.invalidDeviceAuthorization) }
         let (data, status) = try await post("poll", body: authorization.proof)
         if status == 202 { return nil }
+        guard status == 200 else { throw ClientFailure(.invalidDeviceAuthorization) }
         return try JSONDecoder().decode(AuthenticatedIdentitySetup.self, from: data)
     }
     func cancel(_ authorization: ClientDeviceAuthorization) async {

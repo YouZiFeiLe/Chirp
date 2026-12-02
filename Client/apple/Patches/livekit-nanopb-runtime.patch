@@ -1,0 +1,231 @@
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index 797651e..957303c 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -105,7 +105,7 @@ names are flat** (`Livekit_DataPacket_Kind`), and **enums are open**
+ 
+ Three layers:
+ 
+-1. **`CLiveKitProto`** — vendored nanopb 0.4.9.2 runtime + generated C structs
++1. **`CLiveKitProto`** — vendored nanopb 0.4.9.3 runtime + generated C structs
+    and field descriptors. All fields use `FT_POINTER` (heap-allocated), so
+    structs are small and `pb_release` frees everything. ABI defines and the
+    `pb_*` → `lk_pb_*` symbol renames live in `lk_pb_config.h` /
+diff --git a/Sources/CLiveKitProto/LICENSE-nanopb.txt b/Sources/CLiveKitProto/LICENSE-nanopb.txt
+index 6c340c8..11b793f 100644
+--- a/Sources/CLiveKitProto/LICENSE-nanopb.txt
++++ b/Sources/CLiveKitProto/LICENSE-nanopb.txt
+@@ -1,11 +1,11 @@
+-The nanopb runtime vendored in this directory (pb.h, pb_common.h/.c,
+-pb_decode.h/.c, pb_encode.h/.c) is the nanopb 0.4.9.2 release (tag 0.4.9.2,
+-commit 160d4f09) from https://github.com/nanopb/nanopb. The generator stays
+-pinned to 0.4.9.1 in the Makefile (0.4.9.2 is not on PyPI); both emit the same
+-generated-code format (PB_PROTO_HEADER_VERSION 40). pb.h contains one clearly marked
+-LiveKit block (an altered version per clause 2 below) that includes
+-lk_pb_config.h — a LiveKit file providing ABI configuration and lk_-prefixed
+-symbol renames (lk_pb_rename.h); the other upstream files are unmodified. Used under the zlib license:
++The runtime in this directory is based on nanopb 0.4.9.3 (tag nanopb-0.4.9.3,
++commit 93550bb5) from https://github.com/nanopb/nanopb. Chirp updates the
++runtime from LiveKit's pinned 0.4.9.2. The generator remains at 0.4.9.1 and
++uses the same generated-code format (PB_PROTO_HEADER_VERSION 40).
++
++LiveKit prefixes the vendored headers with lk_ and adjusts their includes.
++The marked LiveKit block in lk_pb.h includes lk_pb_config.h for the ABI
++configuration and lk_pb_rename.h for symbol renaming. Used under the zlib license:
+ 
+ Copyright (c) 2011 Petteri Aimonen <jpa at nanopb.mail.kapsi.fi>
+ 
+diff --git a/Sources/CLiveKitProto/include/lk_pb.h b/Sources/CLiveKitProto/include/lk_pb.h
+index 8a3375c..3a0bda0 100644
+--- a/Sources/CLiveKitProto/include/lk_pb.h
++++ b/Sources/CLiveKitProto/include/lk_pb.h
+@@ -68,6 +68,13 @@
+ /* Limit for depth of recursive message structure */
+ /* #define PB_MESSAGE_NESTING_MAX 10 */
+ 
++/* Enable support for legacy callbacks inside oneofs when decoding.
++ * Depending on message structure, this may be unsafe if decoded data
++ * is untrusted. This is disabled by default since nanopb-0.4.9.3.
++ * Prefer using submsg_callback, no_unions or callback_function generator
++ * options instead. See GHSA-p24j-vqcp-x988 for details. */
++/* #define PB_ENABLE_UNSAFE_DECODE_ONEOF_CALLBACKS 1 */
++
+ /******************************************************************
+  * You usually don't need to change anything below this line.     *
+  * Feel free to look around and use the defined macros, though.   *
+@@ -76,7 +83,7 @@
+ 
+ /* Version of the nanopb library. Just in case you want to check it in
+  * your own program. */
+-#define NANOPB_VERSION "nanopb-0.4.9.2"
++#define NANOPB_VERSION "nanopb-0.4.9.3"
+ 
+ /* Include all the system headers needed by nanopb. You will need the
+  * definitions of the following:
+@@ -389,7 +396,14 @@ PB_STATIC_ASSERT(sizeof(uint64_t) == 2 * sizeof(uint32_t), UINT64_T_WRONG_SIZE)
+  * Note that actual structs used will have a different length of bytes array.
+  */
+ #define PB_BYTES_ARRAY_T(n) struct { pb_size_t size; pb_byte_t bytes[n]; }
+-#define PB_BYTES_ARRAY_T_ALLOCSIZE(n) ((size_t)n + offsetof(pb_bytes_array_t, bytes))
++/* Size to allocate for a bytes array holding n bytes. Never less than the
++ * struct itself, so a pb_bytes_array_t pointer into the allocation stays
++ * inside it for small n (gcc -Warray-bounds complains otherwise).
++ */
++#define PB_BYTES_ARRAY_T_ALLOCSIZE(n) \
++    (((size_t)(n) + offsetof(pb_bytes_array_t, bytes)) < sizeof(pb_bytes_array_t) \
++        ? sizeof(pb_bytes_array_t) \
++        : ((size_t)(n) + offsetof(pb_bytes_array_t, bytes)))
+ 
+ struct pb_bytes_array_s {
+     pb_size_t size;
+diff --git a/Sources/CLiveKitProto/pb_decode.c b/Sources/CLiveKitProto/pb_decode.c
+index 369af52..ff25c78 100644
+--- a/Sources/CLiveKitProto/pb_decode.c
++++ b/Sources/CLiveKitProto/pb_decode.c
+@@ -527,6 +527,19 @@ static bool checkreturn decode_static_field(pb_istream_t *stream, pb_wire_type_t
+                 if ((*size)++ >= field->array_size)
+                     PB_RETURN_ERROR(stream, "array overflow");
+ 
++                if (PB_LTYPE_IS_SUBMSG(field->type))
++                {
++                    /* The entry is now counted, so pb_release() will walk it
++                     * even if decoding fails before pb_dec_submessage().
++                     * Set defaults here so that its pointers are valid. */
++                    pb_field_iter_t submsg_iter;
++                    if (pb_field_iter_begin(&submsg_iter, field->submsg_desc, field->pData))
++                    {
++                        if (!pb_message_set_to_defaults(&submsg_iter))
++                            PB_RETURN_ERROR(stream, "failed to set defaults");
++                    }
++                }
++
+                 return decode_basic_field(stream, wire_type, field);
+             }
+ 
+@@ -745,7 +758,27 @@ static bool checkreturn decode_pointer_field(pb_istream_t *stream, pb_wire_type_
+                 if (*size == PB_SIZE_MAX)
+                     PB_RETURN_ERROR(stream, "too many array entries");
+                 
+-                if (!allocate_field(stream, field->pField, field->data_size, (size_t)(*size + 1)))
++                if (field->array_size > 1)
++                {
++                    /* Fixed count array (array_size is 1 for other pointer arrays).
++                     * There is no count field, so pb_release() frees all array_size
++                     * entries. Allocate and initialize the whole array at once. */
++                    bool new_array = (*(void**)field->pField == NULL);
++
++                    if (*size >= field->array_size)
++                        PB_RETURN_ERROR(stream, "array overflow");
++
++                    if (!allocate_field(stream, field->pField, field->data_size, field->array_size))
++                        return false;
++
++                    if (new_array)
++                    {
++                        pb_size_t i;
++                        for (i = 0; i < field->array_size; i++)
++                            initialize_pointer_field(*(char**)field->pField + field->data_size * i, field);
++                    }
++                }
++                else if (!allocate_field(stream, field->pField, field->data_size, (size_t)(*size + 1)))
+                     return false;
+             
+                 field->pData = *(char**)field->pField + field->data_size * (*size);
+@@ -767,7 +800,13 @@ static bool checkreturn decode_callback_field(pb_istream_t *stream, pb_wire_type
+      */
+     if (PB_HTYPE(field->type) == PB_HTYPE_ONEOF)
+     {
+-        if (*(pb_size_t*)field->pSize != 0 && *(pb_size_t*)field->pSize != field->tag)
++        bool clear_data = (*(pb_size_t*)field->pSize != field->tag);
++
++#ifdef PB_ENABLE_UNSAFE_DECODE_ONEOF_CALLBACKS
++        if (*(pb_size_t*)field->pSize == 0) clear_data = false;
++#endif
++
++        if (clear_data)
+         {
+             memset(field->pData, 0, (size_t)field->data_size);
+         }
+@@ -916,7 +955,9 @@ static bool pb_field_set_to_default(pb_field_iter_t *field)
+         while (ext != NULL)
+         {
+             pb_field_iter_t ext_iter;
+-            if (pb_field_iter_begin_extension(&ext_iter, ext))
++            if (ext->type->decode != NULL)
++                ext->found = false; /* Custom type: arg is not a message descriptor */
++            else if (pb_field_iter_begin_extension(&ext_iter, ext))
+             {
+                 ext->found = false;
+                 if (!pb_message_set_to_defaults(&ext_iter))
+@@ -934,6 +975,26 @@ static bool pb_field_set_to_default(pb_field_iter_t *field)
+              * itself also. */
+             *(bool*)field->pSize = false;
+         }
++        else if (PB_HTYPE(type) == PB_HTYPE_REPEATED &&
++                 field->pSize == &field->array_size &&
++                 PB_LTYPE_IS_SUBMSG(type))
++        {
++            /* Fixed count array: there is no count field, so pb_release()
++             * walks all array_size entries even if they were not decoded.
++             * Initialize all submessages so that their pointers are valid. */
++            pb_size_t i;
++            for (i = 0; i < field->array_size; i++)
++            {
++                pb_field_iter_t submsg_iter;
++                if (pb_field_iter_begin(&submsg_iter, field->submsg_desc,
++                                        (char*)field->pData + field->data_size * i))
++                {
++                    if (!pb_message_set_to_defaults(&submsg_iter))
++                        return false;
++                }
++            }
++            init_data = false;
++        }
+         else if (PB_HTYPE(type) == PB_HTYPE_REPEATED ||
+                  PB_HTYPE(type) == PB_HTYPE_ONEOF)
+         {
+@@ -1286,7 +1347,8 @@ static void pb_release_single_field(pb_field_iter_t *field)
+         while (ext != NULL)
+         {
+             pb_field_iter_t ext_iter;
+-            if (pb_field_iter_begin_extension(&ext_iter, ext))
++            if (ext->type->decode == NULL &&
++                pb_field_iter_begin_extension(&ext_iter, ext))
+             {
+                 pb_release_single_field(&ext_iter);
+             }
+@@ -1337,6 +1399,11 @@ static void pb_release_single_field(pb_field_iter_t *field)
+             /* Release entries in repeated string or bytes array */
+             void **pItem = *(void***)field->pField;
+             pb_size_t count = *(pb_size_t*)field->pSize;
++
++            /* Fixed count arrays report array_size even if never allocated */
++            if (pItem == NULL)
++                count = 0;
++
+             for (; count > 0; count--)
+             {
+                 pb_free(*pItem);
+@@ -1659,9 +1726,9 @@ static bool checkreturn pb_dec_submessage(pb_istream_t *stream, const pb_field_i
+         unsigned int flags = 0;
+ 
+         /* Static required/optional fields are already initialized by top-level
+-         * pb_decode(), no need to initialize them again. */
+-        if (PB_ATYPE(field->type) == PB_ATYPE_STATIC &&
+-            PB_HTYPE(field->type) != PB_HTYPE_REPEATED)
++         * pb_decode() and repeated/oneof fields by decode_static_field(), no
++         * need to initialize them again. */
++        if (PB_ATYPE(field->type) == PB_ATYPE_STATIC)
+         {
+             flags = PB_DECODE_NOINIT;
+         }
+@@ -1721,6 +1788,9 @@ bool pb_decode_double_as_float(pb_istream_t *stream, float *dest)
+         /* Special value */
+         exponent = 128;
+         mantissa >>= 1;
++        /* Preserve NaN if its payload was lost when narrowing the mantissa. */
++        if (mantissa == 0 && (uint32_t)value != 0)
++            mantissa = 1;
+     }
+     else
+     {

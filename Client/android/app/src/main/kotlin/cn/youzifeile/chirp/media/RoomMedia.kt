@@ -25,6 +25,7 @@ import io.livekit.android.e2ee.ChirpDataGate
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.e2ee.KeyProvider
+import io.livekit.android.e2ee.KeyProviderKeySize
 import io.livekit.android.e2ee.withFreshAudioEncoder
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.Room
@@ -272,7 +273,7 @@ internal class RoomMedia(
         }
         try {
             room.connect(admission.signaling, access.token,
-                ConnectOptions(autoSubscribe = false, audio = false, video = false))
+                ConnectOptions(autoSubscribe = false, audio = false, video = false, singlePeerConnection = false))
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -547,6 +548,7 @@ internal class RoomKeys(
         keyRingSize = 2,
         discardFrameWhenCryptorNotReady = true,
         keyDerivationAlgorithm = FrameCryptorKeyDerivationAlgorithm.HKDF,
+        keySize = KeyProviderKeySize.BITS_128,
     ),
     firstSlot: Int = 0,
 ) : KeyProvider by provider, ChirpDataGate {

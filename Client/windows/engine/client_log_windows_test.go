@@ -28,7 +28,7 @@ func TestProtocolChirpLogEncryptedCall(t *testing.T) {
 	first.enrolled.reset(f.ctx)
 	second := f.account(t, "PrivateLogTwo")
 	f.enroll(t, first.enrolled, second, true)
-	host := launchProtocol(t, f, *startupProtocol, first)
+	host := launchProtocol(t, f, first)
 	var state struct {
 		Empty    bool
 		Path, ID string
@@ -41,7 +41,7 @@ func TestProtocolChirpLogEncryptedCall(t *testing.T) {
 	host.login(t, f, first.account)
 	host.call(t, "logout", args{})
 	host.login(t, f, second)
-	guest := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "PrivateLogPeer"))
+	guest := startProtocol(t, f, enrollStartupDevice(t, f, "PrivateLogPeer"))
 	hostEntry := host.join(t).state().Identity
 	host.room(t, time.Time{}, "host active", func(s startupState) bool { return s.Ready && len(s.Peers) == 1 })
 	start := time.Now()

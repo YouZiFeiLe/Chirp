@@ -81,13 +81,12 @@ private final class DeviceURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite(.serialized) @MainActor struct DeviceLoginNetworkTests {
-    private let identity = try! testIdentityStore("device-login")
     private func api(replies: [DeviceURLProtocol.Reply], connection: ServerConnection = testServerConnection) -> ClientDeviceLoginAPI {
         DeviceURLProtocol.state.withLock { $0 = (replies, []) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [DeviceURLProtocol.self]
         configuration.httpCookieStorage = nil
-        return ClientDeviceLoginAPI(connection: connection, configuration: configuration, identity: identity)
+        return ClientDeviceLoginAPI(connection: connection, configuration: configuration)
     }
 
     @Test func pendingIsNotLoginAndOnlyPrivatePOSTCanClaim() async throws {

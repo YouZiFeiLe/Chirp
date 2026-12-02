@@ -95,9 +95,12 @@ internal data class GroupSnapshot(
 
 internal data class GroupPulse(val status: GroupStatus, val leaseMillis: Int)
 
+internal fun requireGroupCapabilities(config: JsonObject) {
+    verify(config.bool("smooth_rotation") && config.bool("smooth_join"), "INVALID_GROUP")
+}
+
 internal interface GroupServing {
-    val smoothRotation: Boolean
-    val admissions: SmoothJoinProtocol? get() = null
+    val admissions: SmoothJoinProtocol
     val trustReady: Flow<Boolean>
     suspend fun approve(state: GroupSnapshot, rotation: GroupRotation? = null): Boolean
     fun contentMillis(members: List<GroupMember>): Long
@@ -115,9 +118,6 @@ internal class GroupTransport(
     private val onInformation: (RoomPublicInformation?) -> Unit = {},
 ) : GroupServing {
     override val trustReady: Flow<Boolean> get() = requireNotNull(roomTrust).ready
-    override var smoothRotation = false
-        private set
-    private var smoothJoin = false
     private val publicKey = native.publicKey.also { it.base64Bytes(32) }
     private val groupPart = Regex("[A-Za-z0-9_-]{32}")
     private val base = session.connection.group.path("rooms", admission.room.id, "")
@@ -129,10 +129,9 @@ internal class GroupTransport(
             it.copy(signature = account.local.sign(it.message()))
         }
     private var current: GroupSnapshot? = null
-    private val joinProtocol by lazy {
+    override val admissions by lazy {
         SmoothJoinProtocol(account, native, context, localBinding, roomTrust, ::admissionAction)
     }
-    override val admissions get() = if (smoothJoin) joinProtocol else null
     override suspend fun approve(state: GroupSnapshot, rotation: GroupRotation?): Boolean {
         val members = rotation?.members ?: state.members
         val roomTrust = requireNotNull(roomTrust)
@@ -154,8 +153,7 @@ internal class GroupTransport(
         verify(value.text("room_id") == admission.room.id && value.text("protocol") == GROUP_PROTOCOL &&
             groupPart.matches(server) && value.int("heartbeat_ms") == 2000 &&
             value.int("lease_refresh_ms") == 1000 && value.int("max_lease_ms") == 3000)
-        smoothRotation = value["smooth_rotation"] == JsonPrimitive(true)
-        smoothJoin = smoothRotation && value["smooth_join"] == JsonPrimitive(true)
+        requireGroupCapabilities(value)
         verify(value.obj("identity_policy") == context.wire, "IDENTITY_INVALID")
         native.authorize(context)
         return GroupPosition(admission.room.id, server)
@@ -208,7 +206,7 @@ internal class GroupTransport(
             val peers = readGroupMembers(candidate, phase)
             val stagedWelcome = candidate.text("welcome")
             val stagedConfirmation = candidate.text("confirmation")
-            verify(smoothRotation && epoch > 0UL && phase in setOf("collecting", "welcoming", "confirming", "ready", "switching"), "INVALID_GROUP")
+            verify(epoch > 0UL && phase in setOf("collecting", "welcoming", "confirming", "ready", "switching"), "INVALID_GROUP")
             verify(peers.size == members.size && peers.map { it.identity }.toSet().size == peers.size &&
                 peers.associate { it.identity to it.publicKey } == members.associate { it.identity to it.publicKey }, "IDENTITY_CONFLICT")
             if (stagedWelcome.isNotEmpty()) stagedWelcome.base64Bytes(32, 131_072)
@@ -216,7 +214,6 @@ internal class GroupTransport(
             else verify(stagedConfirmation.isEmpty())
             GroupRotation(epoch, phase, peers, stagedWelcome, stagedConfirmation)
         }
-        verify(smoothRotation || status.keyEpoch == 0UL && rotation == null, "INVALID_GROUP")
         verify(value.obj("identity_policy") == context.wire &&
             members.single { it.identity == admission.identity }.binding == localBinding, "IDENTITY_INVALID")
         validateRoster(context, status.position.groupID, 0UL, members, confirmation.takeIf(String::isNotEmpty), status.phase == "ready")
@@ -237,7 +234,7 @@ internal class GroupTransport(
             if (action == "lease") {
                 put("revision", JsonPrimitive(state.status.revision))
                 put("confirmation", state.confirmation)
-                if (smoothRotation) put("key_epoch", JsonPrimitive(epoch))
+                put("key_epoch", JsonPrimitive(epoch))
             }
         }
         val (_, value) = session.http.json(request(state.position, action, fields), limit = 4096, timeout = 2_500,
@@ -284,8 +281,8 @@ internal class GroupTransport(
             put("generation", JsonPrimitive(position.generation))
             put("operation", action)
             if (action == "join" || action == "admit_prepare") {
-                if (smoothRotation) put("smooth_rotation", true)
-                if (smoothJoin) put("smooth_join", true)
+                put("smooth_rotation", true)
+                put("smooth_join", true)
                 put("binding", localBinding.toWire())
             }
             if (action in setOf("package","ack","rotation_package","rotation_ack")) {

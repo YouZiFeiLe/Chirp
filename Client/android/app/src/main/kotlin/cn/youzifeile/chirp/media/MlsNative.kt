@@ -86,12 +86,16 @@ internal class MlsNative(identity: String) : MlsClient {
         }
     }
 
+    // Recovery bodies may contain passwords or plaintext identity seeds. Diagnostics
+    // may record the operation and result code only.
     @Synchronized
     internal fun call(operation: String, fields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit = {}): JsonObject {
         verify(handle != 0L, "MLS_UNAVAILABLE")
         val input = buildJsonObject { put("operation", operation); fields() }.toString().encodeToByteArray()
-        verify(input.size <= 256 * 1024, "MLS_REQUEST_TOO_LARGE")
-        val output = try { request(handle, input) ?: throw ChirpException("MLS_FAILED") } finally { input.fill(0) }
+        val output = try {
+            verify(input.size <= 256 * 1024, "MLS_REQUEST_TOO_LARGE")
+            request(handle, input) ?: throw ChirpException("MLS_FAILED")
+        } finally { input.fill(0) }
         val value = try { parseObject(output) } finally { output.fill(0) }
         verify("error" !in value, "MLS_FAILED")
         return value

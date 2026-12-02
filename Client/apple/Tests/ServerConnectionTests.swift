@@ -2,6 +2,9 @@ import ChirpMLS
 import Foundation
 import Synchronization
 import Testing
+#if os(macOS) && !SWIFT_PACKAGE
+import SwiftUI
+#endif
 #if SWIFT_PACKAGE
 @testable import ChirpCore
 #else
@@ -90,8 +93,7 @@ private final class ConnectionURLProtocol: URLProtocol, @unchecked Sendable {
         return ServerConnectionAPI(configuration: configuration, identity: testClientIdentity)
     }
 
-    @Test(arguments: ["resume-v1_", "resume_"])
-    func savedLoginProvesPossessionAtThePinnedOriginAndKeepsItsDeadline(prefix: String) async throws {
+    @Test func savedLoginProvesPossessionAtThePinnedOriginAndKeepsItsDeadline() async throws {
         let origin = "https://keys.example.test:8443", account = "member_original", participant = account + ".login_original"
         let identity = DeviceIdentityStore(persistence: MemoryIdentityPersistence())
         try identity.select(origin: origin, accountID: account)
@@ -106,17 +108,12 @@ private final class ConnectionURLProtocol: URLProtocol, @unchecked Sendable {
         }
         let connection = try ServerConnection(apiURL: testServerConnection.apiURL, passkeyOrigin: URL(string: origin)!)
         let original = try ClientSession(data: response("a", expiry: expiresAt), connection: connection)
-        let token = prefix + String(repeating: "r", count: 43), nonce = String(repeating: "n", count: 43)
+        let token = "resume-v1_" + String(repeating: "r", count: 43), nonce = String(repeating: "n", count: 43)
         let ticket = try #require(SavedLogin(session: original, token: token))
-        var legacy = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(ticket)) as? [String: Any])
-        #expect(legacy["sessionExpiresAt"] == nil)
-        legacy["sessionExpiresAt"] = legacy["expiresAt"]
-        legacy["expiresAt"] = Date.distantPast.timeIntervalSinceReferenceDate
-        let older = try JSONDecoder().decode(SavedLogin.self, from: JSONSerialization.data(withJSONObject: legacy))
-        #expect(older.expiresAt == original.expiresAt)
+        #expect(SavedLogin(session: original, token: "resume_" + String(repeating: "r", count: 43)) == nil)
         let challengeURL = origin + "/api/client/resume/challenge", completeURL = origin + "/api/client/resume/complete"
         let discovery = try api([challengeURL: .init(status: 200, body: JSONEncoder().encode(["challenge": nonce])),
-                                 completeURL: .init(status: 200, body: response("b", expiry: expiresAt.addingTimeInterval(600)))])
+                                 completeURL: .init(status: 200, body: response("b", expiry: expiresAt))])
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ConnectionURLProtocol.self]
         let clock = NetworkClock(query: { [NetworkTimeSample(utc: Date(), received: .now, roundTrip: .zero)] })
@@ -136,10 +133,17 @@ private final class ConnectionURLProtocol: URLProtocol, @unchecked Sendable {
         }
         #expect(body["resume_token"] == token && body.count == 2)
         let signature = try #require(body["signature"])
-        let expectedDomain = prefix == "resume-v1_" ? "Chirp login resumption v1" : "Chirp Apple login resumption v1"
-        let message = V5Crypto.message(expectedDomain, [origin, "macos", participant,
+        let message = V5Crypto.message("Chirp login resumption v1", [origin, "macos", participant,
             V5Crypto.hash(Data(token.utf8)), nonce, device.digest])
         try V5Crypto.verify(key: device.leafKey, signature: signature, message: message)
+
+        for delta in [-1.0, 1.0] {
+            let changed = try api([challengeURL: .init(status: 200, body: JSONEncoder().encode(["challenge": nonce])),
+                                   completeURL: .init(status: 200, body: response("b", expiry: expiresAt.addingTimeInterval(delta)))])
+            await #expect(throws: ClientFailure(.invalidLoginSession)) {
+                try await ticket.restore(identity: identity, clock: clock, discovery: changed, configuration: configuration)
+            }
+        }
     }
 
     @Test func freshInstallIsEmptyAndOnlySuccessfulChecksPersist() async throws {
@@ -437,4 +441,67 @@ private final class ConnectionURLProtocol: URLProtocol, @unchecked Sendable {
         let invalid = Data(#"{"apiURL":"https://api.example.test","passkeyOrigin":"https://keys.example.test/unsafe"}"#.utf8)
         #expect(throws: (any Error).self) { try JSONDecoder().decode(ServerConnection.self, from: invalid) }
     }
+}
+
+#if os(macOS) && !SWIFT_PACKAGE
+@MainActor
+struct ServerAddressFieldLayoutTests {
+    @Test func placeholderMatchesTheAddressFontWhenTheLoginWindowResizes() throws {
+        let identity = DeviceIdentityStore(persistence: MemoryIdentityPersistence())
+        let application = ApplicationSession(dependencies: .liveKit(identity: identity))
+        application.login.server.address = ""
+        let actions = LoginDeviceActions(hasSavedIdentity: false, authorizeDevice: {}, requestReset: {}, showLogs: {})
+        let host = NSHostingView(rootView: LoginView(localActions: actions).environment(application).environment(application.login))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 700),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+
+        func addressField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.accessibilityIdentifier() == "server-address" { return field }
+            return view.subviews.lazy.compactMap { addressField(in: $0) }.first
+        }
+
+        host.layoutSubtreeIfNeeded()
+        let field = try #require(addressField(in: host))
+        #expect(window.makeFirstResponder(field))
+
+        func promptSize(at width: CGFloat) throws -> CGFloat {
+            window.setContentSize(NSSize(width: width, height: 700))
+            host.layoutSubtreeIfNeeded()
+            let prompt = try #require(field.placeholderAttributedString)
+            let font = try #require(prompt.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+            #expect(font == field.currentEditor()?.font)
+            let cell = try #require(field.cell)
+            #expect(prompt.size().width <= cell.titleRect(forBounds: field.bounds).width)
+            return font.pointSize
+        }
+
+        let narrow = try promptSize(at: 800)
+        let middle = try promptSize(at: 984)
+        let wide = try promptSize(at: 1120)
+        #expect(narrow < middle && middle < wide)
+        #expect(try promptSize(at: 800) == narrow)
+    }
+}
+#endif
+
+@Test func validatesSelfHostedAddresses() throws {
+    #expect(try ServerAddress.validate("https://api.example.test").host == "api.example.test")
+    #expect(try ServerAddress.validate("wss://rtc.youzifeile.cn", websocket: true).host == "rtc.youzifeile.cn")
+    for invalid in ["https://project.livekit.cloud", "https://project.livekit.cloud.", "https://api.example.com?token=secret", "https://user:password@api.example.com", "ftp://api.example.com"] {
+        #expect(throws: (any Error).self) { try ServerAddress.validate(invalid) }
+    }
+    #expect(throws: (any Error).self) { try ServerAddress.validate("wss://project.livekit.cloud", websocket: true) }
+}
+
+@Test func serverAddressInputDefaultsToHTTPS() throws {
+    let url = try ServerAddress.baseURL(forUserInput: "  API.example.test:8443/chirp  ")
+    #expect(url.absoluteString == "https://api.example.test:8443/chirp/")
+    #expect(try ServerAddress.baseURL(forUserInput: url.absoluteString) == url)
+    for invalid in ["http://api.example.test", "ftp://api.example.test", "https:/api.example.test", "https://api.example.test:bad",
+                    "//api.example.test", "user@api.example.test", "project.livekit.cloud"] {
+        #expect(throws: (any Error).self) { try ServerAddress.baseURL(forUserInput: invalid) }
+    }
+    #expect(throws: (any Error).self) { try ServerAddress.baseURL("api.example.test") }
 }

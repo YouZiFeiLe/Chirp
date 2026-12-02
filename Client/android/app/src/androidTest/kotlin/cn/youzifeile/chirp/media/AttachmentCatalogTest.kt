@@ -135,7 +135,13 @@ class AttachmentCatalogTest {
                     complete.toString().toResponseBody(json)
                 }
                 cached.info.id -> complete.toString().toResponseBody(json)
-                "0" -> cached.encrypted.toResponseBody("application/octet-stream".toMediaType())
+                "0" -> {
+                    val size = cached.encrypted.size
+                    assertEquals("bytes=0-${size - 1}", request.header("Range"))
+                    return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                        .code(206).message("Partial Content").header("Content-Range", "bytes 0-${size - 1}/$size")
+                        .body(cached.encrypted.toResponseBody("application/octet-stream".toMediaType())).build()
+                }
                 else -> throw java.io.IOException("Unexpected path " + request.url.encodedPath)
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build()

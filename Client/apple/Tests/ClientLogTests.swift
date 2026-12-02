@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 import Synchronization
@@ -167,17 +168,40 @@ final class ClientLogFixture: Sendable {
         }
     }
 
+    @Test func recoveryLogsOutcomesWithoutPasswordsOrIdentitySeeds() async throws {
+        let fixture = try ClientLogFixture(enabled: true)
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
+        let payload = RecoveryPayload(rootSeed: key.rawRepresentation.base64EncodedString(),
+            rootPublicKey: key.publicKey.rawRepresentation.base64EncodedString(), serviceOrigin: "https://fixture.test:443",
+            accountID: "member_log_fixture", username: "recovery-log-fixture", createdAt: "2026-11-17T00:00:00Z", sourcePlatform: "macOS")
+        let password = "recovery log fixture password"
+        let wrongPassword = "incorrect log fixture password"
+        let file = try await RecoveryFile.encrypt(payload, password: password, confirmation: password, log: fixture.log)
+        let recovered = try await RecoveryFile.decrypt(file, password: password, log: fixture.log)
+        #expect(recovered.rootSeed == payload.rootSeed)
+        await #expect(throws: IdentitySetupError.self) {
+            try await RecoveryFile.decrypt(file, password: wrongPassword, log: fixture.log)
+        }
+        let snapshot = try await fixture.log.export()
+        let rows = try fixture.rows(snapshot, "SELECT event,outcome,details IS NULL FROM crypto ORDER BY rowid")
+        #expect(rows == [["recoveryEncrypt", "succeeded", "1"], ["recoveryDecrypt", "succeeded", "1"], ["recoveryDecrypt", "failed", "1"]])
+        for secret in [password, wrongPassword, payload.rootSeed, payload.username, file.base64EncodedString()] {
+            #expect(snapshot.range(of: Data(secret.utf8)) == nil)
+        }
+    }
+
     @MainActor @Test func switchingAccountsKeepsOnlyAnonymousLoginEvents() async throws {
         let fixture = try ClientLogFixture(enabled: true)
         let login = LoginSession(log: fixture.log)
         for marker in ["a", "b"] {
             let value = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+                "device_identity": fixtureDeviceJSON(),
                 "member": ["id": "account-" + marker, "display_name": "Private Name"],
                 "credential": "chirp_" + String(repeating: marker, count: 43),
                 "participant_identity": "account-" + marker + ".login_private",
                 "expires_at": Int(Date().timeIntervalSince1970) + 3600
             ]), connection: testServerConnection)
-            login.accept(value)
+            try login.acceptFixture(value)
             login.clear(ClientFailure(.loginExpired))
         }
         let data = try await fixture.log.export()
@@ -233,4 +257,22 @@ private final class PrivateLogResponse: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
+}
+
+@Test(arguments: ["", "PRAGMA application_id=1128813136; PRAGMA user_version=1;",
+                  "PRAGMA application_id=1128813136; PRAGMA user_version=2;"])
+func incompatibleLogShardsAreLeftIntact(markers: String) throws {
+    let fixture = try ClientLogFixture()
+    try FileManager.default.createDirectory(at: fixture.directory, withIntermediateDirectories: true)
+    let shard = fixture.directory.appending(path: "1.chirplog")
+    var db: OpaquePointer?
+    try #require(sqlite3_open(shard.path, &db) == SQLITE_OK)
+    let result = sqlite3_exec(db, markers + "CREATE TABLE other(value TEXT);", nil, nil, nil)
+    sqlite3_close(db)
+    try #require(result == SQLITE_OK)
+    let before = try Data(contentsOf: shard)
+    let store = ChirpLogStore(directory: fixture.directory)
+    #expect(throws: ChirpLogError.storage) { try store.write([], hour: 1) }
+    #expect(throws: ChirpLogError.storage) { try store.export(at: 3_600_000) }
+    #expect(try Data(contentsOf: shard) == before)
 }

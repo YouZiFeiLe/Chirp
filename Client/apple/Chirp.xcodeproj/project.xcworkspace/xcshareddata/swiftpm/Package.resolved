@@ -1,13 +1,13 @@
 {
-  "originHash" : "d45651bd73328ca58b61fd971d36158f872b8fa0ed0812de6cca443e79bc5008",
+  "originHash" : "4147df4797c63a87c0b74d254d6ea14f150dabb216f3d22cffc924de9d3af4e7",
   "pins" : [
     {
       "identity" : "livekit-ffi-xcframework",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/livekit/livekit-ffi-xcframework.git",
       "state" : {
-        "revision" : "bef05a06ce54727ce33d62b7fbbce09bf54151df",
-        "version" : "0.14.0"
+        "revision" : "c752cafe5556fc125ee0b199d7ee6921887aac52",
+        "version" : "0.15.0"
       }
     },
     {
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/livekit/webrtc-xcframework.git",
       "state" : {
-        "revision" : "b34647c69f8f048d5ed1df3ddcb478f346621653",
-        "version" : "150.7871.8"
+        "revision" : "e4f71813275e455a7bb082442bef19f91092fe9b",
+        "version" : "150.7871.9"
       }
     }
   ],

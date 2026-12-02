@@ -19,6 +19,14 @@ private final class StartupGate {
     func release() { continuation?.resume(); continuation = nil }
 }
 
+// The group fixture injects active entries. The SQLite admission suite supplies
+// real handoff callbacks and exercises reservations and promotion.
+@MainActor func fixtureSmoothJoin(_ identity: DeviceIdentityStore) -> SmoothJoinCallbacks {
+    SmoothJoinCallbacks(social: SocialIdentity(identity: identity, persistence: MemoryIdentityPersistence()),
+                        committed: nil, adopt: { _, _ in throw ClientFailure(.invalidAdmission) },
+                        handoff: { _, _, _, _ in throw ClientFailure(.invalidAdmission) }, didHandoff: { _ in })
+}
+
 @MainActor
 private final class TestPeer {
     let login: ClientSession
@@ -44,38 +52,34 @@ private final class TestPeer {
     var startedAt: ContinuousClock.Instant?
     var readyAt: ContinuousClock.Instant?
     var roomIdentity: RoomIdentity?
+    var approvalRevoked = false
     var publicInformation: RoomPublicInformation?
 
     init(_ index: Int, url: URL, roomID: String = "friends", startupDelay: Duration = .zero, gate: StartupGate? = nil, installGate: StartupGate? = nil,
-         smoothRotation: Bool = false, rotationGate: StartupGate? = nil, rejectRotation: Bool = false, approve: Bool = true,
+         loginLifetime: TimeInterval = 3600, rotationGate: StartupGate? = nil, rejectRotation: Bool = false, approve: Bool = true,
          fixture: V5TestIdentity? = nil) throws {
         self.url = url
         identityStore = try testIdentityStore(String(format: "group-peer-%02d", index), fixture: fixture)
         let id = String(format: "member%02d", index)
         let payload: [String: Any] = ["device_identity": try JSONSerialization.jsonObject(with: JSONEncoder().encode(identityStore.requireDevice())), "member": ["id": id, "display_name": "Peer \(index)"],
             "credential": String(format: "chirp_%02d", index) + String(repeating: "a", count: 41),
-            "participant_identity": id + ".login_test", "expires_at": Date().timeIntervalSince1970 + 3600]
+            "participant_identity": id + ".login_test", "expires_at": Date().timeIntervalSince1970 + loginLifetime]
         login = try ClientSession(data: JSONSerialization.data(withJSONObject: payload), connection: ServerConnection(apiURL: url, passkeyOrigin: testServerConnection.passkeyOrigin))
         let entryID = "entry_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         admission = RoomAdmission(roomID: roomID, entryID: entryID, identity: login.participantIdentity + "." + entryID)
-        var prepare: GroupSession.Prepare?
-        var switching: GroupSession.Switch?
-        var retire: GroupSession.Switch?
-        if smoothRotation {
-            prepare = { @MainActor @Sendable [weak self] native, members, _ in
-                guard let self else { return }
-                if rejectRotation { throw CancellationError() }
-                var next: [String: Data] = [:]
-                for peer in members { next[peer.identity] = try await native.senderKey(for: peer.identity, staged: true) }
-                if let rotationGate, !rotationGate.entered { await rotationGate.wait() }
-                self.stagedKeys = next
-            }
-            switching = { @MainActor @Sendable [weak self] _ in
-                guard let self else { return }
-                self.keys = self.stagedKeys; self.rotations += 1
-            }
-            retire = { @MainActor @Sendable [weak self] index in self?.retiredIndices.append(index) }
+        let prepare: GroupSession.Prepare = { @MainActor @Sendable [weak self] native, members, _ in
+            guard let self else { return }
+            if rejectRotation { throw CancellationError() }
+            var next: [String: Data] = [:]
+            for peer in members { next[peer.identity] = try await native.senderKey(for: peer.identity, staged: true) }
+            if let rotationGate, !rotationGate.entered { await rotationGate.wait() }
+            self.stagedKeys = next
         }
+        let switching: GroupSession.Switch = { @MainActor @Sendable [weak self] _ in
+            guard let self else { return }
+            self.keys = self.stagedKeys; self.rotations += 1
+        }
+        let retire: GroupSession.Switch = { @MainActor @Sendable [weak self] index in self?.retiredIndices.append(index) }
         session = try GroupSession(baseURL: url.appendingPathComponent("v1/group"), login: login, admission: admission, identity: identityStore, onPause: { [weak self] in
             #expect(self?.session.maySend != true)
             self?.pauses += 1
@@ -101,22 +105,23 @@ private final class TestPeer {
             self?.readyAt = .now
         }, onFailure: { [weak self] message in self?.failure = message }, onPrepare: prepare, onSwitch: switching, onRetire: retire, approveRoster: { [weak self] peers in
             if peers.allSatisfy({ $0.ready != nil }) { self?.allReadyGroupID = peers.first?.ready?.groupID }
+            if self?.approvalRevoked == true { return nil }
             if let room = self?.roomIdentity { return try room.approveRoster(peers) }
             return approve ? V5Crypto.hash(Data("locally verified test roster".utf8)) : nil
         }, authorizationDeadline: { [weak self] in
+            if self?.approvalRevoked == true { return nil }
             if let room = self?.roomIdentity { return room.sendingDeadline }
             return .now.advanced(by: .seconds(60))
-        }, onRoomInformation: { [weak self] information in
+        }, authorizeMedia: { _, _ in true }, onRoomInformation: { [weak self] information in
             if let information { self?.publicInformation = information }
             else { self?.publicInformation?.unavailable = true }
-        })
+        }, smoothJoin: fixtureSmoothJoin(identityStore))
     }
     func start() async throws {
         var request = URLRequest(url: url.appendingPathComponent("test/admission")); request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["member_id": login.member.id, "room_id": admission.roomID, "entry_id": admission.entryID, "device_identity": JSONSerialization.jsonObject(with: JSONEncoder().encode(identityStore.requireDevice()))])
         let (_, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw NSError(domain: "GroupSessionTests", code: 1) }
-        if !admission.roomID.hasPrefix("mutual-") { try await trustFixtureRoom(identityStore, url: url, roomID: admission.roomID) }
         startedAt = .now
         session.start()
     }
@@ -144,7 +149,7 @@ private final class TestPeer {
 @MainActor func groupPauseErasesBothRoundsWhileMediaIsBlocked() async throws {
     let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
     let preparing = StartupGate(), pausing = StartupGate()
-    let peer = try TestPeer(0, url: url, roomID: "pause-both-rounds", smoothRotation: true, rotationGate: preparing)
+    let peer = try TestPeer(0, url: url, roomID: "pause-both-rounds", rotationGate: preparing)
     do {
         try await peer.start()
         try await waitUntil("two live MLS rounds") { preparing.entered }
@@ -201,25 +206,20 @@ private final class TestPeer {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
-@MainActor func groupIdentityExpiryRetiresMediaWhileServerSnapshotIsStalled() async throws {
+@MainActor func groupLoginExpiryRetiresMediaWhileServerSnapshotIsStalled() async throws {
     let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
-    let roomID = "identity-expiry"
-    var setup = URLRequest(url: url.appendingPathComponent("test/v5-expiry")); setup.httpMethod = "POST"
-    setup.httpBody = try JSONSerialization.data(withJSONObject: ["room_id": roomID, "seconds": 4])
-    let (_, response) = try await URLSession.shared.data(for: setup)
-    #expect((response as? HTTPURLResponse)?.statusCode == 204)
-    let peer = try TestPeer(0, url: url, roomID: roomID, smoothRotation: true)
+    let roomID = "login-expiry"
+    let peer = try TestPeer(0, url: url, roomID: roomID, loginLifetime: 4)
     do {
         try await peer.start()
         try await waitUntil("expiry fixture ready") { peer.session.maySend && peer.mediaActive }
         try await Task.sleep(for: .milliseconds(2_150))
-        let policy = try peer.identityStore.roomPolicy(origin: ServerAddress.normalized(url), roomID: roomID)
-        let remaining = Double(policy.notAfter) - Date().timeIntervalSince1970
+        let remaining = peer.login.expiresAt.timeIntervalSinceNow
         let queued = try #require(peer.session.sendingDeadline)
         #expect(ContinuousClock.now.duration(to: queued) <= .seconds(remaining + 0.01))
         let pauses = peer.pauses
         // A rotation hint at ~2.5s blocks drive in a snapshot. The last valid
-        // lease extends past the known identity expiry, so neither an HTTP
+        // lease extends past the known login expiry, so neither an HTTP
         // response nor lease expiry can supply the stop callback being tested.
         for operation in ["snapshot", "lease", "heartbeat"] {
             try await setGroupDelay(operation, roomID: roomID, url: url, requestMS: 1_800, responseMS: 1_800)
@@ -232,25 +232,19 @@ private final class TestPeer {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
-@MainActor func groupLocallyKnownRevocationCannotBeHiddenByOldServerSnapshots() async throws {
+@MainActor func groupLocalTrustWithdrawalOverridesActiveLease() async throws {
     let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
     let roomID = "known-revocation"
     let alice = try TestPeer(0, url: url, roomID: roomID), bob = try TestPeer(1, url: url, roomID: roomID)
     do {
         try await alice.start(); try await bob.start()
         try await waitUntil("revocation fixture ready") { alice.session.maySend && bob.session.maySend }
-        let owner = try V5TestIdentity("group-peer-00"), revoked = try V5TestIdentity("group-peer-01")
-        var policy = try alice.identityStore.roomPolicy(origin: ServerAddress.normalized(url), roomID: roomID)
-        policy.previousHash = policy.digest; policy.version += 1
-        policy.members.removeAll { $0 == revoked.device.accountKey }
-        policy.signature = try V5Crypto.sign(owner.key, policy.message)
         let pauses = alice.pauses
-        // Only the local trust store receives this authentic revocation. The
-        // adversarial coordinator continues serving its old policy and leases.
-        try alice.identityStore.acceptRoomPolicy(policy, origin: policy.origin, roomID: policy.roomID)
+        // Withdraw local approval while the last server lease is still valid.
+        alice.approvalRevoked = true
         #expect(!alice.session.maySend && alice.session.sendingDeadline == nil)
-        try await waitUntil("local revocation retires real media", timeout: 1) { !alice.mediaActive && alice.pauses > pauses }
         #expect(bob.session.maySend)
+        try await waitUntil("local revocation retires real media", timeout: 1) { !alice.mediaActive && alice.pauses > pauses }
         await alice.session.stop(); await bob.session.stop()
     } catch { await alice.session.stop(); await bob.session.stop(); throw error }
 }
@@ -289,8 +283,8 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 @MainActor func groupSmoothRotationKeepsPermissionWhilePreparingAndAcrossRepeatedCutovers() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
     let gate = StartupGate()
-    let alice = try TestPeer(0, url: url, smoothRotation: true)
-    let bob = try TestPeer(1, url: url, smoothRotation: true, rotationGate: gate)
+    let alice = try TestPeer(0, url: url)
+    let bob = try TestPeer(1, url: url, rotationGate: gate)
     let peers = [alice, bob]
     do {
         try await alice.start(); try await bob.start()
@@ -326,8 +320,8 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 @MainActor func groupSmoothRotationRenewsPermissionAfterDelayedActivation() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
     let roomID = "delayed-rotation"
-    let alice = try TestPeer(0, url: url, roomID: roomID, smoothRotation: true)
-    let bob = try TestPeer(1, url: url, roomID: roomID, smoothRotation: true)
+    let alice = try TestPeer(0, url: url, roomID: roomID)
+    let bob = try TestPeer(1, url: url, roomID: roomID)
     let peers = [alice, bob]
     do {
         try await setGroupDelay("lease", roomID: roomID, url: url, requestMS: 350, responseMS: 350)
@@ -358,8 +352,8 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 @MainActor func groupCompletedRotationSurvivesALateNextLease() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
     let roomID = "cutover-recovery"
-    let alice = try TestPeer(0, url: url, roomID: roomID, smoothRotation: true)
-    let bob = try TestPeer(1, url: url, roomID: roomID, smoothRotation: true)
+    let alice = try TestPeer(0, url: url, roomID: roomID)
+    let bob = try TestPeer(1, url: url, roomID: roomID)
     let peers = [alice, bob]
     do {
         try await setGroupDelay("lease", roomID: roomID, url: url, requestMS: 350, responseMS: 350)
@@ -386,8 +380,8 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 @MainActor func groupLeaseExpiryPausesAndRecoversWithFreshKeys() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
     let roomID = "lease-recovery", gate = StartupGate()
-    let alice = try TestPeer(0, url: url, roomID: roomID, smoothRotation: true)
-    let bob = try TestPeer(1, url: url, roomID: roomID, smoothRotation: true, rotationGate: gate)
+    let alice = try TestPeer(0, url: url, roomID: roomID)
+    let bob = try TestPeer(1, url: url, roomID: roomID, rotationGate: gate)
     let peers = [alice, bob]
     do {
         try await setGroupDelay("lease", roomID: roomID, url: url, requestMS: 350, responseMS: 350)
@@ -418,8 +412,8 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 @MainActor func groupSmoothRotationRevocationRejectsLatePreparedInstall() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
     let gate = StartupGate()
-    let alice = try TestPeer(0, url: url, roomID: "room-2", smoothRotation: true, rotationGate: gate)
-    let bob = try TestPeer(1, url: url, roomID: "room-2", smoothRotation: true)
+    let alice = try TestPeer(0, url: url, roomID: "room-2", rotationGate: gate)
+    let bob = try TestPeer(1, url: url, roomID: "room-2")
     do {
         try await alice.start(); try await bob.start()
         try await waitUntil("revocation initial barrier") { alice.session.maySend && bob.session.maySend && alice.members.count == 2 }
@@ -437,28 +431,22 @@ private func setGroupDelay(_ operation: String, roomID: String, url: URL, reques
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
-@MainActor func groupModernClientRejectsLegacyServer() async throws {
-    guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
-    func mode(_ legacy: Bool) async throws {
-        var request = URLRequest(url: url.appendingPathComponent(legacy ? "test/legacy" : "test/modern")); request.httpMethod = "POST"
-        let (_, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 204)
-    }
-    let peer = try TestPeer(2, url: url, roomID: "legacy-room", smoothRotation: true)
-    try await mode(true)
+@MainActor func groupRejectsUnknownProtocol() async throws {
+    let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
+    let peer = try TestPeer(2, url: url, roomID: "unsupported-protocol")
     do {
         try await peer.start()
-        try await waitUntil("legacy coordinator is rejected") { peer.failure != nil }
+        try await waitUntil("unknown protocol rejected") { peer.failure != nil }
         #expect(!peer.session.maySend && peer.keys.isEmpty && peer.readyCount == 0)
         #expect(peer.failure?.code == ClientErrorCode.groupProtocolMismatch.rawValue)
-        await peer.session.stop(); try await mode(false)
-    } catch { await peer.session.stop(); try? await mode(false); throw error }
+        await peer.session.stop()
+    } catch { await peer.session.stop(); throw error }
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"] != nil))
 @MainActor func groupSmoothRotationUnexpectedMediaRejectionFailsClosed() async throws {
     guard let endpoint = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let url = URL(string: endpoint) else { return }
-    let peer = try TestPeer(2, url: url, roomID: "rejected-media", smoothRotation: true, rejectRotation: true)
+    let peer = try TestPeer(2, url: url, roomID: "rejected-media", rejectRotation: true)
     do {
         try await peer.start()
         try await waitUntil("rejection initial barrier") { peer.session.maySend && peer.readyCount == 1 }
@@ -501,8 +489,8 @@ func waitUntil(_ description: String, timeout: TimeInterval = 20, _ predicate: (
             }
         }
         let a = try V5TestIdentity("group-peer-00"), b = try V5TestIdentity("group-peer-01")
-        let alice = try TestPeer(0, url: url, roomID: roomID, smoothRotation: true, fixture: a)
-        let bob = try TestPeer(1, url: url, roomID: roomID, smoothRotation: true, fixture: b)
+        let alice = try TestPeer(0, url: url, roomID: roomID, fixture: a)
+        let bob = try TestPeer(1, url: url, roomID: roomID, fixture: b)
         IdentityBusURLProtocol.state.withLock { $0 = .init() }
         defer { for peer in [alice, bob] { peer.roomIdentity?.end(); peer.roomIdentity?.social.reset(for: nil) } }
         for (peer, fixture) in [(alice, a), (bob, b)] {
@@ -823,7 +811,7 @@ func waitUntil(_ description: String, timeout: TimeInterval = 20, _ predicate: (
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_FORCE_REKEY"] == "1"))
 @MainActor func groupForcesFreshSecretsBeforeLongServerRotationInterval() async throws {
     let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
-    let peer = try TestPeer(0, url: url, roomID: "v5-forced-rekey", smoothRotation: true)
+    let peer = try TestPeer(0, url: url, roomID: "v5-forced-rekey")
     do {
         try await peer.start()
         try await waitUntil("initial local key") { peer.session.maySend }
@@ -839,7 +827,7 @@ func waitUntil(_ description: String, timeout: TimeInterval = 20, _ predicate: (
 @MainActor func groupCandidateTimeoutRetiresMediaBeforeBlockedPreparationReturns() async throws {
     let url = try #require(ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"].flatMap(URL.init(string:)))
     let gate = StartupGate()
-    let peer = try TestPeer(0, url: url, roomID: "v5-candidate-timeout", smoothRotation: true, rotationGate: gate)
+    let peer = try TestPeer(0, url: url, roomID: "v5-candidate-timeout", rotationGate: gate)
     do {
         try await peer.start()
         try await waitUntil("candidate preparation entered", timeout: 25) { gate.entered }

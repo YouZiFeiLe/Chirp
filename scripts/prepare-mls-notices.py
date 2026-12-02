@@ -15,16 +15,14 @@ def main():
     parser.add_argument("--windows", action="store_true")
     args = parser.parse_args()
     if args.windows:
-        manifest = MODULE / "native/Cargo.toml"
         destination = ROOT / ".build/winui-native/mls-third-party.txt"
         target = "x86_64-pc-windows-msvc"
         env = os.environ
     else:
-        manifest = MODULE / "native/Cargo.toml"
         destination = MODULE / "Sources/ChirpMLS/Resources/ThirdPartyNotices.txt"
         target = "aarch64-apple-darwin"
         env = dict(os.environ, CARGO_HOME=str(ROOT / ".build/cargo-home"))
-    manifests = [manifest]
+    manifests = [MODULE / "native/Cargo.toml"]
     if args.windows:
         manifests.append(ROOT / "Client/windows/audio/Cargo.toml")
     resolved_packages = {}

@@ -2,16 +2,14 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
@@ -19,6 +17,7 @@ import (
 )
 
 type Server struct {
+	http.Handler
 	store            *store.Store
 	media            room.Backend
 	issuer           room.Issuer
@@ -32,57 +31,39 @@ type Server struct {
 	attachments      *AttachmentStorage
 	deviceRevoked    store.DeviceRevocationCheck
 	passkeyOrigin    string
-	clientEndpoints  config.ClientEndpoints
 	state            *stateFeed
 }
 
-func New(db *store.Store, media room.Backend, issuer room.Issuer, wsURL, passkeyOrigin string, logger *slog.Logger, endpoints ...config.ClientEndpoints) http.Handler {
-	return newServer(db, media, issuer, wsURL, passkeyOrigin, logger, endpoints...).handler()
+// Services are shared with the admin, group and authorization handlers.
+type Services struct {
+	Issuer        room.Issuer
+	LiveKitURL    string
+	PublicOrigin  string
+	Directory     *room.Directory
+	Attachments   *AttachmentStorage
+	DeviceRevoked store.DeviceRevocationCheck
 }
 
-func NewWithAttachments(db *store.Store, media room.Backend, issuer room.Issuer, wsURL, passkeyOrigin string, logger *slog.Logger, endpoints config.ClientEndpoints, files *AttachmentStorage, deviceRevoked store.DeviceRevocationCheck, directories ...*room.Directory) http.Handler {
-	s := newServer(db, media, issuer, wsURL, passkeyOrigin, logger, endpoints)
-	s.attachments = files
-	s.deviceRevoked = deviceRevoked
-	if len(directories) > 0 {
-		s.directory = directories[0]
+func New(db *store.Store, media room.Backend, services Services, logger *slog.Logger) *Server {
+	s := &Server{
+		store: db, media: media, issuer: services.Issuer, wsURL: services.LiveKitURL, logger: logger,
+		directory: services.Directory, attachments: services.Attachments, deviceRevoked: services.DeviceRevoked,
+		passkeyOrigin: services.PublicOrigin, preflightProofs: newPreflightProofs(), state: newStateFeed(),
+		avatarUploads: make(chan struct{}, 2), avatarProcessing: make(chan struct{}, 1),
 	}
-	return s.handler()
-}
-
-func newServer(db *store.Store, media room.Backend, issuer room.Issuer, wsURL, passkeyOrigin string, logger *slog.Logger, endpoints ...config.ClientEndpoints) *Server {
-	s := &Server{store: db, media: media, issuer: issuer, wsURL: wsURL, logger: logger, directory: room.NewDirectory(media, nil, logger), preflightProofs: newPreflightProofs()}
-	s.avatarUploads = make(chan struct{}, 2)
-	s.avatarProcessing = make(chan struct{}, 1)
-	s.passkeyOrigin = passkeyOrigin
-	s.state = newStateFeed()
-	s.clientEndpoints = config.DefaultClientEndpoints(passkeyOrigin)
-	if len(endpoints) > 0 {
-		s.clientEndpoints = endpoints[0]
-	}
-	return s
-}
-
-func (s *Server) handler() http.Handler {
-	db := s.store
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", httpresponse.Health(db, "api"))
 	mux.HandleFunc("GET /v1/client-config", s.clientConfig)
 	mux.HandleFunc("GET /v1/me", s.authorized(s.me))
 	mux.HandleFunc("PATCH /v1/me", s.authorized(s.updateProfile))
 	mux.HandleFunc("PUT /v1/me/avatar", s.authorized(s.putAvatar))
 	mux.HandleFunc("DELETE /v1/me/avatar", s.authorized(s.deleteAvatar))
-	mux.HandleFunc("GET /v1/members", s.authorized(s.getProfiles))
 	mux.HandleFunc("GET /v1/members/{member}/avatar/{revision}", s.authorized(s.getAvatar))
 	mux.HandleFunc("GET /v1/session", s.authorized(s.session))
 	mux.HandleFunc("POST /v1/logout", s.authorized(s.logout))
-	mux.HandleFunc("GET /v1/rooms", s.authorized(s.getRooms))
 	mux.HandleFunc("GET /v1/identity/devices", s.authorized(s.getDevices))
 	mux.HandleFunc("PATCH /v1/identity/devices/{device}", s.authorized(s.renameDevice))
 	mux.HandleFunc("DELETE /v1/identity/devices/{device}", s.authorized(s.revokeDevice))
 	mux.HandleFunc("GET /v1/identity/blacklist", s.authorized(s.getBlacklist))
-	mux.HandleFunc("GET /v1/identity/social/{after}", s.authorized(s.getSocial))
-	mux.HandleFunc("POST /v1/identity/social", s.authorized(s.putSocial))
 	mux.HandleFunc("GET /v1/identity/signals/{after}", s.authorized(s.getIdentitySignals))
 	mux.HandleFunc("POST /v1/identity/signals", s.authorized(s.sendIdentitySignal))
 	mux.HandleFunc("GET /v1/state", s.authorized(s.getState))
@@ -92,28 +73,31 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /v1/rooms/{room}/join", s.authorized(s.join))
 	mux.HandleFunc("POST /v1/rooms/{room}/media-token", s.authorized(s.refreshMediaToken))
 	mux.HandleFunc("POST /v1/rooms/{room}/leave", s.authorized(s.leave))
-	mux.HandleFunc("POST /v1/rooms/{room}/attachments", s.authorized(s.createAttachment))
-	mux.HandleFunc("GET /v1/rooms/{room}/attachments", s.authorized(s.attachmentList))
-	mux.HandleFunc("GET /v1/rooms/{room}/attachments/events", s.authorized(s.attachmentEvents))
-	mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/cancel", s.authorized(s.changeAttachment))
-	mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/pause", s.authorized(s.changeAttachment))
-	mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/complete", s.authorized(s.changeAttachment))
-	mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/received", s.authorized(s.receiveAttachment))
-	mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}", s.authorized(s.attachment))
-	mux.HandleFunc("PUT /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
-	mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
-	return mux
+	if s.attachments != nil {
+		mux.HandleFunc("POST /v1/rooms/{room}/attachments", s.authorized(s.createAttachment))
+		mux.HandleFunc("GET /v1/rooms/{room}/attachments", s.authorized(s.attachmentList))
+		mux.HandleFunc("GET /v1/rooms/{room}/attachments/events", s.authorized(s.attachmentEvents))
+		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/cancel", s.authorized(s.changeAttachment))
+		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/pause", s.authorized(s.changeAttachment))
+		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/complete", s.authorized(s.changeAttachment))
+		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/received", s.authorized(s.receiveAttachment))
+		mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}", s.authorized(s.attachment))
+		mux.HandleFunc("PUT /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
+		mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
+	}
+	s.Handler = mux
+	return s
 }
 
 func (s *Server) authorized(next func(http.ResponseWriter, *http.Request, store.Member)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		parts := strings.Fields(r.Header.Get("Authorization"))
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 128 {
+		token := httprequest.Bearer(r)
+		if token == "" {
 			httpresponse.Error(w, 401, "UNAUTHORIZED", "请使用 Passkey 登录")
 			return
 		}
-		member, err := s.store.MemberByCredential(r.Context(), parts[1])
+		member, err := s.store.MemberByCredential(r.Context(), token)
 		if errors.Is(err, store.ErrNotFound) {
 			httpresponse.Error(w, 401, "UNAUTHORIZED", "登录已失效、到期或已在其他设备登录，请重新认证")
 			return
@@ -140,35 +124,14 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, member store.Member)
 	httpresponse.JSON(w, 200, p)
 }
 
-func (s *Server) getRooms(w http.ResponseWriter, r *http.Request, _ store.Member) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	rooms, err := s.directory.Rooms(ctx, s.store, group.Protocol)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	httpresponse.JSON(w, 200, struct {
-		Rooms []room.Overview `json:"rooms"`
-	}{rooms})
-}
-
 func readRoomJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
-	decoder.DisallowUnknownFields()
-	var raw json.RawMessage
-	if decoder.Decode(&raw) != nil || len(raw) == 0 || raw[0] != '{' {
-		httpresponse.Error(w, 400, "BAD_REQUEST", "请提交有效的入房 JSON 对象")
-		return false
-	}
-	object := json.NewDecoder(strings.NewReader(string(raw)))
-	object.DisallowUnknownFields()
-	if object.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
-		httpresponse.Error(w, 400, "BAD_REQUEST", "入房请求字段不正确")
+	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 1024), target) {
+		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请提交有效的入房 JSON 对象")
 		return false
 	}
 	return true
 }
+
 func (s *Server) roomError(w http.ResponseWriter, r *http.Request, err error) {
 	if passwordError(w, err) {
 		return
@@ -326,8 +289,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request, member store.Me
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, member store.Member) {
-	parts := strings.Fields(r.Header.Get("Authorization"))
-	if err := s.store.RevokeClientCredential(r.Context(), parts[1]); err != nil {
+	if err := s.store.RevokeClientCredential(r.Context(), httprequest.Bearer(r)); err != nil {
 		s.internalError(w, r, err)
 		return
 	}

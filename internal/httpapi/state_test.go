@@ -17,6 +17,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -40,12 +41,12 @@ func stateTestServer(t *testing.T) (*Server, *store.Store, store.Member, string,
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	testdb.SeedRooms(t, dsn)
-	m, token, err := db.AddMember(ctx, "Member")
+	m, token, err := testclient.AddMember(ctx, db, "Member")
 	if err != nil {
 		t.Fatal(err)
 	}
 	media := &stateMedia{}
-	s := newServer(db, media, room.Issuer{}, "wss://rtc.example.test", "https://auth.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := testServer(db, media, room.Issuer{}, "wss://rtc.example.test", "https://auth.example.test")
 	return s, db, m, token, media
 }
 
@@ -91,7 +92,7 @@ func TestStateVersionsPublicContentAndCoalescesConcurrentReaders(t *testing.T) {
 		func() error { _, err := db.SetRoomDescription(ctx, "friends", "Weekend calls"); return err },
 		func() error { _, err := db.UpdateOwnDisplayName(ctx, m, "New nickname"); return err },
 		func() error { _, err := db.SetOwnAvatar(ctx, m, []byte("normalized avatar fixture")); return err },
-		func() error { _, _, err := db.AddMember(ctx, "Another member"); return err },
+		func() error { _, _, err := testclient.AddMember(ctx, db, "Another member"); return err },
 		func() error { return db.DeleteRoom(ctx, "room-2") },
 	} {
 		if err := mutate(); err != nil {
@@ -133,18 +134,18 @@ func readStateEvent(t *testing.T, reader *bufio.Reader) (string, map[string]any)
 			}
 			return name, object
 		}
-		if strings.HasPrefix(line, "event: ") {
-			name = strings.TrimPrefix(line, "event: ")
+		if after, ok := strings.CutPrefix(line, "event: "); ok {
+			name = after
 		}
-		if strings.HasPrefix(line, "data: ") {
-			data = strings.TrimPrefix(line, "data: ")
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			data = after
 		}
 	}
 }
 
 func TestAuthenticatedStateStreamsReplaceOldConnectionsAndObserveRevocation(t *testing.T) {
 	s, db, m, token, _ := stateTestServer(t)
-	server := httptest.NewServer(s.handler())
+	server := httptest.NewServer(s)
 	defer server.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	open := func(path, credential string, status int) *http.Response {
@@ -206,7 +207,7 @@ func TestAuthenticatedStateStreamsReplaceOldConnectionsAndObserveRevocation(t *t
 
 func TestStateAuthorityFailureClosesTheStreamWithoutPresentingCachedDataAsFresh(t *testing.T) {
 	s, db, _, token, _ := stateTestServer(t)
-	server := httptest.NewServer(s.handler())
+	server := httptest.NewServer(s)
 	defer server.Close()
 	req, _ := http.NewRequest("GET", server.URL+"/v1/events", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -251,7 +252,7 @@ func TestStateStreamDetectsRevocationByAnotherStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	server := httptest.NewServer(s.handler())
+	server := httptest.NewServer(s)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), store.RecheckInterval+4*time.Second)
 	defer cancel()
@@ -298,7 +299,7 @@ func (m *cancelledStateMedia) ListRooms(ctx context.Context) ([]string, error) {
 func TestCancelledReaderDoesNotPoisonSharedState(t *testing.T) {
 	s, _, _, _, _ := stateTestServer(t)
 	media := &cancelledStateMedia{started: make(chan struct{})}
-	s.directory = room.NewDirectory(media, nil)
+	s.directory = room.NewDirectory(media, nil, slog.Default())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result := make(chan error, 1)

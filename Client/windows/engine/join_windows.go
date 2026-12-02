@@ -105,13 +105,11 @@ func (j *joinRequests) commit(ctx context.Context) bool {
 func (e *engine) runJoin(parent context.Context, c command) error {
 	a := c.join
 	if a == nil {
-		a = e.joins.begin(parent, c.Args.Key)
-	} else {
-		// The pipe reader owns immediate user cancellation. The session monitor
-		// can independently retire this admission while the actor waits for HTTP.
-		stop := context.AfterFunc(parent, a.stop)
-		defer stop()
+		return invalid
 	}
+	// The session monitor can also retire this attempt while the actor waits.
+	stop := context.AfterFunc(parent, a.stop)
+	defer stop()
 	defer e.joins.finish(a)
 	err := e.prepareRoom(a.ctx, parent, c.Args.ID, c.Args.Password, a.key)
 	if a.ctx.Err() != nil {

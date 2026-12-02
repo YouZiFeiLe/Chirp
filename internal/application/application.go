@@ -3,6 +3,7 @@ package application
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,21 +41,24 @@ type Application struct {
 }
 
 func New(db *store.Store, media Media, cfg config.Config, logger *slog.Logger) (*Application, error) {
-	passkey, err := passkeyhttp.New(db, cfg.Passkey(), logger.With("module", "passkey"))
-	if err != nil {
-		return nil, err
-	}
 	key, err := authorization.ReadKeyFile(cfg.AuthorizationKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("read authorization signing key: %w", err)
 	}
+	defer clear(key)
+	return newApplication(db, media, cfg, logger, key)
+}
+
+func newApplication(db *store.Store, media Media, cfg config.Config, logger *slog.Logger, key ed25519.PrivateKey) (*Application, error) {
+	passkey, err := passkeyhttp.New(db, cfg.Passkey(), logger.With("module", "passkey"))
+	if err != nil {
+		return nil, err
+	}
 	origin, err := identity.NormalizeOrigin(cfg.PublicOrigin)
 	if err != nil {
-		clear(key)
 		return nil, err
 	}
 	authorizations, err := authorization.Open(cfg.AuthorizationDatabasePath, origin, key)
-	clear(key)
 	if err != nil {
 		return nil, fmt.Errorf("open authorization database: %w", err)
 	}
@@ -66,14 +70,18 @@ func New(db *store.Store, media Media, cfg config.Config, logger *slog.Logger) (
 	logger.Info("Attachment storage ready", "event", "attachments.ready", "directory", cfg.AttachmentPath)
 	policy := group.DefaultPolicy()
 	policy.Rotation = cfg.GroupRotation
-	groups := group.New(db, policy, logger.With("module", "group"), cfg.PublicOrigin)
+	groups := group.New(db, policy, logger.With("module", "group"), origin)
 	directory := room.NewDirectory(media, groups.LiveIdentities, logger.With("module", "media"))
-	api := httpapi.NewWithAttachments(db, media, room.Issuer{APIKey: cfg.LiveKitAPIKey, APISecret: cfg.LiveKitAPISecret, TTL: cfg.TokenTTL}, cfg.LiveKitWSURL, cfg.PublicOrigin, logger.With("module", "api"), cfg.ClientEndpoints, files, authorizations.DeviceRevoked, directory)
-	admin := adminhttp.NewWithDirectory(db, media, cfg.LiveKitWSURL, logger.With("module", "admin"), directory, groups)
+	api := httpapi.New(db, media, httpapi.Services{
+		Issuer:     room.Issuer{APIKey: cfg.LiveKitAPIKey, APISecret: cfg.LiveKitAPISecret, TTL: cfg.TokenTTL},
+		LiveKitURL: cfg.LiveKitWSURL, PublicOrigin: cfg.PublicOrigin,
+		Directory: directory, Attachments: files, DeviceRevoked: authorizations.DeviceRevoked,
+	}, logger.With("module", "api"))
+	admin := adminhttp.New(db, media, cfg, logger.With("module", "admin"), directory, groups)
 	app := &Application{db: db, media: media, group: groups, files: files, authorization: authorizations, logger: logger}
 	mux := http.NewServeMux()
 	health := logging.FailureTracker{Logger: logger.With("module", "database"), Event: "database.health"}
-	mux.HandleFunc("GET /healthz", httpresponse.Health(app, "chirp", &health))
+	mux.HandleFunc("GET /healthz", httpresponse.Health(app, &health))
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
 		httpresponse.JSON(w, 200, map[string]string{"service": "chirp", "status": "ok"})
 	})
@@ -105,8 +113,7 @@ func (a *Application) Start(parent context.Context) {
 		func(ctx context.Context) { a.db.MonitorMaintenance(ctx, a.logger) },
 	}
 	for _, run := range monitors {
-		a.wg.Add(1)
-		go func(run func(context.Context)) { defer a.wg.Done(); run(ctx) }(run)
+		a.wg.Go(func() { run(ctx) })
 	}
 	a.logger.Info("Background monitors started", "event", "application.monitors_started", "monitors", len(monitors))
 }

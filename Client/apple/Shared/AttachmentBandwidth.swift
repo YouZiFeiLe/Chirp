@@ -32,12 +32,12 @@ actor AttachmentBandwidth {
             next[.download] = .now.advanced(by: .milliseconds(100))
         }
     }
-    func acquire(_ bytes: Int, direction: AttachmentDirection = .upload, deadline: ContinuousClock.Instant,
+    func acquire(_ bytes: Int, deadline: ContinuousClock.Instant,
                  check: (@Sendable () async throws -> Void)? = nil) async throws {
-        _ = try await acquire(upTo: bytes, direction: direction, limitDownloadBurst: false, deadline: deadline, check: check)
+        _ = try await acquire(upTo: bytes, direction: .upload, deadline: deadline, check: check)
     }
 
-    func acquire(upTo bytes: Int, direction: AttachmentDirection, limitDownloadBurst: Bool,
+    func acquire(upTo bytes: Int, direction: AttachmentDirection,
                  deadline: ContinuousClock.Instant, check: (@Sendable () async throws -> Void)? = nil) async throws -> Int {
         guard bytes > 0, bytes <= AttachmentTransport.chunkBytes, queues[direction, default: []].count < 8 else { throw ClientFailure(.attachmentBusy) }
         let id = UUID(); queues[direction, default: []].append(id)
@@ -53,7 +53,7 @@ actor AttachmentBandwidth {
                 if now >= available {
                     let rate = policy == .constrained ? constrainedRate : normalRate
                     let burst = policy == .constrained ? 64 * 1024 : 128 * 1024
-                    let count = limitDownloadBurst ? min(bytes, burst) : bytes
+                    let count = direction == .download ? min(bytes, burst) : bytes
                     next[direction] = now.advanced(by: .seconds(Double(count) / Double(rate)))
                     return count
                 }

@@ -12,11 +12,6 @@ import (
 const expiryBatchSize = 128
 const walRetentionBytes = 16 << 20
 
-// These additive indexes are shared by fresh and existing schema-23 databases.
-const expiryIndexes = `CREATE INDEX IF NOT EXISTS identity_setups_expiry ON identity_setups(expires_at);
-CREATE INDEX IF NOT EXISTS identity_signals_expiry ON identity_signals(expires_at);
-CREATE INDEX IF NOT EXISTS room_admissions_expiry ON room_admissions(expires_at);`
-
 func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
 	tx, err := s.beginWrite(ctx)
 	if err != nil {

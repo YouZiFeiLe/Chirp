@@ -22,7 +22,7 @@ func (s *Server) pairingStart(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &v) {
 		return
 	}
-	state, err := s.db.BeginDevicePairing(r.Context(), v.Token, v.Verifier, s.setupOrigin(), client, v.Request)
+	state, err := s.db.BeginDevicePairing(r.Context(), v.Token, v.Verifier, s.config.Origin, client, v.Request)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -40,7 +40,7 @@ func (s *Server) pairingAction(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &v) {
 		return
 	}
-	state, err := s.db.ApplyDevicePairing(r.Context(), s.setupOrigin(), client, v)
+	state, err := s.db.ApplyDevicePairing(r.Context(), s.config.Origin, client, v)
 	if err != nil {
 		s.fail(w, r, err)
 		return

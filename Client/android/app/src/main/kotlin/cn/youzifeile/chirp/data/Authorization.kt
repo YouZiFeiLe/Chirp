@@ -14,18 +14,26 @@ internal fun bundledAuthorizationKey(bytes: ByteArray): String {
     }
 }
 
-@Serializable internal data class Checkpoint(val version: Long = 0, val hash: String = "", val receipt: String? = null) {
+@Serializable internal data class Checkpoint(val version: Long, val hash: String, val receipt: String) {
+    init {
+        verify(version in 0..8192, "IDENTITY_HISTORY_CHANGED")
+        if (version == 0L) verify(hash.isEmpty() && receipt.isEmpty(), "IDENTITY_HISTORY_CHANGED")
+        else {
+            hash.base64Bytes(32)
+            receipt.base64Bytes(32)
+        }
+    }
+
     fun next(eventHash: String, acceptedAt: Long) = Checkpoint(version + 1, eventHash,
-        digest(message("Chirp authorization receipt v5", receipt.orEmpty(), eventHash, acceptedAt.toString())))
+        digest(message("Chirp authorization receipt v5", receipt, eventHash, acceptedAt.toString())))
 
     fun merge(other: Checkpoint): Checkpoint {
         if (version != other.version) return if (version > other.version) this else other
-        verify(hash == other.hash && (receipt == null || other.receipt == null || receipt == other.receipt),
-            "IDENTITY_HISTORY_CHANGED")
-        return if (receipt != null) this else other
+        verify(this == other, "IDENTITY_HISTORY_CHANGED")
+        return this
     }
 }
-@Serializable internal data class Friend(val id: String, val root: String, val name: String, val devices: Set<String> = emptySet())
+internal data class Friend(val id: String, val root: String, val name: String, val devices: Set<String> = emptySet())
 @Serializable internal data class SocialChange(val operation: String, val id: String, val root: String, val key: String, val name: String) {
     fun applyTo(list: MutableList<Friend>) {
         val index = list.indexOfFirst { it.id == id && it.root == root }
@@ -69,7 +77,7 @@ internal data class AuthorizationReader(val origin: String, val publicKey: Strin
 
 internal class VerifiedAccount private constructor(val reader: AuthorizationReader, val root: String, private val issued: Long,
     prefix: VerifiedAccount?) {
-    var checkpoint: Checkpoint = prefix?.checkpoint ?: Checkpoint(receipt = "")
+    var checkpoint: Checkpoint = prefix?.checkpoint ?: Checkpoint(0, "", "")
         private set
     private var lastAcceptedAt: Long = prefix?.lastAcceptedAt ?: 0L
     val devices: MutableMap<String, DeviceIdentity> = prefix?.devices.orEmpty().toMutableMap()
@@ -77,7 +85,7 @@ internal class VerifiedAccount private constructor(val reader: AuthorizationRead
     val friends: MutableList<Friend> = prefix?.friends.orEmpty().toMutableList()
     val socialHashes: MutableList<String> = prefix?.socialHashes.orEmpty().toMutableList()
     val privateView get() = reader.device.accountKey == root && activeAt(reader.device, issued)
-    val cursor get() = AuthorizationCursor(checkpoint.version, requireNotNull(checkpoint.receipt), privateView)
+    val cursor get() = AuthorizationCursor(checkpoint.version, checkpoint.receipt, privateView)
 
     fun active(device: DeviceIdentity, now: Long = nowSeconds()) = activeAt(device, maxOf(issued, now))
     private fun activeAt(device: DeviceIdentity, now: Long) =
@@ -211,10 +219,15 @@ internal class AuthorizationBatch(private val roots: List<String>, private val r
         val issued = snapshot.long("issued_at")
         verify(snapshot.int("protocol") == 5 && snapshot.text("origin") == reader.origin && snapshot.text("nonce") == nonce &&
             issued > 0 && accounts.size == roots.size && accounts.map { it.jsonObject.text("root") }.toSet() == roots.toSet())
-        accounts.associate {
+        val result = accounts.associate {
             val root = it.jsonObject.text("root")
             root to VerifiedAccount.replay(it.jsonObject, reader, issued, known[root], previous[root], changes)
         }
+        // The authority returns a full batch with cursors only when a reader gains or loses private access.
+        verify(changes || cursorHeader == null || result.any { (root, state) ->
+            state.privateView != previous.getValue(root).privateView
+        })
+        result
     } catch (_: RuntimeException) {
         throw ChirpException("INVALID_RESPONSE")
     }

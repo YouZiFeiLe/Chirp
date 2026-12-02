@@ -144,6 +144,7 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
     defer { try? FileManager.default.removeItem(at: root) }
     let cache = AttachmentCache(directory: root)
     let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "device_identity": fixtureDeviceJSON(),
         "member": ["id": "member_test", "display_name": "Test"],
         "credential": "chirp_" + String(repeating: "c", count: 43),
         "participant_identity": "member_test.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600

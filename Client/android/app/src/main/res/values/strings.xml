@@ -36,7 +36,6 @@
     <string name="microphone_sending_paused">Microphone transmission paused</string>
     <string name="call_channel">Chirp voice calls</string>
     <string name="call_notification">Chirp call in progress</string>
-    <string name="listen_off">Stop listening</string>
     <string name="back">Back</string>
     <string name="signed_in">Signed in with Passkey</string>
     <string name="avatar_change">Choose photo</string>

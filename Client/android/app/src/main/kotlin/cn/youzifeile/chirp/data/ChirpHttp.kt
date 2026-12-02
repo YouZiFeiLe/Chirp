@@ -76,16 +76,13 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
 
     suspend fun downloadChunkPart(request: Request, offset: Int, count: Int, chunkSize: Int): ByteArray {
         val last = offset + count - 1
-        val ranged = count != chunkSize
-        val get = if (ranged) request.newBuilder().header("Range", "bytes=$offset-$last").build() else request
+        val get = request.newBuilder().header("Range", "bytes=$offset-$last").build()
         return execute(LogEvent.downloadChunk, get, 30_000, attachmentDownloads) { response ->
-            response.requireStatus(setOf(200, 206))
-            val expected = if (response.code == 206) {
-                verify(ranged && response.header("Content-Range") == "bytes $offset-$last/$chunkSize", "ATTACHMENT_INTEGRITY")
-                count
-            } else chunkSize
-            response.body.boundedBytes(expected.toLong(), "ATTACHMENT_INTEGRITY")
-                .also { verify(it.size == expected, "ATTACHMENT_INTEGRITY") }
+            verify(response.code != 200, "ATTACHMENT_INTEGRITY")
+            response.requireStatus(setOf(206))
+            verify(response.header("Content-Range") == "bytes $offset-$last/$chunkSize", "ATTACHMENT_INTEGRITY")
+            response.body.boundedBytes(count.toLong(), "ATTACHMENT_INTEGRITY")
+                .also { verify(it.size == count, "ATTACHMENT_INTEGRITY") }
         }
     }
 

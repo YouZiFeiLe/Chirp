@@ -1,8 +1,8 @@
 diff --git a/Sources/LiveKit/E2EE/E2EEManager.swift b/Sources/LiveKit/E2EE/E2EEManager.swift
-index b79709a..f400a3c 100644
+index 0b5f85d..2de6227 100644
 --- a/Sources/LiveKit/E2EE/E2EEManager.swift
 +++ b/Sources/LiveKit/E2EE/E2EEManager.swift
-@@ -109,6 +109,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -108,6 +108,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
          case attachRemote(RemoteTrackPublication, Participant.Identity)
          case detach(CryptorKey, TrackPublication)
          case chirpRekey(BaseKeyProvider, CheckedContinuation<Void, Never>)
@@ -10,7 +10,7 @@ index b79709a..f400a3c 100644
          case chirpPrepareLocal(LocalTrackPublication, Participant.Identity, Bool, CheckedContinuation<Bool, Never>)
          case chirpPrepareRemote(RemoteTrackPublication, Participant.Identity, CheckedContinuation<Bool, Never>)
      }
-@@ -214,6 +215,17 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -213,6 +214,17 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
              completion.resume(returning: attached && (!keyProvider.chirpIsRetired || (allowRetired && publication.isMuted)))
          case let .chirpPrepareRemote(publication, identity, completion):
              completion.resume(returning: await addRtpReceiver(publication: publication, participantIdentity: identity))
@@ -28,7 +28,7 @@ index b79709a..f400a3c 100644
          case let .chirpRekey(provider, completion):
              guard provider !== keyProvider else { completion.resume(); return }
              let receivingTracks = _state.chirpTracks.values.filter { $0 is RemoteTrack && $0.trackState == .started }
-@@ -304,6 +316,28 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
+@@ -303,6 +315,28 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
          }
      }
  
@@ -58,10 +58,10 @@ index b79709a..f400a3c 100644
      /// Repeated calls retain the existing cryptor and its frame counter.
      /// Returns false when encryption or the RTP sender is unavailable.
 diff --git a/Sources/LiveKit/E2EE/KeyProvider.swift b/Sources/LiveKit/E2EE/KeyProvider.swift
-index db6152a..8ddd654 100644
+index cdd9c5d..90c1a5a 100644
 --- a/Sources/LiveKit/E2EE/KeyProvider.swift
 +++ b/Sources/LiveKit/E2EE/KeyProvider.swift
-@@ -186,6 +186,45 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
+@@ -229,6 +229,45 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
  
      var chirpIsRetired: Bool { _state.chirpRetired }
  

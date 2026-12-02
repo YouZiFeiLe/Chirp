@@ -23,6 +23,7 @@ import (
 )
 
 type eventAuthority struct {
+	testDevices
 	changes          store.Changes
 	member           store.Member
 	revoked, offline atomic.Bool
@@ -69,7 +70,6 @@ func (d *eventAuthority) TouchAdmission(context.Context, string, string) error {
 	d.touches.Add(1)
 	return nil
 }
-func (*eventAuthority) Ping(context.Context) error { return nil }
 func (*eventAuthority) Room(context.Context, string) (store.RoomConfig, error) {
 	return store.RoomConfig{RoomID: "friends"}, nil
 }
@@ -90,18 +90,18 @@ func readGroupEvent(t *testing.T, reader *bufio.Reader) (string, map[string]any)
 			}
 			return name, object
 		}
-		if strings.HasPrefix(line, "event: ") {
-			name = strings.TrimPrefix(line, "event: ")
+		if after, ok := strings.CutPrefix(line, "event: "); ok {
+			name = after
 		}
-		if strings.HasPrefix(line, "data: ") {
-			data = strings.TrimPrefix(line, "data: ")
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			data = after
 		}
 	}
 }
 
 func TestGroupHTTPSeparatesLeaseHeartbeatSnapshotsAndAuthenticatedEvents(t *testing.T) {
 	db := &eventAuthority{member: store.Member{ID: "member_test", LoginID: "login_current", Enabled: true}}
-	s := New(db, DefaultPolicy(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := New(db, DefaultPolicy(), slog.New(slog.NewTextHandler(io.Discard, nil)), testOrigin)
 	public, private, _ := ed25519.GenerateKey(rand.Reader)
 	h := s.hubs["friends"]
 	p := hubPeer{db.member, public}
@@ -170,7 +170,7 @@ func TestGroupHTTPSeparatesLeaseHeartbeatSnapshotsAndAuthenticatedEvents(t *test
 	}
 	reader := bufio.NewReader(stream.Body)
 	name, hint := readGroupEvent(t, reader)
-	if name != "state" || len(hint) != 3 || hint["revision"] != float64(ready.Revision) {
+	if name != "state" || len(hint) != 4 || hint["rotation_revision"] != float64(ready.RotationRevision) || hint["revision"] != float64(ready.Revision) {
 		t.Fatal("event carried state/lease instead of version hint", name, hint)
 	}
 	// A replacing subscriber cancels the old connection without renewing entry.
@@ -185,8 +185,7 @@ func TestGroupHTTPSeparatesLeaseHeartbeatSnapshotsAndAuthenticatedEvents(t *test
 		t.Fatal("watch renewed entry")
 	}
 	db.offline.Store(true)
-	monitor, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	monitor := t.Context()
 	go s.Monitor(monitor)
 	name, hint = readGroupEvent(t, replacementReader)
 	if name != "state" || hint["revision"].(float64) <= float64(ready.Revision) {
@@ -239,7 +238,7 @@ func (d *racingBatchAuthority) ActiveAdmissions(ctx context.Context) (map[string
 
 func TestBatchMonitorCannotRemoveAJoinNewerThanItsAuthorityRead(t *testing.T) {
 	db := &racingBatchAuthority{eventAuthority: &eventAuthority{member: store.Member{ID: "member_test", LoginID: "login_current", Enabled: true}}, entered: make(chan struct{}), release: make(chan struct{}), next: make(chan struct{})}
-	s := New(db, DefaultPolicy(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := New(db, DefaultPolicy(), slog.New(slog.NewTextHandler(io.Discard, nil)), testOrigin)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
@@ -258,7 +257,7 @@ func TestBatchMonitorCannotRemoveAJoinNewerThanItsAuthorityRead(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("monitor did not finish reconciliation")
 	}
-	if len(s.hubs["friends"].Identities()) != 1 {
+	if len(s.hubs["friends"].identities()) != 1 {
 		t.Fatal("a stale batch snapshot removed a newly committed join")
 	}
 	cancel()
@@ -273,7 +272,7 @@ func (*cancelledStreamStore) StreamAdmission(ctx context.Context, _ string, _ st
 
 func TestClosingOneStreamDoesNotSuspendTheRoom(t *testing.T) {
 	db := &cancelledStreamStore{&eventAuthority{member: store.Member{ID: "member_test", LoginID: "login_current", Enabled: true}}}
-	s := New(db, DefaultPolicy(), slog.Default())
+	s := New(db, DefaultPolicy(), slog.Default(), testOrigin)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/group/rooms/friends/events", nil)

@@ -1,6 +1,8 @@
+diff --git a/Sources/LiveKit/E2EE/KeyProvider.swift b/Sources/LiveKit/E2EE/KeyProvider.swift
+index 90c1a5a..fc63a00 100644
 --- a/Sources/LiveKit/E2EE/KeyProvider.swift
 +++ b/Sources/LiveKit/E2EE/KeyProvider.swift
-@@ -116,6 +116,7 @@
+@@ -157,6 +157,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
          var currentKeyIndex: Int32 = 0
          var chirpKeySlots: [String: Set<Int32>] = [:]
          var chirpRetired = false
@@ -8,7 +10,7 @@
          var keyIndexGeneration: UInt64 = 0
          var keyIndexObservers = [ObjectIdentifier: @Sendable (Int32, UInt64) -> Void]()
      }
-@@ -178,6 +179,7 @@
+@@ -221,6 +222,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
                  guard let participantId else { return false }
                  rtcKeyProvider.setKey(keyData, with: targetIndex, forParticipant: participantId)
                  state.chirpKeySlots[participantId, default: []].insert(targetIndex)
@@ -16,7 +18,7 @@
              }
              return true
          }
-@@ -193,6 +195,7 @@
+@@ -236,6 +238,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
              guard !state.chirpRetired, !options.sharedKey, index >= 0, index < options.keyRingSize,
                    index != state.currentKeyIndex, !keys.isEmpty,
                    Set(keys.keys) == Set(state.chirpKeySlots.keys), keys.values.allSatisfy({ $0.count == 32 }) else { return false }
@@ -24,7 +26,7 @@
              for (identity, key) in keys {
                  rtcKeyProvider.setKey(key, with: index, forParticipant: identity)
                  state.chirpKeySlots[identity, default: []].insert(index)
-@@ -211,10 +214,10 @@
+@@ -254,10 +257,10 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
          }
      }
  
@@ -37,7 +39,7 @@
              for identity in Array(state.chirpKeySlots.keys) where state.chirpKeySlots[identity]?.contains(index) == true {
                  var tombstone = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
                  rtcKeyProvider.setKey(tombstone, with: index, forParticipant: identity)
-@@ -225,9 +228,22 @@
+@@ -268,9 +271,22 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
          }
      }
  

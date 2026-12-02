@@ -27,7 +27,7 @@ func TestUnifiedPublicOrigin(t *testing.T) {
 	if err != nil || c.PublicOrigin != "https://chirp.example.test:8443" || c.LiveKitWSURL != "wss://chirp.example.test:8443" {
 		t.Fatal(c, err)
 	}
-	if c.ClientEndpoints.HealthURL != c.PublicOrigin+"/healthz" || c.Passkey().RPID != "chirp.example.test" {
+	if Endpoints(c.PublicOrigin).HealthURL != c.PublicOrigin+"/healthz" || c.Passkey().RPID != "chirp.example.test" {
 		t.Fatal("public endpoints disagree")
 	}
 	t.Setenv("CHIRP_PUBLIC_ORIGIN", "http://passkey:18117")

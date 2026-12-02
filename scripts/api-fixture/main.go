@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/passkeyhttp"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -47,7 +48,7 @@ func must[T any](v T, err error) T {
 }
 
 func registeredAccount(ctx context.Context, db *store.Store, name string) store.PasskeyAccount {
-	account := store.PasskeyAccount{ID: must(store.NewPasskeyID()), Nickname: name, CredentialID: []byte(name), CredentialJSON: []byte("{}")}
+	account := store.PasskeyAccount{ID: store.NewPasskeyID(), Nickname: name, CredentialID: []byte(name), CredentialJSON: []byte("{}")}
 	registration := must(db.RegisterPasskey(ctx, account))
 	must(db.ApproveRegistration(ctx, registration.RequestID))
 	return account
@@ -66,6 +67,7 @@ func approvedDeviceRequest(ctx context.Context, db *store.Store, account store.P
 // The fixture exercises admission, directory and group APIs without a running SFU.
 type fixtureMedia struct{}
 
+func (fixtureMedia) ListRooms(context.Context) ([]string, error) { return nil, nil }
 func (fixtureMedia) Participants(context.Context, string) ([]room.Participant, error) {
 	return []room.Participant{}, nil
 }
@@ -75,10 +77,7 @@ func fixtureLogin(ctx context.Context, db *store.Store, origin, name string) (st
 	request, verifier := approvedDeviceRequest(ctx, db, registeredAccount(ctx, db, name))
 	client := must(testclient.Latest(ctx, db, store.AndroidClientPlatform))
 	device := testidentity.New(name)
-	setup := must(db.BeginIdentitySetup(ctx, request.RequestID, verifier, store.AndroidClientID, origin, client, true))
-	nonce := must(db.BindIdentityChallenge(ctx, setup.Token, verifier, origin, client, device.Device))
-	signature := identity.Sign(device.Key, identity.ActivationMessage(origin, setup.AccountID, store.AndroidClientID, setup.Token, verifier, nonce, device.Device))
-	login := must(db.CompleteIdentitySetup(ctx, setup.Token, verifier, origin, signature, client, device.Device, store.IdentitySetupOptions{}))
+	login := must(testclient.Activate(ctx, db, client, device, origin, request.RequestID, verifier, true))
 	return login, device
 }
 
@@ -140,8 +139,36 @@ func publicDemoKey() ed25519.PrivateKey {
 	return key
 }
 
+func publishAndWait(ctx context.Context, result map[string]any) {
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		panic(err)
+	}
+	<-ctx.Done()
+}
+
+// Password admission needs a single macOS login with no other active participants.
+func serveAdmission(ctx context.Context, db *store.Store, issuer room.Issuer, logger *slog.Logger) {
+	account := registeredAccount(ctx, db, "Admission")
+	login := must(testclient.Login(ctx, db, account, testidentity.New(account.ID)))
+	protected := must(db.CreateRoom(ctx, "Protected fixture"))
+	const password = "disposable-fixture-password"
+	must(db.SetRoomPassword(ctx, protected.RoomID, password))
+	server := httptest.NewServer(httpapi.New(db, fixtureMedia{}, httpapi.Services{
+		Issuer: issuer, LiveKitURL: "wss://unused.example", PublicOrigin: "https://fixture.test",
+		Directory: room.NewDirectory(fixtureMedia{}, nil, logger),
+	}, logger))
+	defer server.Close()
+	publishAndWait(ctx, map[string]any{
+		"url": server.URL, "password": password, "room": protected.RoomID,
+		"login": struct {
+			store.ClientLogin
+			ParticipantIdentity string `json:"participant_identity"`
+		}{login, login.Member.ParticipantIdentity()},
+	})
+}
+
 func main() {
-	root, err := os.MkdirTemp("", "chirp-attachments-fixture-")
+	root, err := os.MkdirTemp("", "chirp-api-fixture-")
 	if err != nil {
 		panic(err)
 	}
@@ -153,6 +180,12 @@ func main() {
 		panic(err)
 	}
 	defer db.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	issuer := room.Issuer{APIKey: "fixture", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}
+	if os.Getenv("CHIRP_FIXTURE_ADMISSION") == "1" {
+		serveAdmission(ctx, db, issuer, logger)
+		return
+	}
 	files, err := httpapi.NewAttachmentStorage(db, filepath.Join(root, "ciphertext"))
 	if err != nil {
 		panic(err)
@@ -165,7 +198,6 @@ func main() {
 		panic(err)
 	}
 	origin := "http://localhost:" + port
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mediaPort := os.Getenv("CHIRP_FIXTURE_LIVEKIT_PORT")
 	var private ed25519.PrivateKey
 	var flowSkip string
@@ -187,7 +219,7 @@ func main() {
 	authority := must(authorization.Open(filepath.Join(root, "authorization.db"), origin, private))
 	defer authority.Close()
 	snapshots := http.StripPrefix("/authorization", authority.Handler())
-	passkeys := must(passkeyhttp.New(db, config.PasskeyConfig{RPID: "localhost", Origins: []string{origin}}, logger))
+	passkeys := must(passkeyhttp.New(db, config.Config{PublicOrigin: origin}.Passkey(), logger))
 	clients := roomClients(ctx, db, origin, store.DefaultRoomID, "sender", "recipient", "late")
 	departureRoom := must(db.CreateRoom(ctx, "Departure"))
 	departureClients := roomClients(ctx, db, origin, departureRoom.RoomID, "resident", "remaining", "departing")
@@ -206,9 +238,11 @@ func main() {
 			}
 		}
 	}()
-	go files.Monitor(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	issuer := room.Issuer{APIKey: "fixture", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}
-	var media room.Backend = fixtureMedia{}
+	go files.Monitor(ctx, logger)
+	var media interface {
+		room.Backend
+		room.DirectoryBackend
+	} = fixtureMedia{}
 	signaling := "wss://unused.example"
 	var flow, peer, guest map[string]any
 	microphoneSteps := http.NewServeMux()
@@ -257,15 +291,20 @@ func main() {
 		comparison = &peerSAS{credentials: map[string]string{"sender": ownerLogin.Credential, "receiver": peerLogin.Credential}, commitments: map[string]string{}}
 		must(rand.Read(comparisonKey[:]))
 	}
-	h := httpapi.NewWithAttachments(db, media, issuer, signaling, origin, logger, config.DefaultClientEndpoints(origin), files, authority.DeviceRevoked)
 	policy := group.DefaultPolicy()
 	policy.Rotation = 5 * time.Second
 	if os.Getenv("CHIRP_FIXTURE_SMOOTH_JOIN") == "1" {
 		policy.Rotation = 10 * time.Second
 	}
 	groups := group.New(db, policy, logger, origin)
+	h := httpapi.New(db, media, httpapi.Services{
+		Issuer: issuer, LiveKitURL: signaling, PublicOrigin: origin,
+		Directory:   room.NewDirectory(media, groups.LiveIdentities, logger),
+		Attachments: files, DeviceRevoked: authority.DeviceRevoked,
+	}, logger)
 	go groups.Monitor(ctx)
 	account := registeredAccount(ctx, db, "identityprobe")
+	health := httpresponse.Health(db, &logging.FailureTracker{Logger: logger, Event: "database.health"})
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guest != nil && strings.HasPrefix(r.URL.Path, "/test/microphone/") {
 			microphoneSteps.ServeHTTP(w, r)
@@ -292,7 +331,7 @@ func main() {
 			return
 		}
 		if r.URL.Path == "/healthz" {
-			httpresponse.Health(db, "chirp")(w, r)
+			health(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/authorization/") {
@@ -328,10 +367,7 @@ func main() {
 	} else if flowSkip != "" {
 		result["production_flow_skipped"] = flowSkip
 	}
-	if err = json.NewEncoder(os.Stdout).Encode(result); err != nil {
-		panic(err)
-	}
-	<-ctx.Done()
+	publishAndWait(ctx, result)
 }
 
 // Each device commits once, out of band, before approving its locally displayed SAS.
@@ -497,18 +533,14 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		for name, values := range captured.Header() {
-			w.Header()[name] = values
-		}
+		maps.Copy(w.Header(), captured.Header())
 		w.WriteHeader(captured.Code)
 		_, _ = w.Write(captured.Body.Bytes())
 		return
 	case "torn_download":
 		captured := httptest.NewRecorder()
 		f.next.ServeHTTP(captured, r)
-		for name, values := range captured.Header() {
-			w.Header()[name] = values
-		}
+		maps.Copy(w.Header(), captured.Header())
 		w.WriteHeader(captured.Code)
 		if captured.Code == http.StatusOK || captured.Code == http.StatusPartialContent {
 			_, _ = w.Write(captured.Body.Bytes()[:captured.Body.Len()/2])

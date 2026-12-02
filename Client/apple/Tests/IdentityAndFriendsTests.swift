@@ -18,6 +18,7 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         var device: V5Device?
         var failChallenges = false
         var failCompletions = false
+        var resumeToken: String? = "resume-v1_" + String(repeating: "r", count: 43)
     }
     static let state = Mutex(State())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -33,7 +34,7 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
             let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
             let device = try JSONDecoder().decode(V5Device.self, from: JSONSerialization.data(withJSONObject: body["device"]!))
             let challenge = String(repeating: "c", count: 43)
-            let response: [String: Any]
+            var response: [String: Any]
             if request.url!.path.hasSuffix("challenge") {
                 Self.state.withLock { $0.challenges += 1; $0.device = device }; response = ["challenge": challenge]
                 if Self.state.withLock({ $0.failChallenges }) { throw URLError(.notConnectedToInternet) }
@@ -46,8 +47,8 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
                 #expect(request.value(forHTTPHeaderField: "X-Chirp-Login-Resumption") == "1")
                 let activated = Int(Date().timeIntervalSince1970)
                 response = ["member": ["id": "member_setup", "display_name": "Setup"], "credential": "chirp_" + String(repeating: "x", count: 43),
-                    "expires_at": activated + 20 * 3600, "participant_identity": "member_setup.login_test", "device_identity": body["device"]!,
-                    "resume_token": "resume-v1_" + String(repeating: "r", count: 43)]
+                    "expires_at": activated + 20 * 3600, "participant_identity": "member_setup.login_test", "device_identity": body["device"]!]
+                if let token = Self.state.withLock({ $0.resumeToken }) { response["resume_token"] = token }
             }
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: response)); client?.urlProtocolDidFinishLoading(self)
@@ -74,7 +75,7 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(accountOnly[0].accountBlocked && accountOnly[0].devices.isEmpty)
     }
 
-    @Test func deviceTimestampsDecodeWithOlderServerCompatibility() throws {
+    @Test func deviceResponsesRequireBothTimestamps() throws {
         let fixture = try V5TestIdentity("device-timestamps")
         var payload: [String: Any] = [
             "device_key": fixture.device.leafKey, "account_id": "member_fixture", "account_key": fixture.device.accountKey,
@@ -89,7 +90,7 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         payload["last_login_at"] = 0
         #expect(try decode().lastLoginAt == 0)
         payload.removeValue(forKey: "last_login_at")
-        #expect(try decode().lastLoginAt == nil)
+        #expect(throws: DecodingError.self) { try decode() }
     }
 
     private func temporaryStorage() throws -> PendingIdentityStorage {
@@ -137,6 +138,62 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         try await setup.begin(login, connection: testServerConnection, verifier: verifier)
         #expect(accepted?.member.id == auth.accountID)
     }
+    @Test(arguments: [nil, "resume_unsupported", "resume-v1_" + String(repeating: "r", count: 43) + "\n"] as [String?])
+    func invalidGrantCannotActivateAnEnrollmentCandidate(_ token: String?) async throws {
+        SetupURLProtocol.state.withLock { $0 = .init(); $0.resumeToken = token }
+        defer { SetupURLProtocol.state.withLock { $0 = .init() } }
+        let identity = DeviceIdentityStore(persistence: MemoryIdentityPersistence())
+        let storage = try temporaryStorage(); defer { try? storage.clear() }
+        let auth = authentication()
+        try identity.select(origin: auth.origin, accountID: auth.accountID)
+        let candidate = try identity.enrollmentCandidate()
+        let device = try candidate.makeCandidate(rootSeed: V5Crypto.random())
+        try identity.saveEnrollmentCandidate(candidate)
+        let setup = controller(identity, storage: storage)
+        var accepted = false
+        setup.onComplete = { _, _ in accepted = true }
+        try await setup.begin(authentication(root: device.accountKey), connection: testServerConnection,
+                              verifier: String(repeating: "v", count: 43))
+        #expect(SetupURLProtocol.state.withLock { $0.completions } == 1)
+        #expect(!accepted && !identity.isBound && setup.failure != nil)
+        #expect(try identity.enrollmentCandidate().device == device)
+    }
+
+    @Test func incompleteSetupMustMatchItsAccountRootAndExportedDigest() throws {
+        let storage = try temporaryStorage(); defer { try? storage.clear() }
+        let login = authentication()
+        let scope = login.origin + "|" + login.accountID
+        let device = try V5TestIdentity("pending-setup").device
+        let record = PendingIdentitySetup(origin: login.origin, accountID: login.accountID, rootKey: device.accountKey,
+                                          device: device, file: Data(repeating: 0, count: 100))
+        for change in ["account", "root", "file", "export", "confirmation"] {
+            var invalid = record
+            switch change {
+            case "account": invalid.accountID += "x"
+            case "root": invalid.rootKey += "x"
+            case "file": invalid.file = Data()
+            case "export": invalid.confirmedDigest = record.digest
+            default: invalid.exported = true; invalid.confirmedDigest = "other"
+            }
+            try storage.save(invalid, scope: scope)
+            #expect(throws: V5IdentityError.self) { try storage.load(scope) }
+        }
+    }
+
+    @Test func aBoundDeviceCannotBeReplacedByFirstLogin() async throws {
+        let identity = DeviceIdentityStore(persistence: MemoryIdentityPersistence())
+        let storage = try temporaryStorage(); defer { try? storage.clear() }
+        let auth = authentication()
+        try identity.select(origin: auth.origin, accountID: auth.accountID)
+        let device = try identity.makeCandidate(rootSeed: V5Crypto.random())
+        try identity.markBound()
+        let setup = controller(identity, storage: storage)
+        await #expect(throws: V5IdentityError.self) {
+            try await setup.begin(auth, connection: testServerConnection, verifier: String(repeating: "v", count: 43))
+        }
+        #expect(identity.device == device && identity.isBound)
+    }
+
     @Test func firstLoginCannotCommitBeforeExportAndForegroundConfirmation() async throws {
         SetupURLProtocol.state.withLock { $0 = .init() }
         let persistence = MemoryIdentityPersistence(); let identity = DeviceIdentityStore(persistence: persistence)
@@ -150,12 +207,15 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         setup.password = " random long password for backup 😀 "; setup.confirmation = setup.password
         await setup.saveEncryptedFile(); let record = try #require(setup.pending)
         #expect(!record.exported && record.confirmedDigest == nil)
-        setup.exported(success: true, expectedScope: "https://other.test:443|other", expectedDigest: record.digest)
-        setup.exported(success: true, expectedScope: setup.scope, expectedDigest: "another-file")
+        var otherAccount = record
+        otherAccount.accountID = "other"
+        setup.exported(otherAccount)
+        var otherFile = record
+        otherFile.file.append(1)
+        setup.exported(otherFile)
         #expect(setup.pending?.exported == false)
         setup.showConfirmation(); #expect(setup.step == .password)
-        setup.exported(success: false); setup.showConfirmation(); #expect(setup.step == .password)
-        setup.exported(success: true); setup.showConfirmation(); await setup.confirmBackup()
+        setup.exported(record); setup.showConfirmation(); await setup.confirmBackup()
         #expect(SetupURLProtocol.state.withLock { $0.completions } == 0)
         setup.backToSave(); setup.showConfirmation(); #expect(setup.clock.remaining() == 5)
         setup.clock.setVisible(false, now: .now.advanced(by: .seconds(5)))
@@ -182,7 +242,7 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(resumed.step == .password && resumed.pending?.rootKey == record.rootKey && resumed.pending?.device == record.device)
         let root = try await RecoveryFile.decrypt(record.file, password: "long random backup password")
         #expect(!String(decoding: try #require(persistence.data), as: UTF8.self).contains(root.rootSeed))
-        resumed.exported(success: true)
+        resumed.exported(record)
         resumed.backToSave()
         #expect(resumed.pending?.file == record.file && resumed.pending?.rootKey == record.rootKey)
         #expect(try await RecoveryFile.decrypt(try #require(resumed.pending).file, password: "long random backup password").rootPublicKey == root.rootPublicKey)
@@ -197,7 +257,13 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         setup.password = password; setup.confirmation = password
         await setup.saveEncryptedFile()
         let record = try #require(setup.pending)
-        setup.exported(success: true)
+        setup.exported(record)
+
+        let payload = try await RecoveryFile.decrypt(record.file, password: password)
+        let otherFile = try await RecoveryFile.encrypt(payload, password: password, confirmation: password)
+        setup.password = password
+        await setup.verifyBackup(otherFile)
+        #expect(!setup.backupVerified && setup.failure != nil)
 
         setup.password = "wrong password"
         await setup.verifyBackup(record.file)
@@ -219,8 +285,9 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(RecoveryFile.filename(username: "Fixture").hasSuffix("_\(RecoveryFile.platform).chirpkey"))
         let seed = Curve25519.Signing.PrivateKey().rawRepresentation
         var payload = RecoveryPayload(rootSeed: seed.base64EncodedString(), rootPublicKey: try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey.rawRepresentation.base64EncodedString(), serviceOrigin: "https://fixture.test:443", accountID: "member_fixture", username: "Fixture", createdAt: "2026-11-17T00:00:00Z", sourcePlatform: "iOS")
-        for platform in ["iOS", "macOS"] {
+        for platform in ["iOS", "macOS", "Android", "Windows"] {
             payload.sourcePlatform = platform
+            payload.createdAt = platform == "Windows" ? "2026-11-17T00:00:00.1234567Z" : "2026-11-17T00:00:00Z"
             let file = try await RecoveryFile.encrypt(payload, password: "random password with emoji 😀", confirmation: "random password with emoji 😀")
             #expect(file.starts(with: "CHIRPKEY".utf8))
             let recovered = try await RecoveryFile.decrypt(file, password: "random password with emoji 😀")
@@ -228,6 +295,10 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
             #expect(recovered.rootSeed == payload.rootSeed)
             #expect(throws: (any Error).self) { try recovered.validate(origin: "https://other.test:443", accountID: payload.accountID, root: payload.rootPublicKey) }
             #expect(throws: (any Error).self) { try recovered.validate(origin: payload.serviceOrigin, accountID: "member_other", root: payload.rootPublicKey) }
+        }
+        payload.createdAt = "2026-11-17T00:00:00+00:00"
+        #expect(throws: V5IdentityError.self) {
+            try payload.validate(origin: payload.serviceOrigin, accountID: payload.accountID, root: payload.rootPublicKey)
         }
         #expect(throws: (any Error).self) { try RecoveryFile.validatePassword("éabcdefghijklmnop", confirmation: "e\u{301}abcdefghijklmnop") }
         #expect(throws: (any Error).self) { try RecoveryFile.validatePassword("123456789012345", confirmation: "123456789012345") }
@@ -310,38 +381,6 @@ private final class SetupURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(SetupURLProtocol.state.withLock { $0.device } == original)
     }
 
-    @Test func failedReplacementEnrollmentKeepsActiveKeyAndResumesCandidateAfterRestart() async throws {
-        SetupURLProtocol.state.withLock { $0 = .init(failCompletions: true) }
-        defer { SetupURLProtocol.state.withLock { $0 = .init() } }
-        let disk = MemoryIdentityPersistence(), identity = DeviceIdentityStore(persistence: disk)
-        let auth = authentication()
-        try identity.select(origin: auth.origin, accountID: auth.accountID)
-        _ = try identity.makeCandidate(rootSeed: Curve25519.Signing.PrivateKey().rawRepresentation); try identity.markBound()
-        let original = try identity.requireDevice()
-        let storage = try temporaryStorage(); defer { try? storage.clear() }
-        let setup = controller(identity, storage: storage)
-        try await setup.begin(authentication(root: original.accountKey), connection: testServerConnection, verifier: String(repeating: "v", count: 43))
-        setup.prepareEnrollment()
-        #expect(identity.device == original && identity.isBound)
-        #expect(setup.enrollmentDeviceFingerprint != identity.deviceFingerprint)
-        setup.approvalCode = try identity.approveDevice(setup.enrollmentRequest, expectedDeviceFingerprint: setup.enrollmentDeviceFingerprint, canEnroll: true)
-        setup.approvalFingerprint = identity.fingerprint
-        await setup.acceptApproval()
-        #expect(setup.failure != nil && identity.device == original && identity.isBound)
-        let candidate = try identity.enrollmentCandidate().requireDevice()
-        #expect(candidate.accountKey == original.accountKey && candidate.leafKey != original.leafKey)
-        setup.cancel()
-        let restored = DeviceIdentityStore(persistence: disk)
-        try restored.select(origin: auth.origin, accountID: auth.accountID)
-        #expect(restored.device == original && restored.isBound)
-        #expect(try restored.enrollmentCandidate().requireDevice() == candidate)
-        SetupURLProtocol.state.withLock { $0.failCompletions = false }
-        let resumed = controller(restored, storage: storage)
-        try await resumed.begin(authentication(root: original.accountKey), connection: testServerConnection, verifier: String(repeating: "w", count: 43))
-        #expect(resumed.step == .idle && restored.device == candidate && restored.isBound)
-        #expect(try restored.enrollmentCandidate().device == nil)
-    }
-
     @Test func newDeviceRecoveryResumesSameCandidateAfterActivationReplyIsLost() async throws {
         SetupURLProtocol.state.withLock { $0 = .init(failCompletions: true) }
         defer { SetupURLProtocol.state.withLock { $0 = .init() } }
@@ -379,6 +418,7 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         var blacklist: [BlacklistRecord] = []
         var rejectWrites = false
         var rejectTrustWrites = false
+        var forceFull = false
         var redactFirstSocial = false
         var holdSocialReads = false
         var heldSocialRead: IdentityBusURLProtocol?
@@ -405,28 +445,53 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    private func snapshot(_ state: State) throws -> Data {
+        struct Request: Decodable { let origin: String; let nonce: String; let roots: [String]; let device: V5Device }
+        let input = try JSONDecoder().decode(Request.self, from: body())
+        let now = Int64(Date().timeIntervalSince1970)
+        var bases: [String: AuthorizationCursor] = [:]
+        if let raw = request.value(forHTTPHeaderField: "Chirp-Authorization-Cursors") {
+            bases = try JSONDecoder().decode([String: AuthorizationCursor].self, from: #require(Data(base64Encoded: raw)))
+        }
+        var accounts: [AuthorizationAccount] = [], changes: [AuthorizationChanges] = []
+        for root in input.roots {
+            let account = state.authorization[root] ?? AuthorizationAccount(root: root, records: [])
+            let head = try AuthorizedAccount.verify(account, origin: input.origin, issuedAt: now, previous: nil)
+            let privateView = input.device.accountKey == root && head.active(input.device)
+            var redacted = false
+            let records = account.records.map { record in
+                var event = record.event
+                if let social = event.social, !privateView || (state.redactFirstSocial && !redacted) {
+                    event.socialHash = social.digest; event.social = nil; redacted = true
+                }
+                return AuthorizationRecord(event: event, acceptedAt: record.acceptedAt)
+            }
+            accounts.append(AuthorizationAccount(root: root, records: records))
+            if let base = bases[root], base.privateView == privateView {
+                let cursor = AuthorizationCursor(version: head.checkpoint.version, receipt: head.checkpoint.receipt, privateView: privateView)
+                changes.append(AuthorizationChanges(root: root, base: base, head: cursor, records: Array(records.dropFirst(Int(base.version)))))
+            }
+        }
+        let delta = changes.count == accounts.count && !state.redactFirstSocial && !state.forceFull
+        let payload: Data
+        if delta {
+            payload = try JSONEncoder().encode(AuthorizationSnapshotBody(protocol: 5, origin: input.origin, nonce: input.nonce,
+                issuedAt: now, accounts: changes))
+        } else {
+            payload = try JSONEncoder().encode(AuthorizationSnapshot(protocol: 5, origin: input.origin, nonce: input.nonce,
+                issuedAt: now, accounts: accounts))
+        }
+        let domain = delta ? "Chirp authorization changes v5" : "Chirp authorization snapshot v5"
+        let signature = try V5Crypto.sign(Self.authorityKey, V5Crypto.message(domain, [input.origin, input.nonce, V5Crypto.hash(payload)]))
+        return try JSONEncoder().encode(AuthorizationEnvelope(payload: payload.base64EncodedString(), signature: signature, kind: delta ? "changes" : nil))
+    }
+
     override func startLoading() {
         do {
             let response: Data? = try Self.state.withLock { state in
                 if request.url!.path == "/authorization/v5/snapshot" {
                     if state.holdSocialReads { state.heldSocialRead = self; return nil }
-                    struct Request: Decodable { let origin: String; let nonce: String; let roots: [String] }
-                    let input = try JSONDecoder().decode(Request.self, from: body())
-                    let payload = try JSONEncoder().encode(AuthorizationSnapshot(protocol: 5, origin: input.origin, nonce: input.nonce,
-                        issuedAt: Int64(Date().timeIntervalSince1970), accounts: input.roots.map { root in
-                            let account = state.authorization[root] ?? AuthorizationAccount(root: root, records: [])
-                            guard state.redactFirstSocial else { return account }
-                            var redacted = false
-                            return AuthorizationAccount(root: root, records: account.records.map { record in
-                                var event = record.event
-                                if !redacted, let social = event.social {
-                                    event.socialHash = social.digest; event.social = nil; redacted = true
-                                }
-                                return AuthorizationRecord(event: event, acceptedAt: record.acceptedAt)
-                            })
-                        }))
-                    let signature = try V5Crypto.sign(Self.authorityKey, V5Crypto.message("Chirp authorization snapshot v5", [input.origin, input.nonce, V5Crypto.hash(payload)]))
-                    return try JSONEncoder().encode(AuthorizationEnvelope(payload: payload.base64EncodedString(), signature: signature))
+                    return try snapshot(state)
                 }
                 if request.url!.path == "/authorization/v5/append" {
                     if state.rejectWrites { throw URLError(.notConnectedToInternet) }
@@ -455,23 +520,14 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
                         stream.open(); defer { stream.close() }; var bytes = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
                         while stream.hasBytesAvailable { let count = stream.read(&buffer, maxLength: buffer.count); if count <= 0 { break }; bytes.append(contentsOf: buffer.prefix(count)) }; data = bytes
                     } else { throw URLError(.badServerResponse) }
-                    if path.hasSuffix("social") {
-                        let event = try JSONDecoder().decode(SocialIdentityEvent.self, from: data)
-                        try V5Crypto.verify(key: device.leafKey, signature: event.signature, message: event.message)
-                        var events = state.events[accountID] ?? []
-                        guard event.version == Int64(events.count + 1) else { throw URLError(.badServerResponse) }
-                        events.append(event); state.events[accountID] = events
-                    } else {
-                        let signal = try JSONDecoder().decode(IdentitySignal.self, from: data)
-                        try V5Crypto.verify(key: device.leafKey, signature: signal.signature, message: signal.message)
-                        state.signals.append((Int64(state.signals.count + 1), signal))
-                    }
+                    guard path == "/v1/identity/signals" else { throw URLError(.badServerResponse) }
+                    let signal = try JSONDecoder().decode(IdentitySignal.self, from: data)
+                    try V5Crypto.verify(key: device.leafKey, signature: signal.signature, message: signal.message)
+                    state.signals.append((Int64(state.signals.count + 1), signal))
                     return Data()
                 }
-                let after = Int64(path.split(separator: "/").last!)!
-                if path.contains("/social/") {
-                    if state.holdSocialReads { state.heldSocialRead = self; return nil }
-                    return try JSONEncoder().encode((state.events[accountID] ?? []).filter { $0.version > after })
+                guard path.hasPrefix("/v1/identity/signals/"), let after = Int64(path.split(separator: "/").last ?? "") else {
+                    throw URLError(.badServerResponse)
                 }
                 let signals = state.signals.filter { $0.0 > after && $0.1.recipient == accountID }
                 return try JSONSerialization.data(withJSONObject: signals.map { sequence, signal in ["sequence": sequence, "signal": try JSONSerialization.jsonObject(with: JSONEncoder().encode(signal))] })
@@ -618,6 +674,28 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         room.cancelVerification()
         #expect(room.verification == nil)
     }
+    @Test func receiptlessTrustStorageCannotBeUsedOrOverwritten() async throws {
+        let fixture = try V5TestIdentity("receiptless")
+        let other = try V5TestIdentity("peer")
+        let login = try session("member_own", fixture: fixture, token: "chirp_" + String(repeating: "a", count: 43))
+        let disk = MemoryIdentityPersistence()
+        let origin = ServerAddress.identityOrigin(login.connection.passkeyOrigin)
+        let checkpoint: [String: Any] = ["version": 1, "hash": V5Crypto.hash(Data([1]))]
+        let original = try JSONSerialization.data(withJSONObject: [
+            "accounts": [:], "blacklists": [:], "localRevocations": [:],
+            "checkpoints": [origin: [fixture.device.accountKey: checkpoint]]
+        ])
+        try disk.save(original)
+        let store = try testIdentityStore("receiptless", fixture: fixture)
+        let social = SocialIdentity(identity: store, persistence: disk, configuration: configuration(),
+                                    authority: IdentityBusURLProtocol.authorityConfiguration)
+        social.reset(for: login); defer { social.reset(for: nil) }
+        await social.refresh()
+        await social.change(operation: "friend", friendID: "member_peer", device: other.device, name: "Peer")
+        #expect(social.failure != nil && !social.voiceAllowed && social.friends.isEmpty)
+        #expect(try disk.load() == original)
+    }
+
     @Test func observedSelfRevocationSurvivesRestartAndAnOlderSignedSnapshot() async throws {
         IdentityBusURLProtocol.state.withLock { $0 = .init() }
         let fixture = try V5TestIdentity("self-revocation")
@@ -667,6 +745,9 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         await social.change(operation: "friend", friendID: "member_friend", device: friend.device, name: "Private name")
         let deadline = try #require(social.sendingDeadline)
         #expect(social.friends.first?.trustedDevices.contains(friend.device.leafKey) == true)
+        IdentityBusURLProtocol.state.withLock { $0.forceFull = true }
+        await social.refresh()
+        #expect(social.failure != nil && social.sendingDeadline == deadline)
         IdentityBusURLProtocol.state.withLock { $0.redactFirstSocial = true }
         await social.refresh()
         #expect(social.failure != nil)

@@ -36,6 +36,7 @@ class ServerLoginParityTest {
             put("state_events", true)
             put("registration", true)
             put("attachment_protocol", 3)
+            put("android_native_login", true)
             put("device_login", false)
             put("max_members", 0)
             put("max_room_participants", 0)
@@ -47,6 +48,9 @@ class ServerLoginParityTest {
             put("authorization_url", auth + "/account/login")
             put("registration_url", auth + "/account/register")
             put("token_url", auth + "/account/token")
+            for (key in listOf("device_start_url", "device_poll_url", "device_cancel_url", "device_verification_url")) {
+                put(key, "$auth/$key")
+            }
         }
     }
 
@@ -89,9 +93,10 @@ class ServerLoginParityTest {
         val account = "member_" + "a".repeat(16)
         val login = Login("chirp_" + "a".repeat(43), account + ".login_" + "b".repeat(16), "Test", nowSeconds() + 300, local.device)
         val token = "resume-v1_" + base64url(randomBytes(32))
-        assertNull(SavedLogin.fromActivation(buildJsonObject {}, login, connection))
-        assertNull(SavedLogin.fromActivation(buildJsonObject { put("resume_token", login.credential) }, login, connection))
-        val saved = requireNotNull(SavedLogin.fromActivation(buildJsonObject { put("resume_token", token) }, login, connection))
+        for (invalid in listOf(buildJsonObject {}, buildJsonObject { put("resume_token", login.credential) })) {
+            assertThrows(ChirpException::class.java) { SavedLogin.fromActivation(invalid, login, connection) }
+        }
+        val saved = SavedLogin.fromActivation(buildJsonObject { put("resume_token", token) }, login, connection)
         assertFalse(wireJson.encodeToString(saved).contains(login.credential))
         val challenge = base64url(randomBytes(32))
         val rotated = "chirp_" + "c".repeat(43)
@@ -283,10 +288,14 @@ class ServerLoginParityTest {
         val restored = wireJson.decodeFromString<ServerConnection>(wireJson.encodeToString(connection))
         restored.validateSaved(connection.origin.toString())
         assertEquals(connection, restored)
+        for (field in listOf("passkeyOrigin", "authorize", "exchange", "nativeLogin")) {
+            val incomplete = JsonObject(connection.toWire() - field)
+            assertTrue(runCatching { incomplete.decode<ServerConnection>() }.isFailure)
+        }
         assertThrows(ChirpException::class.java) { restored.validateSaved("https://different.example/") }
     }
 
-    @Test fun resolvesPrefixAndSplitHostsAndUsesNativeOnlyWhenDeviceFlowIsDisabled() = runTest {
+    @Test fun resolvesPrefixAndSplitHostsWithNativeLogin() = runTest {
         val connection = repository(body).discover(discovery.removePrefix("https://") + "/")
         assertEquals(discovery + "/", connection.origin.toString())
         assertEquals(discovery + "/api/", connection.api.toString())
@@ -301,18 +310,19 @@ class ServerLoginParityTest {
         }
     }
 
-    @Test fun retainsPollingForExistingServersAndPinsAuthenticationEndpoints() = runTest {
-        val endpoints = body.obj("endpoints").toMutableMap()
-        for (field in listOf("device_start_url", "device_poll_url", "device_cancel_url", "device_verification_url")) {
-            endpoints[field] = JsonPrimitive(auth + "/" + field)
+    @Test fun requiresNativeLoginEvenWhenQrLoginIsOffered() = runTest {
+        for (qr in listOf(false, true)) {
+            val caps = body.obj("capabilities") + ("device_login" to JsonPrimitive(qr))
+            fun config(fields: Map<String, kotlinx.serialization.json.JsonElement>) =
+                JsonObject(body + ("capabilities" to JsonObject(fields)))
+            assertEquals(qr, repository(config(caps)).discover(discovery).deviceLogin)
+            for (unsupported in listOf(caps - "android_native_login", caps + ("android_native_login" to JsonPrimitive(false)))) {
+                val error = runCatching { repository(config(unsupported)).discover(discovery) }.exceptionOrNull()
+                assertEquals("INVALID_RESPONSE", (error as? ChirpException)?.code)
+            }
         }
-        val old = JsonObject(body + ("capabilities" to JsonObject(body.obj("capabilities") + ("device_login" to JsonPrimitive(true)))) +
-            ("endpoints" to JsonObject(endpoints)))
-        val connection = repository(old).discover(discovery)
-        assertTrue(connection.deviceLogin)
-        assertFalse(connection.nativeLogin)
-        endpoints["token_url"] = JsonPrimitive("https://other.example/token")
-        val invalid = JsonObject(old + ("endpoints" to JsonObject(endpoints)))
+        val endpoints = body.obj("endpoints") + ("token_url" to JsonPrimitive("https://other.example/token"))
+        val invalid = JsonObject(body + ("endpoints" to JsonObject(endpoints)))
         assertEquals("INVALID_SERVER_ADDRESS", (runCatching { repository(invalid).discover(discovery) }.exceptionOrNull() as ChirpException).code)
     }
 

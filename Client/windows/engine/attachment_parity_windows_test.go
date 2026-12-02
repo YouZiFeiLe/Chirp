@@ -100,8 +100,8 @@ func TestAttachmentLargeFilesBetweenWindowsClients(t *testing.T) {
 	ok(t, err)
 	var link attachmentTestDownlink
 	f := serviceWithHTTP(t, startSFU(t), signer, link.wrap)
-	sender := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Sender"))
-	receiver := startProtocol(t, f, *startupProtocol, enrollStartupDevice(t, f, "Receiver"))
+	sender := startProtocol(t, f, enrollStartupDevice(t, f, "Sender"))
+	receiver := startProtocol(t, f, enrollStartupDevice(t, f, "Receiver"))
 	type joinedRoom struct{ Identity, CacheRevision string }
 	var host, guest joinedRoom
 	ok(t, json.Unmarshal(sender.join(t).Data, &host))
@@ -243,7 +243,7 @@ func openReferenceThumbnail(t *testing.T, d descriptor) []byte {
 	return plain
 }
 
-func TestAttachment17MacThumbnailVector(t *testing.T) {
+func TestAttachmentMacThumbnailVector(t *testing.T) {
 	// Generated independently with OpenSSL via Node HKDF/AES-GCM. The literal
 	// associated data matches AttachmentCrypto.aad(info,index:-1) byte for byte.
 	d := descriptor{Info: fileInfo{ID: "0123456789abcdef0123456789abcdef", Room: "room_one", Sender: "member_xyz.login_1.entry_a", Size: 17}, Key: make([]byte, 32)}
@@ -271,7 +271,7 @@ func TestAttachment17MacThumbnailVector(t *testing.T) {
 	}
 }
 
-func TestAttachment18To20LocalPreviewExportAndScope(t *testing.T) {
+func TestAttachmentLocalPreviewExportAndScope(t *testing.T) {
 	s := attachmentFixture(t)
 	payload := []byte("authenticated original bytes")
 	v := fixtureFile(s, 1, int64(len(payload)))
@@ -424,7 +424,7 @@ func TestAttachmentExportWindowsNames(t *testing.T) {
 	}
 }
 
-func TestAttachment21ReservationsAndScheduler(t *testing.T) {
+func TestAttachmentReservationsAndScheduler(t *testing.T) {
 	s := attachmentFixture(t)
 	// Ciphertext overhead, including that of empty files, counts from admission.
 	for i := 0; i < 5; i++ {
@@ -473,7 +473,7 @@ func TestAttachment21ReservationsAndScheduler(t *testing.T) {
 	}
 }
 
-func TestAttachment21SerialAutoAndParallelManualDownload(t *testing.T) {
+func TestAttachmentSerialAutoAndParallelManualDownload(t *testing.T) {
 	s := attachmentFixture(t)
 	started := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -517,7 +517,7 @@ func TestAttachment21SerialAutoAndParallelManualDownload(t *testing.T) {
 	s.mu.Unlock()
 }
 
-func TestAttachment22TerminalCatalogAndUncertainCancel(t *testing.T) {
+func TestAttachmentTerminalCatalogAndUncertainCancel(t *testing.T) {
 	s := attachmentFixture(t)
 	var succeed atomic.Bool
 	var v *transfer
@@ -569,7 +569,7 @@ func TestAttachment22TerminalCatalogAndUncertainCancel(t *testing.T) {
 	}
 }
 
-func TestAttachment22CleanupAndReceipt(t *testing.T) {
+func TestAttachmentCleanupAndReceipt(t *testing.T) {
 	s := attachmentFixture(t)
 	var calls, bodyReads, cancels atomic.Int32
 	var incoming *transfer
@@ -627,7 +627,7 @@ func TestAttachment22CleanupAndReceipt(t *testing.T) {
 	}
 }
 
-func TestAttachment22ClearOrphanedCacheOutsideRoom(t *testing.T) {
+func TestAttachmentClearOrphanedCacheOutsideRoom(t *testing.T) {
 	e := engine{cache: t.TempDir(), session: &session{}}
 	path := filepath.Join(e.cache, "leftover.cipher")
 	ok(t, os.WriteFile(path, []byte("ciphertext"), 0600))
@@ -641,7 +641,7 @@ func TestAttachment22ClearOrphanedCacheOutsideRoom(t *testing.T) {
 	}
 }
 
-func TestAttachment22CatalogEventsRevokeAndReconnect(t *testing.T) {
+func TestAttachmentCatalogEventsRevokeAndReconnect(t *testing.T) {
 	s := attachmentFixture(t)
 	v := fixtureFile(s, 66, 1)
 	ok(t, s.register(v))
@@ -721,7 +721,7 @@ func TestAttachment22CatalogEventsRevokeAndReconnect(t *testing.T) {
 	}
 }
 
-func TestAttachment23ImmutableSealing(t *testing.T) {
+func TestAttachmentImmutableSealing(t *testing.T) {
 	s := attachmentFixture(t)
 	v := fixtureFile(s, 70, 4)
 	v.source = filepath.Join(t.TempDir(), "input")
@@ -749,7 +749,7 @@ func TestAttachment23ImmutableSealing(t *testing.T) {
 	}
 }
 
-func TestAttachment24RetryAfterAndCancellation(t *testing.T) {
+func TestAttachmentRetryAfterAndCancellation(t *testing.T) {
 	begin := time.Now()
 	attempts := 0
 	err := retryAttachment(t.Context(), func(context.Context) error {
@@ -778,7 +778,7 @@ func TestAttachment24RetryAfterAndCancellation(t *testing.T) {
 	}
 }
 
-func TestAttachment24InterruptedHTTPBodyRetries(t *testing.T) {
+func TestAttachmentInterruptedHTTPBodyRetries(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -801,7 +801,7 @@ func TestAttachment24InterruptedHTTPBodyRetries(t *testing.T) {
 	}
 }
 
-func TestAttachment21AdmissionBounds(t *testing.T) {
+func TestAttachmentAdmissionBounds(t *testing.T) {
 	s := attachmentFixture(t)
 	for i := 0; i < 1000; i++ {
 		ok(t, s.register(fixtureFile(s, i, 0)))
@@ -822,7 +822,7 @@ func TestAttachment21AdmissionBounds(t *testing.T) {
 	}
 }
 
-func TestAttachment18FileIntegrityBeforePublication(t *testing.T) {
+func TestAttachmentFileIntegrityBeforePublication(t *testing.T) {
 	s := attachmentFixture(t)
 	v := fixtureFile(s, 82, 6)
 	v.source = filepath.Join(t.TempDir(), "original")

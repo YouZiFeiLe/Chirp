@@ -28,7 +28,6 @@
 "CLIENT_INVALID_DEVICE_AUTHORIZATION" = "服务器返回的扫码登录信息无效，请重试";
 "CLIENT_DEVICE_LOGIN_UNSUPPORTED" = "服务器暂不支持扫码登录，请使用 Passkey 登录或联系管理员";
 "CLIENT_DEVICE_REQUEST_FAILED" = "服务器没有创建有效的扫码请求";
-"CLIENT_DEVICE_STATUS_INVALID" = "扫码登录状态无效";
 "CLIENT_QR_GENERATION_FAILED" = "无法生成二维码，请重试";
 "CLIENT_CALL_BUSY" = "正在处理通话，请稍后再试";
 "CLIENT_SECURE_TRANSPORT_MISSING" = "客户端缺少必需的安全传输支持";
@@ -48,7 +47,6 @@
 "CLIENT_AUDIO_ENCRYPTION_UNKNOWN" = "无法确认音频加密状态，请重新加入";
 "CLIENT_APPLE_AUDIO_UNAVAILABLE" = "当前音频策略不允许 Apple 系统处理，请选择 WebRTC 回声消除＋RNNoise";
 "CLIENT_AUDIO_PRESET_UNCONFIRMED" = "未能确认所选音频预设已生效，请重新加入或选择另一预设";
-"CLIENT_NOISE_SUPPRESSION_FAILED" = "RNNoise 降噪失败，已停止发送麦克风声音，请重新加入房间";
 "CLIENT_NOISE_INITIALIZATION_FAILED" = "RNNoise 降噪初始化失败，已停止发送麦克风声音";
 "CLIENT_NOISE_FORMAT_INVALID" = "RNNoise 音频格式异常，已停止发送麦克风声音，请重新加入房间";
 "CLIENT_NOISE_PROCESSING_FAILED" = "RNNoise 音频处理失败，已停止发送麦克风声音，请重新加入房间";
@@ -65,7 +63,6 @@
 "CLIENT_GROUP_MEMBERSHIP_LOST" = "当前设备已不在安全群组中，请重新加入";
 "CLIENT_GROUP_AUTHORIZATION_LOST" = "无法恢复群组成员授权，请重新加入";
 "CLIENT_GROUP_CONFIRMATION_MISMATCH" = "群组密钥确认不一致，已停止语音";
-"CLIENT_GROUP_LEASE_RESPONSE_EXPIRED" = "安全连接授权响应已过期";
 "CLIENT_GROUP_UPDATE_TIMED_OUT" = "安全群组更新超时，请重新加入";
 "CLIENT_GROUP_CRYPTO_FAILED" = "安全群组加密操作失败，已停止语音，请重新加入";
 "CLIENT_INVALID_MEDIA_LEASE" = "服务器返回的媒体授权期限无效";
@@ -90,7 +87,6 @@
 "MEDIA_SERVICE_UNAVAILABLE" = "语音服务暂时不可用，请稍后重试";
 "DEVICE_AUTHORIZATION_EXPIRED" = "二维码已过期、取消或已使用，请刷新后重新扫码";
 "INVALID_AUTHORIZATION" = "本次客户端登录已失效，请重新登录";
-"LOGIN_NOT_ALLOWED" = "此账号尚未获得登录权限，请联系管理员";
 "RETRY_LOGIN" = "登录信息已更新，请重新登录";
 "TRY_LATER" = "暂时无法接收新操作，请稍后重试";
 "UNAVAILABLE" = "服务暂时不可用，请稍后重试";
@@ -147,12 +143,11 @@
 "ATTACHMENT_INTEGRITY" = "附件完整性校验失败，无法继续传输或打开。";
 "CLIENT_AUDIO_PROCESSING_FAILED" = "麦克风音频处理失败，已停止发送声音，请重新加入房间";
 
-"DEVICE_IDENTITY_REQUIRED" = "请先由可信旧设备授权本设备，或建立首次身份，再登录。旧登录不会提前切换。";
+"DEVICE_IDENTITY_REQUIRED" = "请先完成身份设置。已有账号身份可通过设备配对或恢复文件和密码恢复。";
 "V5_IDENTITY_INVALID" = "设备身份、签名或授权证明无法验证，请检查设备身份并重试。不会自动重置已验证身份。";
-"ROOM_IDENTITY_REQUIRED" = "请先通过独立可信渠道核验联系人和房主指纹，并导入有效的房间邀请。";
-"ROOM_AUTHORIZATION_INVALID" = "房间签名授权、身份或版本无效，请核验房主身份与最新授权。";
-"CLIENT_IDENTITY_CHANGED" = "已验证的身份或房间授权发生冲突，已停止通话。请核对身份和完整授权历史。";
-"CLIENT_IDENTITY_EXPIRED" = "设备证书或房间签名授权已到期，已停止通话。请由授权者续期。";
+"ROOM_IDENTITY_REQUIRED" = "请与待核验的成员当面或通过独立可信渠道核对全部三组安全码。";
+"CLIENT_IDENTITY_CHANGED" = "身份或授权记录与已核验的内容冲突。请核对设备和授权历史。";
+"CLIENT_IDENTITY_EXPIRED" = "身份凭证已过期。请重新登录，必要时通过设备配对或恢复文件和密码恢复身份。";
 
 "IDENTITY_BLACKLISTED" = "此账号或设备已被永久撤销，恢复文件不能解除封禁。";
 "REGISTRATION_PENDING" = "注册申请正在等待管理员批准。";
@@ -160,7 +155,6 @@
 "IDENTITY_CONFLICT" = "此账号已绑定不同的根身份，请使用已有设备授权或正确恢复文件。";
 "CURRENT_DEVICE" = "不能自助撤销当前设备。";
 "LAST_DEVICE" = "必须至少保留一台有效设备。";
-"SOCIAL_CONFLICT" = "请先同步最新好友状态后重试。";
 "CLIENT_AUTHORIZATION_STALE" = "授权状态缺失或已过期，聊天已停止。";
 
 "DEVICE_PAIRING_INVALID" = "设备配对已过期、取消或发生冲突，请重新生成二维码。";

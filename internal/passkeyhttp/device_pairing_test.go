@@ -29,12 +29,12 @@ func TestPairingHTTPUsesScopedNativeProofsAndPreservesOldLoginUntilActivation(t 
 	setup := func() store.IdentitySetup {
 		t.Helper()
 		code, err := f.db.CreateClientAuthorization(t.Context(), account, account.CredentialJSON, store.ClientAuthorization{
-			ClientID: store.ClientID, RedirectURI: store.ClientRedirectURI, CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]),
+			ClientID: store.AppleClientID, RedirectURI: store.AppleClientRedirectURI, CodeChallenge: base64.RawURLEncoding.EncodeToString(challenge[:]),
 			State: strings.Repeat("s", 32), CodeChallengeMethod: "S256"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		value, err := f.db.BeginIdentitySetup(t.Context(), code, verifier, store.ClientID, testOrigin, target.client, false)
+		value, err := f.db.BeginIdentitySetup(t.Context(), code, verifier, store.AppleClientID, testOrigin, target.client, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +44,8 @@ func TestPairingHTTPUsesScopedNativeProofsAndPreservesOldLoginUntilActivation(t 
 		t.Helper()
 		body := map[string]any{"setup_token": value.Token, "code_verifier": verifier, "device": device.Device}
 		challenge := decodeJSON[map[string]string](t, f.identityPOST(t, "challenge", body, target, 200))["challenge"]
-		body["signature"] = identity.Sign(device.Key, identity.ActivationMessage(value.Origin, value.AccountID, store.ClientID, value.Token, verifier, challenge, device.Device))
+		body["signature"] = identity.Sign(device.Key, identity.ActivationMessage(value.Origin, value.AccountID, store.AppleClientID, value.Token, verifier, challenge, device.Device))
+		body["device_name"] = "Fixture"
 		return decodeJSON[store.ClientLogin](t, f.identityPOST(t, "complete", body, target, 200))
 	}
 	old := testidentity.New("http-pairing-old")

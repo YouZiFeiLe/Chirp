@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
@@ -150,8 +151,6 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 			return nil, errors.New("REGISTRATION_CLOSED")
 		}
 		return obj{"url": c.endpoints.RegistrationURL}, nil
-	case "savedIdentities":
-		return e.savedIssuers(), nil
 	case "savedAccounts":
 		return e.savedAccounts(), nil
 	case "invalidateConnection", "discover":
@@ -163,21 +162,15 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		if c.Op == "invalidateConnection" {
 			return nil, nil
 		}
+		if a.ID == "" {
+			return nil, invalid
+		}
 		conn, err := detect(ctx, a.Address, e.local)
 		if err != nil {
 			return nil, err
 		}
-		if a.Action == "stage" {
-			if a.ID == "" {
-				return nil, invalid
-			}
-			e.pendingConnection, e.pendingConnectionID = conn, a.ID
-			return obj{"id": a.ID}, nil
-		}
-		if err := e.rememberConnection(conn); err != nil {
-			return nil, err
-		}
-		return e.connectionView(), nil
+		e.pendingConnection, e.pendingConnectionID = conn, a.ID
+		return obj{"id": a.ID}, nil
 	case "confirmConnection":
 		if e.session != nil || e.pendingConnection == nil || a.ID == "" || a.ID != e.pendingConnectionID {
 			return nil, invalid
@@ -190,16 +183,17 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 	case "browser", "phone":
 		return e.begin(ctx, c.Op == "phone")
 	case "exchange":
-		if e.flow != nil && !e.flow.phone {
-			e.flow.setResumption(a)
+		if e.flow == nil || e.flow.phone {
+			return nil, errors.New("LOGIN_EXPIRED")
 		}
-		return e.exchange(ctx, a.URL)
+		e.flow.setResumption(a)
+		return e.claim(ctx, a.URL)
 	case "pollPhone", "finishPhone":
 		if e.flow == nil || a.ID == "" || e.flow.state != a.ID || !e.flow.phone {
 			return nil, errors.New("LOGIN_EXPIRED")
 		}
 		if c.Op == "pollPhone" {
-			return e.claim(ctx, "", true)
+			return e.claim(ctx, "")
 		}
 		if e.flow.setup.AccountID == "" {
 			return nil, invalid
@@ -207,23 +201,20 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		e.flow.setResumption(a)
 		return e.continueSetup(ctx)
 	case "cancelLogin":
-		if a.ID != "" && (e.flow == nil || e.flow.state != a.ID) {
-			return nil, nil
+		if e.flow != nil && e.flow.state == a.ID {
+			e.cancelLogin(ctx)
 		}
-		e.cancelLogin(ctx)
 		return nil, nil
-	case "backup":
-		if a.ID != "" && (e.flow == nil || e.flow.state != a.ID) {
+	case "backup", "recover":
+		if e.flow == nil || e.flow.state != a.ID {
 			return nil, errors.New("LOGIN_EXPIRED")
 		}
-		return e.backup(a.Password)
+		if c.Op == "backup" {
+			return e.backup(a.Password)
+		}
+		return e.recover(ctx, a.File, a.Password)
 	case "unlockBackup", "backupExported", "verifyBackup", "finishBackup":
 		return e.backupAction(ctx, c.Op, a)
-	case "confirmBackup", "recover":
-		if a.ID != "" && (e.flow == nil || e.flow.state != a.ID) {
-			return nil, errors.New("LOGIN_EXPIRED")
-		}
-		return e.recover(ctx, a.File, a.Password, c.Op == "confirmBackup")
 	case "pairNew", "pairOld", "pairPoll", "pairCheckCode", "pairConfirm", "finishPair", "pairCancel":
 		return e.devicePair(ctx, c.Op, a)
 	case "audioSuspended":
@@ -274,7 +265,8 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		}
 		seen := map[string]bool{}
 		for i, r := range s.Rooms {
-			if !store.ValidRoomID(r.RoomID) || !validName(r.DisplayName) || seen[r.RoomID] || r.KeyProtocol != "chirp-mls-authenticated-v5" || r.IsDefault != (i == 0) || r.MaxParticipants != 0 || !validRoomPresence(r) {
+			if !store.ValidRoomID(r.RoomID) || !validName(r.DisplayName) || strings.TrimSpace(r.Description) == "" ||
+				seen[r.RoomID] || r.KeyProtocol != identity.Protocol || r.IsDefault != (i == 0) || r.MaxParticipants != 0 || !validRoomPresence(r) {
 				return nil, invalid
 			}
 			seen[r.RoomID] = true
@@ -601,14 +593,11 @@ func main() {
 	logCache := flag.String("log-cache", "", "installation-local non-backup directory")
 	local := flag.Bool("loopback", false, "allow loopback development server")
 	flag.Parse()
-	if *dir == "" {
+	if *dir == "" || *logCache == "" {
 		os.Exit(2)
 	}
 	root, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if *logCache == "" {
-		*logCache = *dir
-	}
 	installationLog = openClientLog(*dir, *logCache, time.Now)
 	defer installationLog.shutdown()
 	silenceMediaLogger()

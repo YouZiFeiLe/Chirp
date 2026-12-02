@@ -58,6 +58,20 @@ func accountAllowed(ctx context.Context, tx *sql.Tx, id string) error {
 	return nil
 }
 
+func activeLogin(ctx context.Context, tx *sql.Tx, m Member) error {
+	if err := accountAllowed(ctx, tx, m.ID); err != nil {
+		return err
+	}
+	var active bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM members WHERE id = ? AND login_id = ? AND enabled = 1 AND credential_expires_at > ?)", m.ID, m.LoginID, time.Now().Unix()).Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return ErrDeviceIdentity
+	}
+	return nil
+}
+
 func deviceBlocked(ctx context.Context, tx *sql.Tx, key string) (bool, error) {
 	var banned bool
 	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM identity_blacklist WHERE kind = 'device' AND subject = ?)", key).Scan(&banned)
@@ -66,7 +80,11 @@ func deviceBlocked(ctx context.Context, tx *sql.Tx, key string) (bool, error) {
 
 // Only a new enrollment checks the issuer's current registration. Previously
 // registered children stay independent when an issuer is later revoked.
-func registerDevice(ctx context.Context, tx *sql.Tx, memberID string, device identity.Device, platform string, names ...string) error {
+func registerDevice(ctx context.Context, tx *sql.Tx, memberID string, device identity.Device, platform, name string) error {
+	name = strings.TrimSpace(name)
+	if !validName(name) {
+		return ErrInvalidName
+	}
 	if err := accountAllowed(ctx, tx, memberID); err != nil {
 		return err
 	}
@@ -109,6 +127,9 @@ func registerDevice(ctx context.Context, tx *sql.Tx, memberID string, device ide
 		}
 		var document []byte
 		err = tx.QueryRowContext(ctx, "SELECT document FROM registered_devices WHERE device_key = ? AND member_id = ? AND account_key = ?", leaf.IssuerKey, memberID, device.AccountKey).Scan(&document)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		var issuer identity.Device
 		if err != nil || json.Unmarshal(document, &issuer) != nil || issuer.Validate(time.Now()) != nil || !issuer.Certificates[len(issuer.Certificates)-1].CanEnroll || issuer.Certificates[len(issuer.Certificates)-1].Hash() != leaf.ParentHash {
 			return ErrDeviceIdentity
@@ -117,19 +138,6 @@ func registerDevice(ctx context.Context, tx *sql.Tx, memberID string, device ide
 	data, err := json.Marshal(device)
 	if err != nil {
 		return err
-	}
-	name := "Device"
-	switch platform {
-	case "ios":
-		name = "iPhone"
-	case "macos":
-		name = "Mac"
-	}
-	if len(names) > 0 && names[0] != "" {
-		if !validName(names[0]) {
-			return ErrDeviceIdentity
-		}
-		name = names[0]
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO registered_devices(device_key, member_id, account_key, document, name, platform, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)", device.LeafKey(), memberID, device.AccountKey, data, name, platform, time.Now().Unix())
 	return err
@@ -166,7 +174,7 @@ func (s *Store) RenameDevice(ctx context.Context, member Member, key, name strin
 		return err
 	}
 	defer tx.Rollback()
-	if err = activeSocialMember(ctx, tx, member); err != nil {
+	if err = activeLogin(ctx, tx, member); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, "UPDATE registered_devices SET name = ? WHERE device_key = ? AND member_id = ?", name, key, member.ID)
@@ -176,20 +184,42 @@ func (s *Store) RenameDevice(ctx context.Context, member Member, key, name strin
 	return tx.Commit()
 }
 
+// All permanent account bans, including last-device revocations, run under
+// the same write lock as administrator grants and role changes.
 func blacklistAccount(ctx context.Context, tx *sql.Tx, id string) error {
-	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO identity_blacklist(kind, subject, account_id, account_key, username, created_at) SELECT 'account', m.id, m.id, coalesce(i.account_key, ''), coalesce(a.nickname, m.display_name), ? FROM members m LEFT JOIN member_identities i ON i.member_id = m.id LEFT JOIN passkey_accounts a ON a.member_id = m.id WHERE m.id = ?", time.Now().Unix(), id); err != nil {
+	if err := protectAdministrator(ctx, tx, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO identity_blacklist(kind, subject, account_id, account_key, username, created_at) SELECT 'device', d.device_key, d.member_id, d.account_key, coalesce(a.nickname, m.display_name), ? FROM registered_devices d JOIN members m ON m.id = d.member_id LEFT JOIN passkey_accounts a ON a.member_id = m.id WHERE d.member_id = ?", time.Now().Unix(), id); err != nil {
+	var nickname, root string
+	err := tx.QueryRowContext(ctx, `SELECT a.nickname, coalesce(i.account_key, '')
+		FROM passkey_accounts a LEFT JOIN member_identities i ON i.member_id=a.member_id
+		WHERE a.member_id=?`, id).Scan(&nickname, &root)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE members SET enabled = 0, login_id = '', credential_expires_at = 0 WHERE id = ?", id); err != nil {
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
+		VALUES('account',?,?,?,?,?) ON CONFLICT(kind,subject) DO NOTHING`, id, id, root, nickname, now.Unix()); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM identity_setups WHERE member_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
+		SELECT 'device',device_key,member_id,account_key,?,? FROM registered_devices WHERE member_id=?
+		ON CONFLICT(kind,subject) DO NOTHING`, nickname, now.Unix(), id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM client_authorizations WHERE member_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE members SET enabled=0, login_id='', credential_expires_at=0, updated_at=? WHERE id=?", now.Format(time.RFC3339), id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM identity_setups WHERE member_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM client_authorizations WHERE member_id=?", id); err != nil {
+		return err
+	}
+	if err := revokeDeviceAuthorizations(ctx, tx, id); err != nil {
 		return err
 	}
 	return clearBrowserSessions(ctx, tx, id)
@@ -220,8 +250,8 @@ func (s *Store) RevokeDevice(ctx context.Context, member Member, key string, che
 	return s.revokeDevice(ctx, member, key, confirmedRoot, false)
 }
 
-func (s *Store) AdminRevokeDevice(ctx context.Context, key string) error {
-	return s.revokeDevice(ctx, Member{}, key, "", true)
+func (s *Store) AdminRevokeDevice(ctx context.Context, memberID, key string) error {
+	return s.revokeDevice(ctx, Member{ID: memberID}, key, "", true)
 }
 
 func (s *Store) revokeDevice(ctx context.Context, member Member, key, confirmedRoot string, admin bool) error {
@@ -230,27 +260,27 @@ func (s *Store) revokeDevice(ctx context.Context, member Member, key, confirmedR
 		return err
 	}
 	defer tx.Rollback()
-	var owner, root, username string
-	err = tx.QueryRowContext(ctx, "SELECT d.member_id, d.account_key, coalesce(a.nickname, m.display_name) FROM registered_devices d JOIN members m ON m.id = d.member_id LEFT JOIN passkey_accounts a ON a.member_id = m.id WHERE d.device_key = ?", key).Scan(&owner, &root, &username)
+	var root, username, loginID string
+	var data []byte
+	err = tx.QueryRowContext(ctx, `SELECT d.account_key, a.nickname, i.login_id, i.device_identity
+		FROM registered_devices d JOIN passkey_accounts a ON a.member_id=d.member_id
+		JOIN member_identities i ON i.member_id=d.member_id
+		WHERE d.member_id=? AND d.device_key=?`, member.ID, key).Scan(&root, &username, &loginID, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
+	var current identity.Device
+	if json.Unmarshal(data, &current) != nil || current.LeafKey() == "" {
+		return ErrDeviceIdentity
+	}
 	if !admin {
-		if owner != member.ID {
-			return ErrNotFound
-		}
-		if err = activeSocialMember(ctx, tx, member); err != nil {
+		if err = activeLogin(ctx, tx, member); err != nil {
 			return err
 		}
-		var data []byte
-		var current identity.Device
-		if err = tx.QueryRowContext(ctx, "SELECT device_identity FROM member_identities WHERE member_id = ? AND login_id = ?", member.ID, member.LoginID).Scan(&data); err != nil {
-			return ErrDeviceIdentity
-		}
-		if json.Unmarshal(data, &current) != nil {
+		if member.LoginID != loginID {
 			return ErrDeviceIdentity
 		}
 		if current.LeafKey() == key {
@@ -260,49 +290,48 @@ func (s *Store) revokeDevice(ctx context.Context, member Member, key, confirmedR
 			return ErrDeviceIdentity
 		}
 	}
-	devices, err := validDeviceCount(ctx, tx, owner, key)
+	remaining, err := hasOtherDevice(ctx, tx, member.ID, key)
 	if err != nil {
 		return err
 	}
-	if !admin && devices == 0 {
-		return ErrLastDevice
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO identity_blacklist(kind, subject, account_id, account_key, username, created_at) VALUES('device', ?, ?, ?, ?, ?)", key, owner, root, username, time.Now().Unix()); err != nil {
-		return err
-	}
-	var data []byte
-	var current identity.Device
-	if tx.QueryRowContext(ctx, "SELECT device_identity FROM member_identities WHERE member_id = ?", owner).Scan(&data) == nil && json.Unmarshal(data, &current) == nil && current.LeafKey() == key {
-		if _, err = tx.ExecContext(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE id = ?", owner); err != nil {
+	if !remaining {
+		if !admin {
+			return ErrLastDevice
+		}
+		if err := blacklistAccount(ctx, tx, member.ID); err != nil {
 			return err
 		}
-	}
-	if admin && devices == 0 {
-		if err = blacklistAccount(ctx, tx, owner); err != nil {
+	} else {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
+			VALUES('device',?,?,?,?,?) ON CONFLICT(kind,subject) DO NOTHING`, key, member.ID, root, username, time.Now().Unix()); err != nil {
 			return err
 		}
+		if current.LeafKey() == key {
+			if _, err := tx.ExecContext(ctx, "UPDATE members SET login_id='', credential_expires_at=0 WHERE id=?", member.ID); err != nil {
+				return err
+			}
+		}
 	}
-	return s.commitChange(tx, "member/"+owner)
+	return s.commitChange(tx, "member/"+member.ID)
 }
 
-func validDeviceCount(ctx context.Context, tx *sql.Tx, owner, except string) (int, error) {
+func hasOtherDevice(ctx context.Context, tx *sql.Tx, owner, except string) (bool, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT document FROM registered_devices d WHERE member_id = ? AND device_key != ? AND NOT EXISTS(SELECT 1 FROM identity_blacklist b WHERE b.kind = 'device' AND b.subject = d.device_key)", owner, except)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	defer rows.Close()
-	count := 0
 	for rows.Next() {
 		var data []byte
 		var d identity.Device
 		if err = rows.Scan(&data); err != nil {
-			return 0, err
+			return false, err
 		}
 		if json.Unmarshal(data, &d) == nil && d.Validate(time.Now()) == nil {
-			count++
+			return true, nil
 		}
 	}
-	return count, rows.Err()
+	return false, rows.Err()
 }
 
 func (s *Store) Blacklist(ctx context.Context) ([]BlacklistEntry, error) {

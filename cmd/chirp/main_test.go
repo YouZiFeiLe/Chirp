@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
@@ -22,7 +23,7 @@ func TestLocalBootstrapDoesNotRequireMediaOrPublicConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	id, _ := store.NewPasskeyID()
+	id := store.NewPasskeyID()
 	r, err := db.RegisterPasskey(context.Background(), store.PasskeyAccount{ID: id, Nickname: "Maintainer", CredentialID: []byte(id), CredentialJSON: []byte(`{}`)})
 	if err != nil {
 		t.Fatal(err)
@@ -46,8 +47,19 @@ func TestLocalBootstrapDoesNotRequireMediaOrPublicConfiguration(t *testing.T) {
 			t.Fatal("invalid command accepted", args)
 		}
 	}
+}
+
+func TestVersionReportsBothDatabaseFormats(t *testing.T) {
+	var out bytes.Buffer
 	if err := run([]string{"version"}, &out); err != nil {
 		t.Fatal(err)
+	}
+	var formats struct {
+		Business  int `json:"schema"`
+		Authority int `json:"authorization_schema"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &formats); err != nil || formats.Business != store.SchemaVersion || formats.Authority != authorization.SchemaVersion {
+		t.Fatalf("unexpected version output: %s (%v)", out.Bytes(), err)
 	}
 }
 

@@ -308,7 +308,7 @@ func (s *attachmentSession) start(t *transfer, dest string, auto bool) error {
 			s.discard(t)
 		}
 		if abandon {
-			_, _ = s.confirmCancel(t.ctx, t)
+			_ = s.confirmCancel(t.ctx, t)
 		}
 		if retryPause {
 			_ = t.control(t.ctx, "pause", nil)
@@ -398,9 +398,9 @@ func (s *attachmentSession) command(ctx context.Context, op string, a args) (any
 			s.mu.Unlock()
 			return nil, invalid
 		}
-		if t.completed && t.source != "" {
+		if t.completed {
 			s.mu.Unlock()
-			return obj{"completed": true}, nil
+			return nil, nil
 		}
 		t.cancelling = true
 		data := t.eventLocked()
@@ -413,7 +413,7 @@ func (s *attachmentSession) command(ctx context.Context, op string, a args) (any
 		if done != nil {
 			<-done
 		}
-		return s.confirmCancel(ctx, t)
+		return nil, s.confirmCancel(ctx, t)
 	case "download":
 		if !filepath.IsAbs(a.Path) || !filepath.IsLocal(filepath.Base(a.Path)) {
 			return nil, invalid
@@ -431,23 +431,23 @@ func (s *attachmentSession) command(ctx context.Context, op string, a args) (any
 		return nil, invalid
 	}
 }
-func (s *attachmentSession) confirmCancel(ctx context.Context, t *transfer) (any, error) {
+func (s *attachmentSession) confirmCancel(ctx context.Context, t *transfer) error {
 	t.controlMu.Lock()
 	defer t.controlMu.Unlock()
 	if t.source != "" && t.reservationAttempted {
 		var remote remoteFile
 		if err := t.control(ctx, "cancel", &remote); err != nil {
-			return nil, err
+			return err
 		}
 		if !t.identifies(remote) {
-			return nil, invalid
+			return invalid
 		}
 		s.apply(remote)
 		if remote.uploaded() {
-			return obj{"completed": true}, nil
+			return nil
 		}
 		if !remote.terminal() {
-			return nil, invalid
+			return invalid
 		}
 	}
 	s.mu.Lock()
@@ -458,7 +458,7 @@ func (s *attachmentSession) confirmCancel(ctx context.Context, t *transfer) (any
 	s.mu.Unlock()
 	s.report("transfer", data)
 	s.discard(t)
-	return obj{"removed": true}, nil
+	return nil
 }
 
 func (s *attachmentSession) export(t *transfer, dest string) error {

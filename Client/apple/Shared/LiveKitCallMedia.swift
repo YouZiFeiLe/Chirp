@@ -13,7 +13,6 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     private var closed = false
     private var mediaReady = false
     private var keyLifetime: UInt64 = 0
-    var supportsSmoothRotation: Bool { true }
     private var changingMembership = false
     private var identities = Set<String>()
     private var gate = CallMediaGate()
@@ -145,9 +144,6 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         try await releaseMicrophone()
     }
 
-    func installKeys(_ native: MLSClient, members: [MLSPeer]) async throws {
-        try await installKeys(native, members: members, firstSlot: 0)
-    }
     func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws {
         try check()
         keyLifetime &+= 1
@@ -737,10 +733,10 @@ extension CallDependencies {
     }
 
     static func liveKit(identity: DeviceIdentityStore) -> CallDependencies {
-        return CallDependencies(identity: identity, supportsSmoothJoin: true, validateRoomIdentity: { login, roomID in
+        return CallDependencies(identity: identity, validateRoomIdentity: { login, roomID in
             let device = try identity.requireDevice()
             guard login.deviceIdentity == device else { throw V5IdentityError.wrongDevice }
-            try V5RoomPolicy.mutual(origin: ServerAddress.identityOrigin(login.connection.passkeyOrigin), roomID: roomID).allows(device)
+            guard VoiceRooms.validID(roomID) else { throw ClientFailure(.invalidAdmission) }
         }, prepare: {
             guard Room.chirpNoExternalICEServers, Room.chirpLocalMicrophoneIntent else { throw ClientFailure(.secureTransportMissing) }
             try Task.checkCancellation()

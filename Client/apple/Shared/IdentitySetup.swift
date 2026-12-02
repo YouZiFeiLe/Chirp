@@ -48,9 +48,6 @@ final class IdentitySetupController {
     #endif
     var password = ""
     var confirmation = ""
-    var enrollmentRequest = ""
-    var approvalCode = ""
-    var approvalFingerprint = ""
     var clock = BackupConfirmationClock()
     private let identity: DeviceIdentityStore
     private let storage: PendingIdentityStorage
@@ -63,12 +60,11 @@ final class IdentitySetupController {
     private var verifiedFileDigest: String?
     private var enrollment: DeviceIdentityStore?
     private var existingDeviceRejected = false
-    var onComplete: (@MainActor (ClientSession, SavedLogin?) -> Void)?
+    var onComplete: (@MainActor (ClientSession, SavedLogin) -> Void)?
     var scope: String { authentication.map { $0.origin + "|" + $0.accountID } ?? "" }
     var isPresented: Bool { step != .idle }
     var filename: String { RecoveryFile.filename(username: authentication?.username ?? "identity") }
     var backupVerified: Bool { verifiedFileDigest != nil && verifiedFileDigest == pending?.digest }
-    var enrollmentDeviceFingerprint: String { (enrollment ?? identity).deviceFingerprint }
 
     init(identity: DeviceIdentityStore, storage: PendingIdentityStorage = PendingIdentityStorage(), configuration: URLSessionConfiguration? = nil,
          requireClock: @escaping @MainActor () throws -> Void) {
@@ -81,8 +77,9 @@ final class IdentitySetupController {
               authentication.expiresAt > Int64(Date().timeIntervalSince1970), authentication.expiresAt <= Int64(Date().timeIntervalSince1970) + 301 else { throw V5IdentityError.invalid }
         pairing?.stop(); pairing = nil; pairingActivationAttempted = false
         self.authentication = authentication; self.connection = connection; self.verifier = verifier; failure = nil
-        enrollment = nil; existingDeviceRejected = false; enrollmentRequest = ""; approvalCode = ""; approvalFingerprint = ""
+        enrollment = nil; existingDeviceRejected = false
         try identity.select(origin: authentication.origin, accountID: authentication.accountID)
+        guard !authentication.accountKey.isEmpty || !identity.isBound else { throw V5IdentityError.changed }
         pending = try storage.load(scope)
         if let pending {
             guard pending.origin == authentication.origin, pending.accountID == authentication.accountID else { throw V5IdentityError.changed }
@@ -107,10 +104,6 @@ final class IdentitySetupController {
             }
             step = .authorize
             enrollment = candidate
-            if candidate.device == nil {
-                enrollmentRequest = try candidate.enrollmentRequest()
-                try identity.saveEnrollmentCandidate(candidate)
-            }
             return
         }
         // Only an authenticated, still-unbound account can create a new root.
@@ -129,6 +122,7 @@ final class IdentitySetupController {
             body: JSONEncoder().encode(Request(setup_token: authentication.token, code_verifier: verifier, device: (candidate ?? identity).requireDevice())), configuration: configuration)
         guard self.authentication?.token == authentication.token else { throw CancellationError() }
         try requireClock()
+        guard result.challenge.range(of: #"^[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil else { throw V5IdentityError.invalid }
         challenge = result.challenge
     }
     func saveEncryptedFile() async {
@@ -136,7 +130,7 @@ final class IdentitySetupController {
             guard let authentication, let rootSeed, let device = identity.device else { throw V5IdentityError.invalid }
             let payload = RecoveryPayload(rootSeed: rootSeed.base64EncodedString(), rootPublicKey: device.accountKey,
                 serviceOrigin: authentication.origin, accountID: authentication.accountID, username: authentication.username,
-                createdAt: ISO8601DateFormatter().string(from: Date()), sourcePlatform: RecoveryFile.platform)
+                createdAt: Date().ISO8601Format(), sourcePlatform: RecoveryFile.platform)
             let file = try await RecoveryFile.encrypt(payload, password: password, confirmation: confirmation)
             guard self.authentication?.token == authentication.token else { throw CancellationError() }
             let record = PendingIdentitySetup(origin: authentication.origin, accountID: authentication.accountID, rootKey: device.accountKey, device: device, file: file)
@@ -160,12 +154,10 @@ final class IdentitySetupController {
             if record.confirmedDigest == record.digest { try await finish() } else { step = .password }
         }
     }
-    func exported(success: Bool, expectedScope: String? = nil, expectedDigest: String? = nil) {
+    func exported(_ record: PendingIdentitySetup) {
         do {
-            guard var value = pending,
-                  expectedScope == nil || expectedScope == scope,
-                  expectedDigest == nil || expectedDigest == value.digest else { return }
-            value.exported = success; value.confirmedDigest = nil
+            guard var value = pending, record.scope == scope, record.file == value.file else { return }
+            value.exported = true; value.confirmedDigest = nil
             try storage.save(value, scope: scope); pending = value
         } catch { failure = error.localizedDescription }
     }
@@ -203,21 +195,12 @@ final class IdentitySetupController {
         await perform {
             verifiedFileDigest = nil
             guard let authentication, let pending else { throw V5IdentityError.invalid }
+            guard file == pending.file else { throw IdentitySetupError.invalid("请选择本次身份设置导出的恢复文件。") }
             let payload = try await RecoveryFile.decrypt(file, password: password)
             guard self.authentication?.token == authentication.token else { throw CancellationError() }
             try payload.validate(origin: authentication.origin, accountID: authentication.accountID, root: pending.rootKey)
             verifiedFileDigest = pending.digest; password = ""
         }
-    }
-    func prepareEnrollment() {
-        do {
-            try requireClock()
-            guard !busy, step == .authorize, authentication?.accountKey.isEmpty == false else { return }
-            let candidate = try identity.enrollmentCandidate()
-            enrollmentRequest = try candidate.prepareNewDeviceEnrollment()
-            try identity.saveEnrollmentCandidate(candidate); enrollment = candidate
-            approvalCode = ""; approvalFingerprint = ""; existingDeviceRejected = false
-        } catch { failure = error.localizedDescription }
     }
     func startPairing() async {
         await perform {
@@ -258,22 +241,13 @@ final class IdentitySetupController {
         }
     }
     func stopPairing() { pairing?.stop(); pairing = nil; pairingActivationAttempted = false }
-    func acceptApproval() async {
-        await perform {
-            guard step == .authorize, let authentication, !authentication.accountKey.isEmpty, let enrollment else { throw V5IdentityError.invalid }
-            try enrollment.acceptDeviceApproval(approvalCode, expectedFingerprint: approvalFingerprint, expectedAccountKey: authentication.accountKey)
-            try identity.saveEnrollmentCandidate(enrollment)
-            try await finish()
-        }
-    }
     private func finish() async throws {
         try requireClock()
         guard let authentication, let connection else { throw V5IdentityError.invalid }
         let signingIdentity = enrollment ?? identity
         let expectedScope = scope
         if authentication.accountKey.isEmpty || pending != nil {
-            guard var value = pending, value.confirmedDigest == value.digest else { throw IdentitySetupError.invalid("请先保存恢复文件并完成二次确认。") }
-            value.submissionStarted = true; try storage.save(value, scope: scope); pending = value
+            guard let value = pending, value.exported, value.confirmedDigest == value.digest else { throw IdentitySetupError.invalid("请先保存恢复文件并完成二次确认。") }
         }
         try await bindChallenge(using: signingIdentity)
         try requireClock()
@@ -287,11 +261,12 @@ final class IdentitySetupController {
         try requireClock()
         let session = try ClientSession(response: response, connection: connection, expectedDevice: device)
         guard session.member.id == authentication.accountID else { throw V5IdentityError.wrongDevice }
+        guard let savedLogin = SavedLogin(session: session, token: response.resumeToken) else { throw ClientFailure(.invalidLoginSession) }
         if signingIdentity === identity { try identity.markBound() }
         else { try identity.activateEnrollmentCandidate(signingIdentity) }
         try storage.remove(scope); pending = nil; step = .idle; enrollment = nil; pairing = nil
         password = ""; confirmation = ""; verifier = ""; rootSeed = nil; self.authentication = nil
-        onComplete?(session, SavedLogin(session: session, token: response.resumeToken))
+        onComplete?(session, savedLogin)
     }
     func cancel() { stopPairing(); rootSeed = nil; password = ""; confirmation = ""; verifier = ""; authentication = nil; connection = nil; enrollment = nil; step = .idle }
     func reset() throws { cancel(); pending = nil; try storage.clear() }
@@ -328,7 +303,7 @@ final class IdentitySetupController {
             setup.password = "Chirp recovery preview password"
             setup.confirmation = setup.password
             await setup.saveEncryptedFile()
-            if saved || step == .confirmation { setup.exported(success: true) }
+            if saved || step == .confirmation, let record = setup.pending { setup.exported(record) }
         }
         setup.step = step
         return setup

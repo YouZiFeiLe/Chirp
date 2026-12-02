@@ -47,20 +47,21 @@ func TestImportedPairingWithSignedOutIssuer(t *testing.T) {
 	member := old.session.Member.ID
 	_, err := old.handle(f.ctx, command{Op: "logout"})
 	ok(t, err)
-	if old.session != nil || len(old.savedIssuers()) != 1 || old.savedIssuers()[0]["id"] != member {
+	saved := old.savedAccounts()
+	if old.session != nil || len(saved) != 1 || saved[0]["id"] != member || saved[0]["canApprove"] != true {
 		t.Fatal("saved approving identity unavailable")
 	}
-	start := func() (*engine, string) {
+	start := func() (*engine, string, string) {
 		fresh, _ := f.client(t)
 		if f.exchange(t, fresh, a, false)["step"] != "recover" {
 			t.Fatal("expected enrollment")
 		}
-		s, err := fresh.devicePair(f.ctx, "pairNew", args{})
+		s, err := fresh.devicePair(f.ctx, "pairNew", args{ID: fresh.flow.state})
 		ok(t, err)
 		if s.(obj)["expires"] != fresh.pairing.req.ExpiresAt {
 			t.Fatal("the pairing countdown must use the signed request's expiration")
 		}
-		qr := s.(obj)["code"].(string)
+		id, qr := s.(obj)["id"].(string), s.(obj)["code"].(string)
 		for _, check := range []struct {
 			origin string
 			offset time.Duration
@@ -86,10 +87,10 @@ func TestImportedPairingWithSignedOutIssuer(t *testing.T) {
 		}
 		_, err = old.devicePair(f.ctx, "pairOld", args{ID: member, Code: qr, Action: "import"})
 		ok(t, err)
-		s, err = fresh.devicePair(f.ctx, "pairPoll", args{})
+		s, err = fresh.devicePair(f.ctx, "pairPoll", args{ID: id})
 		ok(t, err)
 		d := s.(obj)["digits"].([]int)
-		s, err = old.devicePair(f.ctx, "pairPoll", args{})
+		s, err = old.devicePair(f.ctx, "pairPoll", args{ID: id})
 		ok(t, err)
 		if _, leaked := s.(obj)["digits"]; leaked || s.(obj)["ready"] != true {
 			t.Fatal("imported request exposed the expected digits or failed to become ready")
@@ -97,41 +98,43 @@ func TestImportedPairingWithSignedOutIssuer(t *testing.T) {
 		if s.(obj)["expires"] != fresh.pairing.req.ExpiresAt {
 			t.Fatal("the approving device must show the same expiration")
 		}
-		return fresh, fmt.Sprintf("%04d-%04d %04d", d[0], d[1], d[2])
+		return fresh, id, fmt.Sprintf("%04d-%04d %04d", d[0], d[1], d[2])
 	}
-	fresh, correct := start()
+	fresh, id, correct := start()
 	for range 2 {
-		if _, err = old.devicePair(f.ctx, "pairCheckCode", args{Code: "000"}); err == nil || err.Error() != "PAIRING_CODE_MISMATCH" {
+		if _, err = old.devicePair(f.ctx, "pairCheckCode", args{ID: id, Code: "000"}); err == nil || err.Error() != "PAIRING_CODE_MISMATCH" {
 			t.Fatal(err)
 		}
 	}
-	_, err = old.devicePair(f.ctx, "pairCheckCode", args{Code: correct})
+	_, err = old.devicePair(f.ctx, "pairCheckCode", args{ID: id, Code: correct})
 	ok(t, err)
 	if old.pairing.local {
 		t.Fatal("checking the numbers confirmed the old device before user consent")
 	}
-	_, err = fresh.devicePair(f.ctx, "pairConfirm", args{})
+	_, err = fresh.devicePair(f.ctx, "pairConfirm", args{ID: id})
 	ok(t, err)
-	_, err = old.devicePair(f.ctx, "pairConfirm", args{Enabled: true})
+	_, err = old.devicePair(f.ctx, "pairConfirm", args{ID: id, Enabled: true})
 	ok(t, err)
-	last, err := fresh.devicePair(f.ctx, "pairPoll", args{})
+	approved, err := fresh.devicePair(f.ctx, "pairPoll", args{ID: id})
+	ok(t, err)
+	last, err := fresh.devicePair(f.ctx, "finishPair", args{ID: approved.(obj)["id"].(string)})
 	ok(t, err)
 	if last.(obj)["step"] != "signedIn" || old.session != nil {
 		t.Fatal("the saved issuer did not complete pairing while signed out")
 	}
-	other, _ := start()
+	other, id, _ := start()
 	for range 3 {
-		_, err = old.devicePair(f.ctx, "pairCheckCode", args{Code: "１２３４"})
+		_, err = old.devicePair(f.ctx, "pairCheckCode", args{ID: id, Code: "１２３４"})
 	}
 	if err == nil || err.Error() != "PAIRING_ATTEMPTS_EXHAUSTED" || old.pairing != nil {
 		t.Fatal("three mismatches did not end the request", err)
 	}
-	if _, err = other.devicePair(f.ctx, "pairPoll", args{}); err == nil {
+	if _, err = other.devicePair(f.ctx, "pairPoll", args{ID: id}); err == nil {
 		t.Fatal("the new device still accepted the cancelled request")
 	}
-	expired, _ := start()
+	expired, id, _ := start()
 	expired.pairing.until = ticks()
-	if _, err = expired.devicePair(f.ctx, "pairPoll", args{}); err == nil || err.Error() != "DEVICE_PAIRING_EXPIRED" {
+	if _, err = expired.devicePair(f.ctx, "pairPoll", args{ID: id}); err == nil || err.Error() != "DEVICE_PAIRING_EXPIRED" {
 		t.Fatal("an expired request must be distinguishable from a mismatched code", err)
 	}
 }
@@ -171,7 +174,7 @@ func TestOfflineUntrustRebasesOnConcurrentSignedHistory(t *testing.T) {
 	backup := f.enroll(t, first, a, false)
 	second, _ := f.client(t)
 	f.exchange(t, second, a, false)
-	_, err := second.recover(f.ctx, backup, password, false)
+	_, err := second.recover(f.ctx, backup, password)
 	ok(t, err)
 	root, peerKey := b64(random(32)), b64(random(32))
 	ok(t, second.social(f.ctx, "trust", "member_peer", root, peerKey, "Peer"))
@@ -221,7 +224,7 @@ func TestDeviceListAndRevocationUseSignedHistory(t *testing.T) {
 	backup := f.enroll(t, one, a, false)
 	two, _ := f.client(t)
 	f.exchange(t, two, a, false)
-	_, err := two.recover(f.ctx, backup, password, false)
+	_, err := two.recover(f.ctx, backup, password)
 	ok(t, err)
 	key := one.session.Device.LeafKey()
 	f.mux.HandleFunc("/v1/identity/devices", func(w http.ResponseWriter, _ *http.Request) {
@@ -262,7 +265,7 @@ func TestDeviceListAndRevocationUseSignedHistory(t *testing.T) {
 		t.Fatal("out-of-room revocation went undetected", err)
 	}
 	one.reset(f.ctx)
-	if len(one.savedIssuers()) != 0 {
+	if slices.ContainsFunc(one.savedAccounts(), func(a obj) bool { return a["canApprove"] == true }) {
 		t.Fatal("a revoked local identity was still offered for pairing")
 	}
 }
@@ -360,7 +363,7 @@ func TestResumeUsesConfirmedCandidateBeforeOldDevice(t *testing.T) {
 	backup := f.enroll(t, old, a, false)
 	recovered, _ := f.client(t)
 	f.exchange(t, recovered, a, false)
-	_, err := recovered.recover(f.ctx, backup, password, false)
+	_, err := recovered.recover(f.ctx, backup, password)
 	ok(t, err)
 	candidate := recovered.account.Active
 	old.account.Candidate = candidate
@@ -380,6 +383,16 @@ func TestPhoneClaimRetriesAndIgnoresSupersededAttempts(t *testing.T) {
 	id := start["id"].(string)
 	if start["expires"] != e.flow.expires || id == "" {
 		t.Fatal("missing countdown or attempt identifier")
+	}
+	for _, op := range []string{"exchange", "backup", "recover", "finishPhone"} {
+		if _, err := e.handle(f.ctx, command{Op: op}); err == nil || err.Error() != "LOGIN_EXPIRED" {
+			t.Fatal("accepted an unbound login command", op, err)
+		}
+	}
+	_, err = e.handle(f.ctx, command{Op: "cancelLogin"})
+	ok(t, err)
+	if e.flow == nil || e.flow.state != id {
+		t.Fatal("unbound cancellation ended the login")
 	}
 	c := command{Op: "pollPhone", Args: args{ID: id}}
 	pollURL, err := url.Parse(e.conn.endpoints.DevicePollURL)

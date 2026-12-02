@@ -42,9 +42,7 @@ func (s *Store) ReserveRoom(ctx context.Context, m Member, room string, seq, rev
 		a.ExpiresAt = until
 		return a, tx.Commit()
 	}
-	if a.EntryID, err = randomID("entry_", 24); err != nil {
-		return a, err
-	}
+	a.EntryID = randomID("entry_", 24)
 	_, err = tx.ExecContext(ctx, `INSERT INTO room_join_reservations(member_id,login_id,room_id,entry_id,join_sequence,password_revision,expires_at) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(member_id) DO UPDATE SET login_id=excluded.login_id,room_id=excluded.room_id,entry_id=excluded.entry_id,join_sequence=excluded.join_sequence,password_revision=excluded.password_revision,expires_at=excluded.expires_at`, m.ID, m.LoginID, room, a.EntryID, seq, revision, a.ExpiresAt)
 	if err != nil {

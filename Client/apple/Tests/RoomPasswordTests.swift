@@ -41,6 +41,7 @@ private final class AdmissionURLProtocol: URLProtocol, @unchecked Sendable {
 
 private func passwordTestLogin() throws -> ClientSession {
     try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "device_identity": fixtureDeviceJSON(),
         "member": ["id": "member_test", "display_name": "Oliver"],
         "credential": "chirp_" + String(repeating: "c", count: 43),
         "participant_identity": "member_test.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600
@@ -143,7 +144,7 @@ private func passwordTestLogin() throws -> ClientSession {
     }
 }
 
-// Opt-in only: scripts/test-client-admission.py supplies disposable loopback credentials.
+// scripts/test-apple-api.py admission supplies disposable loopback credentials.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CHIRP_PASSWORD_TEST_URL"] != nil))
 func roomPasswordAdmissionIntegration() async throws {
     let env = ProcessInfo.processInfo.environment
@@ -156,7 +157,7 @@ func roomPasswordAdmissionIntegration() async throws {
     let roomID = try #require(env["CHIRP_PASSWORD_TEST_ROOM"])
     let api = APIClient(baseURL: url, credential: login.credential); defer { api.close() }
     // Exercise the production Swift decoders and authenticated event transport
-    // against the actual container API, in addition to admission mutations.
+    // against the loopback Go API, in addition to admission mutations.
     let publicState = try await api.state().validated(defaultRoomID: login.connection.defaultRoomID)
     #expect(publicState.members.contains { $0.id == login.member.id })
     let source = ClientStateSource.live(login), stream = source.connect()
@@ -183,5 +184,11 @@ func roomPasswordAdmissionIntegration() async throws {
     let retry = try await api.authorizeRoom(roomID: roomID, sequence: 2, login: login, password: password)
     #expect(retry.entryID == second.entryID)
     try await api.leave(second.admission)
-    try await verifyAudioTakeoverRevokesAdmission(login: login)
+}
+
+private extension APIClient {
+    func authorizeRoom(roomID: String, sequence: Int64, login: ClientSession, password: String?) async throws -> JoinResponse {
+        let proof = try await preflight(roomID: roomID, sequence: sequence, password: password)
+        return try await completeJoin(proof, roomID: roomID, sequence: sequence, login: login)
+    }
 }

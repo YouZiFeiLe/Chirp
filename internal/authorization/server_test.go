@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +17,26 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
 
-const blobTable = "CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL)"
+func TestRequestsRequireOneUnambiguousBoundedObject(t *testing.T) {
+	t.Parallel()
+	s := openAuthority(t, filepath.Join(t.TempDir(), "auth.db"))
+	for _, test := range []struct{ name, body string }{
+		{"empty", ""},
+		{"null", "null"},
+		{"multiple", "{} {}"},
+		{"case alias", `{"Origin":""}`},
+		{"duplicate", `{"origin":"","origin":""}`},
+		{"oversized", "{}" + strings.Repeat(" ", 64<<10)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v5/append", strings.NewReader(test.body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("HTTP %d, want 400", w.Code)
+			}
+		})
+	}
+}
 
 func TestSignedSnapshotsBindChallengeOriginCompleteHistoryAndPersist(t *testing.T) {
 	t.Parallel()
@@ -102,7 +122,7 @@ func TestPrivateSocialBodiesRequireActiveOwnerProof(t *testing.T) {
 		t.Fatal("enroll")
 	}
 	account, _ := s.account(t.Context(), owner.Device.AccountKey)
-	state, _ := Replay(testOrigin, account)
+	state, _ := replay(account)
 	social := identity.SocialEvent{Origin: testOrigin, AccountID: "private-owner", Version: 1, Operation: "friend", FriendID: "private-friend", FriendKey: owner.Device.AccountKey, Name: "Private contact name", Signer: owner.Device}
 	social.Signature = identity.Sign(owner.Key, social.Message())
 	event := signedEvent(state, owner, "social", "", &social)
@@ -165,7 +185,7 @@ func TestPrivateSocialBodiesRequireActiveOwnerProof(t *testing.T) {
 	stale.Signature = identity.Sign(owner.Key, stale.Message())
 	snapshot(stale, 403)
 	account, _ = s.account(t.Context(), owner.Device.AccountKey)
-	state, _ = Replay(testOrigin, account)
+	state, _ = replay(account)
 	if appendStatus(t, s, signedEvent(state, owner, "revoke", owner.Device.LeafKey(), nil)) != 204 {
 		t.Fatal("revoke")
 	}

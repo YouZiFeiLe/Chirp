@@ -19,21 +19,15 @@ func TestDeviceAuthorizationClaimAndSessionReplacement(t *testing.T) {
 	ctx := context.Background()
 	account := approvedAccount(t, db)
 	client, verifier := clientAuthorization()
-	code, err := db.CreateClientAuthorization(ctx, account, account.CredentialJSON, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous, err := db.ExchangeClientAuthorization(ctx, code, verifier, ClientID, ClientRedirectURI, mac, testidentity.New("existing-login-fixture").Login(ClientID, code, verifier))
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := testidentity.New("device-login")
+	previous := activateIdentity(t, db, account, key)
 	// Use a distinct timestamp so an accidental phone-side update cannot pass
 	// merely because both operations happened within the same second.
 	previous.Member.LastLoginAt = "2026-10-17T00:00:00Z"
-	if _, err = db.db.Exec("UPDATE members SET last_login_at = ? WHERE id = ?", previous.Member.LastLoginAt, previous.Member.ID); err != nil {
+	if _, err := db.db.Exec("UPDATE members SET last_login_at = ? WHERE id = ?", previous.Member.LastLoginAt, previous.Member.ID); err != nil {
 		t.Fatal(err)
 	}
-	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, ClientID)
+	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, AppleClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,10 +38,10 @@ func TestDeviceAuthorizationClaimAndSessionReplacement(t *testing.T) {
 	if _, err = db.ConsumePasskeyCeremony(ctx, device.RequestID, "login"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("QR/browser namespaces overlap", err)
 	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); !errors.Is(err, ErrDeviceAuthorizationPending) {
+	if _, err = db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true); !errors.Is(err, ErrDeviceAuthorizationPending) {
 		t.Fatal("not pending", err)
 	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, strings.Repeat("x", 43), mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, strings.Repeat("x", 43))); !errors.Is(err, ErrInvalidDeviceAuthorization) {
+	if _, err = db.BeginIdentitySetup(ctx, device.RequestID, strings.Repeat("x", 43), AppleClientID, setupTestOrigin, mac, true); !errors.Is(err, ErrInvalidDeviceAuthorization) {
 		t.Fatal("incorrect verifier accepted", err)
 	}
 	if err = db.CancelDeviceAuthorization(ctx, device.RequestID, strings.Repeat("x", 43)); !errors.Is(err, ErrInvalidDeviceAuthorization) {
@@ -63,10 +57,17 @@ func TestDeviceAuthorizationClaimAndSessionReplacement(t *testing.T) {
 	if err = db.DeviceAuthorizationPending(ctx, device.RequestID); !errors.Is(err, ErrInvalidDeviceAuthorization) {
 		t.Fatal("approved QR accepted a second approval", err)
 	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, strings.Repeat("x", 43), mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, strings.Repeat("x", 43))); !errors.Is(err, ErrInvalidDeviceAuthorization) {
+	if _, err = db.BeginIdentitySetup(ctx, device.RequestID, strings.Repeat("x", 43), AppleClientID, setupTestOrigin, mac, true); !errors.Is(err, ErrInvalidDeviceAuthorization) {
 		t.Fatal("approved QR did not require private proof", err)
 	}
-	login, err := db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier))
+	setup, err := db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MemberByCredential(ctx, previous.Credential); err != nil {
+		t.Fatal("poll replaced login without an activation proof", err)
+	}
+	login, err := finishSetup(t, db, setup, verifier, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +80,7 @@ func TestDeviceAuthorizationClaimAndSessionReplacement(t *testing.T) {
 	if _, err = db.MemberByCredential(ctx, previous.Credential); !errors.Is(err, ErrNotFound) {
 		t.Fatal("claim did not replace old credential", err)
 	}
-	if allowed, err := db.ParticipantAllowed(ctx, previous.Member.ParticipantIdentity()); err != nil || allowed {
-		t.Fatal("old voice session remains authorized", err)
-	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); !errors.Is(err, ErrInvalidDeviceAuthorization) {
+	if _, err = db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true); !errors.Is(err, ErrInvalidDeviceAuthorization) {
 		t.Fatal("QR claimed more than once", err)
 	}
 	if err = db.CancelDeviceAuthorization(ctx, device.RequestID, verifier); err != nil {
@@ -98,7 +96,7 @@ func TestDeviceAuthorizationExpiryCancellationAndRevocation(t *testing.T) {
 			ctx := context.Background()
 			account := approvedAccount(t, db)
 			client, verifier := clientAuthorization()
-			device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, ClientID)
+			device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, AppleClientID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +107,7 @@ func TestDeviceAuthorizationExpiryCancellationAndRevocation(t *testing.T) {
 				if err = db.ApproveDeviceAuthorization(ctx, device.RequestID, account, []byte(`{"counter":1}`)); !errors.Is(err, ErrPasskeyChanged) {
 					t.Fatal("stale Passkey write accepted", err)
 				}
-				if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); !errors.Is(err, ErrDeviceAuthorizationPending) {
+				if _, err = db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true); !errors.Is(err, ErrDeviceAuthorizationPending) {
 					t.Fatal("failed signature update authorized the QR", err)
 				}
 				return
@@ -154,36 +152,35 @@ func TestDeviceAuthorizationExpiryCancellationAndRevocation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); err == nil {
+			if _, err = db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true); err == nil {
 				t.Fatal("invalidated QR issued a credential")
 			}
 		})
 	}
 }
 
-func TestLegacyDeviceAuthorizationRemainsAppleOnly(t *testing.T) {
+func TestDeviceAuthorizationRequiresClientBinding(t *testing.T) {
 	db := openTestStore(t)
-	mac := latestTestClient(t, db, "macos")
-	ctx := context.Background()
+	ctx := t.Context()
 	client, verifier := clientAuthorization()
-	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, ClientID)
+	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, AppleClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := json.Marshal(deviceAuthorizationState{
-		Purpose: deviceAuthorizationPurpose, CodeChallenge: client.CodeChallenge,
-	})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := db.BeginIdentitySetup(ctx, device.RequestID, verifier, WindowsClientID, setupTestOrigin, latestTestClient(t, db, WindowsClientPlatform), true); !errors.Is(err, ErrInvalidDeviceAuthorization) {
+		t.Fatal("request accepted by another client", err)
 	}
-	if _, err = db.db.Exec("UPDATE passkey_ceremonies SET payload = ? WHERE token_hash = ?", payload, tokenHash(deviceAuthorizationKey(device.RequestID))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, latestTestClient(t, db, WindowsClientPlatform), testidentity.New("existing-login-fixture").Login(WindowsClientID, device.RequestID, verifier)); !errors.Is(err, ErrInvalidDeviceAuthorization) {
-		t.Fatal("Windows claimed a legacy Apple request", err)
-	}
-	if _, err = db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier)); !errors.Is(err, ErrDeviceAuthorizationPending) {
-		t.Fatal("legacy Apple request became unusable", err)
+	for _, id := range []string{"", "unknown"} {
+		payload, err := json.Marshal(deviceAuthorizationState{Purpose: deviceAuthorizationPurpose, CodeChallenge: client.CodeChallenge, ClientID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.db.ExecContext(ctx, "UPDATE passkey_ceremonies SET payload = ? WHERE token_hash = ?", payload, tokenHash(deviceAuthorizationKey(device.RequestID))); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.DeviceAuthorizationPending(ctx, device.RequestID); !errors.Is(err, ErrInvalidDeviceAuthorization) {
+			t.Fatal("accepted request without valid client binding", err)
+		}
 	}
 }
 
@@ -193,7 +190,7 @@ func TestDeviceAuthorizationSingleClaimAcrossConnections(t *testing.T) {
 	ctx := context.Background()
 	account := approvedAccount(t, db)
 	client, verifier := clientAuthorization()
-	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, ClientID)
+	device, err := db.BeginDeviceAuthorization(ctx, client.CodeChallenge, AppleClientID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +201,7 @@ func TestDeviceAuthorizationSingleClaimAcrossConnections(t *testing.T) {
 	var group sync.WaitGroup
 	for range 12 {
 		group.Go(func() {
-			_, err := db.PollDeviceAuthorization(ctx, device.RequestID, verifier, mac, testidentity.New("existing-login-fixture").Login(ClientID, device.RequestID, verifier))
+			_, err := db.BeginIdentitySetup(ctx, device.RequestID, verifier, AppleClientID, setupTestOrigin, mac, true)
 			if err == nil {
 				successes.Add(1)
 			} else if !errors.Is(err, ErrInvalidDeviceAuthorization) {
@@ -214,6 +211,6 @@ func TestDeviceAuthorizationSingleClaimAcrossConnections(t *testing.T) {
 	}
 	group.Wait()
 	if successes.Load() != 1 {
-		t.Fatal("concurrent claims issued multiple credentials", successes.Load())
+		t.Fatal("concurrent claims issued multiple setup tokens", successes.Load())
 	}
 }

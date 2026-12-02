@@ -18,15 +18,17 @@ fn canonical_vectors_match_go_and_cryptokit() {
     let policy: identity::RoomPolicy = serde_json::from_value(v["policy"].clone()).unwrap();
     let binding: identity::EntryBinding = serde_json::from_value(v["binding"].clone()).unwrap();
     let offer: identity::RoundProof = serde_json::from_value(v["offer"].clone()).unwrap();
+    let ready: identity::ReadyProof = serde_json::from_value(v["ready"].clone()).unwrap();
     let now = v["now"].as_u64().unwrap();
     device.validate(now).unwrap();
-    policy.validate(now).unwrap();
+    policy.validate().unwrap();
     binding.validate(&policy, now).unwrap();
     for (name, message) in [
         ("certificate", device.certificates[0].message()),
         ("policy", policy.message()),
         ("binding", binding.message()),
         ("offer", offer.message()),
+        ("ready", ready.message()),
     ] {
         assert_eq!(B64.encode(message), v["messages"][name].as_str().unwrap());
     }
@@ -39,6 +41,7 @@ fn canonical_vectors_match_go_and_cryptokit() {
         assert_eq!(hash, v["hashes"][name].as_str().unwrap());
     }
     identity::verify(&binding.mls_key, &offer.signature, &offer.message()).unwrap();
+    identity::verify(&binding.mls_key, &ready.signature, &ready.message()).unwrap();
 }
 
 // Real V5 certificates and signatures are required by the production native
@@ -71,37 +74,20 @@ fn device(identity: &str) -> (ed25519_dalek::SigningKey, identity::Device) {
         },
     )
 }
-fn policy(clients: &[&mut Client]) -> identity::RoomPolicy {
-    use ed25519_dalek::Signer;
-    let (key, signer) = device(&clients[0].identity);
-    let mut members = clients
-        .iter()
-        .map(|c| device(&c.identity).1.account_key)
-        .collect::<Vec<_>>();
-    members.sort();
-    let mut policy = identity::RoomPolicy {
-        origin: "https://fixture.test".into(),
-        room_id: "friends".into(),
-        trust_id: identity::hash(b"test room"),
-        owner_key: signer.account_key.clone(),
-        version: 1,
-        previous_hash: String::new(),
-        members,
-        revoked_devices: vec![],
-        not_before: identity::now() - 1,
-        not_after: identity::now() + 1800,
-        signer,
-        signature: String::new(),
-    };
-    policy.signature = B64.encode(key.sign(&policy.message()).to_bytes());
-    policy
+#[test]
+fn room_context_rejects_owner_policies() {
+    let mut policy = identity::RoomPolicy::mutual("https://fixture.test:443", "friends");
+    policy.validate().unwrap();
+    policy.owner_key = device("owner").1.account_key;
+    assert!(policy.validate().is_err());
 }
+
 fn prepare(clients: &mut [&mut Client], group_id: &str, staged: bool) -> Vec<Peer> {
     use ed25519_dalek::Signer;
     let policy = if staged {
         clients[0].trust.clone().unwrap()
     } else {
-        policy(clients)
+        identity::RoomPolicy::mutual("https://fixture.test:443", "friends")
     };
     let mut peers = Vec::new();
     for client in clients.iter_mut() {
@@ -314,18 +300,8 @@ fn compromised_server_cannot_substitute_verified_keys_or_add_an_invisible_receiv
     )
     .is_err());
     assert!(a.media_key(&a.identity).is_err());
-    // Even a correctly self-signed attacker certificate cannot enter a pinned
-    // owner's whitelist. Renaming it to a verified routing identity is useless.
-    let legitimate = a.trust.clone().unwrap();
+    // A valid binding in the same room cannot expand the approved roster.
     let mut rogue = prepare(&mut [&mut hidden], "attack/1", false);
-    let binding = rogue[0].binding.as_mut().unwrap();
-    binding.origin = legitimate.origin.clone();
-    binding.room_id = legitimate.room_id.clone();
-    binding.trust_id = legitimate.trust_id.clone();
-    binding.policy_hash = legitimate.hash();
-    let (key, _) = device(&hidden.identity);
-    use ed25519_dalek::Signer;
-    binding.signature = B64.encode(key.sign(&binding.message()).to_bytes());
     let mut injected = peers.clone();
     injected.push(rogue.remove(0));
     assert!(request(
@@ -427,10 +403,146 @@ fn mutual_room_and_valid_certificates_do_not_replace_local_roster_approval() {
 #[test]
 fn media_export_stops_at_local_key_age_even_with_valid_identity() {
     let mut a = Client::new("a.login").unwrap();
+    a.clock.read_ns = || Ok(0);
     bootstrap(&mut [&mut a], "age/1");
+    a.clock.read_ns = || Ok(MEDIA_KEY_LIFETIME_NS - 1_000_000);
+    assert_eq!(request(&mut a, json!({"operation":"lifetime"})).unwrap()["milliseconds"], "1");
     assert!(a.media_key("a.login").is_ok());
-    a.created_at_ns = Some(continuous_ns().saturating_sub(120_000_000_000));
+    a.clock.read_ns = || Ok(MEDIA_KEY_LIFETIME_NS);
     assert!(a.authorized_until > identity::now());
     assert!(a.media_key("a.login").is_err());
     assert!(request(&mut a, json!({"operation":"lifetime"})).is_err());
+}
+
+#[test]
+fn create_and_join_require_a_valid_first_clock_read_in_both_rounds() {
+    let mut a = Client::new("a.login").unwrap();
+    let mut b = Client::new("b.login").unwrap();
+    for (staged, group_id) in [(false, "clock/1"), (true, "clock/1/key/1")] {
+        let members = public(&prepare(&mut [&mut a, &mut b], group_id, staged));
+        let create = json!({
+            "operation": if staged { "staged_create" } else { "create" },
+            "group_id": group_id, "members": members, "key_epoch": u64::from(staged),
+        });
+        let lifetime = json!({"operation": if staged { "staged_lifetime" } else { "lifetime" }});
+        a.clock.read_ns = || Err(CLOCK_UNAVAILABLE);
+        assert_eq!(request(&mut a, create.clone()), Err(CLOCK_UNAVAILABLE));
+        assert_eq!(request(&mut a, lifetime.clone()), Err("key not created"));
+        a.clock.read_ns = || Ok(10_000_000);
+        let created = request(&mut a, create).unwrap();
+
+        let join = json!({
+            "operation": if staged { "staged_join" } else { "join" },
+            "group_id": group_id, "members": members, "key_epoch": u64::from(staged),
+            "welcome": created["welcome"],
+        });
+        b.clock.read_ns = || Err(CLOCK_UNAVAILABLE);
+        assert_eq!(request(&mut b, join.clone()), Err(CLOCK_UNAVAILABLE));
+        assert_eq!(request(&mut b, lifetime.clone()), Err("key not created"));
+        b.clock.read_ns = || Ok(10_000_000);
+        // A complete Welcome arriving on retry still uses the first valid start.
+        let mut incomplete = join.clone();
+        incomplete["welcome"] = json!("");
+        assert_eq!(request(&mut b, incomplete), Err("welcome decoding failed"));
+        b.clock.read_ns = || Ok(11_000_000);
+        let joined = request(&mut b, join).unwrap();
+        assert_eq!(created["confirmation"], joined["confirmation"]);
+        assert_eq!(request(&mut a, lifetime.clone()).unwrap()["milliseconds"], "120000");
+        assert_eq!(request(&mut b, lifetime).unwrap()["milliseconds"], "119999");
+    }
+}
+
+#[test]
+fn a_clock_fault_retires_active_and_staged_keys_until_a_fresh_round() {
+    let mut client = Client::new("a.login").unwrap();
+    client.clock.read_ns = || Ok(1_000_000);
+    bootstrap(&mut [&mut client], "clock/1");
+    client.clock.read_ns = || Ok(2_000_000);
+    let members = public(&prepare(&mut [&mut client], "clock/1/key/1", true));
+    request(&mut client, json!({
+        "operation":"staged_create", "group_id":"clock/1/key/1", "key_epoch":1, "members":members,
+    })).unwrap();
+
+    client.clock.read_ns = || Ok(6_000_000);
+    assert_eq!(request(&mut client, json!({"operation":"lifetime"})).unwrap()["milliseconds"], "119995");
+    // This is after both start times but before the last successfully observed reading.
+    client.clock.read_ns = || Ok(5_000_000);
+    assert_eq!(client.with_staged(|c| c.media_key("a.login")), Err(CLOCK_UNAVAILABLE));
+    client.clock.read_ns = || Ok(7_000_000);
+    for operation in ["lifetime", "staged_lifetime"] {
+        assert_eq!(request(&mut client, json!({"operation":operation})), Err("media key expired"));
+    }
+    assert!(client.media_key("a.login").is_err());
+    assert!(client.with_staged(|c| c.media_key("a.login")).is_err());
+    assert!(request(&mut client, json!({"operation":"activate_staged", "group_id":"clock/1/key/1"})).is_err());
+    assert_eq!(client.group.as_ref().unwrap().group_id().as_slice(), b"clock/1");
+
+    bootstrap(&mut [&mut client], "clock/2");
+    assert!(client.media_key("a.login").is_ok());
+    client.clock.read_ns = || Err(CLOCK_UNAVAILABLE);
+    assert_eq!(request(&mut client, json!({"operation":"lifetime"})), Err(CLOCK_UNAVAILABLE));
+    client.clock.read_ns = || Ok(8_000_000);
+    assert_eq!(client.media_key("a.login"), Err("media key expired"));
+}
+
+#[test]
+fn join_checks_available_ready_proofs_against_the_local_group() {
+    let mut a = Client::new("a.login").unwrap();
+    let mut b = Client::new("b.login").unwrap();
+    let mut c = Client::new("c.login").unwrap();
+    let id = "ready/1";
+    let peers = prepare(&mut [&mut a, &mut b, &mut c], id, false);
+    let members = public(&peers);
+    let created = request(
+        &mut a,
+        json!({"operation": "create", "group_id": id, "members": members}),
+    )
+    .unwrap();
+    let mut join = json!({
+        "operation": "join", "group_id": id, "members": members, "welcome": created["welcome"]
+    });
+    let mut proof = identity::ReadyProof {
+        group_id: id.into(),
+        key_epoch: 0,
+        policy_hash: a.trust.as_ref().unwrap().hash(),
+        roster_hash: identity::roster_hash(&peers).unwrap(),
+        confirmation: created["confirmation"].as_str().unwrap().into(),
+        signature: String::new(),
+    };
+    proof.signature = B64.encode(a.signer.sign(&proof.message()).unwrap());
+    join["members"][0]["ready"] = json!(proof);
+
+    let mut malformed = join.clone();
+    malformed["members"][0]["ready"] = json!({"confirmation": proof.confirmation});
+    assert!(serde_json::from_value::<Request>(malformed).is_err());
+
+    for (field, value) in [
+        ("group_id", json!("other")),
+        ("key_epoch", json!(1)),
+        ("policy_hash", json!(identity::hash(b"other policy"))),
+        ("roster_hash", json!(identity::hash(b"other roster"))),
+    ] {
+        let mut invalid = join.clone();
+        invalid["members"][0]["ready"][field] = value;
+        assert_eq!(request(&mut b, invalid), Err("V5 ready proof context mismatch"));
+        assert!(b.group.is_none());
+    }
+    let mut invalid = join.clone();
+    invalid["members"][0]["ready"]["signature"] = json!(B64.encode([0u8; 64]));
+    assert_eq!(request(&mut b, invalid), Err("invalid V5 signature"));
+    assert!(b.group.is_none());
+
+    // The leader has confirmed, but the other members have not joined yet.
+    let joined = request(&mut b, join.clone()).unwrap();
+    assert_eq!(created["confirmation"], joined["confirmation"]);
+
+    // Even a valid signature cannot authorize a different MLS confirmation.
+    proof.confirmation = identity::hash(b"other confirmation");
+    proof.signature = B64.encode(a.signer.sign(&proof.message()).unwrap());
+    join["members"][0]["ready"] = json!(proof);
+    assert_eq!(
+        request(&mut c, join),
+        Err("V5 ready proof differs from local MLS confirmation")
+    );
+    assert!(c.group.is_none());
 }

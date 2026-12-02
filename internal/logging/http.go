@@ -169,7 +169,7 @@ func quietRequest(r *http.Request, stream bool) bool {
 		return true
 	}
 	switch r.Pattern {
-	case "GET /healthz", "GET /livez", "GET /admin/healthz", "GET /v1/state", "GET /v1/session", "GET /api/auth/session", "GET /admin/api/overview", "POST /api/client/device/poll":
+	case "GET /healthz", "GET /livez", "GET /v1/state", "GET /v1/session", "GET /api/session", "GET /admin/api/overview", "POST /api/client/device/poll":
 		return true
 	}
 	if fields, ok := r.Context().Value(requestKey{}).(*requestFields); ok {

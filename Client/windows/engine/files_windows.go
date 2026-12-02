@@ -433,7 +433,7 @@ func (t *transfer) publish(ctx context.Context, d descriptor) error {
 		s.mu.Lock()
 		t.publicationAttempted = true
 		s.mu.Unlock()
-		err = t.media.sendFileContext(ctx, t.group, &d)
+		err = t.media.sendTo(ctx, t.group, "", &d)
 		if err == nil {
 			s.mu.Lock()
 			t.announced = true
@@ -443,7 +443,7 @@ func (t *transfer) publish(ctx context.Context, d descriptor) error {
 		if !errors.Is(err, errChatBusy) {
 			return err
 		}
-		// sendFile reports busy only before any recipient batch is submitted.
+		// sendTo reports busy only before any recipient batch is submitted.
 		s.mu.Lock()
 		t.publicationAttempted = false
 		s.mu.Unlock()

@@ -16,6 +16,13 @@ class AttachmentCryptoTest {
         name = "文件.txt", mimeType = "text/plain", size = 0, digest = "0".repeat(64),
     )
 
+    @Test fun attachmentMetadataRequiresVersionAndThumbnailFlag() {
+        for (field in listOf("version", "hasThumbnail")) {
+            val incomplete = kotlinx.serialization.json.JsonObject(info.toWire() - field)
+            assertThrows(kotlinx.serialization.SerializationException::class.java) { incomplete.decode<AttachmentInfo>() }
+        }
+    }
+
     @Test
     fun thumbnailKeysAreDomainSeparatedAndBoundToTheFileContext() {
         val plain = "thumbnail pixels".encodeToByteArray()

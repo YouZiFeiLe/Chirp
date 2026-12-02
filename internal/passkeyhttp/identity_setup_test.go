@@ -36,6 +36,7 @@ func (f *fixture) nativePOST(t *testing.T, path string, body any, target nativeT
 	}
 	return w
 }
+
 func (f *fixture) finishIdentitySetup(t *testing.T, response *httptest.ResponseRecorder, verifier string, target nativeTestTarget, client testidentity.Client) *httptest.ResponseRecorder {
 	t.Helper()
 	setup := decodeJSON[store.IdentitySetup](t, response)
@@ -45,14 +46,34 @@ func (f *fixture) finishIdentitySetup(t *testing.T, response *httptest.ResponseR
 	body := map[string]any{"setup_token": setup.Token, "code_verifier": verifier, "device": client.Device}
 	challenge := decodeJSON[map[string]string](t, f.identityPOST(t, "challenge", body, target, 200))["challenge"]
 	body["signature"] = identity.Sign(client.Key, identity.ActivationMessage(setup.Origin, setup.AccountID, target.clientID, setup.Token, verifier, challenge, client.Device))
+	body["device_name"] = "Fixture"
 	result := f.identityPOST(t, "complete", body, target, 200)
 	f.identityPOST(t, "complete", body, target, 400)
 	return result
 }
+
 func TestSetupEndpointsRequirePrivatePasskeyAuthorization(t *testing.T) {
 	f := newFixture(t)
 	target := f.nativeTarget(t, "ios")
 	client := testidentity.New("unauthenticated-setup")
 	f.identityPOST(t, "challenge", map[string]any{"setup_token": "missing", "code_verifier": "missing", "device": client.Device}, target, 400)
 	f.identityPOST(t, "complete", map[string]any{"setup_token": "missing", "code_verifier": "missing", "device": client.Device, "signature": "missing"}, target, 400)
+}
+
+func TestCompleteRejectsInvalidResumptionHeader(t *testing.T) {
+	f := newFixture(t)
+	target := f.nativeTarget(t, "ios")
+	for _, values := range [][]string{{""}, {"0"}, {"true"}, {"1", "1"}} {
+		r := httptest.NewRequest("POST", testOrigin+"/api/client/identity/complete", bytes.NewBufferString(`{"device_name":"Fixture"}`))
+		r.Header.Set("Content-Type", "application/json")
+		testclient.SetHeaders(r, target.client)
+		for _, value := range values {
+			r.Header.Add("X-Chirp-Login-Resumption", value)
+		}
+		w := httptest.NewRecorder()
+		f.http.ServeHTTP(w, r)
+		if w.Code != 400 || !bytes.Contains(w.Body.Bytes(), []byte("BAD_REQUEST")) {
+			t.Fatalf("resumption headers %q: HTTP %d %s", values, w.Code, w.Body.String())
+		}
+	}
 }

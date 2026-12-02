@@ -42,7 +42,7 @@ struct RegisteredIdentityDevice: Decodable, Identifiable, Sendable {
     let name: String
     let platform: String
     let createdAt: Int64
-    let lastLoginAt: Int64?
+    let lastLoginAt: Int64
     let revoked: Bool
     var id: String { deviceKey }
     enum CodingKeys: String, CodingKey { case deviceKey = "device_key", accountID = "account_id", accountKey = "account_key", device, name, platform, createdAt = "created_at", lastLoginAt = "last_login_at", revoked }
@@ -63,7 +63,7 @@ struct SocialIdentityEvent: Codable, Sendable {
     var digest: String { V5Crypto.hash(V5Crypto.record("Chirp account social event digest v5", [message, Data(signature.utf8)])) }
     enum CodingKeys: String, CodingKey { case origin, accountID = "account_id", version, previousHash = "previous_hash", operation, friendID = "friend_id", friendKey = "friend_key", deviceKey = "device_key", name, signer, signature }
 }
-struct IdentityFriend: Codable, Identifiable, Sendable {
+struct IdentityFriend: Identifiable, Sendable {
     let accountID: String
     let accountKey: String
     var name: String
@@ -76,6 +76,9 @@ private struct SocialAccountState: Codable {
     var friends: [IdentityFriend] = []
     var pending: SocialIdentityEvent?
     var pendingRevocation: String?
+
+    // A private friend list and its head come only from verified in-memory history.
+    enum CodingKeys: String, CodingKey { case pending, pendingRevocation }
 }
 private struct SocialVault: Codable {
     var accounts: [String: SocialAccountState] = [:]
@@ -136,11 +139,30 @@ final class SocialIdentity {
     var isRefreshing: Bool { refreshID != nil }
     init(identity: DeviceIdentityStore, persistence: any IdentityPersistence = KeychainIdentityPersistence(service: "cn.youzifeile.chirp.social.v5"), configuration: URLSessionConfiguration? = nil, authority: AuthorizationConfiguration? = nil) {
         self.identity = identity; self.persistence = persistence; self.configuration = configuration; self.authorityConfiguration = authority
-        do { if let data = try persistence.load() { vault = try JSONDecoder().decode(SocialVault.self, from: data) } } catch { storageCorrupt = true; failure = "Local trust storage is damaged. Reset local data before using voice." }
+        do {
+            if let data = try persistence.load() {
+                let loaded = try JSONDecoder().decode(SocialVault.self, from: data)
+                for accounts in loaded.checkpoints.values {
+                    for checkpoint in accounts.values { try checkpoint.validate() }
+                }
+                guard loaded.blacklists.values.allSatisfy({ $0.allSatisfy { $0.createdAt > 0 } }) else {
+                    throw V5IdentityError.invalid
+                }
+                vault = loaded
+            }
+        } catch { storageCorrupt = true; failure = "Local trust storage is damaged. Reset local data before using voice." }
     }
-    private func persist() throws { try persistence.save(JSONEncoder().encode(vault)); revision &+= 1; onChange?() }
+    private func persist() throws {
+        guard !storageCorrupt else { throw V5IdentityError.invalid }
+        try persistence.save(JSONEncoder().encode(vault))
+        revision &+= 1
+        onChange?()
+    }
     func reset(for session: ClientSession?) {
         task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; candidateRoots = [:]; hasSocialSnapshot = false; login = session; devices = []
+        if let previous = vault.accounts[scope] {
+            vault.accounts[scope] = SocialAccountState(pending: previous.pending, pendingRevocation: previous.pendingRevocation)
+        }
         guard let session else { onChange?(); return }
         origin = ServerAddress.identityOrigin(session.connection.passkeyOrigin); scope = origin + "|" + session.member.id
         if configuration == nil {
@@ -191,7 +213,8 @@ final class SocialIdentity {
         return event
     }
     func refresh() async {
-        guard refreshID == nil, let login, let device = login.deviceIdentity, !storageCorrupt else { return }
+        guard refreshID == nil, let login, !storageCorrupt else { return }
+        let device = login.deviceIdentity
         let id = UUID(), startingRoots = requestedRoots
         refreshID = id
         defer {
@@ -209,6 +232,7 @@ final class SocialIdentity {
             guard self.login?.credential == login.credential, refreshID == id else { return }
             guard var own = response.accounts[device.accountKey] else { throw V5IdentityError.untrusted }
             if own.devices[device.leafKey] == nil && !own.revoked.contains(device.leafKey) {
+                guard !blocked(accountID: login.member.id, device: device) else { throw V5IdentityError.untrusted }
                 try await api.append(event(operation: "enroll", account: own))
                 response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
                 guard self.login?.credential == login.credential, refreshID == id, let enrolled = response.accounts[device.accountKey] else { return }
@@ -249,7 +273,7 @@ final class SocialIdentity {
             let business = APIClient(baseURL: login.connection.apiURL, credential: login.credential, configuration: configuration)
             defer { business.close() }
             if let records = try? await business.identityBlacklist(), self.login?.credential == login.credential, refreshID == id,
-               Set(records.map(\.sequence)).count == records.count, records.allSatisfy({ ["account", "device"].contains($0.kind) }),
+               Set(records.map(\.sequence)).count == records.count, records.allSatisfy({ $0.createdAt > 0 && ["account", "device"].contains($0.kind) }),
                blacklist.allSatisfy({ records.contains($0) }) { vault.blacklists[origin] = records }
             let labels = (try? await business.identityDevices()) ?? []
             guard self.login?.credential == login.credential, refreshID == id else { return }
@@ -257,7 +281,7 @@ final class SocialIdentity {
                 let label = labels.first { $0.device == registered }
                 return RegisteredIdentityDevice(deviceKey: registered.leafKey, accountID: login.member.id, accountKey: device.accountKey,
                     device: registered, name: label?.name ?? "", platform: label?.platform ?? "", createdAt: label?.createdAt ?? 0,
-                    lastLoginAt: label?.lastLoginAt, revoked: own.revoked.contains(registered.leafKey))
+                    lastLoginAt: label?.lastLoginAt ?? 0, revoked: own.revoked.contains(registered.leafKey))
             }
             try persist()
             // Re-read pending intent after network suspension; UI may have added a removal.
@@ -282,8 +306,11 @@ final class SocialIdentity {
         } catch { if self.login?.credential == login.credential { failure = error.localizedDescription; onChange?() } }
     }
     func revokeDevice(_ key: String) async throws {
+        guard !storageCorrupt else { throw V5IdentityError.invalid }
         ClientLog.shared.record(.identity, "revokeDevice")
-        guard let login, let device = login.deviceIdentity, device.certificates.last?.canEnroll == true,
+        guard let login else { throw V5IdentityError.notEnrolled }
+        let device = login.deviceIdentity
+        guard device.certificates.last?.canEnroll == true,
               key != device.leafKey, authorized[device.accountKey]?.devices[key] != nil else { throw V5IdentityError.untrusted }
         vault.localRevocations[origin + "|" + device.accountKey, default: []].insert(key)
         var value = vault.accounts[scope] ?? SocialAccountState()
@@ -306,7 +333,7 @@ final class SocialIdentity {
         default: action = "changeTrust"
         }
         ClientLog.shared.record(.identity, action, outcome: .started)
-        guard let login, (operation != "trust" && operation != "friend") || !blocked(accountID: friendID, device: device) else { return }
+        guard !storageCorrupt, let login, (operation != "trust" && operation != "friend") || !blocked(accountID: friendID, device: device) else { return }
         let span = ClientLog.shared.begin()
         do {
             guard vault.accounts[scope]?.pending == nil else { throw IdentitySetupError.invalid("请先同步上一次好友修改。") }

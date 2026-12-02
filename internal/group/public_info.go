@@ -19,7 +19,7 @@ type RoomInformation struct {
 	ActivatedMembers   int    `json:"activated_members"`
 }
 
-func (h *Hub) roomInformationLocked(now time.Time) *RoomInformation {
+func (h *roomHub) roomInformationLocked(now time.Time) *RoomInformation {
 	info := &RoomInformation{ServerTimeMS: now.UnixMilli(), RotationIntervalMS: h.policy.Rotation.Milliseconds(),
 		KeyEpoch: h.keyEpoch, MemberCount: len(h.members), UpdateReason: h.updateReason}
 	if !h.establishedAt.IsZero() {
@@ -45,8 +45,6 @@ func publicUpdateReason(reason string, initial bool) string {
 	switch reason {
 	case "member_joined", "member_left", "admission_removed", "login_removed", "heartbeat_timeout":
 		return "members_changed"
-	case "scheduled_rotation":
-		return "scheduled_rotation"
 	default:
 		return "connection_recovery"
 	}

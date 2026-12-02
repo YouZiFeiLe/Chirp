@@ -28,6 +28,8 @@ func TestTrustExportContainsOnlyPublicKeyAndPinMustAgree(t *testing.T) {
 	}{
 		{"matching", output.String(), true},
 		{"missing", "{}", false},
+		{"case alias", `{"PUBLIC_KEY":"` + entry["public_key"] + `"}`, false},
+		{"duplicate", `{"public_key":"wrong","public_key":"` + entry["public_key"] + `"}`, false},
 		{"list", "[" + output.String() + "]", false},
 		{"other key", `{"public_key":"invalid"}`, false},
 		{"trailing", output.String() + "{}", false},

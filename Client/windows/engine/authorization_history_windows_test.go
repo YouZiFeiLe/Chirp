@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/json"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -213,76 +212,90 @@ func TestAuthorizationSuffixQuotasAndDeviceIsolation(t *testing.T) {
 	}
 }
 
-func TestAuthorizationLegacyDPAPICheckpoints(t *testing.T) {
+func TestAuthorizationDPAPICheckpoints(t *testing.T) {
 	h := newExampleHistory()
 	one, two, three := h.full(t, 1).checkpoint(), h.full(t, 2).checkpoint(), h.full(t, 3).checkpoint()
-	root := h.req.Roots[0]
-	// Write the exact old JSON shape, then load it through Windows DPAPI.
-	origin := h.req.Origin
-	accounts := obj{
-		origin + "|old":                  obj{"Heads": obj{root: obj{"Version": two.Version, "Hash": two.Hash}}, "Active": h.key},
-		origin + "|other":                obj{"Heads": obj{root: one}},
-		"https://elsewhere.test:443|old": obj{"Heads": obj{root: three}},
-	}
-	plain, err := json.Marshal(obj{"Accounts": accounts})
-	ok(t, err)
-	sealed, err := protect(plain, true)
-	ok(t, err)
+	root, origin := h.req.Roots[0], h.req.Origin
 	dir := t.TempDir()
-	ok(t, os.WriteFile(filepath.Join(dir, "identities.v5"), sealed, 0600))
-	vault, err := loadVault(dir)
+	v, err := loadVault(dir)
 	ok(t, err)
-	p, err := vault.knownHead(origin, root)
+	v.Accounts[origin+"|owner"] = &storedAccount{Active: h.key, Heads: map[string]checkpoint{root: two}, SocialHead: h.full(t, 2).socialHead}
+	v.Accounts[origin+"|other"] = &storedAccount{Heads: map[string]checkpoint{root: one}}
+	v.Accounts[origin+"|empty"] = &storedAccount{Heads: map[string]checkpoint{root: {}}}
+	v.Accounts["https://elsewhere.test:443|owner"] = &storedAccount{Heads: map[string]checkpoint{root: three}}
+	ok(t, v.save())
+	v, err = loadVault(dir)
 	ok(t, err)
-	if p.head.Version != 2 || p.head.Receipt != "" || p.versions[1] != one {
-		t.Fatal("lost a cross-account constraint or mixed origins")
+	pins, err := v.knownHead(origin, root)
+	ok(t, err)
+	if pins.head != two || pins.versions[1] != one || len(pins.versions) != 3 {
+		t.Fatal("lost a cross-account checkpoint or mixed origins")
 	}
-	check := func(records []authorization.Record, pins historyPins) (*verified, error) {
+	check := func(records []authorization.Record) (*verified, error) {
 		return verifyHistory(h.req, snapshotAccount{Root: root, Records: records}, h.at+5, pins, nil, "owner")
 	}
-	retimed := slices.Clone(h.records)
-	retimed[0].AcceptedAt--
-	if _, err := check(retimed, p); err == nil {
-		t.Fatal("higher legacy event hash hid a changed acceptance time at the lower checkpoint")
-	}
-	wrong := p
-	wrong.versions = maps.Clone(p.versions)
-	wrong.versions[2] = checkpoint{Version: 2, Hash: three.Hash}
-	if _, err := check(h.records, wrong); err == nil {
-		t.Fatal("lost legacy event hash at the original version")
-	}
-	upgraded, err := check(h.records, p)
+	state, err := check(h.records)
 	ok(t, err)
-	vault.Accounts[origin+"|old"].pin(root, upgraded.checkpoint())
-	ok(t, vault.save())
-	reopened, err := loadVault(dir)
-	ok(t, err)
-	p, err = reopened.knownHead(origin, root)
-	ok(t, err)
-	if p.head != three || reopened.Accounts[origin+"|old"].Active.Device.Hash() != h.key.Device.Hash() {
-		t.Fatal("DPAPI upgrade lost the receipt or replaced the existing identity")
-	}
-	retimed = slices.Clone(h.records)
-	retimed[1].AcceptedAt--
-	if _, err := check(retimed, p); err == nil {
-		t.Fatal("restart accepted the same events with different times")
-	}
-	legacy := three
-	legacy.Receipt = ""
-	reopened.Accounts[origin+"|legacy"] = &storedAccount{Heads: map[string]checkpoint{root: legacy}}
-	for range 30 {
-		merged, err := reopened.knownHead(origin, root)
-		ok(t, err)
-		if merged.head != three {
-			t.Fatal("legacy checkpoint displaced the receipt")
+	for _, index := range []int{0, 1} {
+		retimed := slices.Clone(h.records)
+		retimed[index].AcceptedAt--
+		if _, err := check(retimed); err == nil {
+			t.Fatal("restart accepted a changed acceptance time", index)
 		}
 	}
-	for _, conflict := range []checkpoint{{Version: 1, Hash: two.Hash}, {Version: 1, Hash: one.Hash, Receipt: two.Receipt}} {
-		reopened.Accounts[origin+"|conflict"] = &storedAccount{Heads: map[string]checkpoint{root: conflict}}
-		for range 30 {
-			if _, err := reopened.knownHead(origin, root); err == nil {
-				t.Fatal("map order hid a conflict at the lower version")
+	v.Accounts[origin+"|owner"].pin(root, state.checkpoint())
+	pins, err = v.knownHead(origin, root)
+	ok(t, err)
+	if pins.head != three || !state.canResume(pins) {
+		t.Fatal("matching checkpoints prevented an incremental read")
+	}
+	for _, conflict := range []checkpoint{
+		{Version: 1, Hash: two.Hash, Receipt: one.Receipt},
+		{Version: 1, Hash: one.Hash, Receipt: two.Receipt},
+		{Version: 1, Hash: one.Hash},
+	} {
+		pins.versions[1] = conflict
+		if _, err := check(h.records); err == nil || state.canResume(pins) {
+			t.Fatal("full or incremental read ignored a lower checkpoint")
+		}
+		v.Accounts[origin+"|conflict"] = &storedAccount{Heads: map[string]checkpoint{root: conflict}}
+		if _, err := v.knownHead(origin, root); err == nil {
+			t.Fatal("accounts disagreed at the same version")
+		}
+	}
+}
+
+func TestVaultRejectsUnsupportedRecordsWithoutRewriting(t *testing.T) {
+	h := newExampleHistory()
+	root, head := h.req.Roots[0], h.full(t, 1).checkpoint()
+	for name, account := range map[string]obj{
+		"missing receipt":    {"Heads": obj{root: obj{"Version": 1, "Hash": head.Hash}}},
+		"invalid receipt":    {"Heads": obj{root: checkpoint{Version: 1, Hash: head.Hash, Receipt: "bad"}}},
+		"invalid empty head": {"Heads": obj{root: checkpoint{Receipt: head.Receipt}}},
+		"account bans":       {"Blacklist": []obj{{"Kind": "device", "Subject": h.key.Device.LeafKey()}}},
+		"unbound backup":     {"Backup": []byte{1}, "Candidate": h.key},
+		"unexported backup":  {"Backup": []byte{1}, "BackupRoot": root, "BackupConfirmed": true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plain, err := json.Marshal(obj{"Accounts": obj{
+				h.req.Origin + "|owner": obj{"Heads": obj{root: head}, "Active": h.key, "Denied": obj{h.key.Device.LeafKey(): true}},
+				h.req.Origin + "|other": account,
+			}})
+			ok(t, err)
+			sealed, err := protect(plain, true)
+			ok(t, err)
+			dir := t.TempDir()
+			path := filepath.Join(dir, "identities.v5")
+			ok(t, os.WriteFile(path, sealed, 0600))
+			v := openIdentityVault(dir)
+			if !v.unavailable || v.save() == nil {
+				t.Fatal("unsupported store became writable")
 			}
-		}
+			after, err := os.ReadFile(path)
+			ok(t, err)
+			if !slices.Equal(after, sealed) {
+				t.Fatal("opening an unsupported store changed the file")
+			}
+		})
 	}
 }

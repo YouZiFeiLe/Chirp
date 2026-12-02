@@ -66,32 +66,30 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         let first = "0-\(count - 1)", last = "\(count)-\(length - 1)"
         let client = transport([.init(status: 206, range: "bytes \(first)/\(length)", body: head),
                                 .init(status: 206, range: "bytes \(last)/\(length)", body: tail),
-                                .init(status: 200, body: tail)], bandwidth: bandwidth)
+                                .init(status: 206, range: "bytes 0-2/3", body: tail)], bandwidth: bandwidth)
         defer { client.close() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         let data = try await client.downloadChunk(id, index: 0, length: length, deadline: deadline, check: {})
         #expect(data == head + tail)
         #expect(try await client.downloadChunk(id, index: 1, length: tail.count, deadline: deadline, check: {}) == tail)
         let requests = ChunkURLProtocol.requests
-        #expect(requests.map { $0.value(forHTTPHeaderField: "Range") } == ["bytes=\(first)", "bytes=\(last)", nil])
+        #expect(requests.map { $0.value(forHTTPHeaderField: "Range") } == ["bytes=\(first)", "bytes=\(last)", "bytes=0-2"])
         #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Chirp-Entry") == "entry" &&
                                       $0.value(forHTTPHeaderField: "Authorization") == "Bearer test" })
     }
 
-    @Test func legacyResponseReplacesEarlierPartsAndChargesTheWholeResponse() async throws {
-        let bandwidth = AttachmentBandwidth(normalRate: 2 * 1024 * 1024)
-        let whole = Data(repeating: 7, count: 4 * normalPart)
-        let client = transport([.init(status: 206, range: "bytes 0-\(normalPart - 1)/\(whole.count)", body: Data(repeating: 1, count: normalPart)),
-                                .init(status: 200, body: whole), .init(status: 200, body: whole)], bandwidth: bandwidth)
+    @Test func wholeResponsesNeverReplaceAPrefixOrDisableRange() async throws {
+        let whole = Data(repeating: 7, count: normalPart + 1)
+        let client = transport([.init(status: 206, range: "bytes 0-\(normalPart - 1)/\(whole.count)", body: whole.dropLast()),
+                                .init(status: 200, body: whole), .init(status: 200, body: Data([1]))])
         defer { client.close() }
-        let start = ContinuousClock.now, deadline = start.advanced(by: .seconds(3))
-        for index in 0...1 {
-            #expect(try await client.downloadChunk(id, index: index, length: whole.count, deadline: deadline, check: {}) == whole)
+        for length in [whole.count, 1] {
+            await #expect(throws: ClientFailure(.attachmentIntegrity)) {
+                try await client.downloadChunk(id, index: 0, length: length, deadline: .now.advanced(by: .seconds(3)), check: {})
+            }
         }
         #expect(ChunkURLProtocol.requests.map { $0.value(forHTTPHeaderField: "Range") } ==
-                ["bytes=0-\(normalPart - 1)", "bytes=\(normalPart)-\(2 * normalPart - 1)", nil])
-        // The next GET waits for the first 128 KiB plus the legacy server's entire 512 KiB response.
-        #expect(start.duration(to: .now) >= .milliseconds(300))
+                ["bytes=0-\(normalPart - 1)", "bytes=\(normalPart)-\(normalPart)", "bytes=0-0"])
     }
 
     @Test func rejectsInvalidRangeHeadersAndBodyLengths() async throws {

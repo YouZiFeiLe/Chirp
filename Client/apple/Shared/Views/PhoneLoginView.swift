@@ -15,9 +15,9 @@ struct PhoneLoginView: View {
     @State private var api: ClientDeviceLoginAPI
     @State private var connection: ServerConnection
 
-    init(connection: ServerConnection, identity: DeviceIdentityStore? = nil) {
+    init(connection: ServerConnection) {
         _connection = State(initialValue: connection)
-        _api = State(initialValue: ClientDeviceLoginAPI(connection: connection, identity: identity))
+        _api = State(initialValue: ClientDeviceLoginAPI(connection: connection))
     }
 
     var body: some View {
@@ -90,7 +90,7 @@ struct PhoneLoginView: View {
             try application.networkClock.requireReady()
             guard attempt == current else { return }
             connection = refreshed
-            let activeAPI = ClientDeviceLoginAPI(connection: refreshed, identity: application.identity)
+            let activeAPI = ClientDeviceLoginAPI(connection: refreshed)
             api = activeAPI
             let device = try await activeAPI.start()
             defer { Task { await activeAPI.cancel(device) } }

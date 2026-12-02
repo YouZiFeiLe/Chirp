@@ -39,6 +39,7 @@ private func eventually(_ predicate: () -> Bool) async throws {
 
 private func callLogin(_ marker: String = "a") throws -> ClientSession {
     try ClientSession(data: JSONSerialization.data(withJSONObject: [
+        "device_identity": fixtureDeviceJSON(),
         "member": ["id": "member_test", "display_name": "Member"],
         "credential": "chirp_" + String(repeating: marker, count: 43),
         "participant_identity": "member_test.login_" + marker,
@@ -74,9 +75,7 @@ private final class CallFixture {
     var microphoneAccessAllowed = true
     var microphoneAccessGate: CallGate?
     var microphoneAccessRequests = 0
-    var smoothRotation = false
     var verifyNativeKeys = false
-    var smoothJoin = false
     var mediaTokenRequests = 0
 
     init(hardware: TestCallAudioHardware? = nil, defaults: UserDefaults = .standard, log: ClientLog = .shared) {
@@ -84,14 +83,13 @@ private final class CallFixture {
         call = CallController(dependencies: dependencies(), defaults: defaults, log: log)
     }
     func dependencies() -> CallDependencies {
-        CallDependencies(supportsSmoothJoin: smoothJoin, authorizeIdentity: { true }, prepare: { [self] in await preparing?.wait() }, makeAPI: { [self] in
+        CallDependencies(authorizeIdentity: { true }, prepare: { [self] in await preparing?.wait() }, makeAPI: { [self] in
             apiCount += 1
             return TestCallAPI(fixture: self, login: $0)
         }, makeMedia: { [self] _, event in
             if hardware?.recording == true || hardware?.isTestPlaying == true { createdMediaWhileTesting = true }
             let media = TestCallMedia(event: event)
             media.verifyNativeKeys = verifyNativeKeys
-            media.supportsSmoothRotation = smoothRotation
             media.connectGate = nextConnectGate; nextConnectGate = nil
             media.installGate = nextInstallGate; nextInstallGate = nil
             medias.append(media)
@@ -129,7 +127,8 @@ private final class TestCallAPI: CallRoomAPI {
         fixture.mediaTokenRequests += 1
         return "synthetic-fresh-token"
     }
-    func authorizeRoom(roomID: String, sequence: Int64, login: ClientSession, password: String?) async throws -> JoinResponse {
+    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
+                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
         if fixture.rejectedRoom == roomID { throw APIError.roomAccess(ClientFailure(.roomPasswordIncorrect)) }
         fixture.sequence = sequence
         let entry = "entry_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -139,7 +138,7 @@ private final class TestCallAPI: CallRoomAPI {
             keyProtocol: VoiceRooms.keyProtocol, mediaTransport: "udp", e2eeRequired: true)
         fixture.committed.append(response)
         await fixture.authorizing?.wait()
-        return response
+        return (response, nil)
     }
     func leave(_ admission: RoomAdmission) async throws {
         fixture.cleanups.append(.init(room: admission.roomID, entry: admission.entryID, credential: login.credential))
@@ -168,7 +167,6 @@ private final class TestCallMedia: CallMedia {
         gate.revoke(); gate = CallMediaGate(); senderKeys = fresh; activeSlot = index; handoffs.append(index)
         rotationsAtHandoff = switchedRotations
     }
-    var supportsSmoothRotation = false
     var preparedRotations = 0
     var switchedRotations = 0
     let event: @MainActor (CallMediaEvent) -> Void
@@ -288,6 +286,7 @@ private struct TestEncryptedSender: CallEncryptedSender {
 
 @MainActor
 private final class TestCallGroup: CallGroupCoordinating {
+    let firstSlot: Int32 = 0
     let admission: RoomAdmission
     let callbacks: CallGroupCallbacks
     let native: MLSClient
@@ -397,7 +396,6 @@ struct CallLifecycleTests {
     @Test(arguments: [true, false])
     func smoothKeyCutoverPreservesMicrophoneIntentAndDoesNotReactivateAudio(muted: Bool) async throws {
         let fixture = CallFixture()
-        fixture.smoothRotation = true
         try await fixture.active()
         let media = try #require(fixture.medias.first), group = try #require(fixture.groups.first)
         if !muted {
@@ -1036,8 +1034,8 @@ struct CallLifecycleTests {
         let fixture = CallFixture()
         let application = ApplicationSession(dependencies: fixture.dependencies())
         let windowOne = application.call, windowTwo = application.call
-        application.login.accept(try callLogin("a"))
-        application.login.accept(try callLogin("b"))
+        try application.login.acceptFixture(callLogin("a"))
+        try application.login.acceptFixture(callLogin("b"))
         #expect(windowOne === windowTwo)
         #expect(windowOne.clientSession?.credential == application.login.session?.credential)
         application.login.clear()
@@ -1612,27 +1610,6 @@ struct CallAudioLifecycleTests {
     }
 }
 
-/// Used by the loopback admission integration test with a real room API and simulated audio hardware.
-@MainActor
-func verifyAudioTakeoverRevokesAdmission(login: ClientSession) async throws {
-    let hardware = TestCallAudioHardware(), fixture = CallFixture(hardware: hardware)
-    var dependencies = fixture.dependencies()
-    dependencies.makeAPI = { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) }
-    let call = CallController(dependencies: dependencies)
-    call.setClientSession(login)
-    defer { call.leave() }
-    try await call.startJoin(room: .loading(id: "friends"))
-    try await eventually { call.isConnected }
-    let admission = try #require(call.chat.admission)
-    let api = APIClient(baseURL: login.connection.apiURL, credential: login.credential)
-    defer { api.close() }
-    #expect(try await !api.freshMediaToken(admission).isEmpty)
-    hardware.send(.takenOverByAnotherApp)
-    try await eventually { call.phase == .idle }
-    #expect(call.errorMessage == ClientFailure(.audioTakenOver))
-    await #expect(throws: ClientFailure(.admissionChanged, httpStatus: 409)) { try await api.freshMediaToken(admission) }
-}
-
 @MainActor
 private final class RealGroupCallAPI: CallRoomAPI {
     let endpoint: URL
@@ -1641,17 +1618,19 @@ private final class RealGroupCallAPI: CallRoomAPI {
     init(endpoint: URL, login: ClientSession) { self.endpoint = endpoint; self.login = login }
     func joinSequence(for login: ClientSession) async throws -> Int64 { sequence }
     func freshMediaToken(_ admission: RoomAdmission) async throws -> String { "synthetic-fresh-token" }
-    func authorizeRoom(roomID: String, sequence: Int64, login: ClientSession, password: String?) async throws -> JoinResponse {
+    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
+                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
         self.sequence = sequence
         let entry = "entry_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var request = URLRequest(url: endpoint.appendingPathComponent("test/admission")); request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["member_id": login.member.id, "room_id": roomID, "entry_id": entry, "device_identity": JSONSerialization.jsonObject(with: JSONEncoder().encode(login.deviceIdentity))])
         let (_, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw ClientFailure(.invalidAdmission) }
-        return JoinResponse(livekitURL: "wss://unused.example", roomID: roomID, displayName: "Lifecycle",
+        let result = JoinResponse(livekitURL: "wss://unused.example", roomID: roomID, displayName: "Lifecycle",
             entryID: entry, joinSequence: sequence, admissionExpiresAt: Int64(Date().timeIntervalSince1970) + 30,
             participantIdentity: login.participantIdentity + "." + entry, token: "synthetic",
             keyProtocol: VoiceRooms.keyProtocol, mediaTransport: "udp", e2eeRequired: true)
+        return (result, nil)
     }
     func leave(_ admission: RoomAdmission) async throws {}
     nonisolated func close() {}
@@ -1704,7 +1683,7 @@ private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFix
         let social = try #require(peer.call.roomIdentity?.social)
         try await waitUntil("signed device authorization") { social.voiceAllowed && !social.isRefreshing }
         for other in peers where other !== peer {
-            let login = try #require(other.call.clientSession), device = try #require(login.deviceIdentity)
+            let login = try #require(other.call.clientSession), device = login.deviceIdentity
             await social.change(operation: "trust", friendID: login.member.id, device: device, name: login.member.id)
             try #require(social.hasTrustRecord(accountID: login.member.id, device: device))
         }
@@ -1761,7 +1740,7 @@ private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFix
 
     // C still trusts B but now signs a statement that omits A. B knows both devices locally.
     let socialC = try #require(c.call.roomIdentity?.social)
-    let loginA = try #require(a.call.clientSession), deviceA = try #require(loginA.deviceIdentity)
+    let loginA = try #require(a.call.clientSession), deviceA = loginA.deviceIdentity
     await socialC.change(operation: "untrust", friendID: loginA.member.id, device: deviceA, name: loginA.member.id)
     try await c.start(roomID)
     try await waitUntil("B receives C's negative declaration") { b.call.isMuted && b.call.phase == .verifying }
@@ -1775,7 +1754,7 @@ private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFix
     await c.call.shutdown()
     try await waitUntil("trusted pair ready") { b.call.isConnected && b.call.members.count == 2 }
     let socialB = try #require(b.call.roomIdentity?.social)
-    let loginC = try #require(c.call.clientSession), deviceC = try #require(loginC.deviceIdentity)
+    let loginC = try #require(c.call.clientSession), deviceC = loginC.deviceIdentity
     await socialB.change(operation: "untrust", friendID: loginC.member.id, device: deviceC, name: loginC.member.id)
     b.call.toggleMute()
     try await eventually { micB.microphoneEnabled && !b.call.isChangingMicrophone }
@@ -1792,7 +1771,6 @@ private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFix
 @MainActor func callLifecycleRealGroupIntegration() async throws {
     guard let value = ProcessInfo.processInfo.environment["CHIRP_GROUP_TEST_URL"], let endpoint = URL(string: value) else { return }
     let identity = try testIdentityStore("group-peer-03")
-    try await trustFixtureRoom(identity, url: endpoint, roomID: "lifecycle-room")
     let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
         "device_identity": JSONSerialization.jsonObject(with: JSONEncoder().encode(identity.requireDevice())),
         "member": ["id": "member03", "display_name": "Peer 3"],
@@ -1806,10 +1784,11 @@ private func microphoneIntentPeer(_ index: Int, endpoint: URL) throws -> CallFix
     let dependencies = CallDependencies(authorizeIdentity: { true }, prepare: {}, makeAPI: { _ in api }, makeMedia: { _, callback in
         receive = callback; media.verifyNativeKeys = true; return media
     }, makeGroup: { login, admission, callbacks in
-        try GroupSession(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission, identity: identity,
-            onPause: callbacks.pause, onInstall: callbacks.install, onReady: callbacks.ready, onFailure: callbacks.failed,
-            approveRoster: { _ in V5Crypto.hash(Data("verified fixture roster".utf8)) },
-            authorizationDeadline: { .now.advanced(by: .seconds(60)) }, authorizeMedia: callbacks.authorizeMedia)
+        var sessionCallbacks = callbacks
+        sessionCallbacks.approveRoster = { _ in V5Crypto.hash(Data("verified fixture roster".utf8)) }
+        sessionCallbacks.authorizationDeadline = { .now.advanced(by: .seconds(60)) }
+        sessionCallbacks.smoothJoin = fixtureSmoothJoin(identity)
+        return try GroupSession(login: login, admission: admission, identity: identity, callbacks: sessionCallbacks)
     }, validateAudioPreset: { _ in }, makeAudio: { hardware })
     let call = CallController(dependencies: dependencies)
     call.setClientSession(login)
@@ -1898,7 +1877,7 @@ private final class EmptyIdentityURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Test @MainActor func authenticatedRoomSurvivesSoloRotationsAndRepeatedPeerArrivals() async throws {
-    let fixture = CallFixture(); fixture.smoothRotation = true
+    let fixture = CallFixture()
     let certificate = try V5TestIdentity("solo-rounds"); fixture.registeredFixture = certificate
     let identity = try testIdentityStore("solo-rounds", fixture: certificate)
     let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [IdentityBusURLProtocol.self]
@@ -2029,7 +2008,7 @@ struct MacRoomControlLayoutTests {
         let login = try callLogin()
         call.setClientSession(login)
         directory.reset(for: login)
-        let room = RoomOverview(roomID: "friends", displayName: "朋友客厅", keyProtocol: VoiceRooms.keyProtocol,
+        let room = RoomOverview(roomID: "friends", displayName: "朋友客厅", description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol,
                                 maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: false)
         directory.apply([room], credential: login.credential)
         var openedSettings = false
@@ -2165,8 +2144,9 @@ struct MacRoomControlLayoutTests {
     for spec in [config.production_flow, config.production_peer, config.production_guest] {
         let disk = MemoryIdentityPersistence()
         let device = try JSONSerialization.jsonObject(with: JSONEncoder().encode(spec.device))
-        let value: [String: Any] = ["version": 5, "privateKey": spec.seed, "device": device, "trust": ["contacts": [], "rooms": []]]
-        disk.data = try JSONSerialization.data(withJSONObject: ["activeScope": "", "identities": ["": value]])
+        let scope = ServerAddress.identityOrigin(config.url) + "|" + spec.account_id
+        let value: [String: Any] = ["version": 5, "bound": true, "privateKey": spec.seed, "device": device]
+        disk.data = try JSONSerialization.data(withJSONObject: ["activeScope": scope, "identities": [scope: value], "enrollmentCandidates": [:]])
         let store = DeviceIdentityStore(persistence: disk)
         try #require(store.requireDevice() == spec.device)
         let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
@@ -2177,8 +2157,8 @@ struct MacRoomControlLayoutTests {
         let social = SocialIdentity(identity: store, persistence: MemoryIdentityPersistence(), configuration: .ephemeral, authority: authority)
         let identity = RoomIdentity(identity: store, social: social)
         social.onChange = { [weak identity] in identity?.localTrustChanged() }
-        let peer = CallFixture()
-        peer.smoothRotation = true; peer.smoothJoin = true; peer.verifyNativeKeys = true
+        let peer = CallFixture(hardware: TestCallAudioHardware())
+        peer.verifyNativeKeys = true
         var deps = peer.dependencies()
         deps.makeAPI = { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) }
         deps.makeGroup = { try GroupSession(login: $0, admission: $1, identity: store, callbacks: $2) }
@@ -2192,7 +2172,7 @@ struct MacRoomControlLayoutTests {
     for peer in peers {
         let social = try #require(peer.call.roomIdentity?.social)
         for other in peers where other !== peer {
-            let login = try #require(other.call.clientSession), device = try #require(login.deviceIdentity)
+            let login = try #require(other.call.clientSession), device = login.deviceIdentity
             await social.change(operation: "trust", friendID: login.member.id, device: device, name: login.member.displayName)
             try #require(social.hasTrustRecord(accountID: login.member.id, device: device))
         }
@@ -2252,10 +2232,17 @@ struct MacRoomControlLayoutTests {
     try await waitUntil("first scheduled rotation after promotion") {
         [micA, micB, micC].allSatisfy { $0.switchedRotations > $0.rotationsAtHandoff && $0.activeSlot == (firstSlot ^ 1) }
     }
-    await c.call.shutdown()
+    let admissionC = try #require(c.call.chat.admission)
+    let apiC = APIClient(baseURL: config.url, credential: config.production_guest.credential)
+    defer { apiC.close() }
+    #expect(try await !apiC.freshMediaToken(admissionC).isEmpty)
+    try #require(c.hardware).send(.takenOverByAnotherApp)
+    try await waitUntil("C loses audio") { c.call.phase == .idle }
+    #expect(c.call.errorMessage == ClientFailure(.audioTakenOver))
+    await #expect(throws: ClientFailure(.admissionChanged, httpStatus: 409)) { try await apiC.freshMediaToken(admissionC) }
     try await waitUntil("ordinary leave") { a.call.isConnected && b.call.isConnected && a.call.members.count == 2 }
     let socialB = try #require(b.call.roomIdentity?.social)
-    let loginC = try #require(c.call.clientSession), deviceC = try #require(loginC.deviceIdentity)
+    let loginC = try #require(c.call.clientSession), deviceC = loginC.deviceIdentity
     await socialB.change(operation: "untrust", friendID: loginC.member.id, device: deviceC, name: loginC.member.displayName)
     let committed = micA.handoffs.count
     let packages = try await count("admit_package")

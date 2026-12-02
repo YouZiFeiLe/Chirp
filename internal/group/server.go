@@ -4,31 +4,34 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
+// Store provides live admissions, device identities and atomic reservations.
 type Store interface {
+	reservationStore
+	LoginDevice(context.Context, string, string) (v5.Device, error)
 	Changes() *store.Changes
 	StreamAdmission(context.Context, string, store.Member, string, string) (time.Time, error)
 	MemberByCredential(context.Context, string) (store.Member, error)
 	AdmissionAllowed(context.Context, string, string) (bool, error)
 	ActiveAdmissions(context.Context) (map[string]string, error)
 	TouchAdmission(context.Context, string, string) error
-	Ping(context.Context) error
 	Room(context.Context, string) (store.RoomConfig, error)
 }
 
 type Server struct {
 	db      Store
-	hubs    map[string]*Hub
+	hubs    map[string]*roomHub
 	logger  *slog.Logger
 	handler http.Handler
 	mu      sync.Mutex
@@ -36,20 +39,11 @@ type Server struct {
 	origin  string
 }
 
-func New(db Store, policy Policy, logger *slog.Logger, origins ...string) *Server {
-	s := &Server{db: db, hubs: make(map[string]*Hub), policy: policy, logger: logger}
+// New serves mutual-trust groups bound to the normalized public login origin.
+func New(db Store, policy Policy, logger *slog.Logger, origin string) *Server {
+	s := &Server{db: db, hubs: make(map[string]*roomHub), policy: policy, logger: logger, origin: origin}
 	s.hubs[store.DefaultRoomID] = s.newHub(store.DefaultRoomID)
-	if len(origins) > 0 {
-		s.origin, _ = v5.NormalizeOrigin(origins[0])
-	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.Ping(r.Context()); err != nil {
-			httpresponse.Error(w, 503, "UNAVAILABLE", "身份服务暂时不可用")
-			return
-		}
-		httpresponse.JSON(w, 200, map[string]string{"service": "group", "status": "ok", "protocol": Protocol})
-	})
 	mux.HandleFunc("GET /v1/group/rooms/{room}/config", s.config)
 	mux.HandleFunc("POST /v1/group/rooms/{room}/action", s.action)
 	mux.HandleFunc("POST /v1/group/rooms/{room}/events", s.events)
@@ -68,12 +62,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) member(w http.ResponseWriter, r *http.Request) (store.Member, bool) {
-	parts := strings.Fields(r.Header.Get("Authorization"))
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 128 {
+	token := httprequest.Bearer(r)
+	if token == "" {
 		httpresponse.Error(w, 401, "UNAUTHORIZED", "请重新使用 Passkey 登录")
 		return store.Member{}, false
 	}
-	m, err := s.db.MemberByCredential(r.Context(), parts[1])
+	m, err := s.db.MemberByCredential(r.Context(), token)
 	if errors.Is(err, store.ErrNotFound) {
 		httpresponse.Error(w, 401, "UNAUTHORIZED", "登录已失效，请重新认证")
 		return m, false
@@ -100,29 +94,25 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	db, identityOK := s.db.(identityAuthorityStore)
-	if !identityOK {
-		httpresponse.Error(w, 503, "V5_IDENTITY_UNAVAILABLE", "身份授权不可用")
+	if hub.identityPolicy.Validate() != nil {
+		httpresponse.Error(w, 503, "UNAVAILABLE", "服务端房间身份配置无效")
 		return
 	}
-	identityPolicy, identityErr := s.roomPolicy(r.Context(), db, hub.roomID)
-	if identityErr != nil {
-		httpresponse.Error(w, 409, "ROOM_IDENTITY_REQUIRED", "请先核验房间签名授权")
-		return
-	}
-	hub.setIdentityPolicy(identityPolicy)
-	_, smoothJoin := s.db.(reservationStore)
 	httpresponse.JSON(w, 200, struct {
-		RoomID         string `json:"room_id"`
-		Protocol       string `json:"protocol"`
-		ServerID       string `json:"server_id"`
-		HeartbeatMS    int    `json:"heartbeat_ms"`
-		MaxLeaseMS     int64  `json:"max_lease_ms"`
-		LeaseRefreshMS int    `json:"lease_refresh_ms"`
-		SmoothJoin     bool   `json:"smooth_join,omitempty"`
-		SmoothRotation bool   `json:"smooth_rotation"`
-		IdentityPolicy any    `json:"identity_policy"`
-	}{hub.roomID, Protocol, hub.ServerID(), 2000, hub.policy.Lease.Milliseconds(), 1000, smoothJoin && identityPolicy.IsMutual(), true, identityPolicy})
+		RoomID         string         `json:"room_id"`
+		Protocol       string         `json:"protocol"`
+		ServerID       string         `json:"server_id"`
+		HeartbeatMS    int            `json:"heartbeat_ms"`
+		MaxLeaseMS     int64          `json:"max_lease_ms"`
+		LeaseRefreshMS int            `json:"lease_refresh_ms"`
+		SmoothJoin     bool           `json:"smooth_join"`
+		SmoothRotation bool           `json:"smooth_rotation"`
+		IdentityPolicy *v5.RoomPolicy `json:"identity_policy"`
+	}{
+		RoomID: hub.roomID, Protocol: Protocol, ServerID: hub.serverID, IdentityPolicy: hub.identityPolicy,
+		HeartbeatMS: 2000, MaxLeaseMS: hub.policy.Lease.Milliseconds(), LeaseRefreshMS: 1000,
+		SmoothJoin: true, SmoothRotation: true,
+	})
 }
 
 // Control is implemented in process. No administrative group routes are exposed.
@@ -144,15 +134,15 @@ func (s *Server) Send(ctx context.Context, operation, roomID, identity string) e
 	defer s.mu.Unlock()
 	if operation == "end" {
 		if hub := s.hubs[roomID]; hub != nil {
-			hub.End()
+			hub.end()
 		}
 	} else if roomID != "" {
 		if hub := s.hubs[roomID]; hub != nil {
-			hub.Remove(identity)
+			hub.remove(identity)
 		}
 	} else {
 		for _, hub := range s.hubs {
-			hub.RemoveLogin(identity)
+			hub.removeLogin(identity)
 		}
 	}
 	return nil
@@ -181,7 +171,7 @@ func (s *Server) Monitor(ctx context.Context) {
 		hubs := s.hubSnapshot()
 		members := make(map[string][]string, len(hubs))
 		for roomID, hub := range hubs {
-			members[roomID] = hub.Identities()
+			members[roomID] = hub.identities()
 		}
 		check, cancel := context.WithTimeout(ctx, 2*time.Second)
 		admissions, err := s.db.ActiveAdmissions(check)
@@ -194,22 +184,18 @@ func (s *Server) Monitor(ctx context.Context) {
 					allowed[id] = admissions[id] == roomID
 				}
 			}
-			hub.Reconcile(allowed, err == nil)
-			if reservations, ok := s.db.(reservationStore); ok && err == nil {
-				hub.checkReservation(ctx, reservations)
+			hub.reconcile(allowed, err == nil)
+			if err == nil {
+				hub.checkReservation(ctx, s.db)
 			}
 		}
 	}
 }
 
-func (s *Server) hubSnapshot() map[string]*Hub {
+func (s *Server) hubSnapshot() map[string]*roomHub {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result := make(map[string]*Hub, len(s.hubs))
-	for id, hub := range s.hubs {
-		result[id] = hub
-	}
-	return result
+	return maps.Clone(s.hubs)
 }
 
 // LiveIdentities lists recent signaling participants without creating a hub,
@@ -253,7 +239,7 @@ func (s *Server) pruneIdleHubs(now time.Time) {
 	}
 }
 
-func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*Hub, func()) {
+func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*roomHub, func()) {
 	id := r.PathValue("room")
 	if _, err := s.db.Room(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -281,8 +267,8 @@ func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*Hub, func()
 	}
 }
 
-func (s *Server) newHub(id string) *Hub {
-	hub := NewHub(id, s.policy, s.logger)
+func (s *Server) newHub(id string) *roomHub {
+	hub := newHub(id, s.policy, s.origin, s.logger)
 	hub.presenceChanged = s.db.Changes().StateChanged
 	return hub
 }

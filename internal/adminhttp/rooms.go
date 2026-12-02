@@ -72,7 +72,7 @@ func (s *Server) adminDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	// must not skip cleanup; reconciliation also checks reopened tombstones.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	groupErr := s.controlGroup(ctx, "end", id, "")
+	groupErr := s.groupControl.Send(ctx, "end", id, "")
 	mediaErr := s.media.EndRoom(ctx, id)
 	if groupErr != nil || mediaErr != nil {
 		logging.Request(r, s.logger).Warn("Room deleted; cleanup pending", "event", "admin.room_delete_pending", "room_id", id, "group_error", groupErr, "media_error", mediaErr)

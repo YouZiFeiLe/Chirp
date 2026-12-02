@@ -16,9 +16,9 @@ enum ChirpDesignSamples {
         RoomOverview(roomID: "friends", displayName: "朋友客厅", description: "周五晚八点，一起听歌。", keyProtocol: VoiceRooms.keyProtocol,
                      maxParticipants: 0, participants: members.map { MemberInfo(id: $0.id, displayName: $0.name) },
                      mediaStatus: "available", passwordRequired: false),
-        RoomOverview(roomID: "room-2", displayName: "一起专注", keyProtocol: VoiceRooms.keyProtocol,
+        RoomOverview(roomID: "room-2", displayName: "一起专注", description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol,
                      maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: true),
-        RoomOverview(roomID: "room-3", displayName: "游戏小队", keyProtocol: VoiceRooms.keyProtocol,
+        RoomOverview(roomID: "room-3", displayName: "游戏小队", description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol,
                      maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: false),
     ]
     static let messages = [
@@ -89,7 +89,7 @@ struct ChirpDesignReference: View {
 }
 
 struct ChirpDesignStateReference: View {
-    private let unavailable = RoomOverview(roomID: "room-5", displayName: "和老朋友一起聊聊最近发生的事情",
+    private let unavailable = RoomOverview(roomID: "room-5", displayName: "和老朋友一起聊聊最近发生的事情", description: "随时聊聊。",
         keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0, participants: nil,
         mediaStatus: "unavailable", passwordRequired: true)
 
@@ -318,7 +318,7 @@ private struct ChirpDesignReferenceSheet: View {
         .padding(24).frame(width: 360).background(ChirpTheme.canvas)
 }
 #Preview("长房间名与状态未同步") {
-    RoomDirectoryCard(room: RoomOverview(roomID: "room-5", displayName: "和老朋友一起聊聊最近发生的事情",
+    RoomDirectoryCard(room: RoomOverview(roomID: "room-5", displayName: "和老朋友一起聊聊最近发生的事情", description: "随时聊聊。",
         keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0, participants: nil,
         mediaStatus: "unavailable", passwordRequired: true), isFresh: false)
         .padding(24).frame(width: 360).background(ChirpTheme.canvas)

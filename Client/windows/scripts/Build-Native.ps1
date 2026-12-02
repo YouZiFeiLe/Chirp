@@ -99,9 +99,7 @@ if !params.IsSender && len(params.Codecs) == 0 {
     go build -trimpath "-modfile=$modfile" -o (Join-Path $dest 'Chirp.Protocol.exe') ./Client/windows/engine
     if ($LASTEXITCODE) { throw 'Native protocol build failed' }
     if ($Test) {
-        go test "-modfile=$modfile" -c -o (Join-Path $dest 'Chirp.Checks.exe') ./Client/windows/engine
-        if ($LASTEXITCODE) { throw 'Protocol test build failed' }
-        & (Join-Path $dest 'Chirp.Checks.exe') '-test.v'
+        go test "-modfile=$modfile" -count=1 -v ./Client/windows/engine
         if ($LASTEXITCODE) { throw 'Protocol tests failed' }
     }
     if ($ProjectAssetsFile) {

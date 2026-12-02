@@ -25,7 +25,7 @@ import (
 )
 
 const version = "2026.12.2"
-const build = 2
+const build = 3
 
 type obj = map[string]any
 
@@ -211,7 +211,7 @@ func (e *engine) restoreConnection() (obj, error) {
 }
 func (e *engine) connectionView() obj {
 	c := e.conn
-	return obj{"address": c.discovery, "origin": c.origin, "api": c.endpoints.APIBaseURL, "registration": c.registration, "phone": c.phone, "canApprove": len(e.savedIssuers()) != 0}
+	return obj{"address": c.discovery, "origin": c.origin, "registration": c.registration, "phone": c.phone}
 }
 func (e *engine) refreshConnection(ctx context.Context) (*connection, error) {
 	if e.conn == nil {

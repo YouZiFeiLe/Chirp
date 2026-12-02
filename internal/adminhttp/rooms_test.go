@@ -12,6 +12,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -46,14 +47,13 @@ func TestAdminCreatesBeyondFiveProtectsDefaultAndDeletesActiveRoom(t *testing.T)
 	defer db.Close()
 	media := &fakeMedia{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	control := group.New(db, group.DefaultPolicy(), logger)
-	handler := authenticatedAdmin(t, db, New(db, media, "wss://rtc.example.test", logger, control), "https://rtc.example.test")
+	control := group.New(db, group.DefaultPolicy(), logger, "https://fixture.test:443")
+	handler := authenticatedAdmin(t, db, testAdmin(db, media, "wss://rtc.example.test", control), "https://rtc.example.test")
 	type overviewResponse struct {
-		Rooms      []room.Overview `json:"rooms"`
-		MaxMembers int             `json:"max_members"`
+		Rooms []room.Overview `json:"rooms"`
 	}
 	initial := decodeAdmin[overviewResponse](t, adminRequest(t, handler, "GET", "/admin/api/overview", "", 200))
-	if len(initial.Rooms) != 1 || initial.MaxMembers != 0 || !initial.Rooms[0].IsDefault {
+	if len(initial.Rooms) != 1 || !initial.Rooms[0].IsDefault {
 		t.Fatal("incorrect fresh admin overview", initial)
 	}
 	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends", "", 409)
@@ -61,7 +61,7 @@ func TestAdminCreatesBeyondFiveProtectsDefaultAndDeletesActiveRoom(t *testing.T)
 	for i := range 6 {
 		added = decodeAdmin[store.RoomConfig](t, adminRequest(t, handler, "POST", "/admin/api/rooms", fmt.Sprintf(`{"display_name":"房间 %d"}`, i), 201))
 	}
-	m, credential, err := db.AddMember(ctx, "Oliver")
+	m, credential, err := testclient.AddMember(ctx, db, "Oliver")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -205,9 +205,9 @@ private fun ConnectionForm(
                     }
                 }
             }
-            connection.availableUpdate?.let {
-                Note(R.drawable.ic_notice, stringResource(R.string.new_version, it))
-                connection.updatePolicy?.let { policy -> Text(policy.description()) }
+            connection.updatePolicy?.let { policy ->
+                Note(R.drawable.ic_notice, stringResource(R.string.new_version, policy.latest.version))
+                Text(policy.description())
             }
         }
         if (!invalidAddress) state.error?.let { ErrorNote(it) }

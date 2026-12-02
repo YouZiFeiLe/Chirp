@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -18,18 +19,20 @@ import kotlinx.serialization.json.*
     @SerialName("created_at") val created: Long, @SerialName("last_login_at") val lastLogin: Long? = null)
 @Serializable internal data class Ban(val sequence: Long, val kind: String, val subject: String,
     @SerialName("account_id") val account: String, @SerialName("account_key") val root: String, val username: String,
-    @SerialName("created_at") val createdAt: Long = 0) {
+    @SerialName("created_at") val createdAt: Long) {
+    init { verify(createdAt > 0) }
     fun blocks(id: String, accountKey: String, deviceKey: String = "") = when (kind) {
         "account" -> subject == id || root == accountKey
         "device" -> subject == deviceKey
         else -> false
     }
-
-    fun preserves(prior: Ban) = this == prior || prior.createdAt == 0L && copy(createdAt = 0) == prior
 }
 private data class AuthorizationGrant(val accounts: Map<String, VerifiedAccount> = emptyMap(), val until: Long = 0, val localRevoked: Boolean = false)
-@Serializable private data class SocialState(val pending: SocialChange? = null, val submitted: String = "",
-    val revoke: String? = null, val friends: List<Friend> = emptyList())
+@Serializable private data class SocialState(
+    @Required val pending: SocialChange? = null,
+    @Required val submitted: String = "",
+    @Required val revoke: String? = null,
+)
 internal data class AccountView(val friends: List<Friend> = emptyList(), val devices: Map<String, DeviceLabel?> = emptyMap(),
     val revoked: Set<String> = emptySet(), val bans: List<Ban> = emptyList(), val currentKey: String = "",
     val synced: Boolean = false, val pending: Boolean = false, val enrollingDevices: Set<String> = emptySet(), val pendingRevoke: String? = null,
@@ -106,12 +109,9 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
 
     private suspend fun rejectRevoked(): Nothing {
         grant = AuthorizationGrant(localRevoked = true)
-        val eraseFriends = stored.friends.isNotEmpty()
-        stored = stored.copy(friends = emptyList())
         publish()
         withContext(NonCancellable) {
             history = historyStore.persistRevocation(history)
-            if (eraseFriends) vault.writeConfirmed(storage, wireJson.encodeToString(stored))
             onRevoked()
         }
         throw ChirpException("IDENTITY_BLACKLISTED")
@@ -154,12 +154,12 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
             }
             val committed = stored.submitted.isNotEmpty() && stored.submitted in own.socialHashes
             rememberHistory(history.copy(checkpoints = checkpoints))
-            var next = stored.copy(friends = emptyList(), pending = stored.pending.takeUnless { committed },
+            var next = stored.copy(pending = stored.pending.takeUnless { committed },
                 submitted = if (committed) "" else stored.submitted)
             next.revoke?.let { target ->
                 if (target !in own.revoked) { append(own, "revoke", target); return@repeat }
                 val url = session.api("identity","devices",base64url(target.base64Bytes(32)))
-                session.http.json(url.request(session.login.credential).delete().build(), setOf(204, 200), operation = LogEvent.deleteDevice)
+                session.http.json(url.request(session.login.credential).delete().build(), setOf(204), operation = LogEvent.deleteDevice)
                 next = next.copy(revoke = null)
             }
             next.pending?.let { change ->
@@ -182,7 +182,7 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
                 if (ban.kind == "device") ban.subject.base64Bytes(32) else verify(ban.subject == ban.account)
             }
             val bySequence = bans.associateBy(Ban::sequence)
-            verify(bySequence.size == bans.size && history.bans.all { bySequence[it.sequence]?.preserves(it) == true },
+            verify(bySequence.size == bans.size && history.bans.all { bySequence[it.sequence] == it },
                 "IDENTITY_HISTORY_CHANGED")
             rememberHistory(history.copy(bans = bans))
             val labels = session.list<DeviceLabel>("identity","devices")
@@ -278,7 +278,7 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
     suspend fun rename(key: String, name: String) = LogEvent.renameDevice.measure(started = true) {
         val url = session.api("identity","devices",base64url(key.base64Bytes(32)))
         val body = buildJsonObject { put("name",name) }
-        session.http.json(url.request(session.login.credential).patch(body.jsonBody()).build(), setOf(200,204), operation = LogEvent.updateDevice)
+        session.http.json(url.request(session.login.credential).patch(body.jsonBody()).build(), setOf(204), operation = LogEvent.updateDevice)
         refresh()
     }
     suspend fun revoke(key: String) = LogEvent.revokeDevice.measure(started = true) {

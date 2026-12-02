@@ -3,8 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -17,7 +15,7 @@ import (
 
 func TestClientConfigIsPublicAndUsesConfiguredOrigin(t *testing.T) {
 	db := configTestStore(t)
-	handler := New(db, &fakeMedia{}, room.Issuer{APISecret: "must-not-be-public"}, "wss://rtc.example.test", "https://keys.example.test:8443/", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, &fakeMedia{}, room.Issuer{APISecret: "must-not-be-public"}, "wss://rtc.example.test", "https://keys.example.test:8443/")
 	r := httptest.NewRequest("GET", "https://untrusted-host.test/v1/client-config", nil)
 	r.Header.Set("X-Forwarded-Host", "untrusted-forwarded.test")
 	testclient.SetHeaders(r, testclient.MustLatest(t, db, "macos"))
@@ -47,7 +45,7 @@ func TestClientConfigIsPublicAndUsesConfiguredOrigin(t *testing.T) {
 
 func TestClientConfigReportsCurrentRegistrationSetting(t *testing.T) {
 	db := configTestStore(t)
-	handler := New(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test")
 	for _, closed := range []bool{true, false} {
 		if err := db.SetRegistrationClosed(t.Context(), closed); err != nil {
 			t.Fatal(err)
@@ -76,7 +74,7 @@ func TestClientConfigReportsCurrentRegistrationSetting(t *testing.T) {
 func TestClientConfigRejectsMissingOrUnsafeOrigins(t *testing.T) {
 	db := configTestStore(t)
 	for _, origin := range []string{"", "http://keys.example.test", "https://keys.example.test/private", "https://user:password@keys.example.test"} {
-		handler := New(db, &fakeMedia{}, room.Issuer{}, "", origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		handler := testServer(db, &fakeMedia{}, room.Issuer{}, "", origin)
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/v1/client-config", nil)
 		testclient.SetHeaders(r, testclient.MustLatest(t, db, "macos"))
@@ -99,7 +97,7 @@ func configTestStore(t *testing.T) *store.Store {
 
 func TestOutdatedClientsReceiveOnlyUpgradeDetails(t *testing.T) {
 	db := configTestStore(t)
-	handler := New(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test")
 	policy, err := db.UpdateClientVersionPolicy(t.Context(), store.ClientVersionPolicy{
 		Platform: "macos", LatestVersion: "2026.11.22", LatestBuild: 3, MinimumVersion: "2026.11.22", MinimumBuild: 2,
 	})
@@ -133,7 +131,7 @@ func TestOutdatedClientsReceiveOnlyUpgradeDetails(t *testing.T) {
 
 func TestDiscoveryHasIndependentPlatformPolicies(t *testing.T) {
 	db := configTestStore(t)
-	handler := New(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := testServer(db, &fakeMedia{}, room.Issuer{}, "", "https://keys.example.test")
 	policies, err := db.ClientVersionPolicies(t.Context())
 	if err != nil || len(policies) != 4 {
 		t.Fatal(policies, err)

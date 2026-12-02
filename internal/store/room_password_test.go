@@ -14,10 +14,7 @@ import (
 func TestRoomPasswordsDoNotRevokeExistingAdmissionsAndRejectStaleChecks(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
-	m, token, err := s.AddMember(ctx, "Oliver")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m, token := addTestMember(t, s, "Oliver")
 	old, err := s.JoinRoom(ctx, m, "friends", 1, 0)
 	if err != nil {
 		t.Fatal(err)

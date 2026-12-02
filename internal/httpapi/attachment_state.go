@@ -44,9 +44,7 @@ const attachmentDisconnectGrace = 6 * time.Second
 
 func newAttachmentFeed() *attachmentFeed {
 	var id [24]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		panic("system random source unavailable")
-	}
+	rand.Read(id[:])
 	return &attachmentFeed{serverID: hex.EncodeToString(id[:]), started: time.Now(), floor: 1, rooms: map[string]*attachmentRevision{}, streams: map[string]chan struct{}{}, disconnected: map[string]time.Time{}}
 }
 
@@ -119,11 +117,6 @@ func (f *attachmentFeed) notifyAll() {
 		close(r.changed)
 		r.changed = make(chan struct{})
 	}
-}
-func (f *attachmentFeed) register(identity string) (<-chan struct{}, func()) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.registerLocked(identity)
 }
 func (f *attachmentFeed) registerLocked(identity string) (<-chan struct{}, func()) {
 	if previous := f.streams[identity]; previous != nil {
@@ -219,10 +212,6 @@ func (f *AttachmentStorage) reconcile(ctx context.Context) error {
 	return f.applyDeliveryChanges(changed)
 }
 func (s *Server) attachmentList(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	if r.URL.RawQuery != "" {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "不接受查询参数")
 		return
@@ -249,10 +238,6 @@ func (s *Server) attachmentList(w http.ResponseWriter, r *http.Request, m store.
 	}{f.feed.serverID, roomID, revision, result})
 }
 func (s *Server) attachmentEvents(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	roomID, entryID := r.PathValue("room"), r.Header.Get("X-Chirp-Entry")
 	if r.URL.RawQuery != "" || !store.ValidRoomID(roomID) || !store.ValidEntryID(entryID) {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "事件订阅无效")
@@ -304,10 +289,6 @@ func (s *Server) attachmentEvents(w http.ResponseWriter, r *http.Request, m stor
 }
 
 func (s *Server) changeAttachment(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if s.attachments == nil {
-		httpresponse.Error(w, 503, "ATTACHMENTS_UNAVAILABLE", "附件服务未启用")
-		return
-	}
 	if r.URL.RawQuery != "" || r.ContentLength != 0 {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "附件操作不接受正文或查询参数")
 		return

@@ -211,7 +211,7 @@ internal class SecureGroup(
             var deadline = monotonic() + 25_000
             if (bootstrap != null) {
                 retire(state.position)
-                val joins = transport.admissions ?: throw ChirpException("GROUP_CHANGED")
+                val joins = transport.admissions
                 joins.validateCommit(bootstrap, state)
                 joins.adoptTrust(bootstrap, state)
                 working = state.position
@@ -368,7 +368,7 @@ internal class SecureGroup(
 
         suspend fun promote(next: GroupSnapshot, scope: CoroutineScope) {
             val p = prepared ?: throw ChirpException("GROUP_CHANGED")
-            val joins = transport.admissions ?: throw ChirpException("GROUP_CHANGED")
+            val joins = transport.admissions
             joins.validateCommit(p, next)
             joins.adoptTrust(p, next)
             val mono = monotonic()
@@ -403,7 +403,7 @@ internal class SecureGroup(
         }
 
         suspend fun prepareResident(raw: JsonObject): Boolean {
-            val joins = transport.admissions ?: throw ChirpException("INVALID_GROUP")
+            val joins = transport.admissions
             val target = try { raw.unsigned("generation") } catch (_: ChirpException) {
                 discardJoin()
                 return false

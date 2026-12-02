@@ -174,10 +174,8 @@ import Testing
         let retimed = AuthorizationAccount(root: root, records: [AuthorizationRecord(event: original.records[0].event, acceptedAt: now + 1)])
         let differentPrefix = try full([retimed], at: now + 2)
         #expect(throws: (any Error).self) { try differentPrefix.verify(configuration: configuration, nonce: nonce, roots: [root], checkpoints: checkpoints) }
-        let oldCheckpoint = try JSONDecoder().decode(AuthorizationCheckpoint.self, from: JSONSerialization.data(withJSONObject: ["version": 1, "hash": base.checkpoint.hash]))
-        #expect(oldCheckpoint.receipt == nil)
-        #expect(try full([original], at: now).verify(configuration: configuration, nonce: nonce, roots: [root],
-            checkpoints: [root: oldCheckpoint])[root]?.checkpoint == base.checkpoint)
+        let incomplete = try JSONSerialization.data(withJSONObject: ["version": 1, "hash": base.checkpoint.hash])
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(AuthorizationCheckpoint.self, from: incomplete) }
     }
 
     @Test func keyAgeCannotBeRenewedByAnotherBeginOrByServerLeases() throws {
