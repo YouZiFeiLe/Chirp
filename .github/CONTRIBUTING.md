@@ -1,6 +1,6 @@
 # 参与 Chirp 开发
 
-简体中文 · [English](CONTRIBUTING.en.md)
+简体中文 · [English](../docs/CONTRIBUTING.en.md)
 
 ## 报告问题或提出建议
 
@@ -19,7 +19,7 @@ cd Chirp
 git switch -c fix/room-reconnect origin/main
 ```
 
-只需准备改动涉及的工具链。以 Go 服务端为例，入口在 `cmd/chirp`，房间、身份和 SQLite 存储逻辑在 `internal/`。在 macOS 或 Linux 上，安装项目指定的 Go 版本，以及竞态检测所需的 C 编译器。[Go 版本](go.mod)
+只需准备改动涉及的工具链。以 Go 服务端为例，入口在 `cmd/chirp`，房间、身份和 SQLite 存储逻辑在 `internal/`。在 macOS 或 Linux 上，安装项目指定的 Go 版本，以及竞态检测所需的 C 编译器。[Go 版本](../go.mod)
 
 ```sh
 sh scripts/go.sh run ./cmd/chirp version
@@ -47,6 +47,6 @@ sh scripts/test-sqlite.sh local
 
 - 每个 PR 聚焦一个问题，说明改动原因和用户能观察到的变化，并关联已有 Issue（如有）。
 - 用 `gofmt` 格式化改动过的 Go 文件。修复故障时，尽量补上能复现原问题的回归测试。PR 中列出实际执行的检查、结果和测试平台，界面改动可附脱敏截图。
-- 修改身份、配对或恢复文件格式时，请用共享测试向量核对各端实现，并说明新旧版本之间的兼容性。[跨端测试向量](internal/identity/testdata/)
+- 修改身份、配对或恢复文件格式时，请用共享测试向量核对各端实现，并说明新旧版本之间的兼容性。[跨端测试向量](../internal/identity/testdata/)
 
-Chirp 的原创内容采用 AGPL-3.0-only。引入第三方代码或素材时，请注明来源，并保留其许可证和署名。[项目许可证](LICENSE) · [合规声明](COMPLIANCE.md)
+Chirp 的原创内容采用 AGPL-3.0-only。引入第三方代码或素材时，请注明来源，并保留其许可证和署名。[项目许可证](../LICENSE) · [合规声明](../docs/COMPLIANCE.md)

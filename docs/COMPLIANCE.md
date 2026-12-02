@@ -5,9 +5,9 @@
 **版本：1.0**
 **最后更新：2026-11-26**
 
-本文件应与仓库中的 `LICENSE`、`README.md` 和 `README.en.md` 一并阅读。使用、复制、分发、修改或部署本项目，即表示你已阅读并理解本文件全部内容。本文件不构成法律意见。
+本文件应与仓库中的 [`LICENSE`](../LICENSE)、[`README.md`](../README.md) 和 [`README.en.md`](README.en.md) 一并阅读。使用、复制、分发、修改或部署本项目，即表示你已阅读并理解本文件全部内容。本文件不构成法律意见。
 
-This document should be read together with `LICENSE`, `README.md`, and `README.en.md` in this repository. By using, copying, distributing, modifying, or deploying this project, you acknowledge that you have read and understood this document in its entirety. This document does not constitute legal advice.
+This document should be read together with [`LICENSE`](../LICENSE), [`README.md`](../README.md), and [`README.en.md`](README.en.md) in this repository. By using, copying, distributing, modifying, or deploying this project, you acknowledge that you have read and understood this document in its entirety. This document does not constitute legal advice.
 
 ---
 
