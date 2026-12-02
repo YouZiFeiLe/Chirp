@@ -131,10 +131,10 @@ CREATE TABLE client_version_policies (
 INSERT INTO client_version_policies(platform, latest_version, latest_build, minimum_version, minimum_build, updated_at)
 SELECT column1, column2, column3, column2, column3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
 FROM (VALUES
-    ('ios', '2026.11.29', 3),
-    ('macos', '2026.11.29', 25),
-    ('windows', '2026.12.2', 3),
-    ('android', '2026.11.30', 11)
+    ('ios', '2026.12.2', 5),
+    ('macos', '2026.12.2', 5),
+    ('windows', '2026.12.2', 5),
+    ('android', '2026.12.2', 5)
 );
 
 CREATE TABLE room_attachments (
