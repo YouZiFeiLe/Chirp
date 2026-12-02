@@ -58,7 +58,8 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
         limit: Long = 65_536,
         timeout: Long = 10_000,
         operation: LogEvent = LogEvent.request,
-    ): Pair<Int, JsonObject> = execute(operation, request, timeout) { response ->
+        finishReadOnCancellation: Boolean = false,
+    ): Pair<Int, JsonObject> = execute(operation, request, timeout, finishReadOnCancellation = finishReadOnCancellation) { response ->
         response.requireStatus(expected)
         val bytes = response.body.boundedBytes(limit)
         val obj = if (bytes.isEmpty() && response.code == 204) JsonObject(emptyMap()) else parseObject(bytes)
@@ -140,10 +141,11 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
     }
 
     private suspend fun <T> execute(operation: LogEvent, request: Request, timeout: Long,
-        transport: OkHttpClient? = null, parse: (Response) -> T): T {
+        transport: OkHttpClient? = null, finishReadOnCancellation: Boolean = false, parse: (Response) -> T): T {
         val span = log?.begin(operation)
         try {
             val result = suspendCancellableCoroutine<T> { continuation ->
+                if (!continuation.isActive) return@suspendCancellableCoroutine
                 val requestClient = transport ?: when {
                     // A browser round trip can leave a stale socket. Give just this exchange its own pool.
                     request.body is LoginCodeBody -> client.newBuilder()
@@ -154,13 +156,17 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
                 }
                 val call = requestClient.newCall(request)
                 call.timeout().timeout(timeout, TimeUnit.MILLISECONDS)
-                continuation.invokeOnCancellation { call.cancel() }
+                if (!finishReadOnCancellation) continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
                         continuation.resumeWithException(e)
                     }
 
                     override fun onResponse(call: Call, response: Response) {
+                        if (finishReadOnCancellation && !continuation.isActive) {
+                            response.close()
+                            return
+                        }
                         span?.httpStatus = response.code
                         val result = runCatching { response.use(parse) }
                         continuation.resumeWith(result)

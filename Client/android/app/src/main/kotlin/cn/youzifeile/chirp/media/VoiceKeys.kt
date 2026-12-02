@@ -6,6 +6,7 @@ import cn.youzifeile.chirp.data.LogEvent
 import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
@@ -21,7 +22,8 @@ internal class VoiceKeys(private val permitted: () -> Boolean, private val clock
     private data class Nonce(val high: Long, val low: Int)
     private class Epoch(val key: SecretKeySpec) {
         val seen = HashSet<Nonce>()
-        val sent = HashSet<Nonce>()
+        var nextNonce = random.nextLong()
+        var sent = 0
     }
     private class Slot(val epoch: Epoch, var active: Boolean = false, var until: Long = Long.MAX_VALUE)
     private val senders = mutableMapOf<String, MutableMap<Int, Slot>>()
@@ -87,18 +89,23 @@ internal class VoiceKeys(private val permitted: () -> Boolean, private val clock
         } catch (_: GeneralSecurityException) { null }
     }
 
-    // WebRTC invokes the mandatory FrameEncryptor after its optional LiveKit transformer.
-    // Only release the original ciphertext to RTP after authenticating it under this sender's current key.
-    fun authenticatesOutgoing(identity: String, ssrc: Int, frame: ByteArray, maySend: (Int) -> Boolean): Boolean {
-        if (!validFrame(frame)) return false
-        val index = frame.last().toInt()
-        if (!maySend(index) || ByteBuffer.wrap(frame, frame.size - 14, 4).int != ssrc) return false
-        val epoch = synchronized(this) { active(identity, index) } ?: return false
-        val plain = decrypt(epoch, frame) ?: return false
-        plain.fill(0)
-        return synchronized(this) {
-            active(identity, index) === epoch && maySend(index) && epoch.sent.size < 65536 && epoch.sent.add(nonce(frame))
-        }
+    // Seal on WebRTC's encoder queue. Stopping the encoding drains every old Opus frame before a handoff.
+    @Synchronized fun seal(identity: String, ssrc: Int, index: Int, opus: ByteArray, maySend: (Int) -> Boolean): ByteArray? {
+        if (opus.size !in 1..65505 || !maySend(index)) return null
+        val epoch = active(identity, index) ?: return null
+        if (epoch.sent >= 65536) return null
+        epoch.sent++
+        val iv = ByteBuffer.allocate(12).putInt(ssrc).putLong(epoch.nextNonce++).array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, epoch.key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(opus, 0, 1)
+        val result = ByteArray(opus.size + 30)
+        result[0] = opus[0]
+        cipher.doFinal(opus, 1, opus.size - 1, result, 1)
+        iv.copyInto(result, result.size - 14)
+        result[result.size - 2] = 12
+        result[result.lastIndex] = index.toByte()
+        return result.takeIf { maySend(index) }
     }
 
     fun open(identity: String, frame: ByteArray, track: String = identity): ByteArray? {
@@ -135,11 +142,15 @@ internal class VoiceKeys(private val permitted: () -> Boolean, private val clock
             }
         } finally { plain.fill(0) }
     }
+
+    private companion object { val random = SecureRandom() }
 }
 
 @Keep
-internal class VoiceSender(private val keys: VoiceKeys, private val identity: String, private val maySend: (Int) -> Boolean) {
-    fun accepts(ssrc: Int, frame: ByteArray) = keys.authenticatesOutgoing(identity, ssrc, frame, maySend)
+internal class VoiceSender(private val keys: VoiceKeys, private val identity: String, private val slot: () -> Int,
+    private val maySend: (Int) -> Boolean) {
+    fun seal(ssrc: Int, opus: ByteArray): ByteArray? =
+        try { keys.seal(identity, ssrc, slot(), opus, maySend) } finally { opus.fill(0) }
     private external fun create(): Long
     private external fun release(handle: Long)
     fun install(sender: RtpSender) {

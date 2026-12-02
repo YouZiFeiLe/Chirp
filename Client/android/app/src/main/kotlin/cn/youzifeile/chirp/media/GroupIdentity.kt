@@ -47,7 +47,8 @@ internal fun roundProof(ready: Boolean, group: String, epoch: ULong, policy: Str
     }
 }
 
-internal fun validateRoster(context: MutualRoom, group: String, epoch: ULong, members: List<GroupMember>, confirmation: String?) {
+internal fun validateRoster(context: MutualRoom, group: String, epoch: ULong, members: List<GroupMember>, confirmation: String?,
+    requireReady: Boolean = confirmation != null) {
     val now = nowSeconds()
     val hash = rosterHash(members)
     verify(members.map { it.requireBinding().device.leaf }.distinct().size == members.size, "IDENTITY_CONFLICT")
@@ -62,6 +63,14 @@ internal fun validateRoster(context: MutualRoom, group: String, epoch: ULong, me
             verify(proof == expected, "IDENTITY_INVALID")
         }
         if (peer.keyPackage.isNotEmpty()) check(peer.offer,false,digest(peer.keyPackage.base64Bytes(32,16384)))
-        if (confirmation != null) check(peer.ready,true,confirmation)
+        else peer.offer?.let {
+            val hashValue = it.text("key_package_hash")
+            hashValue.base64Bytes(32)
+            check(it, false, hashValue)
+        }
+        if (requireReady || peer.ready != null) {
+            verify(confirmation != null, "MLS_CONFIRMATION_MISMATCH")
+            check(peer.ready, true, requireNotNull(confirmation))
+        }
     }
 }

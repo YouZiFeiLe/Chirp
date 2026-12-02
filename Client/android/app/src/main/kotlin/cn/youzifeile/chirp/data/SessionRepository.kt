@@ -1,5 +1,9 @@
 package cn.youzifeile.chirp.data
 
+import cn.youzifeile.chirp.media.CommittedJoin
+import cn.youzifeile.chirp.media.EntryBinding
+import cn.youzifeile.chirp.media.GroupTransport
+import cn.youzifeile.chirp.media.MlsNative
 import java.io.IOException
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -12,6 +16,8 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -71,8 +77,14 @@ internal data class Admission(
     val identity: String,
     val deadline: Long,
     val signaling: String,
-    val access: MediaAccess,
-)
+    val access: MediaAccess?,
+    val binding: EntryBinding? = null,
+) {
+    var prepared: CommittedJoin? = null
+        private set
+    fun attach(join: CommittedJoin) { check(prepared == null); prepared = join }
+    fun takePrepared(): CommittedJoin? = prepared.also { prepared = null }
+}
 
 internal class SessionRepository(
     val connection: ServerConnection,
@@ -191,7 +203,7 @@ internal class SessionRepository(
         return sequence
     }
 
-    suspend fun join(room: RoomInfo, password: String): Admission {
+    suspend fun join(room: RoomInfo, password: String, coordinating: (Boolean) -> Unit = {}): Admission {
         verify(roomIDPattern.matches(room.id) && password.encodeToByteArray().size <= 512, "ROOM_PASSWORD_INVALID")
         val account = accountIdentity
         account.local.validate()
@@ -222,6 +234,13 @@ internal class SessionRepository(
         val body = buildJsonObject { put("join_sequence", sequence); put("preflight_proof", proof) }
         val request = api("rooms", room.id, "join").authorized().jsonPost(body).build()
         checkDevice()
+        if (policy["smooth_join"] == JsonPrimitive(true) && policy["smooth_rotation"] == JsonPrimitive(true)) {
+            coordinating(true)
+            val smooth = try { prepareJoin(room, sequence, expires, body, policy) } finally { coordinating(false) }
+            if (smooth != null) return smooth
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            checkDevice()
+        }
         val admission = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             commitJoin(room, sequence, expires, request)
         }
@@ -234,7 +253,35 @@ internal class SessionRepository(
         }
     }
 
-    private suspend fun commitJoin(room: RoomInfo, sequence: Long, expires: Long, request: Request): Admission {
+    private suspend fun prepareJoin(room: RoomInfo, sequence: Long, expires: Long, body: JsonObject, policy: JsonObject): Admission? {
+        val request = api("rooms", room.id, "reserve").authorized().jsonPost(body).build()
+        // Resolve an uncertain reserve response with the same proof so cancellation can release the exact entry.
+        val reserved = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            commitJoin(room, sequence, expires, request, reserved = true)
+        }
+        var transferred = false
+        var native: MlsNative? = null
+        var committed: CommittedJoin? = null
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val client = MlsNative(reserved.identity).also { native = it }
+            val transport = GroupTransport(this, reserved, client)
+            val position = transport.configure(policy)
+            val prepared = requireNotNull(transport.admissions).prepareEntry(position) ?: return null
+            val join = CommittedJoin(client, prepared).also { committed = it }
+            val entry = reserved.copy(access = refreshMedia(reserved), binding = transport.localBinding)
+            entry.attach(join)
+            transferred = true
+            return entry
+        } finally {
+            if (!transferred) {
+                committed?.close() ?: native?.close()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { leave(reserved) } }
+            }
+        }
+    }
+
+    private suspend fun commitJoin(room: RoomInfo, sequence: Long, expires: Long, request: Request, reserved: Boolean = false): Admission {
         for (attempt in 0..1) {
             val joined = try {
                 http.json(request, timeout = 7_000, operation = LogEvent.admit).second
@@ -249,9 +296,15 @@ internal class SessionRepository(
                 entryIDPattern.matches(entry) && identity == "${login.identity}.$entry")
             try {
                 val deadline = joined.long("admission_expires_at")
-                verify(deadline in (nowSeconds() + 1)..login.expiresAt && joined.text("key_protocol") == GROUP_PROTOCOL &&
+                verify(deadline in (nowSeconds() + 1)..login.expiresAt)
+                val signaling = connection.signaling(joined.text("livekit_url"))
+                if (reserved) {
+                    verify(validName(joined.text("display_name")))
+                    return Admission(room, entry, identity, minOf(deadline, nowSeconds() + 30), signaling, null)
+                }
+                verify(joined.text("key_protocol") == GROUP_PROTOCOL &&
                     joined.text("media_transport") == "udp" && joined.bool("e2ee_required"))
-                return Admission(room, entry, identity, deadline, connection.signaling(joined.text("livekit_url")), mediaAccess(joined))
+                return Admission(room, entry, identity, deadline, signaling, mediaAccess(joined))
             } catch (e: Exception) {
                 // The response already identified our committed entry, even if its media data is unusable.
                 runCatching { releaseEntry(room.id, entry) }
@@ -269,6 +322,7 @@ internal class SessionRepository(
     }
 
     suspend fun leave(admission: Admission) {
+        admission.takePrepared()?.close()
         releaseEntry(admission.room.id, admission.entryID)
     }
 

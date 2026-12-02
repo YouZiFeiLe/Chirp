@@ -1,9 +1,10 @@
 --- a/io/livekit/android/e2ee/E2EEManager.kt
 +++ b/io/livekit/android/e2ee/E2EEManager.kt
-@@ -51,6 +51,19 @@
+@@ -51,6 +51,21 @@
      private var room: Room? = null
      private val frameCryptors = mutableMapOf<Pair<String, Participant.Identity>, FrameCryptor>()
      private var algorithm: FrameCryptorAlgorithm = FrameCryptorAlgorithm.AES_GCM
++    private val chirpAudioSenders = mutableSetOf<Pair<String, Participant.Identity>>()
 +    /** Keep existing RTP cryptors and their counters across a key-slot switch. */
 +    @Synchronized
 +    fun chirpSwitchKey(index: Int) {
@@ -13,6 +14,7 @@
 +    /** Confirm the sender attached by onTrackPublished is using the active key before opening capture. */
 +    @Synchronized
 +    fun chirpSenderReady(trackId: String, participant: Participant.Identity): Boolean {
++        if (keyProvider is ChirpDataGate) return enabled && (trackId to participant) in chirpAudioSenders
 +        val cryptor = frameCryptors[trackId to participant] ?: return false
 +        return enabled && cryptor.isEnabled && cryptor.keyIndex == keyProvider.getLatestKeyIndex(participant.value)
 +    }
@@ -20,7 +22,7 @@
      private lateinit var emitEvent: (roomEvent: RoomEvent) -> Unit?
  
      internal var dataPacketCryptorManager: DataPacketCryptorManager = dataPacketCryptorManagerFactory.create(keyProvider)
-@@ -115,6 +128,10 @@
+@@ -115,6 +130,10 @@
      }
  
      fun addSubscribedTrack(track: Track, publication: TrackPublication, participant: RemoteParticipant, room: Room) {
@@ -31,7 +33,7 @@
          val rtpReceiver: RtpReceiver? = when (publication.track!!) {
              is RemoteAudioTrack -> (publication.track!! as RemoteAudioTrack).receiver
              is RemoteVideoTrack -> (publication.track!! as RemoteVideoTrack).receiver
-@@ -137,6 +154,7 @@
+@@ -137,6 +156,7 @@
          }
      }
  
@@ -39,25 +41,29 @@
      fun removeSubscribedTrack(track: Track, publication: TrackPublication, participant: RemoteParticipant, room: Room) {
          val trackId = publication.sid
          val participantId = participant.identity
-@@ -157,6 +175,9 @@
+@@ -157,6 +177,11 @@
              }
          } ?: throw IllegalArgumentException("rtpSender is null")
  
 +        if (track is LocalAudioTrack && keyProvider is ChirpDataGate) {
 +            keyProvider.installVoiceSender(rtpSender, requireNotNull(participant.identity).value)
++            synchronized(this) { chirpAudioSenders.add(publication.sid to requireNotNull(participant.identity)) }
++            return
 +        }
          val frameCryptor = addRtpSender(rtpSender, participant.identity!!, publication.sid, publication.track!!.kind.name.lowercase())
          frameCryptor.setObserver { trackId, state ->
              LKLog.i { "Sender::onFrameCryptionStateChanged: $trackId, state:  $state" }
-@@ -172,6 +193,7 @@
+@@ -172,7 +197,9 @@
          }
      }
  
 +    @Synchronized
      fun removePublishedTrack(track: Track, publication: TrackPublication, participant: LocalParticipant, room: Room) {
++        participant.identity?.let { chirpAudioSenders.remove(publication.sid to it) }
          val trackId = publication.sid
          val participantId = participant.identity
-@@ -196,6 +218,7 @@
+         val frameCryptor = frameCryptors.get(trackId to participantId)
+@@ -196,6 +223,7 @@
          }
      }
  
@@ -65,7 +71,7 @@
      private fun addRtpSender(sender: RtpSender, participantId: Participant.Identity, trackId: String, kind: String): FrameCryptor {
          val frameCryptor = FrameCryptorFactory.createFrameCryptorForRtpSender(
              peerConnectionFactory,
-@@ -211,6 +234,7 @@
+@@ -211,6 +239,7 @@
          return frameCryptor
      }
  
@@ -73,15 +79,17 @@
      private fun addRtpReceiver(receiver: RtpReceiver, participantId: Participant.Identity, trackId: String, kind: String): FrameCryptor {
          val frameCryptor = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
              peerConnectionFactory,
-@@ -242,6 +266,7 @@
+@@ -242,7 +271,9 @@
          LKLog.d { "ratchetSharedKey: newKey: $newKey" }
      }
  
 +    @Synchronized
      internal fun cleanup() {
++        chirpAudioSenders.clear()
          for (frameCryptor in frameCryptors.values) {
              frameCryptor.dispose()
-@@ -250,6 +275,7 @@
+         }
+@@ -250,6 +281,7 @@
      }
  
      internal fun dispose() {

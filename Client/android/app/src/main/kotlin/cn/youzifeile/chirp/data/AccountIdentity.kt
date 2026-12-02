@@ -1,6 +1,8 @@
 package cn.youzifeile.chirp.data
 
 import android.os.SystemClock
+import java.io.Closeable
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +50,7 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
     val deadline get() = grant.until
     private val reader = AuthorizationReader(origin, publicKey, local.device, session.login.memberID)
     private var observed = emptySet<String>()
+    private val pendingRooms = ConcurrentHashMap<Any, Set<String>>()
     val version get() = verified[local.device.accountKey]?.socialHashes?.size ?: 0
     val trustWritePending get() = stored.pending?.operation == "trust"
     private val base = session.connection.authorizationBase
@@ -77,6 +80,12 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
             own?.revoked.orEmpty() + listOfNotNull(stored.revoke, local.device.leaf.takeIf { grant.localRevoked }), history.bans, local.device.leaf,
             synced, stored.pending != null || stored.revoke != null,
             own?.devices.orEmpty().filterValues { it.certificates.last().canEnroll }.keys, stored.revoke, mutable.value.refreshing)
+    }
+
+    fun observePendingRoom(roots: Set<String>): Closeable {
+        val reservation = Any()
+        pendingRooms[reservation] = roots
+        return Closeable { pendingRooms.remove(reservation) }
     }
 
     suspend fun refresh(roots: Set<String>? = null, force: Boolean = true) = OriginHistoryStore.historyLock.withLock {
@@ -115,7 +124,7 @@ internal class AccountIdentity(val session: SessionRepository, val local: LocalD
         if (grant.localRevoked || historyStore.denies(history, device)) rejectRevoked()
         history = historyStore.persistRevocation(history)
         if (roots != null) observed = roots
-        val requested = (observed + device.accountKey + listOfNotNull(stored.pending?.root)).sorted()
+        val requested = (observed + pendingRooms.values.flatten() + device.accountKey + listOfNotNull(stored.pending?.root)).sorted()
         if (verified.any { (root, state) -> history.checkpoints[root] != state.checkpoint }) {
             grant = grant.copy(until = 0)
             publish()

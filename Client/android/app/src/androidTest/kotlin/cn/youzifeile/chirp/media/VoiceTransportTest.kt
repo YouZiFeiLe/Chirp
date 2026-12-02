@@ -54,13 +54,18 @@ class VoiceTransportTest {
         }
         LiveKit.init(context)
         val captures = AtomicInteger()
+        val accepted = AtomicInteger()
+        val capture = CaptureHandoff()
         val module = JavaAudioDeviceModule.builder(context)
-            .setAudioBufferCallback { data, _, _, _, length, timestamp ->
+            .setAudioBufferCallback { data, format, channels, _, length, timestamp ->
                 // Both peers run in this process. Replace all microphone samples with synthetic PCM.
-                for (i in 0 until minOf(data.limit(), length)) data.put(i, (i and 15).toByte())
+                val fresh = capture.accept(format, channels, length, timestamp)
+                for (i in 0 until data.limit()) data.put(i, if (fresh) (i and 15).toByte() else 0)
+                if (fresh) accepted.incrementAndGet()
                 captures.incrementAndGet()
                 timestamp
             }.createAudioDeviceModule()
+        capture.module = module
         module.setSpeakerMute(true)
         val factory = PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory()
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -78,7 +83,6 @@ class VoiceTransportTest {
         val first = ByteArray(32) { it.toByte() }
         val second = ByteArray(32) { (32+it).toByte() }
         provider.install(mapOf("alice" to first), 0)
-        val encryptor = FrameCryptorFactory.createFrameCryptorForRtpSender(factory,sender,"alice",FrameCryptorAlgorithm.AES_GCM,provider.rtcKeyProvider)
         suspend fun inboundBytes(): Long = suspendCoroutine { continuation ->
             sink.getStats { report ->
                 continuation.resume(report.statsMap.values.filter { it.type == "inbound-rtp" }
@@ -93,7 +97,6 @@ class VoiceTransportTest {
             System.currentTimeMillis() + 10_000, SystemClock.elapsedRealtime() + 10_000, epoch))
         try {
             withTimeout(25000) {
-                encryptor.keyIndex = 0; encryptor.isEnabled = true
                 suspend fun negotiate(from: PeerConnection, to: PeerConnection, offer: Boolean) {
                     setDescription(from,localDescription(from,offer),true)
                     while (from.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) delay(20)
@@ -118,17 +121,23 @@ class VoiceTransportTest {
                 assertTrue(provider.maySendData(0))
                 captureWindow()
                 assertEquals("Missing mandatory sender callback", 0L, inboundBytes())
-                encryptor.isEnabled = false
+                gate.micAllowed = false
                 provider.installVoiceSender(sender, "alice")
                 captureWindow()
-                assertEquals("Disabled upstream transformer", 0L, inboundBytes())
-                encryptor.isEnabled = true
+                assertEquals("Muted capture must not reach RTP", 0L, inboundBytes())
+                gate.micAllowed = true
                 while (inboundBytes() == 0L) delay(20)
                 captureWindow()
                 assertEquals("Missing receive callback must produce silence", 0, audible.get())
                 provider.installVoiceReceiver(receiver, "alice")
                 while (voice.lastDecryption(trackID) == null) delay(25)
                 while (audible.get() == 0) delay(25)
+                capture.block(recording = true, leaseMillis = 2_000)
+                val beforeCutover = accepted.get()
+                captureWindow()
+                assertEquals(beforeCutover, accepted.get())
+                capture.resume()
+                withTimeout(3_000) { while (accepted.get() == beforeCutover) delay(10) }
                 provider.install(mapOf("alice" to second), 1)
                 assertNull(provider.receiveDataEpoch(1))
                 assertFalse(provider.mayDeliverData(1))
@@ -141,7 +150,7 @@ class VoiceTransportTest {
                 while (voice.lastDecryption(trackID) == last) delay(25)
                 assertFalse(received.isCompleted)
                 grant(1UL)
-                provider.switch(1) { encryptor.keyIndex = provider.getLatestKeyIndex("alice") }
+                provider.switch(1) {}
                 assertFalse(provider.maySendData(0))
                 assertFalse(provider.maySendData(1))
                 provider.authorize(1)
@@ -155,7 +164,7 @@ class VoiceTransportTest {
                 val switchedAt = voice.lastDecryption(trackID)
                 while (voice.lastDecryption(trackID) == switchedAt) delay(25)
                 grant(2UL)
-                provider.switch(0) { encryptor.keyIndex = provider.getLatestKeyIndex("alice") }
+                provider.switch(0) {}
                 provider.authorize(0)
                 assertTrue(provider.mayDeliverData(2))
                 assertFalse(provider.mayDeliverData(0))
@@ -169,7 +178,7 @@ class VoiceTransportTest {
         } finally {
             module.requestStopRecording()
             provider.stop()
-            caller.close(); sink.close(); encryptor.dispose()
+            caller.close(); sink.close()
             caller.dispose(); sink.dispose(); track.dispose(); source.dispose()
             provider.rtcKeyProvider.dispose(); factory.dispose(); module.release()
         }

@@ -1,4 +1,5 @@
 <resources>
+    <string name="room_coordinating_keys">密钥协调中，即将进入房间…</string>
     <string name="info_prejoin">尚未加入此房间</string>
     <string name="info_limit">人数上限 · %1$d</string>
     <string name="info_solo">等朋友加入</string>

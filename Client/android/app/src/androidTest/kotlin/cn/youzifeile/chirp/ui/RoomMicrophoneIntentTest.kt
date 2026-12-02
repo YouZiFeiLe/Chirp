@@ -88,14 +88,23 @@ class RoomMicrophoneIntentTest {
                 withContext(Dispatchers.Main) { calls.setMic(true, entered.entryID, entered.micGroupID) }
                 awaitCall("solo microphone") { it.micOn }
                 step("solo", signal = true)
-                awaitCall("two speakers") { it.micOn && it.hears("speaker") }
-                val pause = async(start = CoroutineStart.UNDISPATCHED) {
-                    awaitCall("paused for third device") { it.phase == CallPhase.Securing && !it.micOn && it.micRequested }
+                val pair = awaitCall("two speakers") { it.micOn && it.hears("speaker") }
+                val originalTrack = pair.diagnostics.single { it.identity.substringBefore('.') == member("speaker") }
+                val handoff = async(start = CoroutineStart.UNDISPATCHED) {
+                    awaitCall("same microphone and publication during trusted join") {
+                        assertEquals(CallPhase.Connected, it.phase)
+                        assertTrue(it.micOn && it.micRequested)
+                        it.micGroupID != pair.micGroupID && it.members.size == 3
+                    }
                 }
                 step("pair", signal = true)
-                pause.await()
+                val three = handoff.await()
+                val switchedAt = android.os.SystemClock.elapsedRealtime()
                 step("heard")
-                val three = awaitCall("three-member permit") { it.micOn && it.members.size == 3 }
+                awaitCall("fresh audio on the original subscription") { s -> s.diagnostics.any {
+                    it.trackID == originalTrack.trackID && it.firstDecryptedAt == originalTrack.firstDecryptedAt &&
+                        (it.lastDecryptedAt ?: 0L) > switchedAt
+                } }
                 val mute = launch(Dispatchers.Main.immediate, start = CoroutineStart.UNDISPATCHED) {
                     awaitCall("paused after departure") { it.phase == CallPhase.Securing && !it.micOn && it.micRequested }
                     calls.setMic(false, three.entryID, three.micGroupID)

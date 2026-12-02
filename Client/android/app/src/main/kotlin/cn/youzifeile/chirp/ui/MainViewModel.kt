@@ -85,6 +85,7 @@ internal data class MainState(
     val error: ClientFailure? = null,
     val joinFailure: JoinFailure? = null,
     val preparingRoom: String? = null,
+    val coordinatingJoin: Boolean = false,
     val setupStep: SetupStep? = null,
     val setupAccount: String = "",
     val setupPairing: DevicePairing? = null,
@@ -627,7 +628,7 @@ internal class MainViewModel(
     fun join(room: RoomInfo, password: String) {
         val current = session ?: return
         if (state.value.directory?.fresh != true || joinJob?.isActive == true || calls.state.value.room?.id == room.id) return
-        mutableState.update { it.copy(preparingRoom = room.id, joinFailure = null) }
+        mutableState.update { it.copy(preparingRoom = room.id, coordinatingJoin = false, joinFailure = null) }
         val generation = ClientLog.current?.generation ?: 0L
         calls.callStage(CallStage.authorizationStarted, phase = DiagnosticPhase.authorizing, expected = generation)
         joinJob = viewModelScope.launch {
@@ -636,7 +637,11 @@ internal class MainViewModel(
             try {
                 calls.prepareRoomSwitch {
                     calls.audio.prepareForCall()
-                    val admitted = LogEvent.join.measure(started = true) { current.join(room, password) }
+                    val admitted = LogEvent.join.measure(started = true) {
+                        current.join(room, password) { waiting ->
+                            if (session === current) mutableState.update { it.copy(coordinatingJoin = waiting) }
+                        }
+                    }
                     entry = admitted
                     if (session !== current) return@prepareRoomSwitch
                     calls.leaveAndWait()
@@ -655,7 +660,7 @@ internal class MainViewModel(
             } finally {
                 if (!handedOff) entry?.let { withContext(NonCancellable) { runCatching { current.leave(it) } } }
                 if (!handedOff) calls.audio.resumeSettingsIfIdle()
-                if (session === current) mutableState.update { it.copy(preparingRoom = null) }
+                if (session === current) mutableState.update { it.copy(preparingRoom = null, coordinatingJoin = false) }
             }
         }
     }
@@ -729,7 +734,7 @@ internal class MainViewModel(
         session = null
         LogEvent.sessionEnded.record(error = failure)
         disabledJob?.cancel()
-        mutableState.update { it.copy(account = null, accountDevice = null, directory = null, directoryLoadFailed = false, profileSession = null, profileNotice = null, editingProfile = false, checking = false, identity = AccountView(), error = failure?.let(::ClientFailure), joinFailure = null, preparingRoom = null) }
+        mutableState.update { it.copy(account = null, accountDevice = null, directory = null, directoryLoadFailed = false, profileSession = null, profileNotice = null, editingProfile = false, checking = false, identity = AccountView(), error = failure?.let(::ClientFailure), joinFailure = null, preparingRoom = null, coordinatingJoin = false) }
         directoryJob?.cancel()
         syncJob?.cancel()
         joinJob?.cancel()

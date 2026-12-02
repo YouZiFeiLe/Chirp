@@ -352,8 +352,7 @@ internal class CallController(
                 install = { group, keys ->
                     retireMedia()
                     recovery.resetTracks()
-                    val access = if (firstAccess && entry.access.deadline > nowSeconds() + 5) entry.access
-                        else join.session.refreshMedia(entry)
+                    val access = entry.access?.takeIf { firstAccess && it.deadline > nowSeconds() + 5 } ?: join.session.refreshMedia(entry)
                     firstAccess = false
                     lateinit var current: RoomMedia
                     current = RoomMedia(
@@ -382,7 +381,7 @@ internal class CallController(
                                 callStage(CallStage.activated)
                                 val cues = presence.confirm(current.roster.keys, entry.identity)
                                 if (state.value.listening && !state.value.held) sounds.play(cues)
-                                if (state.value.micRequested) changeMic(true, restoring = true)
+                                if (state.value.micRequested && !current.gate.micAllowed) changeMic(true, restoring = true)
                             }
                         },
                         audio = audio,
@@ -660,11 +659,12 @@ internal class CallController(
         if (sendJob?.isActive == true || state.value.phase != CallPhase.Connected || current.gate.remaining() == 0L) return
         val span = LogEvent.sendMessage.begin(started = true)
         try {
+            val groupID = current.gate.groupID
             val (id, bytes) = transcript.prepare(current, text)
             mutableState.update { it.copy(draft = "", draftTooLong = false, sending = true) }
             refreshChat()
             sendJob = owner.launch {
-                try { sendPrepared(current, transcript, id, bytes); span?.finish() }
+                try { sendPrepared(current, transcript, id, bytes, groupID); span?.finish() }
                 catch (e: TimeoutCancellationException) { span?.finish(e); if (chat === transcript) showError("CHAT_SEND_FAILED") }
                 catch (e: CancellationException) { span?.finish(e); throw e }
                 catch (e: Exception) {
@@ -685,13 +685,14 @@ internal class CallController(
         val attachments = files ?: return
         if (state.value.phase != CallPhase.Connected || held.value || fileJob?.isActive == true ||
             state.value.attachmentPreparing || current.gate.remaining() == 0L) return
+        val audience = current.recipients.toSet()
+        val groupID = current.gate.groupID
         fileJob = scope?.launch {
             mutableState.update { state ->
                 state.copy(attachmentPreparing = true, failure = state.failure?.takeUnless { it.code == "ATTACHMENT_TOO_LARGE" })
             }
             try {
-                val audience = current.recipients.toSet()
-                val groupID = current.gate.groupID
+                verify(current.gate.groupID == groupID, "GROUP_CHANGED")
                 attachments.send(uri, current) { descriptor ->
                     while (sendJob?.isActive == true) kotlinx.coroutines.delay(25)
                     val publisher = media ?: throw ChirpException("GROUP_CHANGED")
@@ -788,15 +789,15 @@ internal class CallController(
     private suspend fun sendPacket(current: RoomMedia, transcript: RoomChat, text: String,
         descriptor: AttachmentDescriptor? = null) {
         val (id, bytes) = transcript.prepare(current, text, descriptor)
-        sendPrepared(current, transcript, id, bytes)
+        sendPrepared(current, transcript, id, bytes, current.gate.groupID)
     }
 
-    private suspend fun sendPrepared(current: RoomMedia, transcript: RoomChat, id: String, bytes: ByteArray) {
+    private suspend fun sendPrepared(current: RoomMedia, transcript: RoomChat, id: String, bytes: ByteArray, groupID: String) {
         var sent = false
         try {
             refreshChat()
-            packetMutex.withLock { withTimeout(5_000) { current.send(bytes) } }
-            verify(media === current && chat === transcript && current.gate.remaining() > 0, "CHAT_NOT_READY")
+            packetMutex.withLock { withTimeout(5_000) { current.send(bytes, groupID) } }
+            verify(media === current && chat === transcript && current.gate.groupID == groupID && current.gate.remaining() > 0, "CHAT_NOT_READY")
             sent = true
         } finally {
             bytes.fill(0)

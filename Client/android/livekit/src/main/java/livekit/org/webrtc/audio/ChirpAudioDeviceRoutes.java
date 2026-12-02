@@ -20,13 +20,17 @@ public final class ChirpAudioDeviceRoutes {
         }
     }
 
-    public static int recordingSessionId(JavaAudioDeviceModule module) {
+    public static AudioRecord recordingSource(JavaAudioDeviceModule module) {
         try {
-            AudioRecord record = (AudioRecord) recorder.get(module.audioInput);
-            return record == null ? 0 : record.getAudioSessionId();
+            return (AudioRecord) recorder.get(module.audioInput);
         } catch (IllegalAccessException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    public static int recordingSessionId(JavaAudioDeviceModule module) {
+        AudioRecord record = recordingSource(module);
+        return record == null ? 0 : record.getAudioSessionId();
     }
 
     /** Null resets to the system route. The upstream public wrapper dereferences it while logging. */
