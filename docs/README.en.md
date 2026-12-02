@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://chirp.youzifeile.com/en/">
-  <img src="internal/webui/icon.svg" alt="Chirp Logo" width="76" height="76">
+  <img src="../internal/webui/icon.svg" alt="Chirp Logo" width="76" height="76">
 </a>
 
 # Chirp
@@ -9,7 +9,7 @@
 **Self-Hosted · 4 Native Clients Ready · End-to-End Encrypted Voice Rooms**
 
 <p>
-  <a href="README.md"><strong>简体中文</strong></a>
+  <a href="../README.md"><strong>简体中文</strong></a>
   &nbsp;|&nbsp;
   <strong>English</strong>
 </p>
@@ -20,15 +20,15 @@
   <a href="https://github.com/YouZiFeiLe/Chirp/commits/main"><img src="https://img.shields.io/github/last-commit/YouZiFeiLe/Chirp?style=for-the-badge&color=358f69&label=Last%20Commit" alt="Last Commit"></a>
   <a href="https://hub.docker.com/r/youzifeile/chirp-server"><img src="https://img.shields.io/docker/pulls/youzifeile/chirp-server?style=for-the-badge&logo=docker&logoColor=white&color=2496ED&label=Docker%20Pulls" alt="Docker Pulls"></a>
   <a href="https://github.com/YouZiFeiLe/Chirp/issues"><img src="https://img.shields.io/github/issues/YouZiFeiLe/Chirp?style=for-the-badge&color=d97706&label=Issues" alt="Open Issues"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-c2410c?style=for-the-badge" alt="AGPL-3.0-only"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-c2410c?style=for-the-badge" alt="AGPL-3.0-only"></a>
 </p>
 
 <p>
-  <a href="Client/apple/"><img src="https://img.shields.io/badge/macOS_27+-Apple_Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS Client"></a>
-  <a href="Client/apple/"><img src="https://img.shields.io/badge/iOS_27+-arm64-1f2937?style=flat-square&logo=apple&logoColor=white" alt="iOS Client"></a>
-  <a href="Client/android/"><img src="https://img.shields.io/badge/Android_15+-Jetpack_Compose-166534?style=flat-square&logo=android&logoColor=white" alt="Android Client"></a>
-  <a href="Client/windows/"><img src="https://img.shields.io/badge/Windows_11_24H2+-WinUI_3_%2B_Go-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows Client"></a>
-  <a href="Client/apple/MLS/native/"><img src="https://img.shields.io/badge/Crypto-Rust_OpenMLS_%2B_vodozemac-9a3412?style=flat-square&logo=rust&logoColor=white" alt="Rust OpenMLS Core"></a>
+  <a href="../Client/apple/"><img src="https://img.shields.io/badge/macOS_27+-Apple_Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS Client"></a>
+  <a href="../Client/apple/"><img src="https://img.shields.io/badge/iOS_27+-arm64-1f2937?style=flat-square&logo=apple&logoColor=white" alt="iOS Client"></a>
+  <a href="../Client/android/"><img src="https://img.shields.io/badge/Android_15+-Jetpack_Compose-166534?style=flat-square&logo=android&logoColor=white" alt="Android Client"></a>
+  <a href="../Client/windows/"><img src="https://img.shields.io/badge/Windows_11_24H2+-WinUI_3_%2B_Go-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows Client"></a>
+  <a href="../Client/apple/MLS/native/"><img src="https://img.shields.io/badge/Crypto-Rust_OpenMLS_%2B_vodozemac-9a3412?style=flat-square&logo=rust&logoColor=white" alt="Rust OpenMLS Core"></a>
   <a href="https://chirp.youzifeile.com/en/"><img src="https://img.shields.io/badge/Docs-chirp.youzifeile.com-246448?style=flat-square&logo=vitepress&logoColor=white" alt="Documentation"></a>
 </p>
 
@@ -45,8 +45,8 @@
 </p>
 
 <picture>
-  <source media="(max-width: 600px)" srcset="Client/Branding/chirp-cover-mobile.webp">
-  <img src="Client/Branding/chirp-cover.webp" alt="Chirp macOS voice room and iOS friends views" width="1500">
+  <source media="(max-width: 600px)" srcset="../Client/Branding/chirp-cover-mobile.webp">
+  <img src="../Client/Branding/chirp-cover.webp" alt="Chirp macOS voice room and iOS friends views" width="1500">
 </picture>
 
 <sub>Cover shows an offline design preview of the Apple clients</sub>
@@ -69,7 +69,7 @@
 >
 > Audio transport runs over a self-hosted **LiveKit** SFU paired with **RNNoise** neural noise suppression across every client—in real daily calls with friends, the clarity and background cleanup feel genuinely great.
 >
-> **Huge thanks to Astra—and AI assistance—for making it possible for one solo developer to build the entire backend alongside all 4 native platform clients.** I've manually reviewed every single client screen and feature many times over, so everything should be solid—and if you do spot a rough edge or a non-security bug, please open an [Issue](https://github.com/YouZiFeiLe/Chirp/issues)! If you suspect a vulnerability, please follow the [security policy](SECURITY.md#english) to report it privately.
+> **Huge thanks to Astra—and AI assistance—for making it possible for one solo developer to build the entire backend alongside all 4 native platform clients.** I've manually reviewed every single client screen and feature many times over, so everything should be solid—and if you do spot a rough edge or a non-security bug, please open an [Issue](https://github.com/YouZiFeiLe/Chirp/issues)! If you suspect a vulnerability, please follow the [security policy](../.github/SECURITY.md#english) to report it privately.
 >
 > Whether your friends are on macOS, iOS, Android, or Windows, everyone joins the same encrypted rooms for live voice chat, ephemeral text messages, and secure file sharing (though personally I still wouldn't recommend using this as your main file-sharing drive… 😅).
 >
@@ -85,10 +85,10 @@ Chirp ships **complete native clients across all 4 desktop and mobile platforms*
 
 | Client | Minimum OS & Arch | Stack & Security Highlights | Distribution & Compatibility Notes | Source |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS** | **macOS 27+**<br>Apple Silicon (`arm64`) | Swift 6 Strict Concurrency · SwiftUI · Data Protection Keychain · RNNoise | Open-source `.dmg` builds are developer-signed and **Apple Notarized**; closing windows keeps active calls running | [`Client/apple`](Client/apple/) |
-| **iOS** | **iOS 27+**<br>`arm64` | Shares 90%+ core logic with macOS · CallKit · Data Protection Keychain | Distributed as `.ipa` outside the App Store; re-sign with your Apple Developer or sideloading workflow | [`Client/apple`](Client/apple/) |
-| **Android** | **Android 15 (API 35)+**<br>`arm64-v8a` / `x86_64` | Kotlin · Jetpack Compose · Material 3 · Core-Telecom · Android Keystore AES-GCM · C++ JNI | Universal APK bundling both ABIs; heavily customized OEM Android forks may show compatibility quirks | [`Client/android`](Client/android/) |
-| **Windows** | **Windows 11 24H2+**<br>`x64` (`Build ≥ 26100`) | **C# / WinUI 3** UI + **Go protocol subprocess** (anonymous `stdin/stdout`, zero local ports) + **DPAPI** + Rust Sonora AEC3 | `Setup.exe` and `MSIX` installers; Windows on Arm64 has not been tested yet | [`Client/windows`](Client/windows/) |
+| **macOS** | **macOS 27+**<br>Apple Silicon (`arm64`) | Swift 6 Strict Concurrency · SwiftUI · Data Protection Keychain · RNNoise | Open-source `.dmg` builds are developer-signed and **Apple Notarized**; closing windows keeps active calls running | [`Client/apple`](../Client/apple/) |
+| **iOS** | **iOS 27+**<br>`arm64` | Shares 90%+ core logic with macOS · CallKit · Data Protection Keychain | Distributed as `.ipa` outside the App Store; re-sign with your Apple Developer or sideloading workflow | [`Client/apple`](../Client/apple/) |
+| **Android** | **Android 15 (API 35)+**<br>`arm64-v8a` / `x86_64` | Kotlin · Jetpack Compose · Material 3 · Core-Telecom · Android Keystore AES-GCM · C++ JNI | Universal APK bundling both ABIs; heavily customized OEM Android forks may show compatibility quirks | [`Client/android`](../Client/android/) |
+| **Windows** | **Windows 11 24H2+**<br>`x64` (`Build ≥ 26100`) | **C# / WinUI 3** UI + **Go protocol subprocess** (anonymous `stdin/stdout`, zero local ports) + **DPAPI** + Rust Sonora AEC3 | `Setup.exe` and `MSIX` installers; Windows on Arm64 has not been tested yet | [`Client/windows`](../Client/windows/) |
 
 > [!TIP]
 > **Full cross-platform parity**: Passkey passwordless login + phone QR sign-in · Pairwise 3-group SAS safety code verification · Seamless 60s dual-slot OpenMLS key rotation · Ephemeral encrypted text chat (zero server storage) · Chunked E2EE file attachments.
@@ -138,12 +138,12 @@ sudo docker compose up -d --wait --wait-timeout 600
 
 | Directory | Purpose |
 | :--- | :--- |
-| [`cmd/`](cmd/) & [`internal/`](internal/) | Go backend CLI, Passkey/WebAuthn portals, admin console, V5 authorization log, and OpenMLS coordinator |
-| [`Client/apple/`](Client/apple/) | macOS & iOS SwiftUI apps plus [`MLS/native/`](Client/apple/MLS/native/) shared Rust core |
-| [`Client/android/`](Client/android/) | Android Kotlin / Jetpack Compose / C++ JNI app & release signing setup |
-| [`Client/windows/`](Client/windows/) | Windows C# WinUI 3 shell, Go protocol subprocess & Rust Sonora audio processing |
-| [`deploy/`](deploy/) & [`compose.yaml`](compose.yaml) | Public production Compose, Nginx templates & `FROM scratch` Dockerfile |
-| [`scripts/`](scripts/) | Dependency prep & automated integration test scripts |
+| [`cmd/`](../cmd/) & [`internal/`](../internal/) | Go backend CLI, Passkey/WebAuthn portals, admin console, V5 authorization log, and OpenMLS coordinator |
+| [`Client/apple/`](../Client/apple/) | macOS & iOS SwiftUI apps plus [`MLS/native/`](../Client/apple/MLS/native/) shared Rust core |
+| [`Client/android/`](../Client/android/) | Android Kotlin / Jetpack Compose / C++ JNI app & release signing setup |
+| [`Client/windows/`](../Client/windows/) | Windows C# WinUI 3 shell, Go protocol subprocess & Rust Sonora audio processing |
+| [`deploy/`](../deploy/) & [`compose.yaml`](../compose.yaml) | Public production Compose, Nginx templates & `FROM scratch` Dockerfile |
+| [`scripts/`](../scripts/) | Dependency prep & automated integration test scripts |
 
 </details>
 
@@ -175,7 +175,7 @@ The complete compliance statement for this project is set out in [`COMPLIANCE.md
 - Commercial cryptography status under PRC law, no-subsequent-involvement commitment, and prohibited uses;
 - General disclaimer.
 
-That document, together with [`LICENSE`](./LICENSE), forms the legal texts that should be read when using this project.
+That document, together with [`LICENSE`](../LICENSE), forms the legal texts that should be read when using this project.
 
 ## 📈 Repository Activity & License
 
@@ -192,6 +192,6 @@ That document, together with [`LICENSE`](./LICENSE), forms the legal texts that 
 </div>
 
 <p align="center">
-  Original work in Chirp is licensed under the <a href="LICENSE"><strong>GNU Affero General Public License v3.0 (AGPL-3.0-only)</strong></a>.<br>
+  Original work in Chirp is licensed under the <a href="../LICENSE"><strong>GNU Affero General Public License v3.0 (AGPL-3.0-only)</strong></a>.<br>
   If Chirp helps you and your friends talk securely, consider leaving a ⭐ Star!
 </p>
