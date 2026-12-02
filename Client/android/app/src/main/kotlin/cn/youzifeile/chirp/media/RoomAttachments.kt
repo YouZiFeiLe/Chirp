@@ -634,9 +634,10 @@ internal class RoomAttachments private constructor(
 
     private suspend fun transferCheck(current: AttachmentAccess): () -> Unit {
         val caller = currentCoroutineContext()
+        val groupID = current.gate.groupID
         return {
             caller.ensureActive()
-            verify(!revoked && media === current && current.gate.remaining() > 0, "GROUP_LEASE_LOST")
+            verify(!revoked && media === current && current.gate.groupID == groupID && current.gate.remaining() > 0, "GROUP_LEASE_LOST")
         }
     }
 

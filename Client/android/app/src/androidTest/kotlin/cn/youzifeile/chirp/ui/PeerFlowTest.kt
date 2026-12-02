@@ -204,7 +204,8 @@ class PeerFlowTest {
                 "editors=" + count(editor, false), "mergedLabels=" + count(label, false),
                 "labels=" + count(label, true), "buttons=" + count(control, true), "enabled=" + count(enabled, true)).joinToString(" "), failure)
         }
-        compose.onNode(enabled, useUnmergedTree = true).performClick()
+        // The IME can move the button after text entry. Invoke the enabled button's actual click action.
+        compose.onNode(enabled, useUnmergedTree = true).performSemanticsAction(SemanticsActions.OnClick)
         val state = awaitCall("outgoing chat delivery") { !it.sending && it.messages.any { m ->
             m.own && m.text == message && m.delivery in setOf(Delivery.Sent, Delivery.Failed)
         } }

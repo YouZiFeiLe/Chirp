@@ -21,6 +21,7 @@ internal interface MlsClient : Closeable {
     fun authorize(room: MutualRoom)
     fun approve(group: String, members: List<GroupMember>, authority: String)
     fun stagedKeyPackage(): String
+    fun discardStaged()
     fun activateStaged(groupID: String)
     fun createStaged(groupID: String, members: List<GroupMember>): JsonObject
     fun joinStaged(groupID: String, members: List<GroupMember>, welcome: String): String
@@ -44,13 +45,14 @@ internal class MlsNative(identity: String) : MlsClient {
         call("approve") { put("group_id",group); put("members",nativeRoster(members)); put("authorization_hash",authority) }
     }
     override fun stagedKeyPackage(): String = call("staged_key_package").text("key_package")
+    override fun discardStaged() { call("discard_staged") }
     override fun activateStaged(groupID: String) { call("activate_staged") { put("group_id", groupID) } }
     override fun createStaged(groupID: String, members: List<GroupMember>): JsonObject = call("staged_create") {
-        put("key_epoch",JsonPrimitive(groupID.substringAfterLast("/key/").toULong()))
+        put("key_epoch",JsonPrimitive(groupID.substringAfterLast("/key/", "0").toULong()))
         put("group_id", groupID); put("members", nativeRoster(members))
     }
     override fun joinStaged(groupID: String, members: List<GroupMember>, welcome: String): String = call("staged_join") {
-        put("key_epoch",JsonPrimitive(groupID.substringAfterLast("/key/").toULong()))
+        put("key_epoch",JsonPrimitive(groupID.substringAfterLast("/key/", "0").toULong()))
         put("group_id", groupID); put("members", nativeRoster(members)); put("welcome", welcome)
     }.text("confirmation")
 

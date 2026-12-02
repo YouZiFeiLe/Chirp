@@ -1,5 +1,4 @@
 #include <atomic>
-#include <cstring>
 #include <jni.h>
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/crypto/frame_encryptor_interface.h"
@@ -86,28 +85,27 @@ class Receiver final : public JavaCallback<webrtc::FrameDecryptorInterface> {
 class Sender final : public JavaCallback<webrtc::FrameEncryptorInterface> {
  public:
   using JavaCallback::JavaCallback;
-  size_t GetMaxCiphertextByteSize(webrtc::MediaType, size_t size) override { return size; }
+  size_t GetMaxCiphertextByteSize(webrtc::MediaType, size_t size) override { return size + 30; }
 
   int Encrypt(webrtc::MediaType type, uint32_t ssrc, std::span<const uint8_t>,
               std::span<const uint8_t> frame, std::span<uint8_t> output, size_t* written) override {
     *written = 0;
-    if (type != webrtc::MediaType::AUDIO || frame.size() < 31 || frame.size() > 65535 ||
-        output.size() < frame.size()) return -1;
+    if (type != webrtc::MediaType::AUDIO || frame.empty() || frame.size() > 65505 ||
+        output.size() < frame.size() + 30) return -1;
     Environment thread(vm_);
     JNIEnv* env = thread.env;
-    if (!env || env->PushLocalFrame(1) != JNI_OK) return -1;
+    if (!env || env->PushLocalFrame(2) != JNI_OK) return -1;
     auto input = CopyFrame(env, frame);
-    bool accepted = input && !env->ExceptionCheck() &&
-        env->CallBooleanMethod(target_, method_, static_cast<jint>(ssrc), input) == JNI_TRUE;
-    if (env->ExceptionCheck()) {
-      env->ExceptionClear();
-      accepted = false;
+    if (input && !env->ExceptionCheck()) {
+      auto sealed = static_cast<jbyteArray>(env->CallObjectMethod(target_, method_, static_cast<jint>(ssrc), input));
+      if (sealed && !env->ExceptionCheck() && env->GetArrayLength(sealed) == static_cast<jsize>(frame.size() + 30)) {
+        env->GetByteArrayRegion(sealed, 0, frame.size() + 30, reinterpret_cast<jbyte*>(output.data()));
+        if (!env->ExceptionCheck()) *written = frame.size() + 30;
+      }
     }
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->PopLocalFrame(nullptr);
-    if (!accepted) return -1;
-    std::memcpy(output.data(), frame.data(), frame.size());
-    *written = frame.size();
-    return 0;
+    return *written ? 0 : -1;
   }
 };
 
@@ -134,7 +132,7 @@ Java_cn_youzifeile_chirp_media_VoiceReceiver_release(JNIEnv*, jobject, jlong han
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_cn_youzifeile_chirp_media_VoiceSender_create(JNIEnv* env, jobject self) {
-  return Create<Sender>(env, self, "accepts", "(I[B)Z");
+  return Create<Sender>(env, self, "seal", "(I[B)[B");
 }
 
 extern "C" JNIEXPORT void JNICALL

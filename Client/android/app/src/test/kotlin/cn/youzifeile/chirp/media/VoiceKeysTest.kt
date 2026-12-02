@@ -15,18 +15,17 @@ class VoiceKeysTest {
         val keys = VoiceKeys({ true }, { 0 })
         keys.install("alice", 0, material)
         keys.activate(0)
-        fun accept(frame: ByteArray, identity: String = "alice", ssrc: Int = 0, slot: Int = 0) =
-            keys.authenticatesOutgoing(identity, ssrc, frame) { it == slot }
-        assertFalse(accept(plain))
-        assertFalse(accept(first.copyOf().apply { this[1] = (this[1].toInt() xor 1).toByte() }))
-        assertFalse(accept(first, "bob"))
-        assertFalse(accept(first, ssrc = 1))
-        assertFalse(accept(first, slot = 1))
+        fun seal(identity: String = "alice", slot: Int = 0) = keys.seal(identity, 42, slot, plain) { it == 0 }
+        assertNull(seal("bob"))
+        assertNull(seal(slot = 1))
         var checks = 0
-        assertFalse(keys.authenticatesOutgoing("alice", 0, first) { ++checks == 1 })
-        assertTrue(accept(first))
-        assertFalse(accept(first))
-        assertArrayEquals(plain, keys.open("alice", first))
+        assertNull(keys.seal("alice", 42, 0, plain) { ++checks == 1 })
+        val frame = requireNotNull(seal())
+        assertEquals(42, java.nio.ByteBuffer.wrap(frame, frame.size - 14, 4).int)
+        assertNull(keys.open("alice", frame.copyOf().apply { this[1] = (this[1].toInt() xor 1).toByte() }))
+        assertArrayEquals(plain, keys.open("alice", frame))
+        assertNull(keys.open("alice", frame))
+        assertFalse(frame.contentEquals(seal()))
     }
 
     @Test fun authenticatesBeforeMarkingNonceAndRetainsHistoryOnReinstall() {

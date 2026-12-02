@@ -209,7 +209,7 @@ internal fun RoomScreen(
                     if (call.micRequested) controller.setMic(false, call.entryID)
                     else { microphoneGroup = call.micGroupID; requestMic() }
                 },
-                { controller.chooseEndpoint(it, call.entryID) }, state.preparingRoom, model::cancelJoin)
+                { controller.chooseEndpoint(it, call.entryID) }, state.preparingRoom, state.coordinatingJoin, model::cancelJoin)
         },
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
@@ -276,7 +276,11 @@ internal fun RoomScreen(
                     if (tooLong) ErrorNote("CLIENT_PASSWORD_TOO_LONG")
                     if (checking) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(stringResource(if (switch) R.string.join_verifying_switch else R.string.room_verifying),
+                        Text(stringResource(when {
+                            state.coordinatingJoin -> R.string.room_coordinating_keys
+                            switch -> R.string.join_verifying_switch
+                            else -> R.string.room_verifying
+                        }),
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     } else if (state.directory?.fresh != true) {
                         Note(R.drawable.ic_link, stringResource(R.string.waiting_directory))
@@ -285,7 +289,7 @@ internal fun RoomScreen(
                 }
             },
             confirmButton = { Button(confirm, enabled = canJoin) { Text(stringResource(R.string.verify_and_join)) } },
-            dismissButton = { TextButton(dismiss, enabled = !checking) { Text(stringResource(R.string.cancel)) } },
+            dismissButton = { TextButton({ if (checking) model.cancelJoin() else dismiss() }) { Text(stringResource(R.string.cancel)) } },
         )
     }
 }
@@ -507,7 +511,7 @@ private fun MemberAudioIndicator(enabled: Boolean?, onIcon: Int, offIcon: Int, l
 private fun RoomActions(
     room: RoomInfo, here: Boolean, fresh: Boolean, call: CallState, join: () -> Unit,
     leave: () -> Unit, mic: () -> Unit, chooseOutput: (CallEndpointCompat) -> Unit,
-    preparingRoom: String?, cancelJoin: () -> Unit,
+    preparingRoom: String?, coordinatingJoin: Boolean, cancelJoin: () -> Unit,
 ) {
     val compact = compactWindowHeight()
     val colors = MaterialTheme.colorScheme
@@ -518,11 +522,12 @@ private fun RoomActions(
                 .padding(horizontal = 16.dp, vertical = if (compact) 4.dp else 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val other = call.room
-                if (preparingRoom != null) {
+                if (preparingRoom == room.id) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(stringResource(when {
                             other != null && other.id != preparingRoom && call.phase == CallPhase.Leaving -> R.string.leaving_for_switch
+                            coordinatingJoin -> R.string.room_coordinating_keys
                             other != null && other.id != preparingRoom -> R.string.join_verifying_switch
                             else -> R.string.joining_voice
                         }), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
@@ -535,7 +540,7 @@ private fun RoomActions(
                         available -> stringResource(R.string.join_muted)
                         else -> stringResource(R.string.waiting_directory)
                     })
-                    Button(join, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = available) {
+                    Button(join, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = available && preparingRoom == null) {
                         Glyph(R.drawable.ic_waveform)
                         Text(stringResource(if (other == null) R.string.join_room else R.string.room_switch), Modifier.padding(start = 8.dp))
                     }

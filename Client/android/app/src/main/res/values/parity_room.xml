@@ -1,4 +1,5 @@
 <resources>
+    <string name="room_coordinating_keys">Preparing encryption keys to join the room…</string>
     <string name="info_prejoin">You haven’t joined this room</string>
     <string name="info_limit">Participant limit · %1$d</string>
     <string name="info_solo">Waiting for friends to join</string>

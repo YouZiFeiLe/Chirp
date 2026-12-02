@@ -96,18 +96,25 @@ internal class RoomTrust(private val account: AccountIdentity, private val entry
 
     private fun trustPayload() = wireJson.encodeToString(TrustStatement(rosterId, account.version.toLong(),
         roster.filter(::trusted).map { it.requireBinding().device.leaf }.toSet()))
-    suspend fun update(next: List<GroupMember>) {
+    suspend fun update(next: List<GroupMember>, consents: Map<String, JoinConsent> = emptyMap()) {
         val digest = digest(message("Chirp mutual trust roster v5", *next.map { it.requireBinding().hash() }.sorted().toTypedArray()))
         val wanted = next.map { it.requireBinding().device.accountKey }.toSet()
         requireEligible(next)
         if (rosterId == digest && roots == wanted) return
         mutex.withLock {
+            if (wanted != roots) account.refresh(wanted, force = false)
+            requireEligible(next)
             if (rosterId != digest) {
                 cancelLocal(VerificationPhase.RoomChanged); statements.clear(); roster = next; rosterId = digest; broadcastAt = 0
                 syncFailure = null
+                val leaves = next.map { it.requireBinding().device.leaf }.toSet()
+                val now = System.currentTimeMillis()
+                val elapsed = SystemClock.elapsedRealtime()
+                for ((id, consent) in consents) {
+                    statements[id] = TrustStatement(digest, consent.version, leaves) to (elapsed + (consent.expires * 1000 - now))
+                }
             }
-            if (wanted != roots) { account.refresh(wanted, force = false); roots = wanted }
-            requireEligible(next)
+            roots = wanted
             publish()
             if (next.size > 1) expectSignal()
         }

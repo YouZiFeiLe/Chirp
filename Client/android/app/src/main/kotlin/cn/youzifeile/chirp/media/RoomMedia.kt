@@ -3,6 +3,9 @@ package cn.youzifeile.chirp.media
 import cn.youzifeile.chirp.data.ClientLog
 import cn.youzifeile.chirp.data.CallStage
 import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.os.SystemClock
 import cn.youzifeile.chirp.data.Admission
 import cn.youzifeile.chirp.data.ChirpException
@@ -22,6 +25,7 @@ import io.livekit.android.e2ee.ChirpDataGate
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.e2ee.E2EEState
 import io.livekit.android.e2ee.KeyProvider
+import io.livekit.android.e2ee.withFreshAudioEncoder
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.Room
 import io.livekit.android.room.network.ReconnectPolicy
@@ -33,6 +37,8 @@ import io.livekit.android.room.track.RemoteAudioTrack
 import livekit.LivekitModels.Encryption
 import livekit.org.webrtc.FrameCryptorKeyDerivationAlgorithm
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
+import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
@@ -61,7 +67,7 @@ internal class RoomMedia(
     context: Context,
     private val session: SessionRepository,
     private val admission: Admission,
-    val group: GroupSnapshot,
+    group: GroupSnapshot,
     keys: Map<String, ByteArray>,
     private val scope: CoroutineScope,
     private val onMembers: (List<RoomMember>) -> Unit,
@@ -73,10 +79,14 @@ internal class RoomMedia(
     private val onDiagnostics: (List<TrackDiagnostic>, Long) -> Unit,
     private val onStage: (CallStage) -> Unit,
 ) : GroupMedia, AttachmentAccess {
+    var group = group
+        private set
     override val gate = MediaGate(group.position.groupID, authorizationDeadline = { session.accountIdentity.deadline })
     private val denoiser = RNNoiseProcessor(gate, audio.settings)
-    val roster = group.members.associate { it.identity to it.name }
-    override val recipients = roster.keys.filter { it != admission.identity }
+    var roster = group.members.associate { it.identity to it.name }
+        private set
+    override val recipients get() = roster.keys.filter { it != admission.identity }
+    private val capture = CaptureHandoff()
     private val keyProvider: RoomKeys
     private val room: Room
     private var events: Job? = null
@@ -102,10 +112,10 @@ internal class RoomMedia(
 
     init {
         LiveKit.init(context)
-        keyProvider = RoomKeys(gate, scope)
+        keyProvider = RoomKeys(gate, scope, firstSlot = group.firstSlot)
         var allocated: Room? = null
         try {
-            keyProvider.install(keys, 0)
+            keyProvider.install(keys, group.firstSlot)
             val signalingOrigin = admission.signaling.replaceFirst("wss:", "https:").replaceFirst("ws:", "http:").toHttpUrl()
             val secureClient = session.http.client.newBuilder()
                 .addInterceptor { chain ->
@@ -144,9 +154,10 @@ internal class RoomMedia(
                                     message: String?) = playoutFailed()
                                 override fun onWebRtcAudioTrackError(message: String?) = playoutFailed()
                             })
-                            builder.setAudioBufferCallback { buffer, _, _, _, bytesRead, time ->
-                                if (!gate.micAllowed || gate.systemMuted || gate.remaining() == 0L) {
-                                    for (i in 0 until minOf(bytesRead, buffer.limit())) buffer.put(i, 0)
+                            builder.setAudioBufferCallback { buffer, format, channels, _, bytesRead, time ->
+                                val fresh = capture.accept(format, channels, bytesRead, time)
+                                if (!fresh || !gate.micAllowed || gate.systemMuted || gate.remaining() == 0L) {
+                                    for (i in 0 until buffer.limit()) buffer.put(i, 0)
                                 }
                                 time
                             }
@@ -156,6 +167,7 @@ internal class RoomMedia(
             )
             allocated = room
             val module = room.lkObjects.audioDeviceModule as JavaAudioDeviceModule
+            capture.module = module
             audio.attach(denoiser, module) { preset ->
                 val track = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
                 track?.applyOptions(preset.options())?.getOrThrow()
@@ -382,8 +394,8 @@ internal class RoomMedia(
         publishMembers()
     }
 
-    suspend fun send(data: ByteArray) {
-        fun requireLease() = verify(!retired && gate.remaining() > 0, "CHAT_NOT_READY")
+    suspend fun send(data: ByteArray, groupID: String) {
+        fun requireLease() = verify(!retired && gate.groupID == groupID && gate.remaining() > 0, "CHAT_NOT_READY")
         requireLease()
         publishChatBatches(recipients, authorizedEpoch = {
             requireLease()
@@ -403,6 +415,34 @@ internal class RoomMedia(
     override suspend fun switchKeys(index: Int) {
         verify(!retired, "MEDIA_KEY_REJECTED")
         keyProvider.switch(index) { checkNotNull(room.e2eeManager).chirpSwitchKey(index) }
+    }
+
+    override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) {
+        val index = next.firstSlot
+        verify(!retired && active && group.position.groupID == source && source == gate.groupID &&
+            next.position.groupID == permit.groupID && permit.slot == index && keyProvider.sendIndex != index &&
+            admission.identity in keys && keys.keys == next.members.map { it.identity }.toSet(), "MEDIA_KEY_REJECTED")
+        fun microphone() = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+        fun switch() {
+            denoiser.resetCapture()
+            keyProvider.clearPendingData()
+            keyProvider.install(keys, index)
+            gate.handoff(source, permit)
+            keyProvider.switch(index) { checkNotNull(room.e2eeManager).chirpSwitchKey(index) }
+            group = next
+            roster = next.members.associate { it.identity to it.name }
+            keyProvider.authorize(index)
+            capture.resume()
+        }
+        try {
+            capture.block(microphone() != null && gate.micAllowed && !gate.systemMuted, gate.remaining())
+            val track = microphone()
+            if (track == null) switch() else track.withFreshAudioEncoder(::switch)
+            onStage(CallStage.keysInstalled)
+            refreshTracks()
+            publishMembers()
+            onReady()
+        } catch (e: Exception) { gate.revoke(); throw e }
     }
 
     override fun retireKeys(index: Int) {
@@ -508,8 +548,9 @@ internal class RoomKeys(
         discardFrameWhenCryptorNotReady = true,
         keyDerivationAlgorithm = FrameCryptorKeyDerivationAlgorithm.HKDF,
     ),
+    firstSlot: Int = 0,
 ) : KeyProvider by provider, ChirpDataGate {
-    @Volatile override var dataEpoch = 0L
+    @Volatile override var dataEpoch = firstSlot.toLong()
         private set
     val sendIndex get() = (dataEpoch and 1L).toInt()
     @Volatile private var authorizedEpoch: Long? = null
@@ -522,7 +563,9 @@ internal class RoomKeys(
     private val expires = mutableMapOf<Int, Long>()
     private var stopped = false
     private val clock = android.os.SystemClock::elapsedRealtime
-    val voice = VoiceKeys({ gate.remaining() > 0 }, clock, receiveAllowed = { receiveDataEpoch(it) != null })
+    val voice = VoiceKeys({ gate.remaining() > 0 }, clock, receiveAllowed = { index ->
+        gate.receiveEpoch(index, voice = true)?.let { it == installedEpochs.get(index) } == true
+    })
     private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor {
         Thread(it, "Chirp media key expiry").apply { isDaemon = true }
     }
@@ -588,7 +631,7 @@ internal class RoomKeys(
     override fun installVoiceReceiver(receiver: livekit.org.webrtc.RtpReceiver, identity: String) =
         VoiceReceiver(voice, identity).install(receiver)
     override fun installVoiceSender(sender: livekit.org.webrtc.RtpSender, identity: String) =
-        VoiceSender(voice, identity) { index ->
+        VoiceSender(voice, identity, { sendIndex }) { index ->
             val epoch = dataEpoch
             index == (epoch and 1L).toInt() && gate.micAllowed && !gate.systemMuted && maySendData(epoch)
         }.install(sender)
@@ -600,6 +643,8 @@ internal class RoomKeys(
     override fun receiveEncryptedData(index: Int, wireBytes: Int, deliver: (Long) -> Unit) =
         incoming.receive(index, wireBytes, deliver)
 
+    fun clearPendingData() = incoming.clear()
+
     override fun receiveDataEpoch(index: Int): Long? {
         if (index !in 0..1) return null
         val installed = installedEpochs.get(index) ?: return null
@@ -609,7 +654,59 @@ internal class RoomKeys(
     fun mayDeliverData(epoch: Long): Boolean = receiveDataEpoch((epoch and 1).toInt()) == epoch
 }
 
-/** A routine rekey preserves this room and audience. Membership changes retire the whole media instance. */
+internal class CaptureHandoff {
+    private class Boundary(val time: Long, val drained: CompletableDeferred<Unit>? = null)
+    @Volatile var module: JavaAudioDeviceModule? = null
+    @Volatile private var boundary: Boundary? = null
+    private var recorder: AudioRecord? = null
+    private var reader: Thread? = null
+    private var consumed = 0L
+    private var fenced: Boundary? = null
+    private var firstSafeFrame = 0L
+    private val stamp = AudioTimestamp()
+
+    suspend fun block(recording: Boolean, leaseMillis: Long) {
+        val drained = CompletableDeferred<Unit>()
+        boundary = Boundary(Long.MAX_VALUE, drained)
+        // The read thread calls nativeDataIsRecorded synchronously. Its next callback proves all
+        // preceding reads reached WebRTC before we stop and drain the old sender's encoder queue.
+        if (recording) verify(withTimeoutOrNull(leaseMillis) { drained.await(); true } == true, "GROUP_LEASE_LOST")
+    }
+
+    fun resume() { boundary = Boundary(System.nanoTime()) }
+
+    @Synchronized fun accept(format: Int, channels: Int, bytesRead: Int, timestamp: Long): Boolean {
+        val source = module?.let(ChirpAudioDeviceRoutes::recordingSource)
+        val thread = Thread.currentThread()
+        if (source !== recorder || thread !== reader) {
+            recorder = source
+            reader = thread
+            consumed = 0
+            fenced = null
+        }
+        val first = consumed
+        val realRead = source != null && format == AudioFormat.ENCODING_PCM_16BIT && channels in 1..2 &&
+            bytesRead > 0 && bytesRead % (2 * channels) == 0
+        if (realRead) consumed += bytesRead / (2 * channels)
+        val cut = boundary ?: return true
+        cut.drained?.let { it.complete(Unit); return false }
+        if (!realRead || timestamp <= 0) return false
+        if (fenced !== cut) {
+            // getTimestamp describes the capture head, which can be ahead of the PCM just read.
+            // Discard whole buffers until the read cursor reaches a verified post-cutover frame.
+            if (source.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS ||
+                stamp.nanoTime !in cut.time..System.nanoTime() || stamp.framePosition <= 0) return false
+            firstSafeFrame = stamp.framePosition
+            fenced = cut
+        }
+        return captureAfterHandoff(cut.time, timestamp, System.nanoTime(), first, firstSafeFrame)
+    }
+}
+
+internal fun captureAfterHandoff(boundary: Long, timestamp: Long, now: Long, firstFrame: Long, firstSafeFrame: Long) =
+    timestamp in boundary..now && firstSafeFrame > 0 && firstFrame >= firstSafeFrame
+
+/** Routine rekeys can retry before submission while the caller still holds the original audience. */
 internal suspend fun publishChatBatches(recipients: List<String>, authorizedEpoch: () -> Long?, publish: suspend (List<String>) -> Unit) {
     val batches = recipients.chunked(8).iterator()
     if (!batches.hasNext()) return

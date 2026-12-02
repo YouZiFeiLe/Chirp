@@ -468,8 +468,39 @@ class GroupProtocolTest {
             }
             chain.proceed(request)
         })
+        val prepareAccepted = CompletableDeferred<Unit>()
+        val releasePrepare = CountDownLatch(1)
+        val losePrepare = AtomicBoolean(true)
+        val loseCommit = AtomicBoolean(true)
+        val holdPackage = AtomicBoolean()
+        val packageWaiting = CompletableDeferred<Unit>()
+        val resumePackage = CompletableDeferred<Unit>()
+        val holdActivation = AtomicBoolean()
+        val activationWaiting = CompletableDeferred<Unit>()
+        val resumeActivation = CompletableDeferred<Unit>()
+        val committedEntries = mutableListOf<String>()
+        val entrantHttp = ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            if (request.url.pathSegments.last() != "action") return@addInterceptor chain.proceed(request)
+            val wire = parseObject(Buffer().apply { request.body!!.writeTo(this) }.readByteArray())
+            val reply = chain.proceed(request)
+            if (reply.isSuccessful) when (wire.text("operation")) {
+                "admit_prepare" -> if (losePrepare.compareAndSet(true, false)) {
+                    prepareAccepted.complete(Unit)
+                    releasePrepare.await(7, TimeUnit.SECONDS)
+                } else if (activationWaiting.isCompleted) resumeActivation.complete(Unit)
+                "admit_commit" -> {
+                    synchronized(committedEntries) { committedEntries += wire.text("entry_id") }
+                    if (loseCommit.compareAndSet(true, false)) {
+                        reply.close()
+                        throw java.io.IOException("lost commit response")
+                    }
+                }
+            }
+            reply
+        })
         val sessions = clients.mapIndexed { index, client ->
-            groupSession(fixture, connection, client, if (index == 0) residentHttp else ChirpHttp())
+            groupSession(fixture, connection, client, when (index) { 0 -> residentHttp; 2 -> entrantHttp; else -> ChirpHttp() })
         }
         val entries = clients.mapIndexed { index, client ->
             Admission(room, client.text("entry_id"), client.text("identity"), sessions[index].login.expiresAt, "", MediaAccess("", 0))
@@ -487,16 +518,32 @@ class GroupProtocolTest {
             }
         }
         val resumePolling = CompletableDeferred<Unit>()
-        val workers = sessions.mapIndexed { index, session -> launch {
-            trusts[index].use { trust ->
+        fun worker(index: Int, entry: Admission, roomTrust: RoomTrust) = launch {
+            roomTrust.use { trust ->
                 val follow = launch { resumePolling.await(); trust.follow() }
                 try {
-                    SecureGroup(session, entries[index], { state, keys ->
+                    SecureGroup(sessions[index], entry, { state, keys ->
                         ProtocolMedia(state.position.groupID, keys).also { media[index] = it }
-                    }, { media[index]?.pause() }, makeTransport = { s, a, n -> GroupTransport(s, a, n, trust) }).run()
+                    }, { media[index]?.pause() }, makeTransport = { s, a, n ->
+                        val transport = GroupTransport(s, a, n, trust)
+                        object : GroupServing by transport {
+                            override suspend fun snapshot(position: GroupPosition, action: String, fields: JsonObject): GroupSnapshot {
+                                if (index == 0 && action == "rotation_package" && holdPackage.compareAndSet(true, false)) {
+                                    packageWaiting.complete(Unit)
+                                    resumePackage.await()
+                                }
+                                if (index == 0 && action == "rotation_activate" && holdActivation.compareAndSet(true, false)) {
+                                    activationWaiting.complete(Unit)
+                                    resumeActivation.await()
+                                }
+                                return transport.snapshot(position, action, fields)
+                            }
+                        }
+                    }).run()
                 } finally { follow.cancelAndJoin() }
             }
-        } }
+        }
+        val workers = sessions.indices.map { worker(it, entries[it], trusts[it]) }.toMutableList()
         suspend fun awaitSecureRoom(current: List<Admission>) = withTimeout(30_000) {
             val identities = current.map { it.identity }.toSet()
             while (!current.indices.all { index ->
@@ -523,7 +570,36 @@ class GroupProtocolTest {
             awaitSecureRoom(entries.dropLast(1))
             assertEquals(setOf(0, 1), awaitingTwoMemberDeclarations)
             assertTrue("Departed recipient produced room errors: $reportedErrors", reportedErrors.isEmpty())
+
+            val residents = media.take(2)
+            val hashes = residents.first()!!.activeHashes
+            val scope = this
+            holdPackage.set(true)
+            withTimeout(12_000) { packageWaiting.await() }
+            val cancelled = scope.launch { sessions.last().join(room, "") }
+            withTimeout(7_000) { prepareAccepted.await() }
+            assertEquals(hashes.keys, media[0]!!.activeHashes.keys)
+            cancelled.cancelAndJoin()
+            releasePrepare.countDown()
+            // Deliver the preempted routine write after the candidate has already been cancelled.
+            holdActivation.set(true)
+            resumePackage.complete(Unit)
+            withTimeout(12_000) { activationWaiting.await() }
+            // The next admission starts while one resident is still activating the routine round.
+            val joined = sessions.last().join(room, "")
+            try {
+                assertNotNull("Rejoin must use the MLS state confirmed before admission", joined.prepared)
+                assertEquals(listOf(joined.entryID, joined.entryID), synchronized(committedEntries) { committedEntries.toList() })
+                workers += worker(2, joined, RoomTrust(sessions.last().accountIdentity, joined) { views[2] = it })
+                awaitSecureRoom(entries.take(2) + joined)
+                assertSame(residents[0], media[0]); assertSame(residents[1], media[1])
+                assertNotEquals(hashes, media[0]!!.activeHashes)
+                val switches = media.map { it!!.switches }
+                withTimeout(15_000) { while (media.indices.any { media[it]!!.switches == switches[it] }) delay(25) }
+                assertEquals(media[0]!!.activeHashes, media[2]!!.activeHashes)
+            } finally { workers.last().cancelAndJoin(); sessions.last().leave(joined) }
         } finally {
+            releasePrepare.countDown()
             release.countDown()
             workers.forEach { it.cancel() }
             workers.joinAll()
@@ -707,6 +783,11 @@ class GroupProtocolTest {
         override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) { stagedHashes = hashes(keys) }
         override suspend fun switchKeys(index: Int) { activeHashes = requireNotNull(stagedHashes); switches++ }
         override fun retireKeys(index: Int) { retired += index }
+        override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) {
+            gate.handoff(source, permit)
+            activeHashes = hashes(keys)
+            granted(next.firstSlot)
+        }
         private fun hashes(keys: Map<String, ByteArray>) = keys.mapValues { sha256(it.value).toHexString() }
     }
 }

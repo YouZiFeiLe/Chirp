@@ -51,6 +51,7 @@ class SecureGroupTest {
             override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) { assertEquals(1, index); assertEquals(setOf("self"), keys.keys) }
             override suspend fun switchKeys(index: Int) { switched++; assertEquals(1, index) }
             override fun retireKeys(index: Int) { retired += index }
+            override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) = fail("Unexpected admission")
         }
         val worker = backgroundScope.launch(dispatcher) {
             SecureGroup(session(), entry, { _, _ -> installations++; media }, {}, { native }, { _, _, _ -> service },
@@ -229,6 +230,7 @@ class SecureGroupTest {
         override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) { fail("Unexpected staged keys") }
         override suspend fun switchKeys(index: Int) { fail("Unexpected key switch") }
         override fun retireKeys(index: Int) { fail("Unexpected retirement") }
+        override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) = fail("Unexpected admission")
     }
 
     private class FakeNative(private val lifetime: Long = 120_000) : MlsClient {
@@ -241,6 +243,7 @@ class SecureGroupTest {
         override fun keyPackage() = "package"
         override fun clear() {}
         override fun stagedKeyPackage() = "candidate"
+        override fun discardStaged() {}
         override fun activateStaged(groupID: String) { activations++ }
         override fun createStaged(groupID: String, members: List<GroupMember>) = buildJsonObject { put("welcome", "welcome"); put("confirmation", "confirmation") }
         override fun joinStaged(groupID: String, members: List<GroupMember>, welcome: String) = "confirmation"
@@ -269,7 +272,7 @@ class SecureGroupTest {
         var heartbeats = 0
         var refreshes = 0
         override suspend fun config() = position
-        override fun watch(position: GroupPosition): Flow<Pair<ULong, ULong>> = hints
+        override fun watch(position: GroupPosition): Flow<GroupNotice> = hints.map { GroupNotice(it.first, it.second) }
         fun rotate() {
             state = state.copy(status = state.status.copy(rotationRevision = 1UL), rotation = GroupRotation(1UL, "collecting", listOf(peer), "", ""))
             hints.value = 1UL to 1UL
