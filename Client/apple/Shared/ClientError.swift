@@ -147,6 +147,9 @@ enum ClientErrorCode: String, Codable, CaseIterable, Sendable {
     case serviceUnavailable = "UNAVAILABLE"
     case invalidProof = "INVALID_PROOF"
     case admissionExpired = "ADMISSION_EXPIRED"
+    case maintenanceActive = "MAINTENANCE_ACTIVE"
+    case joinQueueFull = "JOIN_QUEUE_FULL"
+    case joinWaitExpired = "CLIENT_JOIN_WAIT_EXPIRED"
 }
 
 protocol ClientFailureProviding: Error {

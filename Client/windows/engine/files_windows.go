@@ -205,6 +205,7 @@ type transfer struct {
 	progressPercent                                                                     int
 	lastError, operation                                                                string
 	retryable                                                                           bool
+	blockedBeforeReservation                                                            bool
 	networkPolicy                                                                       string
 	session                                                                             *attachmentSession
 	d                                                                                   descriptor
@@ -400,6 +401,10 @@ func (t *transfer) prepare(ctx context.Context) error {
 func (t *transfer) publish(ctx context.Context, d descriptor) error {
 	s := t.session
 	s.mu.Lock()
+	if t.blockedBeforeReservation {
+		s.mu.Unlock()
+		return errMaintenance
+	}
 	if t.announced {
 		s.mu.Unlock()
 		return nil
@@ -423,6 +428,7 @@ func (t *transfer) publish(ctx context.Context, d descriptor) error {
 	if !t.matches(remote) {
 		return invalid
 	}
+	s.rememberSent(t, remote)
 	for {
 		if err = ctx.Err(); err != nil {
 			return err

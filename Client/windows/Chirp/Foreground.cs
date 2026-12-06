@@ -13,7 +13,7 @@ public sealed partial class MainPage
         if (closed || !loaded || App.Exiting) return;
         UpdateUnlockActivity();
         if (Owner.IsForeground) _ = CheckNetworkClock();
-        var foreground = App.Pages.Any(p => p.Owner.IsForeground && p.Owner.AppWindow.IsVisible);
+        var foreground = Owner.IsForeground && Owner.AppWindow.IsVisible;
         if (protocol is not null && foreground != loggingForeground)
         {
             loggingForeground = foreground;
@@ -28,20 +28,25 @@ public sealed partial class MainPage
 
     private async Task SyncForeground()
     {
-        var active = App.Pages.Any(p => p.Owner.IsForeground && p.Owner.AppWindow.IsVisible);
+        var active = Owner.IsForeground && Owner.AppWindow.IsVisible;
         if (member is null || directoryActive == active) return;
         var login = member;
         var revision = ++directoryVisibility;
         directoryActive = active;
+        InvalidateDiagnostics();
         if (!active)
         {
+            feedbackTimer.Stop();
             directoryWatch = "";
-            App.Primary.Page.refresh.Stop();
+            refresh.Stop();
             MarkDirectoryStale();
             await Rpc("unwatchDirectory");
             return;
         }
-        App.Primary.Page.refresh.Start();
+        refresh.Start();
+        feedbackTimer.Start();
+        RefreshDiagnostics();
+        TickFeedback();
         directoryWatch = Guid.NewGuid().ToString("D");
         await Rpc("watchDirectory", new { key = directoryWatch });
         if (revision != directoryVisibility || !ReferenceEquals(login, member)) return;

@@ -53,7 +53,7 @@ func TestLiveIdentitiesExcludesExpiredHeartbeatsWithoutChangingRoom(t *testing.T
 	}
 }
 
-func apply(t *testing.T, h *roomHub, p hubPeer, r Request) Snapshot {
+func apply(t testing.TB, h *roomHub, p hubPeer, r Request) Snapshot {
 	t.Helper()
 	r.ServerID = h.serverID
 	r.RoomID = h.roomID
@@ -69,7 +69,7 @@ func roundRequest(s Snapshot, operation string) Request {
 	return Request{RoomID: s.RoomID, EntryID: testEntryID, ServerID: s.ServerID, SessionID: s.SessionID, Generation: s.Generation, Operation: operation}
 }
 
-func complete(t *testing.T, h *roomHub, peers ...hubPeer) Snapshot {
+func complete(t testing.TB, h *roomHub, peers ...hubPeer) Snapshot {
 	t.Helper()
 	var s Snapshot
 	for _, p := range peers {
@@ -175,8 +175,12 @@ func TestMutualVerificationWaitKeepsLiveMembersWithoutMediaAuthority(t *testing.
 				now = now.Add(2 * time.Second)
 				for _, p := range []hubPeer{a, b} {
 					s = apply(t, h, p, roundRequest(s, "heartbeat"))
-					if len(s.Members) != 2 || s.Generation != generation || s.Phase != "collecting" || s.LeaseMS != 0 || s.Welcome != "" {
+					if s.RoomInformation.MemberCount != 2 || s.Generation != generation || s.Phase != "collecting" || s.LeaseMS != 0 || s.Welcome != "" {
 						t.Fatal("verification wait removed a live member or authorized content")
+					}
+					full := apply(t, h, p, roundRequest(s, "snapshot"))
+					if len(full.Members) != 2 || full.Welcome != "" || full.LeaseMS != 0 {
+						t.Fatal("verification snapshot lost members or released media authority")
 					}
 				}
 			}
@@ -192,7 +196,7 @@ func TestMutualVerificationWaitKeepsLiveMembersWithoutMediaAuthority(t *testing.
 			now = now.Add(2 * time.Second)
 			s = apply(t, h, a, roundRequest(s, "heartbeat"))
 			s = apply(t, h, b, roundRequest(s, "heartbeat"))
-			if len(s.Members) != 2 || s.Phase != "welcoming" {
+			if s.RoomInformation.MemberCount != 2 || s.Phase != "welcoming" {
 				t.Fatal("verification wait consumed the MLS transition deadline")
 			}
 			// Actual MLS stalls retain their timeout after trust is granted.
@@ -203,6 +207,7 @@ func TestMutualVerificationWaitKeepsLiveMembersWithoutMediaAuthority(t *testing.
 					s = apply(t, h, a, roundRequest(s, "heartbeat"))
 				}
 			}
+			s = apply(t, h, b, roundRequest(s, "snapshot"))
 			if len(s.Members) != 1 || s.Leader != b.identity() || s.LeaseMS != 0 {
 				t.Fatal("stalled committer was not removed after verification")
 			}

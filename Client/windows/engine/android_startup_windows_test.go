@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 )
 
 // The Android Activity drives admission and its own real microphone. Windows stays in the room.
@@ -38,6 +39,7 @@ func TestAndroidJoinsWindowsRoom(t *testing.T) {
 	rtc := startSFUAt(t, ip)
 	var requests atomic.Int64
 	f := startupService(t, rtc, testBundledSigner(t), &requests)
+	ok(t, testclient.SetAndroidTestPolicy(f.ctx, f.db))
 	android := enrollStartupDevice(t, f, "Android").enrolled
 	host := startProtocol(t, f, enrollStartupDevice(t, f, "Windows"))
 	hostID := host.join(t).state().Identity

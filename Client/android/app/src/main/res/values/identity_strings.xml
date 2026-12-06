@@ -30,7 +30,7 @@
     <string name="recovery_export">Save encrypted recovery file</string>
     <string name="recovery_import">Open recovery file</string>
     <string name="recovery_wait">Confirm in %1$d s</string>
-    <string name="activate_device">Activate device</string>
+    <string name="finishing_login">Finishing sign-in…</string>
     <string name="identity_invalid">The identity or its signature could not be verified.</string>
     <string name="auth_stale">Waiting for a fresh signed authorization snapshot.</string>
     <string name="identity_blocked">This identity has been revoked or blocked.</string>

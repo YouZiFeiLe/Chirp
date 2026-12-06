@@ -8,9 +8,7 @@ namespace Chirp;
 public sealed partial class MainWindow : Window
 {
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern nint GetSystemMenu(nint hwnd, bool revert);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(nint menu, uint flags, nuint id, string? text);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool ModifyMenu(nint menu, uint item, uint flags, nuint id, string text);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     private delegate nint WindowProcedure(nint hwnd, uint message, nuint wParam, nint lParam, nuint id, nuint data);
     [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(nint hwnd, WindowProcedure callback, nuint id, nuint data);
     [DllImport("comctl32.dll")] private static extern bool RemoveWindowSubclass(nint hwnd, WindowProcedure callback, nuint id);
@@ -27,16 +25,16 @@ public sealed partial class MainWindow : Window
     [DllImport("gdi32.dll")] private static extern nint CreateBitmap(int width, int height, uint planes, uint depth, in uint pixel);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint handle);
 
-    // WM_SYSCOMMAND reserves the low four bits and command IDs at or above 0xF000.
-    private const uint NewWindowCommand = 0x1000, QuitCommand = 0x1010;
-    private const nuint MenuSubclass = 2;
-    private readonly WindowProcedure menuProcedure;
-    private readonly nint systemMenu;
+    private const nuint WindowSubclass = 2;
+    private static readonly string AppIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+    private readonly WindowProcedure windowProcedure;
     private readonly nint hwnd;
-    private string NewWindowLabel => Page.InEnglish ? "New window" : "新建窗口";
-    private string QuitLabel => Page.InEnglish ? "Quit Chirp" : "退出 Chirp";
     internal MainPage Page { get; }
     internal bool IsForeground { get; private set; }
+
+    internal void SetWorkspaceChrome(bool inWorkspace) => AppTitleBar.IsPaneToggleButtonVisible = inWorkspace;
+
+    private void OnPaneToggleRequested(Microsoft.UI.Xaml.Controls.TitleBar sender, object args) => Page.TogglePane();
 
     public MainWindow()
     {
@@ -48,7 +46,7 @@ public sealed partial class MainWindow : Window
         };
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
-        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+        AppWindow.SetIcon(AppIconPath);
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var scale = GetDpiForWindow(hwnd) / 96.0;
         var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
@@ -60,30 +58,33 @@ public sealed partial class MainWindow : Window
         }
         Page = new MainPage { Owner = this };
         RootFrame.Content = Page;
-        menuProcedure = HandleSystemCommand;
-        if (SetWindowSubclass(hwnd, menuProcedure, MenuSubclass, 0))
+        windowProcedure = HandleWindowMessage;
+        if (SetWindowSubclass(hwnd, windowProcedure, WindowSubclass, 0))
         {
             WTSRegisterSessionNotification(hwnd, 0);
             const int enabled = 1;
             DwmSetWindowAttribute(hwnd, 7, enabled, sizeof(int));  // DWMWA_FORCE_ICONIC_REPRESENTATION
             DwmSetWindowAttribute(hwnd, 10, enabled, sizeof(int)); // DWMWA_HAS_ICONIC_BITMAP
             DwmSetWindowAttribute(hwnd, 11, enabled, sizeof(int)); // DWMWA_DISALLOW_PEEK
-            systemMenu = GetSystemMenu(hwnd, false);
-            if (systemMenu != 0)
-            {
-                const uint separator = 0x0800;
-                AppendMenu(systemMenu, separator, 0, null);
-                AppendMenu(systemMenu, 0, NewWindowCommand, NewWindowLabel);
-                AppendMenu(systemMenu, 0, QuitCommand, QuitLabel);
-            }
+            ShowTrayIcon();
         }
         AppWindow.Closing += OnClosing;
         Closed += (_, _) =>
         {
+            RemoveTrayIcon();
             WTSUnRegisterSessionNotification(hwnd);
-            RemoveWindowSubclass(hwnd, menuProcedure, MenuSubclass);
+            RemoveWindowSubclass(hwnd, windowProcedure, WindowSubclass);
             Page.Detach();
         };
+    }
+
+    internal void BringToFront()
+    {
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            presenter.Restore(true);
+        if (!AppWindow.IsVisible) AppWindow.Show();
+        Activate();
+        SetForegroundWindow(hwnd);
     }
 
     internal bool AtFront() => AppWindow.IsVisible && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
@@ -106,7 +107,7 @@ public sealed partial class MainWindow : Window
 
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        // Keep every window alive until the shared session has finished shutting down.
+        // Keep the window alive until the session finishes shutting down.
         args.Cancel = true;
         RequestQuit();
     }
@@ -119,15 +120,20 @@ public sealed partial class MainWindow : Window
         Close();
     }
 
-    internal void RefreshMenuLanguage()
+    private nint HandleWindowMessage(nint hwnd, uint message, nuint wParam, nint lParam, nuint id, nuint data)
     {
-        if (systemMenu == 0) return;
-        ModifyMenu(systemMenu, NewWindowCommand, 0, NewWindowCommand, NewWindowLabel);
-        ModifyMenu(systemMenu, QuitCommand, 0, QuitCommand, QuitLabel);
-    }
+        if (message == TrayCallback && (ushort)(lParam >> 16) == TrayId)
+        {
+            if (!App.Exiting) HandleTrayEvent((ushort)lParam);
+            return 0;
+        }
+        if (message != 0 && message == TaskbarCreated) ShowTrayIcon();
 
-    private nint HandleSystemCommand(nint hwnd, uint message, nuint wParam, nint lParam, nuint id, nuint data)
-    {
+        // Ignore non-client right clicks on the caption and its buttons. Alt+Space still works.
+        const uint wmNcRButtonDown = 0x00A4, wmNcRButtonUp = 0x00A5, wmNcRButtonDoubleClick = 0x00A6;
+        const nuint caption = 2, systemIcon = 3, minimize = 8, maximize = 9, close = 20;
+        if (message is wmNcRButtonDown or wmNcRButtonUp or wmNcRButtonDoubleClick &&
+            wParam is caption or systemIcon or minimize or maximize or close) return 0;
         if (message == 0x02B1 /* WM_WTSSESSION_CHANGE */ && wParam is 7 or 8)
             MainPage.SessionLockChanged(wParam == 7);
         if (message == 0x001C /* WM_ACTIVATEAPP */ && wParam == 0)
@@ -136,8 +142,8 @@ public sealed partial class MainWindow : Window
             MainPage.UpdateUnlockActivity();
         if (message is 0x0323 or 0x0326) // DWM iconic thumbnail / live preview
         {
-            // Supply an opaque thumbnail even while a popup or a call is visible.
-            uint pixel = 0xff242424;
+            // Supply an opaque brand-tinted thumbnail even while a popup or a call is visible.
+            uint pixel = 0xff101b17;
             var bitmap = CreateBitmap(1, 1, 1, 32, pixel);
             if (bitmap != 0)
             {
@@ -146,19 +152,6 @@ public sealed partial class MainWindow : Window
                 DeleteObject(bitmap);
             }
             return 0;
-        }
-        const uint systemCommand = 0x0112;
-        if (message == systemCommand)
-        {
-            switch (wParam & 0xfff0)
-            {
-                case NewWindowCommand:
-                    DispatcherQueue.TryEnqueue(App.NewWindow);
-                    return 0;
-                case QuitCommand:
-                    RequestQuit();
-                    return 0;
-            }
         }
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }

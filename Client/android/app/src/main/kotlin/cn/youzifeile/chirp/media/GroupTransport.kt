@@ -165,9 +165,17 @@ internal class GroupTransport(
         verify(value.text("protocol") == GROUP_PROTOCOL && value.text("room_id") == position.room &&
             value.text("server_id") == position.server, "INVALID_GROUP")
         val result = value.text("join_status")
-        if (result == "committed") return AdmissionReply(result, committed = readSnapshot(position, value))
+        if (result == "committed") {
+            verify(action == "admit_commit" || action == "admit_status", "INVALID_GROUP")
+            return AdmissionReply(result, committed = readSnapshot(position, value))
+        }
+        if (result == "busy") {
+            verify(action == "admit_prepare" && "join_candidate" !in value &&
+                value.obj("identity_policy") == context.wire, "INVALID_GROUP")
+            return AdmissionReply(result, wait = QueueWait.parse(value))
+        }
         if (result != "pending") {
-            verify(result in setOf("busy", "fallback", "aborted"), "INVALID_GROUP")
+            verify(result == "aborted" || result == "fallback" && action == "admit_prepare", "INVALID_GROUP")
             return AdmissionReply(result)
         }
         val base = position.copy(session = value.text("session_id"), generation = value.unsigned("generation"))

@@ -31,10 +31,12 @@ type Server struct {
 	logger       *slog.Logger
 	groupControl group.Control
 	directory    *room.Directory
+	runtime      RuntimeSources
+	started      time.Time
 }
 
-func New(db *store.Store, media room.AdminBackend, cfg config.Config, logger *slog.Logger, directory *room.Directory, control group.Control) http.Handler {
-	s := &Server{store: db, media: media, origin: cfg.PublicOrigin, wsURL: cfg.LiveKitWSURL, logger: logger, directory: directory, groupControl: control}
+func New(db *store.Store, media room.AdminBackend, cfg config.Config, logger *slog.Logger, directory *room.Directory, control group.Control, sources RuntimeSources) http.Handler {
+	s := &Server{store: db, media: media, origin: cfg.PublicOrigin, wsURL: cfg.LiveKitWSURL, logger: logger, directory: directory, groupControl: control, runtime: sources, started: time.Now()}
 	mux := http.NewServeMux()
 	assets, err := fs.Sub(adminFiles, "web")
 	if err != nil {
@@ -45,11 +47,16 @@ func New(db *store.Store, media room.AdminBackend, cfg config.Config, logger *sl
 		http.ServeFileFS(w, r, assets, "index.html")
 	})
 	pages := http.StripPrefix("/admin/assets/", http.FileServerFS(assets))
-	for _, path := range []string{"/admin/assets/app.js", "/admin/assets/styles.css"} {
+	for _, path := range []string{"/admin/assets/app.js", "/admin/assets/runtime.js", "/admin/assets/runtime-chart.js", "/admin/assets/runtime-quality.js", "/admin/assets/styles.css"} {
 		mux.Handle("GET "+path, pages)
 	}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /admin/api/overview", s.adminOverview)
+	api.HandleFunc("GET /admin/api/operations", s.adminOperations)
+	api.HandleFunc("GET /admin/api/operations/{operation}", s.adminOperation)
+	api.HandleFunc("POST /admin/api/operations/{operation}/retry", s.retryOperation)
+	api.HandleFunc("GET /admin/api/runtime", s.adminRuntime)
+	api.HandleFunc("PUT /admin/api/maintenance", s.adminMaintenance)
 	api.HandleFunc("GET /admin/api/blacklist", s.adminBlacklist)
 	api.HandleFunc("GET /admin/api/members/{id}/devices", s.adminDevices)
 	api.HandleFunc("DELETE /admin/api/members/{id}/devices/{device}", s.adminRevokeDevice)
@@ -107,6 +114,11 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	window, err := s.store.Maintenance(ctx)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	rooms, err := s.directory.Rooms(ctx, s.store, group.Protocol)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -151,7 +163,8 @@ func (s *Server) adminOverview(w http.ResponseWriter, r *http.Request) {
 		E2EERequired       bool                        `json:"e2ee_required"`
 		Registrations      []store.RegistrationRequest `json:"registrations"`
 		RegistrationClosed bool                        `json:"registration_closed"`
-	}{memberStates, rooms, participants, mediaStatus, engine.Version, s.wsURL, "udp", true, registrations, registrationClosed})
+		Maintenance        store.MaintenanceWindow     `json:"maintenance"`
+	}{memberStates, rooms, participants, mediaStatus, engine.Version, s.wsURL, "udp", true, registrations, registrationClosed, window})
 }
 
 func (s *Server) adminUpdateRegistrationSettings(w http.ResponseWriter, r *http.Request) {
@@ -261,95 +274,7 @@ func (s *Server) adminRevokeLogin(w http.ResponseWriter, r *http.Request) {
 		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请指定此成员的准确登录标识，刷新后重试")
 		return
 	}
-	s.removeLogin(w, r, request.Identity)
-}
-
-func (s *Server) adminRemoveParticipant(w http.ResponseWriter, r *http.Request) {
-	roomID, identity := r.PathValue("room"), r.PathValue("id")
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	if err := s.store.RemoveAdmission(ctx, roomID, identity); err != nil {
-		logging.Request(r, s.logger).Warn("Remove admission failed", "event", "admin.remove_admission_failed", "room_id", roomID, "error", err)
-		httpresponse.Error(w, 400, "BAD_REQUEST", "无效的房间或入房身份")
-		return
-	}
-	s.audit(r, "admin.admission_revoked", "room_id", roomID, "participant_id", identity)
-	groupErr := s.groupControl.Send(ctx, "remove", roomID, identity)
-	mediaErr := s.media.RemoveParticipant(ctx, roomID, identity)
-	if groupErr != nil || mediaErr != nil {
-		logging.Request(r, s.logger).Warn("Admission revoked but cleanup incomplete", "event", "admin.admission_cleanup_pending", "room_id", roomID, "participant_id", identity, "group_error", groupErr, "media_error", mediaErr)
-		httpresponse.Error(w, 503, "ADMISSION_REVOKED_CLEANUP_PENDING", "本次入房已撤销，连接清理暂未完成；请刷新状态。账号仍保持登录。")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) removeLogin(w http.ResponseWriter, r *http.Request, identity string) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	if err := s.store.RevokeParticipant(ctx, identity); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	s.audit(r, "admin.login_revoked", "participant_id", identity)
-	cleanupErr := s.groupControl.Send(ctx, "remove", "", identity)
-	ids, err := s.media.ListRooms(ctx)
-	if err != nil {
-		cleanupErr = err
-	}
-	for _, roomID := range ids {
-		known, err := s.store.KnownRoom(ctx, roomID)
-		if err != nil {
-			cleanupErr = err
-			continue
-		}
-		if !known {
-			continue
-		}
-		participants, err := s.media.Participants(ctx, roomID)
-		if err != nil {
-			cleanupErr = err
-			continue
-		}
-		for _, p := range participants {
-			if strings.HasPrefix(p.ID, identity+".") {
-				if err := s.media.RemoveParticipant(ctx, roomID, p.ID); err != nil {
-					cleanupErr = err
-				}
-			}
-		}
-	}
-	if cleanupErr != nil {
-		logging.Request(r, s.logger).Warn("Login revoked but room cleanup incomplete", "event", "admin.login_cleanup_pending", "participant_id", identity, "error", cleanupErr)
-		httpresponse.Error(w, 503, "LOGIN_REVOKED_CLEANUP_PENDING", "此登录已撤销；部分房间连接清理暂未完成，请刷新状态。服务恢复后会继续清理。")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-func (s *Server) adminEndRoom(w http.ResponseWriter, r *http.Request) {
-	if !readAdminJSON(w, r, &struct{}{}) {
-		return
-	}
-	roomID := r.PathValue("room")
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	if err := s.store.EndRoom(ctx, roomID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpresponse.Error(w, 404, "ROOM_NOT_FOUND", "房间不存在")
-		} else {
-			s.internalError(w, r, err)
-		}
-		return
-	}
-	s.audit(r, "admin.room_ended", "room_id", roomID)
-	groupErr := s.groupControl.Send(ctx, "end", roomID, "")
-	mediaErr := s.media.EndRoom(ctx, roomID)
-	if groupErr != nil || mediaErr != nil {
-		logging.Request(r, s.logger).Warn("Room admissions revoked but end incomplete", "event", "admin.room_end_pending", "room_id", roomID, "group_error", groupErr, "media_error", mediaErr)
-		httpresponse.Error(w, 503, "ROOM_END_INCOMPLETE", "此房间入房授权已撤销，但安全群组或媒体连接清理未全部完成，请刷新后重试。")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.revokeAndTrack(w, r, store.RevokeLogin, "", request.Identity, "admin.login_revoked")
 }
 
 func readAdminJSON(w http.ResponseWriter, r *http.Request, target any) bool {

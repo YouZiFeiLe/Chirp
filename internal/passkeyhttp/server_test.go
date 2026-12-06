@@ -57,7 +57,7 @@ func newFixture(t *testing.T) *fixture {
 
 func testAdmin(db *store.Store, logger *slog.Logger) http.Handler {
 	groups := group.New(db, group.DefaultPolicy(), logger, testOrigin)
-	return adminhttp.New(db, media{}, config.Config{PublicOrigin: testOrigin, LiveKitWSURL: "ws://localhost:18117"}, logger, room.NewDirectory(media{}, groups.LiveIdentities, logger), groups)
+	return adminhttp.New(db, media{}, config.Config{PublicOrigin: testOrigin, LiveKitWSURL: "ws://localhost:18117"}, logger, room.NewDirectory(media{}, groups.LiveIdentities, logger), groups, adminhttp.RuntimeSources{})
 }
 
 func (f *fixture) restart(t *testing.T) {

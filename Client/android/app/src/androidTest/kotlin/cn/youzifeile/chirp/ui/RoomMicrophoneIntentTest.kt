@@ -161,6 +161,8 @@ class RoomMicrophoneIntentTest {
                 withContext(Dispatchers.Main) { calls.leaveAndWait() }
                 step("untrusted")
                 withContext(Dispatchers.Main) { model.join(room, "") }
+                withTimeout(30_000) { model.state.first { it.joinProgress == JoinProgress.ConfirmFallback } }
+                withContext(Dispatchers.Main) { model.acceptFallback() }
                 awaitCall("guest rejoined without mutual trust") { it.entryID != null && it.entryID != entered.entryID && it.trust.pending }
                 step("denied")
                 withContext(Dispatchers.Main) { calls.leaveAndWait() }

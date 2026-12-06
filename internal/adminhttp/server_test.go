@@ -61,7 +61,7 @@ func testAdmin(db *store.Store, media *fakeMedia, ws string, control group.Contr
 		control = group.New(db, group.DefaultPolicy(), logger, "https://fixture.test:443")
 	}
 	cfg := config.Config{PublicOrigin: "https://" + strings.TrimPrefix(ws, "wss://"), LiveKitWSURL: ws}
-	return New(db, media, cfg, logger, room.NewDirectory(media, nil, logger), control)
+	return New(db, media, cfg, logger, room.NewDirectory(media, nil, logger), control, RuntimeSources{})
 }
 
 func newAdminTestServer(t *testing.T) (*store.Store, *fakeMedia, http.Handler) {
@@ -200,19 +200,31 @@ func TestAdminPasskeyMembersAndLoginRevocation(t *testing.T) {
 	}
 	adminRequest(t, handler, "POST", "/admin/api/members", `{"display_name":"manual"}`, 404)
 	adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/reset-credential", `{}`, 404)
-	revoked := adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/revoke-login", `{"participant_identity":"`+identity+`"}`, 204)
-	if revoked.Body.Len() != 0 {
-		t.Fatal("revocation returned a new credential")
+	revoked := adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/revoke-login", `{"participant_identity":"`+identity+`"}`, 202)
+	if strings.Contains(revoked.Body.String(), credential) || strings.Contains(revoked.Body.String(), identity) {
+		t.Fatal("revocation returned private material")
 	}
 	if _, err := db.MemberByCredential(context.Background(), credential); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("old login still authorizes requests", err)
 	}
-	if len(media.removes) != 1 || media.removes[0] != a.Identity() {
+	// A stale administrator snapshot must never revoke a newer login.
+	newMember, newCredential := login()
+	newEntry, err := db.JoinRoom(t.Context(), newMember, "friends", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.participants["friends"] = append(media.participants["friends"], room.Participant{ID: newEntry.Identity()})
+	media.participants["foreign"] = []room.Participant{{ID: a.Identity()}}
+	adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/revoke-login", `{"participant_identity":"`+identity+`"}`, 409)
+	runOneCleanup(t, db, media, controlFunc(func(_ context.Context, operation, roomID, target string) error {
+		if operation != "remove" || roomID != "" || target != identity {
+			t.Fatal("unexpected login cleanup", operation, roomID, target)
+		}
+		return nil
+	}))
+	if len(media.removes) != 1 || media.removes[0] != a.Identity() || media.room != "friends" {
 		t.Fatal("revocation did not clean up exact media identity")
 	}
-	// A stale administrator snapshot must never revoke a newer login.
-	_, newCredential := login()
-	adminRequest(t, handler, "POST", "/admin/api/members/"+id+"/revoke-login", `{"participant_identity":"`+identity+`"}`, 204)
 	if _, err := db.MemberByCredential(context.Background(), newCredential); err != nil {
 		t.Fatal("stale action revoked new login", err)
 	}
@@ -271,9 +283,9 @@ func TestAdminRoomAndMediaFailure(t *testing.T) {
 	if len(rooms) != 5 || rooms[1].RoomID != "room-2" || rooms[1].DisplayName != "新的大厅" || rooms[1].Description != description {
 		t.Fatalf("%s lost room metadata after a name-only update: %+v", path, rooms)
 	}
-	ending := adminRequest(t, handler, "POST", "/admin/api/rooms/room-2/end", `{}`, 503)
-	if !strings.Contains(ending.Body.String(), "ROOM_END_INCOMPLETE") {
-		t.Fatal(ending.Body.String())
+	ending := decodeAdmin[store.AdminOperation](t, adminRequest(t, handler, "POST", "/admin/api/rooms/room-2/end", `{}`, 202))
+	if ending.Status != "completed" || ending.TargetCount != 0 || media.ends != 0 {
+		t.Fatal("ending an empty room must not contact the media backend", ending)
 	}
 }
 
@@ -288,38 +300,44 @@ func TestRoomKickRevokesOnlyExactAdmissionBeforeControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	controls := make(chan string, 4)
+	controls := 0
 	control := controlFunc(func(_ context.Context, operation, roomID, identity string) error {
 		if allowed, err := db.AdmissionAllowed(ctx, "friends", a.Identity()); err != nil || allowed {
 			t.Error("control preceded admission revocation", err)
 		}
-		controls <- operation
+		if operation != "remove" {
+			t.Error("unexpected group operation", operation)
+		}
+		controls++
 		return nil
 	})
 	handler := authenticatedAdmin(t, db, testAdmin(db, media, "wss://rtc.example.com", control), "https://rtc.example.com")
-	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends/participants/"+a.Identity(), "", 204)
+	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends/participants/"+a.Identity(), "", 202)
+	runOneCleanup(t, db, media, control)
 	if _, err := db.MemberByCredential(ctx, credential); err != nil {
 		t.Fatal("room kick revoked account login", err)
 	}
-	if len(media.removes) != 1 || media.removes[0] != a.Identity() || media.room != "friends" || <-controls != "remove" {
+	if len(media.removes) != 1 || media.removes[0] != a.Identity() || media.room != "friends" || controls != 1 {
 		t.Fatal("kick missed exact room entry")
 	}
 	b, err := db.JoinRoom(ctx, member, "room-2", 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends/participants/"+a.Identity(), "", 204)
-	<-controls
-	adminRequest(t, handler, "POST", "/admin/api/rooms/friends/end", `{}`, 204)
-	<-controls
+	adminRequest(t, handler, "DELETE", "/admin/api/rooms/friends/participants/"+a.Identity(), "", 409)
+	adminRequest(t, handler, "POST", "/admin/api/rooms/friends/end", `{}`, 202)
 	if allowed, err := db.AdmissionAllowed(ctx, "room-2", b.Identity()); err != nil || !allowed {
 		t.Fatal("stale kick or other room end revoked new room", err)
 	}
 	media.err = errors.New("offline")
-	w := adminRequest(t, handler, "DELETE", "/admin/api/rooms/room-2/participants/"+b.Identity(), "", 503)
-	<-controls
-	if !strings.Contains(w.Body.String(), "ADMISSION_REVOKED_CLEANUP_PENDING") {
-		t.Fatal(w.Body.String())
+	w := adminRequest(t, handler, "DELETE", "/admin/api/rooms/room-2/participants/"+b.Identity(), "", 202)
+	runOneCleanup(t, db, media, control)
+	if controls != 2 {
+		t.Fatal("missed group cleanup")
+	}
+	progress := decodeAdmin[store.AdminOperation](t, adminRequest(t, handler, "GET", w.Header().Get("Location"), "", 200))
+	if !progress.DatabaseCommitted || !progress.GroupDone || progress.MediaDone || progress.Status != "pending" || progress.LastFailureAt == 0 || progress.NextRetryAt <= progress.LastFailureAt {
+		t.Fatal(progress)
 	}
 }
 

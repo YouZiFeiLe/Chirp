@@ -24,8 +24,8 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-const version = "2026.12.2"
-const build = 5
+const version = "2026.12.6"
+const build = 1
 
 type obj = map[string]any
 
@@ -72,6 +72,9 @@ func clientErrorReply(id uint64, err error) obj {
 }
 func temporarilyUnavailable(err error) bool {
 	var remote *apiError
+	if errors.As(err, &remote) && (remote.code == "MAINTENANCE_ACTIVE" || remote.code == "JOIN_QUEUE_FULL") {
+		return false
+	}
 	return err != nil && (err.Error() == "SERVER_UNAVAILABLE" || errors.As(err, &remote) && (remote.status == 408 || remote.status == 429 || remote.status >= 500))
 }
 func request(ctx context.Context, operation, method, endpoint string, body any, bearer string, headers http.Header, result any, limit int64) (status int, resultErr error) {
@@ -335,6 +338,11 @@ func detect(ctx context.Context, raw string, local bool) (*connection, error) {
 	c := &connection{discovery: base.String(), origin: origin, endpoints: reply.Endpoints, defaultRoom: reply.Room}
 	if json.Unmarshal(reply.Caps["registration"], &c.registration) != nil || json.Unmarshal(reply.Caps["device_login"], &c.phone) != nil || string(reply.Caps["dynamic_rooms"]) != "true" || string(reply.Caps["state_events"]) != "true" || string(reply.Caps["attachment_protocol"]) != "3" || string(reply.Caps["max_members"]) != "0" || string(reply.Caps["max_room_participants"]) != "0" {
 		return nil, invalid
+	}
+	for _, name := range []string{"diagnostics", "attachment_delivery_summary", "join_queue", "maintenance"} {
+		if string(reply.Caps[name]) != "true" {
+			return nil, invalid
+		}
 	}
 	ep := &c.endpoints
 	for _, p := range []*string{&ep.APIBaseURL, &ep.HealthURL, &ep.AuthorizationURL, &ep.RegistrationURL, &ep.TokenURL, &ep.DeviceStartURL, &ep.DevicePollURL, &ep.DeviceCancelURL, &ep.DeviceVerificationURL, &ep.GroupBaseURL} {

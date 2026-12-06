@@ -101,12 +101,6 @@ func (p *pendingJoin) view(id string) *JoinCandidate {
 
 func (h *roomHub) startAdmission(m store.Member, key string, r Request, now time.Time) string {
 	id := store.AdmissionIdentity(m, r.EntryID)
-	if h.pending != nil {
-		if h.pending.entrant != id {
-			return "busy"
-		}
-		return "pending"
-	}
 	if h.suspended {
 		return "aborted"
 	}
@@ -179,6 +173,11 @@ func (h *roomHub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce st
 		if live.PublicKey != pub {
 			return Snapshot{}, ErrBinding
 		}
+		if r.Operation == "admit_prepare" {
+			// A prepare can have read its reservation just before another
+			// request committed the same entry. Never enqueue a resident.
+			return Snapshot{}, store.ErrAdmissionChanged
+		}
 		if (r.Operation == "admit_commit" || r.Operation == "admit_status") && r.JoinGeneration == h.generation && h.joinSource != 0 {
 			s := h.snapshotLocked(id, now)
 			s.JoinStatus = "committed"
@@ -186,13 +185,35 @@ func (h *roomHub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce st
 		}
 	}
 	reply := Snapshot{Protocol: Protocol, RoomID: h.roomID, ServerID: h.serverID, SessionID: h.sessionID, Generation: h.generation, Revision: h.revision, IdentityPolicy: h.identityPolicy}
+	if r.Operation == "admit_cancel" && r.JoinGeneration == 0 {
+		if h.pending != nil && h.pending.entrant == id {
+			return Snapshot{}, ErrStale
+		}
+		if err := h.cancelWaitLocked(id, pub); err != nil {
+			return Snapshot{}, err
+		}
+		reply.JoinStatus = "aborted"
+		return reply, nil
+	}
 	if r.Operation == "admit_prepare" {
 		if r.Binding == nil || r.Binding.Identity != id || r.Binding.MLSKey != pub {
 			return Snapshot{}, ErrBinding
 		}
-		reply.JoinStatus = h.startAdmission(m, pub, r, now)
-		if reply.JoinStatus != "pending" {
+		position, err := h.takeTurnLocked(id, pub, r, now)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if position > 0 {
+			reply.JoinStatus = "busy"
+			reply.QueuePosition = position
+			reply.RetryAfterMS, reply.QueueIdleMS = queueRetry.Milliseconds(), queueIdle.Milliseconds()
 			return reply, nil
+		}
+		if h.pending == nil {
+			reply.JoinStatus = h.startAdmission(m, pub, r, now)
+			if reply.JoinStatus != "pending" {
+				return reply, nil
+			}
 		}
 	}
 	p := h.pending
@@ -282,6 +303,7 @@ func (h *roomHub) applyAdmission(m store.Member, key ed25519.PublicKey, nonce st
 		h.firstSlot, h.keyEpoch = t.firstSlot, 0
 		h.phase, h.updateReason = "ready", "members_changed"
 		h.readyAt, h.establishedAt, h.lastRotationAt = now, now, time.Time{}
+		h.totals.joinsCommitted.Add(1)
 		h.pending = nil
 		h.changedLocked()
 		if h.presenceChanged != nil {
@@ -325,29 +347,42 @@ func (h *roomHub) waitAdmission(ctx context.Context, id, pub string, r Request) 
 	h.mu.Unlock()
 }
 
-// A canceled request may lose its first prepare response. Release the slot even
-// when the entrant never learned its generation. Check outside the room lock.
+// A lost prepare response can leave a candidate or waiter behind. Check the
+// active candidate and queue head outside the room lock. Other positions have
+// short idle deadlines and must revalidate their reservations on every poll.
 func (h *roomHub) checkReservation(ctx context.Context, db reservationStore) {
 	h.mu.Lock()
+	h.pruneQueueLocked(h.now())
 	p := h.pending
-	h.mu.Unlock()
-	if p == nil {
-		return
+	var head *queuedJoin
+	if len(h.queue) != 0 {
+		head = h.queue[0]
 	}
-	member, login, entry, ok := store.SplitAdmissionIdentity(p.entrant)
+	h.mu.Unlock()
+	if p != nil && !h.reservationValid(ctx, db, p.entrant) {
+		h.mu.Lock()
+		if h.pending == p {
+			h.pending = nil
+			h.rotationChangedLocked()
+		}
+		h.mu.Unlock()
+	}
+	if head != nil && !h.reservationValid(ctx, db, head.identity) {
+		h.mu.Lock()
+		if len(h.queue) != 0 && h.queue[0] == head {
+			h.queue = slices.Delete(h.queue, 0, 1)
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *roomHub) reservationValid(ctx context.Context, db reservationStore, id string) bool {
+	member, login, entry, ok := store.SplitAdmissionIdentity(id)
 	if !ok {
-		return
+		return false
 	}
 	lookup, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	allowed, err := db.ReservationAllowed(lookup, h.roomID, store.Member{ID: member, LoginID: login}, entry)
-	cancel()
-	if err == nil && allowed {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.pending == p {
-		h.pending = nil
-		h.rotationChangedLocked()
-	}
+	return err == nil && allowed
 }

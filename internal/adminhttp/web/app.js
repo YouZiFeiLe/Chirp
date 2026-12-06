@@ -1,10 +1,13 @@
 import { initI18n, t, getLocale, setText, textBinding, LocalizedError, apiError } from '/assets/i18n.js';
 import { isValidClientVersionPolicy } from '/assets/client-version.js';
+import { initRuntime } from './runtime.js';
 
 initI18n();
 
 const $ = (selector) => document.querySelector(selector);
 const icons = {
+  alert: '<path d="M10.3 4.3 2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0ZM12 9v4m0 4h.01"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.48m-8.48 0a6 6 0 0 1 0-8.48m11.31-2.83a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/>',
   sliders: '<path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/>',
@@ -298,6 +301,7 @@ function renderClientVersions() {
 }
 
 function updateButtons() {
+  runtime.updateButtons();
   const ready = Boolean(overview);
   $('#refresh-button').disabled = busy || refreshing;
   $('#refresh-button').setAttribute('aria-busy', String(refreshing));
@@ -335,6 +339,7 @@ async function refresh({ quiet = false } = {}) {
     const [next, versions] = await Promise.all([api('/overview'), api('/client-versions')]);
     if (sequence !== loadSequence) return;
     overview = next;
+    runtime.observeWindow(next.maintenance);
     clientPolicies = versions.platforms.filter((policy) => clientPlatformNames.has(policy.platform));
     if (!overview.rooms.some((room) => room.room_id === selectedRoomID)) {
       selectedRoomID = (overview.rooms.find((room) => room.is_default) || overview.rooms[0]).room_id;
@@ -393,6 +398,7 @@ function navigate(event) {
   const selected = location.hash.slice(1);
   if (selected === 'main') { $('#main').focus(); return; }
   const view = Object.hasOwn(viewInfo, selected) ? selected : 'members';
+  $('#metrics').hidden = view === 'system';
   for (const name of Object.keys(viewInfo)) $(`#view-${name}`).hidden = name !== view;
   document.querySelectorAll('[data-view]').forEach((link) => {
     link.classList.toggle('active', link.dataset.view === view);
@@ -423,6 +429,7 @@ function openMember(member) {
 
 function confirm({ title, description, label, action, danger = true }) {
   confirmAction = action;
+  $('#confirm-button').disabled = false;
   setText('#confirm-title', title);
   setText('#confirm-description', description);
   setText('#confirm-button', label);
@@ -446,15 +453,31 @@ async function mutate(action, { errorTarget, button } = {}) {
   try {
     await action();
   } catch (error) {
-    if (error.code === 'LOGIN_REVOKED_CLEANUP_PENDING' || error.code === 'ADMISSION_REVOKED_CLEANUP_PENDING' || error.code === 'ROOM_END_INCOMPLETE') await refresh({ quiet: true });
+    if (error.code === 'ADMIN_TARGET_CHANGED') await refresh({ quiet: true });
     if (errorTarget) { message(errorTarget, error); $(errorTarget).classList.add('error-text'); }
     else message('#global-error', error);
   } finally {
     busy = false;
-    if (button) { button.disabled = false; setText(button, original); }
+    if (button) { button.disabled = button.id === 'confirm-button' && !confirmAction; setText(button, original); }
     document.querySelectorAll('dialog [data-close-dialog]').forEach((close) => { close.disabled = false; });
     updateButtons();
   }
+}
+
+async function revoke(path, method, body) {
+  let operation;
+  try {
+    operation = await api(path, method, body);
+  } catch (error) {
+    // A lost response may follow a committed room end. Do not offer the
+    // original confirmation again with a potentially different live roster.
+    confirmAction = null;
+    if (error.code === 'ADMIN_TARGET_CHANGED') throw error;
+    throw new LocalizedError('admin.runtime.checkOperation', { reason: error });
+  }
+  $('#confirm-dialog').close();
+  toast({ key: 'admin.runtime.tracked', params: { id: operation.id } });
+  await refresh({ quiet: true });
 }
 
 $('#version-platform-cards').addEventListener('click', (event) => {
@@ -518,10 +541,7 @@ $('#members-body').addEventListener('click', (event) => {
     } });
   } else if (button.dataset.action === 'revoke' && member.participant_identity) {
     confirm({ title: {key: 'admin.confirm.revokeLogin', params: {name: member.display_name}}, description: 'admin.confirm.revokeLoginHelp', label: 'admin.confirm.revoke', action: async () => {
-      await api(`/members/${encodeURIComponent(member.id)}/revoke-login`, 'POST', { participant_identity: member.participant_identity });
-      $('#confirm-dialog').close();
-      toast('admin.members.revoked');
-      await refresh({ quiet: true });
+      await revoke(`/members/${encodeURIComponent(member.id)}/revoke-login`, 'POST', { participant_identity: member.participant_identity });
     } });
   } else if (button.dataset.action === 'toggle') {
     if (!member.enabled) return;
@@ -542,20 +562,14 @@ $('#participants-list').addEventListener('click', (event) => {
   if (!participant) return;
   const member = overview.members.find((item) => item.id === participant.id.split('.')[0]);
   confirm({ title: {key: 'admin.confirm.removeParticipant', params: {name: member?.display_name || participant.display_name || participant.id}}, description: 'admin.confirm.removeParticipantHelp', label: 'admin.confirm.remove', action: async () => {
-    await api(`/rooms/${encodeURIComponent(roomID)}/participants/${encodeURIComponent(participant.id)}`, 'DELETE');
-    $('#confirm-dialog').close();
-    toast('admin.participants.removed');
-    await refresh({ quiet: true });
+    await revoke(`/rooms/${encodeURIComponent(roomID)}/participants/${encodeURIComponent(participant.id)}`, 'DELETE');
   } });
 });
 $('#end-room-button').addEventListener('click', () => {
   const roomID = selectedRoomID;
   const roomName = currentRoom().display_name;
   confirm({ title: {key: 'admin.confirm.endRoom', params: {name: roomName}}, description: 'admin.confirm.endRoomHelp', label: 'admin.confirm.end', action: async () => {
-    await api(`/rooms/${encodeURIComponent(roomID)}/end`, 'POST', {});
-    $('#confirm-dialog').close();
-    toast('admin.rooms.ended');
-    await refresh({ quiet: true });
+    await revoke(`/rooms/${encodeURIComponent(roomID)}/end`, 'POST', {});
   } });
 });
 $('#open-create-room').addEventListener('click', () => {
@@ -758,6 +772,7 @@ $('#registrations-list').addEventListener('click', async (event) => {
     await refresh({ quiet: true });
   } });
 });
+const runtime = initRuntime({ api, confirm, mutate, toast, canEdit: () => Boolean(overview) && !busy });
 window.addEventListener('chirp:languagechange', () => {
   navigate();
   if (overview) render({ syncStatus: false });

@@ -158,3 +158,6 @@
 "CLIENT_AUTHORIZATION_STALE" = "授权状态缺失或已过期，聊天已停止。";
 
 "DEVICE_PAIRING_INVALID" = "设备配对已过期、取消或发生冲突，请重新生成二维码。";
+"MAINTENANCE_ACTIVE" = "服务维护中，暂停新入房和发送新附件。请在维护解除后重试。";
+"JOIN_QUEUE_FULL" = "入房队列已满，请稍后重试。";
+"CLIENT_JOIN_WAIT_EXPIRED" = "本次入房等待已超时，请重新申请加入。";

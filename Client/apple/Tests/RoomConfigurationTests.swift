@@ -7,7 +7,8 @@ import Testing
 #endif
 
 private func decodeDirectory(_ rooms: [[String: Any]]) throws -> [RoomOverview] {
-    let payload: [String: Any] = ["server_id": "fixture", "revision": 1, "rooms": rooms, "members": []]
+    let payload: [String: Any] = ["server_id": "fixture", "revision": 1, "rooms": rooms, "members": [],
+        "server_time": 1_800_000_000, "maintenance": ["revision": 0, "active": false, "started_at": 0, "deadline_at": 0]]
     let data = try JSONSerialization.data(withJSONObject: payload)
     return try JSONDecoder().decode(ClientStateSnapshot.self, from: data).validated(defaultRoomID: "friends").rooms
 }

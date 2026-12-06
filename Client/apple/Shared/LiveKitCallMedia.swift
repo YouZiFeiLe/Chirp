@@ -538,7 +538,9 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
                 let pair = stats?.iceCandidatePair.first { $0.id == stats?.transportStats?.selectedCandidatePairId }
                 tracks.append(CallTrackDiagnostic(id: id, identity: identity, muted: publication.isMuted,
                     subscribed: publication.isSubscribed, encryption: state?.state ?? .waiting, quality: quality,
-                    lastDecryption: state?.lastSuccess, packetsReceived: inbound?.packetsReceived,
+                    lastDecryption: state?.lastSuccess,
+                    lastAuthenticatedVoiceNS: room.e2eeManager?.keyProvider.chirpLastAuthenticatedVoiceNS(for: identity),
+                    packetsReceived: inbound?.packetsReceived,
                     packetsLost: inbound?.packetsLost, jitterMS: inbound?.jitter.map { $0 * 1_000 },
                     roundTripMS: pair?.currentRoundTripTime.map { $0 * 1_000 }, subscriptionFailed: failedSubscriptions.contains(id)))
             }

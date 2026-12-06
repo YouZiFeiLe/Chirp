@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 type requestKey struct{}
@@ -63,6 +65,8 @@ type responseWriter struct {
 	bytes     int64
 	errorCode string
 	writeErr  error
+	traffic   *telemetry.HTTP
+	stream    bool
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -76,6 +80,10 @@ func (w *responseWriter) WriteHeader(status int) {
 		return
 	}
 	w.status = status
+	if w.traffic != nil && strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
+		w.stream = true
+		w.traffic.OpenStream()
+	}
 	w.ResponseWriter.WriteHeader(status)
 }
 func (w *responseWriter) Write(data []byte) (int, error) {
@@ -103,13 +111,21 @@ func (w *responseWriter) Flush() { _ = w.FlushError() }
 
 // HTTP records completed requests while preserving ResponseController access to
 // flushing and deadlines, which the SSE and attachment handlers depend on.
-func HTTP(next http.Handler, logger *slog.Logger) http.Handler {
+func HTTP(next http.Handler, logger *slog.Logger, traffic *telemetry.HTTP) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		fields := &requestFields{id: rand.Text(), attrs: make(map[string]any)}
 		r = r.WithContext(context.WithValue(r.Context(), requestKey{}, fields))
 		w.Header().Set("X-Request-ID", fields.id)
 		response := &responseWriter{ResponseWriter: w}
+		// Only public business APIs. Dashboard polling, assets, probes and
+		// internal webhooks must not manufacture client traffic.
+		path := r.URL.Path
+		if traffic != nil && (strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/api/") ||
+			(strings.HasPrefix(path, "/authorization/") && path != "/authorization/healthz")) {
+			response.traffic = traffic
+			traffic.Begin()
+		}
 		defer func() {
 			panicked := recover()
 			abort := panicked == http.ErrAbortHandler
@@ -124,11 +140,19 @@ func HTTP(next http.Handler, logger *slog.Logger) http.Handler {
 					abort = true // Terminate an already-started response/stream.
 				}
 			}
+			stream := strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream")
+			elapsed := time.Since(started)
+			if response.traffic != nil {
+				interrupted := abort || response.writeErr != nil || r.Context().Err() != nil
+				status := response.status
+				if status == 0 && !interrupted {
+					status = http.StatusOK
+				}
+				traffic.End(status, response.stream, interrupted, elapsed)
+			}
 			if response.status == 0 {
 				response.status = http.StatusOK
 			}
-			stream := strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream")
-			elapsed := time.Since(started)
 			level := slog.LevelInfo
 			if quietRequest(r, stream) {
 				level = slog.LevelDebug

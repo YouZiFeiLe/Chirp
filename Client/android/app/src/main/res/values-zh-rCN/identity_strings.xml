@@ -30,7 +30,7 @@
     <string name="recovery_export">保存加密恢复文件</string>
     <string name="recovery_import">打开恢复文件</string>
     <string name="recovery_wait">%1$d 秒后可确认</string>
-    <string name="activate_device">激活设备</string>
+    <string name="finishing_login">正在完成登录…</string>
     <string name="identity_invalid">无法验证身份或签名。</string>
     <string name="auth_stale">正在等待有效的授权快照。</string>
     <string name="identity_blocked">此身份已被撤销或封禁。</string>

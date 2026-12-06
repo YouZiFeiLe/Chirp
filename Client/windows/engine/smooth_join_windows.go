@@ -47,27 +47,41 @@ func (e *engine) bindRoom(r *activeRoom, id string) error {
 	return nil
 }
 
-func (e *engine) tryPreparedJoin(ctx, lifetime context.Context, r *activeRoom, path string, seq int64, proof string) (j admission, committed bool, err error) {
+type joinOutcome int
+
+const (
+	joinDirect joinOutcome = iota + 1
+	joinDeclined
+	joinCommitted
+)
+
+func (e *engine) tryPreparedJoin(ctx, lifetime context.Context, r *activeRoom, path string, seq int64, proof string) (j admission, outcome joinOutcome, err error) {
 	id := r.policy.RoomID
-	if err = e.api(ctx, "POST", path+"reserve", obj{"join_sequence": seq, "preflight_proof": proof}, &j); err != nil {
+	if j, err = requestAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, proof, "reserve"); err != nil {
 		return
 	}
 	if j.Room != id || !store.ValidEntryID(j.Entry) || j.Identity != e.session.Identity+"."+j.Entry || j.Sequence != seq || j.Expires <= time.Now().Unix() || j.Expires > e.session.Expires {
-		return j, false, invalid
+		return j, 0, invalid
 	}
 	r.join = j
+	leaveURL, credential := e.conn.api(path+"leave"), e.session.Credential
+	var candidate uint64
 	defer func() {
-		if committed {
+		if outcome == joinCommitted {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(lifetime), 2*time.Second)
-		defer cancel()
-		if r.n != nil && r.prepared != nil {
+		if r.n != nil && r.public != "" {
+			cleanup, stop := context.WithTimeout(context.WithoutCancel(lifetime), 700*time.Millisecond)
 			q := r.action("admit_cancel")
-			q.JoinGeneration = r.prepared.generation
+			q.JoinGeneration = candidate
 			_ = r.post(cleanup, q, nil)
+			stop()
 		}
-		_ = e.api(cleanup, "POST", path+"leave", obj{"entry_id": j.Entry}, nil)
+		// Always reserve a separate budget for the exact leave, including
+		// when a lost reply raced promotion or commit.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(lifetime), 3*time.Second)
+		defer cancel()
+		_, _ = request(cleanup, "leave", "POST", leaveURL, obj{"entry_id": j.Entry}, credential, nil, nil, 65536)
 		if r.n != nil {
 			r.n.close()
 			r.n = nil
@@ -82,34 +96,70 @@ func (e *engine) tryPreparedJoin(ctx, lifetime context.Context, r *activeRoom, p
 	q.Binding = &r.binding
 	q.SmoothJoin = true
 	q.SmoothRotation = true
-	until := ticks() + 20000
+	remaining := min(20*time.Second, time.Until(time.Unix(j.Expires, 0)))
+	until := ticks() + remaining.Milliseconds()
+	lastPhase, lastPosition := "", 0
+	report := func(phase string, position int) {
+		if phase != lastPhase || position != lastPosition {
+			e.joinProgress(r, phase, position, until)
+			lastPhase, lastPosition = phase, position
+		}
+	}
+	ctx, stop := context.WithTimeout(ctx, remaining)
+	defer stop()
+	defer func() {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = errJoinTimeout
+		}
+	}()
 	for ticks() < until {
+		if e.maintenance.Active && q.Operation != "admit_commit" {
+			return j, 0, errMaintenance
+		}
 		var s group.Snapshot
 		if err = r.post(ctx, q, &s); err != nil {
+			var remote *apiError
+			if q.Operation == "admit_prepare" && errors.As(err, &remote) && remote.status == 429 && remote.code == "JOIN_QUEUE_FULL" {
+				report("full", 0)
+				if err = e.waitForJoin(ctx, max(time.Second, remote.retryAfter), until); err != nil {
+					return
+				}
+				continue
+			}
 			// An identical signed decision may be retried with a new request nonce.
 			if q.Operation == "admit_commit" && ctx.Err() == nil && retryableJoinReply(err) {
+				if err = e.waitForJoin(ctx, 150*time.Millisecond, until); err != nil {
+					return
+				}
 				continue
 			}
 			return
 		}
 		if s.Protocol != identity.Protocol || s.RoomID != id || s.ServerID != r.snap.ServerID {
-			return j, false, invalid
+			return j, 0, invalid
 		}
 		switch s.JoinStatus {
 		case "fallback":
-			return j, false, nil
+			if q.Operation != "admit_prepare" {
+				return j, 0, invalid
+			}
+			return j, joinDirect, nil
 		case "busy":
-			if err = waitAdmission(ctx); err != nil {
+			if q.Operation != "admit_prepare" || !validQueue(s) {
+				return j, 0, invalid
+			}
+			report("waiting", s.QueuePosition)
+			if err = e.waitForJoin(ctx, time.Duration(s.RetryAfterMS)*time.Millisecond, until); err != nil {
 				return
 			}
 			continue
 		case "committed":
 			p := r.prepared
-			if p == nil || s.Generation != p.generation || s.JoinSource != p.base || s.SessionID != r.snap.SessionID || s.Confirmation != p.round.confirmation || s.Phase != "ready" || s.Suspended {
-				return j, false, invalid
+			if q.Operation != "admit_commit" || p == nil || s.Generation != p.generation || s.JoinSource != p.base || s.SessionID != r.snap.SessionID || s.Confirmation != p.round.confirmation || s.Phase != "ready" || s.Suspended {
+				return j, 0, invalid
 			}
 			if roster, v := r.validateMembers(s.Members, groupID(s), 0, "ready", s.Confirmation); v != nil || roster != p.roster {
-				return j, false, invalid
+				return j, 0, invalid
 			}
 			var token struct {
 				Room     string `json:"room_id"`
@@ -121,27 +171,41 @@ func (e *engine) tryPreparedJoin(ctx, lifetime context.Context, r *activeRoom, p
 				return
 			}
 			if token.Room != id || token.Entry != j.Entry || token.Identity != j.Identity || token.Token == "" {
-				return j, false, invalid
+				return j, 0, invalid
 			}
 			j.Token, j.Protocol, j.Transport, j.Encrypted = token.Token, identity.Protocol, "udp", true
-			return j, true, nil
+			return j, joinCommitted, nil
 		case "pending":
+		case "aborted":
+			return j, 0, errors.New("JOIN_ABORTED")
 		default:
-			return j, false, errGroupUpdate
+			return j, 0, errGroupUpdate
 		}
 		if s.Join == nil || s.Join.Entrant != j.Identity || s.SessionID == "" || s.Generation == 0 || s.IdentityPolicy == nil || s.IdentityPolicy.Hash() != r.policy.Hash() {
-			return j, false, invalid
+			return j, 0, invalid
 		}
 		if r.snap.SessionID != "" && (s.SessionID != r.snap.SessionID || s.Generation != r.snap.Generation) {
-			return j, false, errGroupUpdate
+			return j, 0, errGroupUpdate
 		}
 		r.snap.SessionID, r.snap.Generation = s.SessionID, s.Generation
+		if candidate != 0 && candidate != s.Join.Generation {
+			return j, 0, errGroupUpdate
+		}
+		switch s.Join.Phase {
+		case "trust", "finishing_rotation":
+			report("checking", 0)
+		case "collecting", "welcoming", "confirming":
+			report("preparing", 0)
+		case "ready":
+			report("confirming", 0)
+		}
+		candidate = s.Join.Generation
 		next, err := e.admissionStep(ctx, r, s.Join, false)
 		if err != nil {
-			return j, false, err
+			return j, 0, err
 		}
 		if s.Join.Phase == "fallback" {
-			return j, false, nil
+			return j, joinDeclined, nil
 		}
 		if next == nil {
 			q = r.action("admit_status")
@@ -151,19 +215,23 @@ func (e *engine) tryPreparedJoin(ctx, lifetime context.Context, r *activeRoom, p
 			q = *next
 		}
 	}
-	return j, false, errGroupUpdate
+	return j, 0, errJoinTimeout
 }
-func waitAdmission(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(75 * time.Millisecond):
-		return nil
+func validQueue(s group.Snapshot) bool {
+	return s.Join == nil && s.QueuePosition > 0 && s.QueuePosition <= 64 && s.RetryAfterMS >= 100 && s.QueueIdleMS > s.RetryAfterMS && s.QueueIdleMS <= 30000
+}
+func (e *engine) waitForJoin(ctx context.Context, delay time.Duration, until int64) error {
+	if delay.Milliseconds() >= until-ticks() {
+		return errJoinTimeout
 	}
+	return e.waitJoin(ctx, delay, nil)
 }
 func retryableJoinReply(err error) bool {
 	var a *apiError
-	return !errors.As(err, &a) || a.status >= 500
+	if errors.As(err, &a) {
+		return (a.status == 408 || a.status >= 500) && a.code != "MAINTENANCE_ACTIVE"
+	}
+	return errors.Is(err, context.DeadlineExceeded) || err != nil && err.Error() == "SERVER_UNAVAILABLE"
 }
 
 func (r *activeRoom) discardAdmission() {

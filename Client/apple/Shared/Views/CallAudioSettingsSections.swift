@@ -154,7 +154,8 @@ struct CallAudioRoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
-        picker.activeTintColor = .systemTeal
+        picker.activeTintColor = UIColor(ChirpTheme.accent)
+        picker.tintColor = UIColor(ChirpTheme.secondary)
         return picker
     }
     func updateUIView(_ picker: AVRoutePickerView, context: Context) {

@@ -26,12 +26,30 @@ struct JoinCandidate: Decodable, Sendable {
     enum CodingKeys: String, CodingKey { case generation, entrant, firstSlot = "first_slot", phase, leader, members, consents, welcome, confirmation }
 }
 
+enum AdmissionProgress: Equatable {
+    case preparing
+    case queued(position: Int, deadline: ContinuousClock.Instant)
+    case full(retryAt: ContinuousClock.Instant, deadline: ContinuousClock.Instant)
+    case candidate(String)
+    case fallback(deadline: ContinuousClock.Instant, rejected: Bool)
+    case committing
+}
+
+typealias AdmissionUpdate = @MainActor (AdmissionProgress) async throws -> Void
+
+struct JoinQueueWait: Equatable, Sendable {
+    let position: Int
+    let retry: Duration
+}
+
 struct JoinReply: Decodable {
     let roomID: String, protocolName: String, serverID: String, sessionID: String, generation: UInt64, status: String
     let candidate: JoinCandidate?, rotationRevision: UInt64?, committed: GroupSnapshot?
+    let queue: JoinQueueWait?
     enum CodingKeys: String, CodingKey {
         case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", generation
         case status = "join_status", candidate = "join_candidate", rotationRevision = "rotation_revision"
+        case position = "queue_position", retry = "retry_after_ms", idle = "queue_idle_ms"
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -41,6 +59,18 @@ struct JoinReply: Decodable {
         rotationRevision = try c.decodeIfPresent(UInt64.self, forKey: .rotationRevision)
         candidate = try c.decodeIfPresent(JoinCandidate.self, forKey: .candidate)
         committed = status == "committed" ? try GroupSnapshot(from: decoder) : nil
+        if status == "busy" {
+            let position = try c.decode(Int.self, forKey: .position)
+            let retry = try c.decode(Int.self, forKey: .retry)
+            let idle = try c.decode(Int.self, forKey: .idle)
+            guard (1...64).contains(position), retry > 0, retry < idle, candidate == nil else {
+                throw ClientFailure(.invalidGroupResponse)
+            }
+            queue = JoinQueueWait(position: position, retry: .milliseconds(retry))
+        } else {
+            guard !c.contains(.position), !c.contains(.retry), !c.contains(.idle) else { throw ClientFailure(.invalidGroupResponse) }
+            queue = nil
+        }
     }
 }
 
@@ -238,14 +268,15 @@ struct RoomReservation: Decodable, Sendable {
 @MainActor
 extension RoomIdentity {
     func coordinateAdmission(api: APIClient, login: ClientSession, roomID: String, sequence: Int64,
-                             password: String?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
+                             password: String?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
         async let configuration = api.groupConfiguration(roomID: roomID, login: login)
         let proof = try await api.preflight(roomID: roomID, sequence: sequence, password: password)
         try proof.validate(roomID: roomID, sequence: sequence, login: login)
         let config = try await configuration
         try config.validate(roomID: roomID, passkeyOrigin: login.connection.passkeyOrigin)
         let policy = config.identityPolicy
-        progress("trust")
+        try await progress(.preparing)
+        try Task.checkCancellation()
         // A reserve may succeed before a lost response. Resolve it using the same proof even on cancellation.
         let reservation = try await Task {
             do { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
@@ -253,31 +284,45 @@ extension RoomIdentity {
         }.value
         let reserved = reservation.response(token: "")
         guard reserved.matchesAdmission(roomID: roomID, sequence: sequence, login: login) else { throw ClientFailure(.invalidAdmission) }
-        var committed: SmoothJoinRound?
+        let proofDeadline = ContinuousClock.now.advanced(by: .seconds(Double(proof.expiresAt) - Date().timeIntervalSince1970))
+        let rejected: Bool
         do {
             try Task.checkCancellation()
             try reserved.validate(roomID: roomID, sequence: sequence, login: login)
             guard reservation.expires <= Int64(Date().timeIntervalSince1970) + 30 else { throw ClientFailure(.invalidAdmission) }
             _ = try ServerAddress.validate(reservation.livekitURL, websocket: true)
-            committed = try await prepareReservation(reserved, config: config, policy: policy, login: login, progress: progress)
-            if let committed {
-                let token = try await api.freshMediaToken(reserved.admission)
-                try Task.checkCancellation()
-                return (reservation.response(token: token), committed)
+            switch try await prepareReservation(reserved, config: config, policy: policy, login: login, progress: progress) {
+            case let .fallback(wasRejected):
+                rejected = wasRejected
+            case let .committed(round):
+                do {
+                    let token = try await api.freshMediaToken(reserved.admission)
+                    try Task.checkCancellation()
+                    return (reservation.response(token: token), round)
+                } catch {
+                    round.release()
+                    throw error
+                }
             }
         } catch {
-            committed?.release()
             await Task { try? await api.leave(reserved.admission) }.value
             throw error
         }
         await Task { try? await api.leave(reserved.admission) }.value
         try Task.checkCancellation()
+        try await progress(.fallback(deadline: proofDeadline, rejected: rejected))
         guard social.voiceAllowed else { throw V5IdentityError.expired }
+        try await progress(.committing)
         return (try await api.completeJoin(proof, roomID: roomID, sequence: sequence, login: login), nil)
     }
 
+    private enum ReservationResult {
+        case committed(SmoothJoinRound)
+        case fallback(rejected: Bool)
+    }
+
     private func prepareReservation(_ reserved: JoinResponse, config: GroupConfiguration, policy: V5RoomPolicy, login: ClientSession,
-                                    progress: (String) -> Void) async throws -> SmoothJoinRound? {
+                                    progress: AdmissionUpdate) async throws -> ReservationResult {
         let admission = reserved.admission
         let native = try MLSClient(identity: admission.identity)
         let publicKey = try await native.publicKey()
@@ -289,24 +334,42 @@ extension RoomIdentity {
         let initial = GroupRequest(roomID: admission.roomID, entryID: admission.entryID, serverID: config.serverID,
                                    operation: "admit_prepare", smoothRotation: true, smoothJoin: true, binding: binding)
         var action = initial, round: SmoothJoinRound?, transferred = false
+        var commitSent = false
         defer { if !transferred { round?.release() } }
         do {
             while end > .now {
                 try Task.checkCancellation()
                 guard social.voiceAllowed else { throw V5IdentityError.expired }
+                if action.operation == "admit_commit", !commitSent {
+                    try await progress(.committing)
+                    commitSent = true
+                }
                 let reply: JoinReply
-                do { reply = try await transport.admissionAction(action) }
-                catch {
+                do { reply = try await transport.admissionAction(action, until: end) }
+                catch let failure as ClientFailure where failure.code == ClientErrorCode.joinQueueFull.rawValue
+                    && failure.httpStatus == 429 && action.operation == "admit_prepare" && round == nil {
+                    let retryAt = min(end, .now.advanced(by: .seconds(min(failure.retryAfter ?? 1, 30))))
+                    try await progress(.full(retryAt: retryAt, deadline: end))
+                    try await Task.sleep(until: retryAt)
+                    continue
+                } catch {
                     try Task.checkCancellation()
-                    guard (action.operation == "admit_commit" || action.operation == "admit_prepare"),
+                    guard (commitSent || action.operation == "admit_prepare"),
                           error is URLError || (error as? GroupRequestError)?.temporarilyUnavailable == true else { throw error }
-                    try await Task.sleep(for: .milliseconds(50)); continue
+                    // A commit may have succeeded just before maintenance began.
+                    // Query only our signed target. A still-pending round can commit again.
+                    if commitSent, let round { action = round.request("admit_status", entryID: admission.entryID) }
+                    try await Task.sleep(until: min(end, .now.advanced(by: .milliseconds(50)))); continue
                 }
                 try Task.checkCancellation()
+                guard end > .now else { throw ClientFailure(.joinWaitExpired) }
                 switch reply.status {
-                case "busy" where round == nil:
-                    progress("busy"); try await Task.sleep(for: .milliseconds(75)); action = initial
-                case "fallback" where round == nil: return nil
+                case "busy" where round == nil && action.operation == "admit_prepare":
+                    guard let queue = reply.queue else { throw ClientFailure(.invalidGroupResponse) }
+                    let retryAt = ContinuousClock.now.advanced(by: min(queue.retry, .seconds(30)))
+                    try await progress(.queued(position: queue.position, deadline: end))
+                    try await Task.sleep(until: min(end, retryAt))
+                case "fallback" where round == nil && reply.candidate == nil: return .fallback(rejected: false)
                 case "pending":
                     guard let c = reply.candidate else { throw ClientFailure(.invalidGroupResponse) }
                     if round == nil {
@@ -315,23 +378,26 @@ extension RoomIdentity {
                     }
                     guard let round, round.target.sessionID == reply.sessionID, round.target.base == reply.generation,
                           round.target.generation == c.generation else { throw V5IdentityError.changed }
-                    if c.phase == "fallback" { return nil }
-                    progress(c.phase)
+                    if c.phase == "fallback", !commitSent { return .fallback(rejected: true) }
+                    if !commitSent { try await progress(.candidate(c.phase)) }
                     if let next = try await round.step(c, entryID: admission.entryID, current: nil) { action = next }
                     else { action = round.request("admit_status", entryID: admission.entryID); action.revision = reply.rotationRevision }
                 case "committed":
-                    guard action.operation == "admit_commit", let round, let state = reply.committed else { throw V5IdentityError.changed }
+                    guard commitSent, let round, let state = reply.committed else { throw V5IdentityError.changed }
                     try round.validateCommit(state)
-                    transferred = true; return round
-                default: throw ClientFailure(.groupMembershipLost)
+                    transferred = true; return .committed(round)
+                case "aborted": throw ClientFailure(.admissionExpired)
+                default: throw ClientFailure(.invalidGroupResponse)
                 }
             }
-            throw ClientFailure(.groupUpdateTimedOut)
+            throw ClientFailure(.joinWaitExpired)
         } catch {
-            if let round {
-                let cancel = round.request("admit_cancel", entryID: admission.entryID)
-                _ = await Task { try? await transport.admissionAction(cancel) }.value
-            }
+            // Zero removes only a wait. The outer exact leave also covers promotion,
+            // a lost prepare reply, and a commit that raced cancellation.
+            let cancel = round?.request("admit_cancel", entryID: admission.entryID)
+                ?? GroupRequest(roomID: admission.roomID, entryID: admission.entryID, serverID: config.serverID,
+                                operation: "admit_cancel", joinGeneration: 0)
+            _ = await Task { try? await transport.admissionAction(cancel) }.value
             throw error
         }
     }

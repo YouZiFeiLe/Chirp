@@ -40,13 +40,30 @@ private final class ActiveCall {
     init(login: ClientSession, response: JoinResponse) { self.login = login; self.response = response }
 }
 
+struct NormalJoinConfirmation: Identifiable, Equatable {
+    let id: UUID
+    let roomName: String
+}
+
 /// App-owned coordinator. It has no dependency on LiveKit or a SwiftUI view lifetime.
 @MainActor
 final class CallController: ObservableObject {
     @Published private(set) var phase: CallPhase = .idle
     @Published private(set) var roomDisplayName = "公开大厅"
     @Published private(set) var preparingRoomID: String?
-    @Published private(set) var preparationStatus: LocalizedMessage = "正在验证入房"
+    @Published private(set) var preparationProgress: AdmissionProgress?
+    @Published private(set) var maintenanceActive = false
+    var preparationStatus: LocalizedMessage {
+        switch preparationProgress {
+        case let .queued(number, _): "等待加入，当前第 \(number) 位"
+        case .full: "队列已满，尚未排入"
+        case .preparing, .candidate("trust"), .candidate("finishing_rotation"): "正在核对入房设备"
+        case .committing, .candidate("ready"): "正在确认入房"
+        case .candidate: "正在协商房间密钥"
+        case .fallback: "等待确认"
+        case nil: "正在验证入房"
+        }
+    }
     @Published private var connectionStatus: LocalizedMessage = "尚未加入"
     @Published private(set) var audioInterruption: CallAudioInterruption?
     var status: LocalizedMessage { audioInterruption?.status ?? connectionStatus }
@@ -61,6 +78,7 @@ final class CallController: ObservableObject {
     @Published private(set) var isListening = true
     @Published private(set) var memberVolumes: [String: Double] = [:]
     @Published private(set) var trackDiagnostics: [CallTrackDiagnostic] = []
+    private var trackSampleAt: ContinuousClock.Instant?
     @Published private(set) var roomPublicInformation: RoomPublicInformation?
     @Published private(set) var chat = RoomChat()
     private let log: ClientLog
@@ -70,8 +88,13 @@ final class CallController: ObservableObject {
     let voiceActivation: VoiceActivationController
     private(set) var clientSession: ClientSession?
     private let dependencies: CallDependencies
+    private let directory: RoomDirectory?
     private let defaults: UserDefaults
     private var current: ActiveCall?
+    var onAdmissionChange: ((RoomAdmission?) -> Void)?
+    var refreshDirectory: (() -> Void)?
+    @Published private var fallbackDecision: (request: NormalJoinConfirmation, decision: AsyncStream<Void>.Continuation)?
+    var normalJoinConfirmation: NormalJoinConfirmation? { fallbackDecision?.request }
     var roomIdentity: RoomIdentity? {
         didSet {
             roomIdentity?.onStop = { [weak self] failure in self?.leave(); self?.errorMessage = failure }
@@ -100,15 +123,23 @@ final class CallController: ObservableObject {
         if !isMuted { return true }
         return isConnected && !isChangingMicrophone && !isChangingAudioPreset
     }
-    var canSendAttachment: Bool { identityAllowsSending && isConnected && chat.isReady }
+    private var canTransferAttachment: Bool { identityAllowsSending && isConnected && chat.isReady }
+    var canSendAttachment: Bool { !maintenanceActive && canTransferAttachment }
+    var verifiedGroupID: String? { isConnected ? current?.installedGroupID : nil }
+    func diagnosticTracks(at now: ContinuousClock.Instant) -> [CallTrackDiagnostic] {
+        guard verifiedGroupID != nil, let current, let trackSampleAt, now >= trackSampleAt,
+              trackSampleAt.duration(to: now) < .seconds(5) else { return [] }
+        return trackDiagnostics.filter { track in current.roster.contains { $0.identity == track.identity } }
+    }
     var canSendChat: Bool { identityAllowsSending && isConnected && chat.canSend }
     var canChangeAudioPreset: Bool {
         !isBusy && preparingRoomID == nil && !isChangingMicrophone && !isChangingAudioPreset && !audio.hasPendingWork && (current == nil || isConnected)
     }
 
-    init(dependencies: CallDependencies, defaults: UserDefaults = .standard, log: ClientLog = .shared) {
+    init(dependencies: CallDependencies, directory: RoomDirectory? = nil, defaults: UserDefaults = .standard, log: ClientLog = .shared) {
         self.log = log
         self.dependencies = dependencies
+        self.directory = directory
         self.defaults = defaults
         audioPreset = AudioPreset.load(from: defaults)
         let voiceActivation = VoiceActivationController(defaults: defaults)
@@ -119,6 +150,7 @@ final class CallController: ObservableObject {
         audioProcessingStatus = "已选：\(audioPreset.title)；麦克风开启后确认"
         audio.onSystemEvent = { [weak self] in self?.handleAudioEvent($0) }
         audio.onDiagnostic = { [weak self] in self?.record($0) }
+        attachments.onServiceFailure = { [weak self] failure in self?.handleServiceFailure(failure) }
     }
 
     func resetLocalSettings() async {
@@ -130,9 +162,30 @@ final class CallController: ObservableObject {
         guard clientSession?.credential != login?.credential else { return }
         // Cleanup captures the OLD server and credential before replacing the login.
         leave()
+        setMaintenance(false)
         clientSession = login
         lastJoinSequence = 0
         roomDisplayName = "公开大厅"
+    }
+
+    func setMaintenance(_ active: Bool) {
+        guard active != maintenanceActive else { return }
+        maintenanceActive = active
+        attachments.setMaintenance(active)
+        // An in-flight commit may already have replaced the old entry. Resolve
+        // the signed result before deciding whether to install or release it.
+        if active, preparationProgress != .committing { cancelPreparation() }
+    }
+
+    private func handleServiceFailure(_ failure: ClientFailure) {
+        switch ClientErrorCode(rawValue: failure.code) {
+        case .maintenanceActive:
+            setMaintenance(true)
+            refreshDirectory?()
+        case .admissionExpired:
+            refreshDirectory?()
+        default: break
+        }
     }
 
     private func owns(_ call: ActiveCall) -> Bool { current === call }
@@ -159,13 +212,15 @@ final class CallController: ObservableObject {
     // Preflight rejection leaves the old call intact. The owned task also cleans
     // a committed admission if its caller disappears or cancellation arrives late.
     func startJoin(room target: RoomOverview, password: String? = nil) async throws {
+        try Task.checkCancellation()
+        guard !maintenanceActive else { throw ClientFailure(.maintenanceActive) }
         log.record(.room, "join", outcome: .started)
         guard roomIdentity.map({ $0.social.voiceAllowed }) ?? dependencies.authorizeIdentity() else { throw ClientFailure(.authorizationStale) }
         guard !isBusy, preparationID == nil, !isChangingAudioPreset, !isChangingMicrophone else { throw ClientFailure(.callBusy) }
         if currentRoomID == target.roomID { return }
         guard let login = clientSession, login.expiresAt > Date() else { throw APIError.unauthorized }
         let id = UUID()
-        preparationID = id; preparingRoomID = target.roomID; preparationStatus = "正在验证入房"
+        preparationID = id; preparingRoomID = target.roomID; preparationProgress = nil; errorMessage = nil
         if current == nil { transition(.authorizing, message: "正在加入房间") }
         record(.authorizationStarted)
         let task = Task { @MainActor [self] in
@@ -184,14 +239,22 @@ final class CallController: ObservableObject {
             lastJoinSequence = max(serverSequence, lastJoinSequence) + 1
             let sequence = lastJoinSequence
             let (response, committed) = try await api.admit(roomID: target.roomID, sequence: sequence, login: login,
-                                                            password: password, identity: roomIdentity) { phase in
-                guard preparationID == id else { return }
-                switch phase {
-                case "busy": preparationStatus = "正在等待其他成员完成入房"
-                case "trust", "finishing_rotation": preparationStatus = "正在核对入房设备"
-                case "ready": preparationStatus = "正在确认入房"
-                default: preparationStatus = "正在协商房间密钥"
+                                                            password: password, identity: roomIdentity) { progress in
+                try Task.checkCancellation()
+                guard preparationID == id else { throw CancellationError() }
+                guard !maintenanceActive else { throw ClientFailure(.maintenanceActive) }
+                guard case let .fallback(deadline, rejected) = progress else {
+                    preparationProgress = progress
+                    return
                 }
+                // The room may have changed while this request was queued.
+                let latest = directory?.rooms.first { $0.roomID == target.roomID }
+                let knownEmpty = directory?.isFresh == true && latest?.participants?.isEmpty == true
+                guard rejected || current != nil || !knownEmpty else { return }
+                let name = latest?.displayName ?? target.displayName
+                let request = NormalJoinConfirmation(id: id, roomName: name.isEmpty ? target.roomID : name)
+                preparationProgress = progress
+                try await waitForFallbackDecision(request, until: deadline)
             }
             do {
                 try response.validate(roomID: target.roomID, sequence: sequence, login: login)
@@ -210,6 +273,7 @@ final class CallController: ObservableObject {
             let call = ActiveCall(login: login, response: response)
             call.committedJoin = committed
             current = call; isMuted = true; errorMessage = nil
+            onAdmissionChange?(call.admission)
             roomIdentity?.begin(login: login, admission: response.admission)
             memberVolumes = [:]; trackDiagnostics = []
             roomDisplayName = response.displayName
@@ -224,17 +288,51 @@ final class CallController: ObservableObject {
         preparation = task
         defer {
             if preparationID == id {
-                preparationID = nil; preparingRoomID = nil; preparation = nil
+                preparationID = nil; preparingRoomID = nil; preparation = nil; preparationProgress = nil
                 if current == nil && cleanupID == nil { transition(.idle, message: "尚未加入") }
             }
         }
         do {
             try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         } catch {
-            record(error is CancellationError ? .authorizationCancelled : .authorizationRejected)
             guard !Task.isCancelled, preparationID == id, clientSession?.credential == login.credential else { throw CancellationError() }
+            if task.isCancelled || error is CancellationError {
+                record(.authorizationCancelled)
+                throw CancellationError()
+            }
+            record(.authorizationRejected)
+            handleServiceFailure(ClientFailure.capture(error))
             throw error
         }
+    }
+
+    private func waitForFallbackDecision(_ request: NormalJoinConfirmation, until deadline: ContinuousClock.Instant) async throws {
+        guard deadline > .now else { throw ClientFailure(.joinWaitExpired) }
+        let (decisions, continuation) = AsyncStream<Void>.makeStream()
+        fallbackDecision = (request, continuation)
+        let timeout = Task {
+            try await Task.sleep(until: deadline)
+            continuation.finish()
+        }
+        defer {
+            timeout.cancel()
+            continuation.finish()
+            if fallbackDecision?.request.id == request.id { fallbackDecision = nil }
+        }
+        for await _ in decisions {
+            try Task.checkCancellation()
+            guard deadline > .now else { throw ClientFailure(.joinWaitExpired) }
+            return
+        }
+        try Task.checkCancellation()
+        throw ClientFailure(.joinWaitExpired)
+    }
+
+    func resolveNormalJoin(_ request: NormalJoinConfirmation, join: Bool) {
+        guard let pending = fallbackDecision, pending.request.id == request.id else { return }
+        fallbackDecision = nil
+        if join && !maintenanceActive { pending.decision.yield(()) }
+        else { cancelPreparation() }
     }
 
     private func makeMedia(_ call: ActiveCall) throws -> any CallMedia {
@@ -350,6 +448,7 @@ final class CallController: ObservableObject {
                     }
                 }, didHandoff: { [weak self, weak call] state in
                     guard let self, let call, self.owns(call) else { return }
+                    self.trackSampleAt = nil
                     call.installedGroupID = state.groupID; call.installedTransport = call.transportGeneration
                     call.keyRevision &+= 1; call.roster = state.members; call.decryptionIssues = [:]
                     self.chat.install(groupID: state.groupID, members: state.members)
@@ -388,7 +487,8 @@ final class CallController: ObservableObject {
 
     private func leave(releaseAdmissionImmediately: Bool) {
         let pending = preparation
-        preparationID = nil; preparingRoomID = nil; preparation = nil
+        preparationID = nil; preparingRoomID = nil; preparation = nil; preparationProgress = nil
+        fallbackDecision?.decision.finish(); fallbackDecision = nil
         pending?.cancel()
         detachCurrentCall(authorization: pending, audioCleanup: audio.cancelTest(), releaseAdmissionImmediately: releaseAdmissionImmediately)
     }
@@ -407,6 +507,7 @@ final class CallController: ObservableObject {
         call?.committedJoin?.release(); call?.committedJoin = nil
         roomIdentity?.end()
         current = nil
+        if call != nil { onAdmissionChange?(nil) }
         isMuted = true
         audioInterruption = nil
         // Revoke data queues and attachment leases before the first await.
@@ -497,6 +598,7 @@ final class CallController: ObservableObject {
         try await media.installKeys(native, members: members, firstSlot: group.firstSlot)
         try require(call)
         guard call.group?.groupID == groupID, call.transportGeneration == transport else { throw CancellationError() }
+        trackSampleAt = nil
         call.installedGroupID = groupID; call.installedTransport = transport; call.keyRevision &+= 1
         call.roster = members
         call.decryptionIssues = [:]
@@ -584,6 +686,7 @@ final class CallController: ObservableObject {
             }
             updateAttachmentPolicy()
             let now = ContinuousClock.now
+            trackSampleAt = now
             let generation = log.recordingGeneration
             if generation != 0 {
                 let due = call.lastLogSample.map { $0.duration(to: now) >= .seconds(5) } ?? true
@@ -770,8 +873,11 @@ final class CallController: ObservableObject {
     }
 
     func reportJoinError(_ error: Error) {
-        log.record(.room, "join", outcome: .failed, failure: ClientFailure.capture(error))
-        if !(error is CancellationError) { errorMessage = ClientFailure.capture(error, fallback: .voiceConnectionFailed) }
+        guard !(error is CancellationError) else { return }
+        let failure = ClientFailure.capture(error, fallback: .voiceConnectionFailed)
+        log.record(.room, "join", outcome: .failed, failure: failure)
+        // The live banner follows the window, including its eventual release.
+        if failure.code != ClientErrorCode.maintenanceActive.rawValue { errorMessage = failure }
     }
     func updateRoomNames(_ rooms: [RoomOverview]) {
         if let room = rooms.first(where: { $0.roomID == currentRoomID }) { roomDisplayName = room.displayName }
@@ -855,18 +961,18 @@ final class CallController: ObservableObject {
         while true {
             try require(call)
             guard call.login.expiresAt > Date() else { throw CancellationError() }
-            if canSendAttachment { return }
+            if canTransferAttachment { return }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
     private func sendAttachmentDescriptor(_ descriptor: AttachmentDescriptor, expectedGroupID: String, call: ActiveCall) async throws {
         while chat.pendingID != nil {
             try require(call)
-            guard canSendAttachment, chat.groupID == expectedGroupID else { throw ClientFailure(.chatNotReady) }
+            guard canTransferAttachment, chat.groupID == expectedGroupID else { throw ClientFailure(.chatNotReady) }
             try await Task.sleep(for: .milliseconds(50))
         }
         try require(call)
-        guard canSendAttachment, chat.groupID == expectedGroupID, let deadline = call.group?.sendingDeadline,
+        guard canTransferAttachment, chat.groupID == expectedGroupID, let deadline = call.group?.sendingDeadline,
               let sender = try call.media?.encryptedSender(deadline: deadline, loginExpiresAt: call.login.expiresAt) else { throw ClientFailure(.chatNotReady) }
         let (envelope, payload) = try chat.prepareAttachment(descriptor)
         let destinations = call.roster.map(\.identity)

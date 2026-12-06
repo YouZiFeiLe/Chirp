@@ -15,6 +15,9 @@ type RoutedSignal struct {
 	Signal   identity.Signal `json:"signal"`
 }
 
+const countSenderSignals = "SELECT count(*) FROM identity_signals WHERE sender=?"
+const readRecipientSignals = "SELECT sequence,document FROM identity_signals WHERE recipient=? AND sequence>? AND expires_at>? ORDER BY sequence LIMIT 128"
+
 func (s *Store) SendIdentitySignal(ctx context.Context, m Member, signal identity.Signal) error {
 	if signal.Sender != m.ID || signal.Validate(time.Now()) != nil {
 		return ErrDeviceIdentity
@@ -50,7 +53,7 @@ func (s *Store) SendIdentitySignal(ctx context.Context, m Member, signal identit
 		return err
 	}
 	var count int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM identity_signals WHERE sender=?", m.ID).Scan(&count); err != nil {
+	if err = tx.QueryRowContext(ctx, countSenderSignals, m.ID).Scan(&count); err != nil {
 		return err
 	}
 	if count >= 2048 {
@@ -67,7 +70,7 @@ func (s *Store) SendIdentitySignal(ctx context.Context, m Member, signal identit
 }
 
 func (s *Store) IdentitySignals(ctx context.Context, m Member, after int64) ([]RoutedSignal, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT sequence,document FROM identity_signals WHERE recipient=? AND sequence>? AND expires_at>? ORDER BY sequence LIMIT 128", m.ID, after, time.Now().Unix())
+	rows, err := s.db.QueryContext(ctx, readRecipientSignals, m.ID, after, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}

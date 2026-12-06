@@ -7,6 +7,24 @@ import Testing
 #endif
 
 #if !SWIFT_PACKAGE
+#if os(macOS)
+@Test func macAppAllowsOneInstanceUntilItsLockIsReleased() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appending(path: "Chirp.lock")
+
+    let first = try #require(try MacAppInstance.acquire(at: url))
+    #expect(try MacAppInstance.acquire(at: url) == nil)
+    try first.close()
+
+    // Relaunch must work even when a previous process left the file behind.
+    let next = try #require(try MacAppInstance.acquire(at: url))
+    try next.close()
+    #expect(throws: POSIXError.self) { try MacAppInstance.acquire(at: directory) }
+}
+#endif
+
 @Test func installedApplicationContainsVersionPermissionsAndPrivacyManifest() throws {
     let bundle = Bundle.main
     #expect(try ClientIdentity.current(bundle: bundle).isValid)

@@ -53,31 +53,43 @@ struct LanguagePicker: View {
     var settingsRow = false
 
     var body: some View {
-        Group {
-            if settingsRow {
-                Menu {
-                    picker.pickerStyle(.inline)
-                } label: {
-                    HStack(spacing: 14) {
-                        SettingsIcon(systemImage: "globe")
-                        MessageText(title).font(.body.weight(.medium)).foregroundStyle(ChirpTheme.ink)
-                        Spacer(minLength: 0)
-                        HStack(spacing: 6) {
-                            name(language)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2.weight(.semibold)).accessibilityHidden(true)
-                        }
-                        .foregroundStyle(ChirpTheme.secondary)
-                    }
-                    .padding(.vertical, 6).frame(minHeight: 48).contentShape(.rect)
-                }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-                .messageAccessibilityLabel(title).accessibilityValue(name(language))
-            } else {
-                picker.pickerStyle(.menu)
+        if settingsRow {
+            #if os(macOS)
+            HStack(spacing: 14) {
+                settingsLabel.accessibilityHidden(true)
+                Spacer(minLength: 0)
+                picker.labelsHidden().fixedSize()
+                    .accessibilityIdentifier("app-language-picker")
             }
+            .padding(.vertical, 6).frame(minHeight: 48)
+            #else
+            Menu {
+                picker.pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 14) {
+                    settingsLabel
+                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        name(language)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                    }
+                    .foregroundStyle(ChirpTheme.secondary)
+                }
+                .padding(.vertical, 6).frame(minHeight: 48).contentShape(.rect)
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .messageAccessibilityLabel(title).accessibilityValue(name(language))
+            .accessibilityIdentifier("app-language-picker")
+            #endif
+        } else {
+            picker.pickerStyle(.menu).accessibilityIdentifier("app-language-picker")
         }
-        .accessibilityIdentifier("app-language-picker")
+    }
+
+    @ViewBuilder private var settingsLabel: some View {
+        SettingsIcon(systemImage: "globe")
+        MessageText(title).font(.body.weight(.medium)).foregroundStyle(ChirpTheme.ink)
     }
 
     private var picker: some View {

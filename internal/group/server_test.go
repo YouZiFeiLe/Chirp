@@ -50,12 +50,17 @@ type identityStore struct {
 	testDevices
 	changes        store.Changes
 	member         store.Member
+	reserved       bool
 	unavailable    bool
 	authorityError bool
 	touches        int
 }
 
 func (s *identityStore) Changes() *store.Changes { return &s.changes }
+
+func (s *identityStore) ReservationAllowed(_ context.Context, room string, m store.Member, entry string) (bool, error) {
+	return s.reserved && room == store.DefaultRoomID && entry == testEntryID && m == s.member, nil
+}
 
 func (s *identityStore) StreamAdmission(ctx context.Context, token string, m store.Member, roomID, entryID string) (time.Time, error) {
 	current, err := s.MemberByCredential(ctx, token)
@@ -265,7 +270,12 @@ func TestHTTPProofAndPublicOnlyContract(t *testing.T) {
 	}
 	t.Run("ordinary admission for empty room", func(t *testing.T) {
 		payload := bytes.Replace(body, []byte(`"join"`), []byte(`"admit_prepare"`), 1)
+		if w := send(payload); w.Code != 409 {
+			t.Fatal("preparation requires a reservation even when an active entry exists", w.Code)
+		}
+		db.reserved = true
 		w := send(payload)
+		db.reserved = false
 		var state Snapshot
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.JoinStatus != "fallback" ||
 			state.Join != nil || len(hub.identities()) != 0 || db.touches != 0 {

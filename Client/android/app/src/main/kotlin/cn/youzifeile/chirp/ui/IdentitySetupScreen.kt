@@ -9,8 +9,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -47,9 +50,15 @@ internal fun IdentityFlowHeading(context: String, @DrawableRes icon: Int, @Strin
             if (stage != null) Text(stringResource(R.string.setup_step_count, stage), style = MaterialTheme.typography.labelLarge,
                 color = colors.primary)
         }
-        if (stage != null) Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (index in 1..3) Spacer(Modifier.weight(1f).height(4.dp).background(
-                if (index <= stage) colors.primary else colors.surfaceContainerHighest, MaterialTheme.shapes.small))
+        if (stage != null) Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (index in 1..3) {
+                val barColor by animateColorAsState(
+                    if (index <= stage) colors.primary else colors.surfaceContainerHighest,
+                    animationSpec = tween(220),
+                    label = "Setup stage bar",
+                )
+                Spacer(Modifier.weight(1f).height(6.dp).background(barColor, CircleShape))
+            }
         }
         Text(stringResource(title), Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineMedium)
         Text(stringResource(detail), style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
@@ -58,10 +67,10 @@ internal fun IdentityFlowHeading(context: String, @DrawableRes icon: Int, @Strin
 
 @Composable
 internal fun IdentityActionButton(label: String, @DrawableRes icon: Int, enabled: Boolean = true, onClick: () -> Unit) {
-    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = enabled) {
+    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = enabled, shape = CircleShape) {
         Glyph(icon, Modifier.size(20.dp))
         Spacer(Modifier.width(8.dp))
-        Text(label)
+        Text(label, style = MaterialTheme.typography.titleMedium)
     }
 }
 
@@ -69,6 +78,7 @@ internal fun IdentityActionButton(label: String, @DrawableRes icon: Int, enabled
 internal fun IdentitySetupScreen(activity: ComponentActivity, state: MainState, model: MainViewModel) {
     val setup = model.setup ?: return
     val step = state.setupStep ?: return
+    val busy = state.checking || state.authorizing
     val setupId = remember(setup) { digest(setup.grant.token.encodeToByteArray()) }
     var exportFor by rememberSaveable { mutableStateOf<String?>(null) }
     var importFor by rememberSaveable { mutableStateOf<String?>(null) }
@@ -113,7 +123,7 @@ internal fun IdentitySetupScreen(activity: ComponentActivity, state: MainState, 
         }
     }
     fun back() {
-        if (state.checking) return
+        if (busy) return
         when {
             inspectPassword -> { inspectPassword = false; model.clearError() }
             importFile != null -> { importFile = null; model.clearError() }
@@ -124,7 +134,7 @@ internal fun IdentitySetupScreen(activity: ComponentActivity, state: MainState, 
     BackHandler(onBack = ::back)
     key(setupId, step, importFile, inspectPassword) {
         SettingsPage(stringResource(R.string.identity_setup), ::back) {
-            val enabled = !state.checking && state.clock.ready
+            val enabled = !busy && state.clock.ready
             val uri = importFile
             val stage = when (step) {
                 SetupStep.Create -> 1
@@ -149,7 +159,7 @@ internal fun IdentitySetupScreen(activity: ComponentActivity, state: MainState, 
             }
             IdentityFlowHeading(state.setupAccount, R.drawable.ic_account, title, description, stage)
             ClockNotice(state.clock) { model.checkClock(manual = true) }
-            if (state.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             state.error?.let { ErrorNote(it) }
             if (state.error?.code == "IDENTITY_CONFLICT" && setup.record.candidate != null)
                 Notice(stringResource(R.string.recovery_identity_conflict))
@@ -201,9 +211,9 @@ internal fun IdentitySetupScreen(activity: ComponentActivity, state: MainState, 
                 SetupStep.Confirm -> ConfirmBackup(activity, setup, enabled, ::back) { model.setupAction { it.confirmBackup() } }
                 SetupStep.Restore, SetupStep.Activate -> {
                     if (step == SetupStep.Activate) {
-                        if (state.checking) Note(R.drawable.ic_lock, stringResource(R.string.pairing_finishing_login))
-                        else IdentityActionButton(stringResource(if (paired) R.string.pairing_retry_login else R.string.activate_device),
-                            R.drawable.ic_check, enabled) { model.setupAction {} }
+                        if (busy) Note(R.drawable.ic_lock, stringResource(if (paired) R.string.pairing_finishing_login else R.string.finishing_login))
+                        else IdentityActionButton(stringResource(R.string.pairing_retry_login),
+                            R.drawable.ic_check, enabled, model::retryLogin)
                     }
                     if (setup.grant.root.isNotEmpty()) {
                         IdentityActionButton(stringResource(R.string.pair_new), R.drawable.ic_qr, enabled && state.setupPairing == null) {

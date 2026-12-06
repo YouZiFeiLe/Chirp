@@ -132,6 +132,11 @@ func TestCandidateConsentIsBoundToOneAttemptAndCannotGrantMedia(t *testing.T) {
 	if lease := h.snapshotLocked(a.identity(), now).LeaseMS; lease != 400 {
 		t.Fatalf("old authorization extended to %d ms", lease)
 	}
+	renew := roundRequest(base, "lease")
+	renew.Revision, renew.Confirmation, renew.KeyEpoch = base.Revision, base.Confirmation, base.KeyEpoch
+	if pulse := apply(t, h, a, renew); pulse.LeaseMS != 400 || pulse.Join != nil || pulse.Members != nil {
+		t.Fatal("renewal lost its cutoff or returned the candidate roster")
+	}
 	now = now.Add(401 * time.Millisecond)
 	h.expireLocked(now)
 	if h.pending != nil || h.snapshotLocked(a.identity(), now).LeaseMS != 0 {
@@ -146,6 +151,7 @@ func TestPromotionRequiresSuccessfulReservationCommit(t *testing.T) {
 	}{
 		{"committed", nil},
 		{"reservation expired", store.ErrAdmissionChanged},
+		{"maintenance started", store.ErrMaintenance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHub("friends", DefaultPolicy(), testOrigin, nil)
@@ -222,6 +228,9 @@ func TestPromotionRequiresSuccessfulReservationCommit(t *testing.T) {
 				t.Fatal("unexpected commit result", commits, err)
 			}
 			if err != nil {
+				if h.totals.joinsCommitted.Load() != 0 {
+					t.Fatal("failed commit counted as a successful join")
+				}
 				current := apply(t, h, alice, roundRequest(base, "snapshot"))
 				if current.Generation != base.Generation || len(current.Members) != 1 || current.LeaseMS <= 0 {
 					t.Fatal("failed reservation disturbed current authority")
@@ -232,11 +241,31 @@ func TestPromotionRequiresSuccessfulReservationCommit(t *testing.T) {
 				state.Phase != "ready" || state.LeaseMS <= 0 || len(state.Members) != 2 {
 				t.Fatal("incomplete promotion")
 			}
+			old := apply(t, h, alice, roundRequest(base, "lease"))
+			if old.LeaseMS != 0 || old.Generation != state.Generation || old.JoinSource != base.Generation || old.Members != nil {
+				t.Fatal("superseded generation must only report promotion")
+			}
+			pub := base64.StdEncoding.EncodeToString(alice.key)
+			event, _, ok := h.watch(alice.identity(), pub, state.SessionID)
+			if !ok || event.Generation != state.Generation || event.JoinSource != base.Generation {
+				t.Fatal("missing promotion hint")
+			}
 			for _, op := range []string{"commit", "status"} {
 				retry := send(bob, action(op))
 				if retry.JoinStatus != "committed" || retry.Generation != state.Generation || commits != 1 {
 					t.Fatal("retry changed the committed admission", op)
 				}
+			}
+			if _, err := h.applyAdmission(bob.member, bob.key, randomID(), prepare, commit); !errors.Is(err, store.ErrAdmissionChanged) {
+				t.Fatal("late prepare reused a committed entry", err)
+			}
+			if h.totals.joinsCommitted.Load() != 1 {
+				t.Fatal("idempotent retries changed the committed join count")
+			}
+			h.reconcile(nil, false)
+			event, _, ok = h.watch(alice.identity(), pub, state.SessionID)
+			if !ok || event.Generation != 0 || event.JoinSource != 0 {
+				t.Fatal("suspended stream advertised promotion")
 			}
 		})
 	}

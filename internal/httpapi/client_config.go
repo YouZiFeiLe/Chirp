@@ -44,5 +44,6 @@ func (s *Server) clientConfig(w http.ResponseWriter, r *http.Request) {
 	}{"chirp", 5, origin, store.DefaultRoomID, config.Endpoints(origin), map[string]any{
 		"registration": !registrationClosed, "device_login": true, "android_native_login": true, "dynamic_rooms": true, "state_events": true, "attachment_protocol": store.AttachmentProtocol,
 		"max_members": 0, "max_room_participants": 0,
+		"diagnostics": true, "attachment_delivery_summary": true, "join_queue": true, "maintenance": true,
 	}, policy})
 }

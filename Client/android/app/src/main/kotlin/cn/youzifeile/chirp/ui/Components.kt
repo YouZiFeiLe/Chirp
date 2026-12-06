@@ -6,11 +6,17 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +33,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -53,10 +61,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.graphics.shapes.CornerRounding
+import androidx.graphics.shapes.RoundedPolygon
+import androidx.graphics.shapes.star
+import androidx.graphics.shapes.toPath
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -72,6 +90,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
 import androidx.window.core.layout.WindowSizeClass
 import cn.youzifeile.chirp.data.ClientFailure
@@ -83,6 +102,10 @@ import cn.youzifeile.chirp.data.RoomInfo
 import cn.youzifeile.chirp.media.CallPhase
 import cn.youzifeile.chirp.media.CallState
 
+internal fun View.chirpHaptic(confirm: Boolean = false) {
+    performHapticFeedback(if (confirm) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CLOCK_TICK)
+}
+
 @Composable
 internal fun Glyph(@DrawableRes icon: Int, modifier: Modifier = Modifier,
     label: String? = null, tint: Color = LocalContentColor.current) {
@@ -93,9 +116,15 @@ internal fun Glyph(@DrawableRes icon: Int, modifier: Modifier = Modifier,
 internal fun SectionHeading(title: String, modifier: Modifier = Modifier, trailing: String? = null) {
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-        if (trailing != null) Text(trailing, style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold)
+        if (trailing != null) {
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                Text(trailing, Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer)
+            }
+        }
     }
 }
 
@@ -113,18 +142,19 @@ internal fun Note(@DrawableRes icon: Int, text: String, modifier: Modifier = Mod
 internal fun Notice(text: String, modifier: Modifier = Modifier, @DrawableRes icon: Int = R.drawable.ic_notice,
     isError: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
-    Surface(modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
+    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
         color = if (isError) scheme.errorContainer else scheme.tertiaryContainer) {
-        Note(icon, text, Modifier.padding(16.dp), color = if (isError) scheme.onErrorContainer else scheme.onTertiaryContainer)
+        Note(icon, text, Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            color = if (isError) scheme.onErrorContainer else scheme.onTertiaryContainer)
     }
 }
 
 @Composable
 internal fun EmptyState(@DrawableRes icon: Int, title: String, detail: String, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
-            Glyph(icon, Modifier.padding(16.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+    Column(modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+            Glyph(icon, Modifier.padding(16.dp).size(26.dp), tint = MaterialTheme.colorScheme.primary)
         }
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Text(detail, Modifier.widthIn(max = 360.dp), style = MaterialTheme.typography.bodyMedium,
@@ -140,15 +170,12 @@ internal fun Avatar(
     load: (suspend (Profile) -> android.graphics.Bitmap?)?,
     size: Dp = 44.dp,
     speaking: Boolean = false,
+    padded: Boolean = true,
 ) {
     val index = remember(identity) { identity.substringBefore(".login_").codePoints().sum() and 3 }
+    val palette = LocalChirpAvatarPalette.current
+    val swatch = palette[index]
     val colors = MaterialTheme.colorScheme
-    val (fill, ink) = when (index) {
-        0 -> colors.primaryContainer to colors.onPrimaryContainer
-        1 -> colors.tertiaryContainer to colors.onTertiaryContainer
-        2 -> colors.secondaryContainer to colors.onSecondaryContainer
-        else -> colors.surfaceContainerHighest to colors.onSurface
-    }
     val bitmap = androidx.compose.runtime.key(profile?.id, profile?.avatar) {
         produceState<android.graphics.Bitmap?>(null) {
             if (profile?.avatar != null && load != null) value = load(profile)
@@ -157,12 +184,106 @@ internal fun Avatar(
     val mark = remember(name) {
         if (name.isEmpty()) "?" else String(Character.toChars(name.codePointAt(0))).uppercase()
     }
-    val outer = if (speaking) Modifier.border(2.dp, colors.tertiary, CircleShape).padding(4.dp) else Modifier.padding(4.dp)
-    Box(outer.size(size).clip(CircleShape).background(fill).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+    val speakingProgress by animateFloatAsState(
+        targetValue = if (speaking) 1f else 0f,
+        animationSpec = spring(dampingRatio = .72f, stiffness = Spring.StiffnessMediumLow),
+        label = "Avatar speaking halo",
+    )
+    val textStyle = when {
+        size < 32.dp -> MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+        size < 40.dp -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+        size >= 58.dp -> MaterialTheme.typography.headlineSmall
+        else -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+    }
+    val haloModifier = if (!padded) Modifier else Modifier
+        .drawWithCache {
+            val radius = this.size.minDimension * .5f
+            val scallop = RoundedPolygon.star(
+                numVerticesPerRadius = 12,
+                radius = radius,
+                innerRadius = radius * .90f,
+                rounding = CornerRounding(radius * .22f),
+                centerX = this.size.width * .5f,
+                centerY = this.size.height * .5f,
+            ).toPath().asComposePath()
+            val ringRadius = (radius - 2.dp.toPx()).coerceAtLeast(0f)
+            val ringStroke = Stroke(width = 2.dp.toPx())
+            onDrawBehind {
+                if (speakingProgress > .01f) {
+                    scale(scale = .88f + .12f * speakingProgress) {
+                        drawPath(scallop, colors.primary.copy(alpha = .20f * speakingProgress))
+                    }
+                    drawCircle(colors.primary.copy(alpha = speakingProgress), ringRadius, style = ringStroke)
+                }
+            }
+        }
+        .padding(5.dp)
+
+    Box(
+        haloModifier
+            .size(size)
+            .clip(CircleShape)
+            .background(swatch.fill)
+            .border(.75.dp, swatch.ink.copy(alpha = .15f), CircleShape)
+            .clearAndSetSemantics {},
+        contentAlignment = Alignment.Center,
+    ) {
         val portrait = bitmap
         if (portrait != null) Image(portrait.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else Text(mark, color = ink, style = MaterialTheme.typography.titleMedium)
+        else Text(mark, color = swatch.ink, style = textStyle)
     }
+}
+
+@Composable
+internal fun AvatarStack(
+    members: List<Pair<String, String>>,
+    profiles: Map<String, Profile>,
+    load: (suspend (Profile) -> android.graphics.Bitmap?)?,
+    cutoutColor: Color,
+    modifier: Modifier = Modifier,
+    avatarSize: Dp = 26.dp,
+    maxVisible: Int = 4,
+) {
+    if (members.isEmpty()) return
+    val visible = members.take(maxVisible)
+    val overflow = members.size - visible.size
+    Row(
+        modifier = modifier.clearAndSetSemantics {},
+        horizontalArrangement = Arrangement.spacedBy((-7).dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        visible.forEach { (id, name) ->
+            Box(Modifier.background(cutoutColor, CircleShape).padding(1.75.dp)) {
+                Avatar(id, name, profiles[id.substringBefore('.')], load, size = avatarSize, padded = false)
+            }
+        }
+        if (overflow > 0) {
+            Box(Modifier.background(cutoutColor, CircleShape).padding(1.75.dp)) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Box(Modifier.heightIn(min = avatarSize).padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
+                        Text("+$overflow", style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ChirpAppIcon() {
+    val context = LocalContext.current
+    val size = 30.dp
+    val pixels = with(LocalDensity.current) { size.roundToPx() }
+    val icon = remember(context, pixels) {
+        requireNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher))
+            .toBitmap(pixels, pixels).asImageBitmap()
+    }
+    Image(icon, contentDescription = null, modifier = Modifier.size(size))
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -171,16 +292,19 @@ internal fun ScreenBar(title: String, onBack: (() -> Unit)? = null, brand: Boole
     scrollBehavior: TopAppBarScrollBehavior? = null, containerColor: Color = MaterialTheme.colorScheme.surface,
     actions: @Composable () -> Unit = {}) {
     val titleContent: @Composable () -> Unit = {
-        if (brand) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Glyph(R.drawable.ic_waveform, tint = MaterialTheme.colorScheme.primary)
-            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
+        if (brand) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ChirpAppIcon()
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         } else if (title.isNotEmpty()) Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     val navigation: @Composable () -> Unit = {
         if (onBack != null) IconButton(onBack) { Glyph(R.drawable.ic_back, label = stringResource(R.string.back)) }
     }
     TopAppBar(titleContent, navigationIcon = navigation, actions = { actions() }, scrollBehavior = scrollBehavior,
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = containerColor),
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = containerColor,
+            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
         expandedHeight = if (compactWindowHeight()) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight)
 }
 
@@ -193,7 +317,7 @@ internal fun compactWindowHeight(): Boolean = !currentWindowAdaptiveInfoV2().win
 internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: String? = null,
     onClick: (() -> Unit)? = null, enabled: Boolean = true, expanded: Boolean? = null,
     destructive: Boolean = false, supportingColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    onClickLabel: String? = null) {
+    onClickLabel: String? = null, supportingSelectable: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
     val titleColor = if (destructive) colors.error else colors.onSurface
@@ -201,21 +325,32 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
     val expansionState = expanded?.let {
         stringResource(if (it) R.string.settings_expanded else R.string.settings_collapsed)
     }
-    val row = if (onClick == null) Modifier else Modifier.clickable(
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded == true) 180f else 0f,
+        animationSpec = tween(180),
+        label = "Disclosure rotation",
+    )
+    val base = Modifier.clip(RoundedCornerShape(6.dp))
+    val row = if (onClick == null) base else base.clickable(
         enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
     ListItem(
         content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
-        supportingContent = supporting?.let { { Text(it, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium) } },
+        supportingContent = supporting?.let { value -> {
+            val detail: @Composable () -> Unit = {
+                Text(value, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium)
+            }
+            if (supportingSelectable) SelectionContainer(content = detail) else detail()
+        } },
         leadingContent = {
-            Surface(shape = MaterialTheme.shapes.medium,
+            Surface(shape = RoundedCornerShape(12.dp),
                 color = if (destructive) colors.errorContainer else colors.primaryContainer,
                 contentColor = if (!enabled) disabledInk else if (destructive) colors.onErrorContainer else colors.primary) {
-                Glyph(icon, Modifier.padding(8.dp).size(20.dp))
+                Glyph(icon, Modifier.padding(9.dp).size(20.dp))
             }
         },
         trailingContent = onClick?.let { {
             if (expanded == null) Glyph(R.drawable.ic_chevron, Modifier.size(18.dp))
-            else Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(if (expanded) 180f else 0f))
+            else Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(arrowRotation))
         } },
         modifier = if (expansionState == null) row else row.semantics { stateDescription = expansionState },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent,
@@ -336,7 +471,12 @@ private fun errorLabel(code: String): Int? = when (code) {
     "BROWSER_UNAVAILABLE" -> R.string.error_browser
     "ROOM_PASSWORD_REQUIRED", "ROOM_PASSWORD_INVALID", "ROOM_PASSWORD_INCORRECT", "ROOM_PASSWORD_CHANGED" -> R.string.error_password
     "ROOM_PASSWORD_RATE_LIMITED", "ROOM_PASSWORD_BUSY" -> R.string.error_rate_limit
-    "ADMISSION_EXPIRED", "ADMISSION_CHANGED", "ROOM_JOIN_OUTCOME_UNKNOWN" -> R.string.error_admission
+    "MAINTENANCE_ACTIVE" -> R.string.feedback_maintenance
+    "MAINTENANCE_CHANGED" -> R.string.feedback_window_changed
+    "JOIN_QUEUE_FULL" -> R.string.feedback_queue_full_error
+    "JOIN_WAIT_TIMEOUT" -> R.string.feedback_wait_timeout
+    "ADMISSION_EXPIRED", "ADMISSION_CHANGED" -> R.string.feedback_entry_expired
+    "ROOM_JOIN_OUTCOME_UNKNOWN" -> R.string.error_admission
     "MICROPHONE_UNAVAILABLE", "MICROPHONE_PERMISSION_REQUIRED" -> R.string.error_mic
     "AUDIO_ROUTE_UNAVAILABLE" -> R.string.error_route
     "AUDIO_PRESET_FAILED" -> R.string.error_audio_preset

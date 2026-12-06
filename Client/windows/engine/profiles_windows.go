@@ -85,7 +85,7 @@ func fetchAvatar(ctx context.Context, conn *connection, credential string, a arg
 	return obj{"file": data}, nil
 }
 
-type avatarReply struct {
+type loginReply struct {
 	id    uint64
 	owner *session
 	data  obj
@@ -94,7 +94,7 @@ type avatarReply struct {
 
 // Only immutable request data crosses the actor boundary. A slow CDN must not
 // delay room admission, chat or sign-out. Retiring a login cancels its requests.
-func (e *engine) startAvatar(root context.Context, c command, replies chan<- avatarReply) {
+func (e *engine) startAvatar(root context.Context, c command, replies chan<- loginReply) {
 	if e.stopAvatars == nil {
 		e.avatarContext, e.stopAvatars = context.WithCancel(root)
 	}
@@ -103,7 +103,7 @@ func (e *engine) startAvatar(root context.Context, c command, replies chan<- ava
 		data, err := fetchAvatar(ctx, conn, owner.Credential, c.Args)
 		c.finishLog(err)
 		select {
-		case replies <- avatarReply{c.ID, owner, data, err}:
+		case replies <- loginReply{c.ID, owner, data, err}:
 		case <-root.Done():
 		}
 	}()

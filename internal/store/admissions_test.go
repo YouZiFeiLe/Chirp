@@ -57,7 +57,7 @@ func TestAdmissionSequenceScopeExpiryAndLoginReplacement(t *testing.T) {
 	if _, err := db.JoinRoom(ctx, m, "friends", 1, 0); !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatal("delayed join displaced new room", err)
 	}
-	if err := db.EndRoom(ctx, "friends"); err != nil {
+	if _, err := db.RevokeAndTrack(ctx, operationAdminSession(t, db), EndRoomCall, "friends", ""); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := db.AdmissionAllowed(ctx, "room-2", second.Identity()); !ok {
@@ -141,6 +141,7 @@ func TestConcurrentRoomSelectionHasOneMonotonicWinner(t *testing.T) {
 
 func TestAdmissionNotificationsFollowCommittedScope(t *testing.T) {
 	db := openTestStore(t)
+	admin := operationAdminSession(t, db)
 	ctx := t.Context()
 	m, _ := addTestMember(t, db, "Member")
 	access, unsubscribe := db.Changes().WatchAccess(m.ID, DefaultRoomID)
@@ -181,7 +182,7 @@ func TestAdmissionNotificationsFollowCommittedScope(t *testing.T) {
 		t.Fatal("idempotent retry woke the media or stream data path")
 	default:
 	}
-	if err := db.EndRoom(ctx, DefaultRoomID); err != nil {
+	if _, err := db.RevokeAndTrack(ctx, admin, EndRoomCall, DefaultRoomID, ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, ch := range []<-chan struct{}{access, neighbour} {

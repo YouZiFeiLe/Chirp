@@ -70,6 +70,10 @@ func TestAdminChecksSessionRoleOriginAndRevocation(t *testing.T) {
 	}
 	login(time.Now().Add(time.Hour))
 	request("GET", "/admin/api/overview", cookie, "", 403)
+	request("GET", "/admin/api/operations", cookie, "", 403)
+	request("GET", "/admin/api/operations/unknown", nil, "", 401)
+	request("POST", "/admin/api/operations/unknown/retry", cookie, "https://chirp.youzifeile.cn", 403)
+	request("POST", "/admin/api/operations/unknown/retry", admin, "", 403)
 	request("PUT", "/admin/api/rooms/friends/description", cookie, "https://chirp.youzifeile.cn", 403)
 	request("PUT", "/admin/api/registration-settings", cookie, "https://chirp.youzifeile.cn", 403)
 	if err := db.SetAdministrator(ctx, member.ID, true); err != nil {

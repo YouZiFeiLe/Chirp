@@ -21,6 +21,7 @@ services:
       CHIRP_TOKEN_TTL: ${CHIRP_TOKEN_TTL:-5m}
       CHIRP_GROUP_ROTATION: ${CHIRP_GROUP_ROTATION:-60s}
       LIVEKIT_HTTP_URL: http://livekit:7880
+      LIVEKIT_METRICS_URL: http://livekit:6789/metrics
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-chirp}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?请填写 LiveKit 签名凭据}
     secrets:

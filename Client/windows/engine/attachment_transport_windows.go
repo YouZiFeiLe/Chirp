@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -24,19 +25,21 @@ var attachmentDownloadClient = &http.Client{
 }
 
 type remoteFile struct {
-	ID        string
-	Room      string `json:"room_id"`
-	Size      int64  `json:"ciphertext_size"`
-	Digest    string `json:"ciphertext_sha256"`
-	Uploaded  int    `json:"uploaded_chunks"`
-	State     string
-	Revision  uint64
-	Updated   int64    `json:"updated_at"`
-	Completed int64    `json:"completed_at"`
-	Expires   int64    `json:"expires_at"`
-	Protocol  int      `json:"protocol_version"`
-	Chunk     int      `json:"chunk_bytes"`
-	Hashes    []string `json:"chunk_sha256"`
+	Delivery   *deliveryCounts `json:"delivery"`
+	ServerCopy string          `json:"server_copy"`
+	ID         string
+	Room       string `json:"room_id"`
+	Size       int64  `json:"ciphertext_size"`
+	Digest     string `json:"ciphertext_sha256"`
+	Uploaded   int    `json:"uploaded_chunks"`
+	State      string
+	Revision   uint64
+	Updated    int64    `json:"updated_at"`
+	Completed  int64    `json:"completed_at"`
+	Expires    int64    `json:"expires_at"`
+	Protocol   int      `json:"protocol_version"`
+	Chunk      int      `json:"chunk_bytes"`
+	Hashes     []string `json:"chunk_sha256"`
 }
 
 func (r remoteFile) uploaded() bool { return r.State == "completed" || r.State == "delivered" }
@@ -83,6 +86,9 @@ func retryableAttachment(err error) bool {
 	}
 	var remote *apiError
 	if errors.As(err, &remote) {
+		if remote.code == "MAINTENANCE_ACTIVE" {
+			return false
+		}
 		return remote.status == 408 || remote.status == 429 || remote.status >= 500
 	}
 	return err.Error() == "SERVER_UNAVAILABLE" || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded)
@@ -388,14 +394,25 @@ func (s *attachmentSession) revoke() {
 func (s *attachmentSession) catalogLoop() {
 	var latest fileHint
 	for {
+		// Receipts can age out while the stream is reconnecting. Recheck only
+		// when this entry still owns visible delivery records.
+		s.mu.Lock()
+		checkReceipts := len(s.sent) != 0
+		s.mu.Unlock()
+		var refresh <-chan time.Time
+		if checkReceipts {
+			refresh = time.After(30 * time.Second)
+		}
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.catalogWake:
+		case <-refresh:
 		}
 		// Only expire objects already known to this entry before issuing this GET.
 		s.mu.Lock()
 		known := map[string]uint64{}
+		sent := maps.Clone(s.sent)
 		for id, t := range s.files {
 			if t.remoteRevision > 0 && t.source == "" && !t.cached {
 				known[id] = t.remoteRevision
@@ -416,12 +433,18 @@ func (s *attachmentSession) catalogLoop() {
 			if s.ctx.Err() != nil {
 				return
 			}
+			if len(sent) != 0 {
+				s.report("deliveries", obj{"reports": obj{}})
+			}
 			if waitAttachment(s.ctx, time.Second) == nil {
 				s.wakeCatalog()
 			}
 			continue
 		}
 		if !c.valid(s.room) || c.Files == nil || len(c.Files) > 4096 || c.Server == latest.Server && c.Revision < latest.Revision {
+			if len(sent) != 0 {
+				s.report("deliveries", obj{"reports": obj{}})
+			}
 			continue
 		}
 		present := map[string]bool{}
@@ -434,9 +457,13 @@ func (s *attachmentSession) catalogLoop() {
 			present[r.ID] = true
 		}
 		if !valid {
+			if len(sent) != 0 {
+				s.report("deliveries", obj{"reports": obj{}})
+			}
 			continue
 		}
 		latest = c.fileHint
+		s.publishDeliveries(sent, c.Files)
 		for _, r := range c.Files {
 			s.apply(r)
 		}

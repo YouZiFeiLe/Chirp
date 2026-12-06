@@ -31,6 +31,25 @@ class AttachmentDownloadTest {
         return AttachmentTransport(SessionRepository(connection, Login("credential", "identity", "test", 10000), http), entry)
     }
 
+    @Test fun maintenanceRefusalStopsTheReserveLoopEvenWithRetryAfter() = runBlocking {
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val transport = transport(ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.incrementAndGet()
+            check(request.method == "POST" && request.header("X-Chirp-Entry") == entry.entryID)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Maintenance").code(503)
+                .header("Retry-After", "1")
+                .body("""{"error":{"code":"MAINTENANCE_ACTIVE"}}""".toResponseBody()).build()
+        }))
+        val guard = transport.newWorkGuard()
+        guard()
+        val error = runCatching { transport.reserve(info, emptyList()) {} }.exceptionOrNull() as ChirpException
+        assertEquals("MAINTENANCE_ACTIVE", error.code)
+        assertNull(error.sessionFailure)
+        assertEquals(1, requests.get())
+        assertEquals(error.code, assertThrows(ChirpException::class.java) { guard() }.code)
+    }
+
     private fun response(request: Request, bytes: ByteArray, contentRange: String? = null): Response =
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
             .code(if (contentRange == null) 200 else 206).body(bytes.toResponseBody())

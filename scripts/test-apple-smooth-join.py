@@ -49,7 +49,7 @@ def main():
             if args.only != "audio":
                 binary = build_go(work, "./scripts/api-fixture")
                 with go_fixture(binary, work, **media, CHIRP_FIXTURE_MICROPHONE_INTENT="1",
-                                CHIRP_FIXTURE_SMOOTH_JOIN="1") as config:
+                                CHIRP_FIXTURE_SMOOTH_JOIN="1", CHIRP_FIXTURE_FEEDBACK="1") as config:
                     if "production_guest" not in config:
                         raise RuntimeError("The three-device fixture requires the repository's public demo authorization key")
                     path = work / "clients.json"

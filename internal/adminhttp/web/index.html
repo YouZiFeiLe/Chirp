@@ -15,22 +15,24 @@
   <a class="skip-link" href="#main" data-i18n="common.skip">跳到主要内容</a>
   <div class="app-shell">
     <aside class="sidebar" aria-label="管理台导航" data-i18n-attrs="aria-label:admin.navigation">
-      <a class="brand" href="/admin/" aria-label="Chirp 管理台首页" data-i18n-attrs="aria-label:admin.home">
-        <img src="/assets/icon.svg" alt="" width="44" height="44">
-        <span class="brand-wordmark">Chirp<span class="brand-caption" data-i18n="common.tagline">熟悉的声音，自在相聚。</span></span>
-      </a>
-      <div class="workspace"><span class="workspace-icon" aria-hidden="true"><span data-icon="radio"></span></span><div><strong data-i18n="admin.workspace">私人语音空间</strong><span data-i18n="admin.privateVoice">端到端加密通话</span></div></div>
-      <p class="nav-label" data-i18n="admin.manageSpace">进入管理台</p>
-      <nav class="nav" aria-label="页面" data-i18n-attrs="aria-label:admin.pages">
-        <a href="#members" data-view="members" class="active" aria-current="page"><span data-icon="users"></span><span data-i18n="admin.nav.members">成员</span><span id="nav-count" class="nav-count">—</span></a>
-        <a href="#registrations" data-view="registrations"><span data-icon="key"></span><span data-i18n="admin.nav.registrations">申请</span><span id="registration-count" class="nav-count">—</span></a>
-        <a href="#room" data-view="room"><span data-icon="radio"></span><span data-i18n="admin.nav.room">房间</span></a>
-        <a href="#versions" data-view="versions"><span data-icon="refresh"></span><span data-i18n="admin.nav.versions">版本</span></a>
-        <a href="#system" data-view="system"><span data-icon="sliders"></span><span data-i18n="admin.nav.system">状态</span></a>
-      </nav>
-      <div class="sidebar-bottom">
-        <div class="sidebar-note"><span data-icon="shield"></span><div><strong data-i18n="admin.privacy.title">端到端加密保护</strong><p data-i18n="admin.privacy.note" data-i18n-lines="">通话内容始终端到端加密，<br>密钥由客户端本地管理。</p></div></div>
-        <div class="admin-label"><span class="admin-avatar" data-i18n="admin.avatar">管</span><div><strong data-i18n="admin.administrator">管理员</strong><span data-i18n="admin.role">成员与房间管理</span></div></div>
+      <div class="sidebar-content">
+        <a class="brand" href="/admin/" aria-label="Chirp 管理台首页" data-i18n-attrs="aria-label:admin.home">
+          <img src="/assets/icon.svg" alt="" width="44" height="44">
+          <span class="brand-wordmark">Chirp<span class="brand-caption" data-i18n="common.tagline">熟悉的声音，自在相聚。</span></span>
+        </a>
+        <div class="workspace"><span class="workspace-icon" aria-hidden="true"><span data-icon="radio"></span></span><div><strong data-i18n="admin.workspace">私人语音空间</strong><span data-i18n="admin.privateVoice">端到端加密通话</span></div></div>
+        <p class="nav-label" data-i18n="admin.manageSpace">进入管理台</p>
+        <nav class="nav" aria-label="页面" data-i18n-attrs="aria-label:admin.pages">
+          <a href="#members" data-view="members" class="active" aria-current="page"><span data-icon="users"></span><span data-i18n="admin.nav.members">成员</span><span id="nav-count" class="nav-count">—</span></a>
+          <a href="#registrations" data-view="registrations"><span data-icon="key"></span><span data-i18n="admin.nav.registrations">申请</span><span id="registration-count" class="nav-count">—</span></a>
+          <a href="#room" data-view="room"><span data-icon="radio"></span><span data-i18n="admin.nav.room">房间</span></a>
+          <a href="#versions" data-view="versions"><span data-icon="refresh"></span><span data-i18n="admin.nav.versions">版本</span></a>
+          <a href="#system" data-view="system"><span data-icon="sliders"></span><span data-i18n="admin.nav.system">状态</span></a>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="sidebar-note"><span data-icon="shield"></span><div><strong data-i18n="admin.privacy.title">端到端加密保护</strong><p data-i18n="admin.privacy.note" data-i18n-lines="">通话内容始终端到端加密，<br>密钥由客户端本地管理。</p></div></div>
+          <div class="admin-label"><span class="admin-avatar" data-i18n="admin.avatar">管</span><div><strong data-i18n="admin.administrator">管理员</strong><span data-i18n="admin.role">成员与房间管理</span></div></div>
+        </div>
       </div>
     </aside>
 
@@ -55,6 +57,7 @@
         </div>
 
         <div id="global-error" class="notice error" role="alert" hidden></div>
+        <div class="notice maintenance-banner" id="maintenance-banner" hidden><a href="#system" data-i18n="admin.runtime.banner">维护中，已暂停新入房和新附件。查看维护进度</a></div>
 
         <div class="metrics" id="metrics" aria-label="空间概况" aria-busy="true" data-i18n-attrs="aria-label:admin.overview">
           <a class="metric metric-link" href="#members" data-metric-view="members">
@@ -341,23 +344,136 @@
           <div class="info-line"><span data-icon="info"></span><p data-i18n="admin.versions.policyHelp">最新版本用于客户端升级提示；最低支持版本决定是否允许新登录。点击上方任意平台即可切换编辑，配置在服务重启后仍保留。</p></div>
         </section>
 
-        <section id="view-system" aria-labelledby="system-title" hidden>
-          <div class="section-title">
-            <div>
-              <h2 id="system-title" data-i18n="admin.system.title">服务状态</h2>
-              <p data-i18n="admin.system.help">查看服务运行状态、媒体连接与系统安全策略。</p>
+        <section id="view-system" aria-labelledby="page-title" hidden>
+          <div class="runtime-toolbar">
+            <div class="runtime-nav" role="group" aria-label="状态视图" data-i18n-attrs="aria-label:admin.runtime.views">
+              <button type="button" aria-controls="runtime-overview" aria-pressed="true"><span data-icon="activity"></span><span data-i18n="admin.runtime.title">运行监控</span></button>
+              <button type="button" aria-controls="runtime-quality" aria-pressed="false"><span data-icon="headphones"></span><span data-i18n="admin.quality.title">通话质量</span></button>
+              <button type="button" aria-controls="runtime-maintenance" aria-pressed="false"><span data-icon="sliders"></span><span data-i18n="admin.runtime.manage">维护与清理</span><span id="operation-count" class="count-tag" hidden></span></button>
+              <button type="button" aria-controls="runtime-settings" aria-pressed="false"><span data-icon="shield"></span><span data-i18n="admin.runtime.config">服务配置</span></button>
             </div>
-            <div class="section-actions">
-              <a href="https://github.com/YouZiFeiLe/Chirp" target="_blank" rel="noopener noreferrer" class="button secondary" aria-label="在 GitHub 查看 Chirp 开源项目（新窗口打开）" data-i18n-attrs="aria-label:common.githubLabel"><svg class="github-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg><span data-i18n="admin.system.github">GitHub 仓库</span><span data-icon="external"></span></a>
-              <a href="/healthz" target="_blank" rel="noreferrer" class="button secondary"><span data-i18n="admin.system.health">健康检查接口</span><span data-icon="external"></span></a>
+            <span id="runtime-sample"></span>
+          </div>
+          <div id="runtime-error" class="notice error" role="alert" hidden></div>
+          <div id="capacity-warnings" class="notice runtime-warnings" role="status" hidden></div>
+          <section id="runtime-overview" aria-labelledby="runtime-title">
+            <h2 id="runtime-title" class="visually-hidden" data-i18n="admin.runtime.title">运行监控</h2>
+            <p id="runtime-empty" class="runtime-note" role="status" data-i18n="common.loadingEllipsis">正在读取…</p>
+            <div id="runtime-dashboard" hidden>
+              <div class="runtime-summary">
+                <article class="metric"><div class="metric-label"><h3 data-i18n="admin.runtime.rate">业务请求速率</h3><span data-icon="activity"></span></div><div class="metric-value" id="request-rate"></div><p class="metric-detail" id="request-total"></p></article>
+                <article class="metric"><div class="metric-label"><h3 data-i18n="admin.runtime.errorRate">5xx 错误率</h3><span data-icon="alert"></span></div><div class="metric-value" id="error-rate"></div><p class="metric-detail" id="error-total"></p></article>
+                <article class="metric"><div class="metric-label"><h3 data-i18n="admin.runtime.apiLatency">API 耗时 P95</h3><span data-icon="clock"></span></div><div class="metric-value" id="api-p95"></div><p class="metric-detail" id="api-p99"></p></article>
+                <article class="metric"><div class="metric-label"><h3 data-i18n="admin.runtime.participants">活跃群组成员</h3><span data-icon="users"></span></div><div class="metric-value" id="group-members"></div><p class="metric-detail" id="group-summary"></p></article>
+              </div>
+              <div class="runtime-visuals">
+                <section class="panel runtime-panel traffic-panel" aria-labelledby="traffic-title">
+                  <div class="runtime-heading">
+                    <h3 id="traffic-title" data-i18n="admin.runtime.trend">业务请求趋势</h3>
+                    <div class="trend-range" role="group" aria-label="趋势时间范围" data-i18n-attrs="aria-label:admin.runtime.range">
+                      <button type="button" data-seconds="60" aria-pressed="false" data-i18n="admin.runtime.minute">1 分钟</button>
+                      <button type="button" data-seconds="300" aria-pressed="true" data-i18n="admin.runtime.fiveMinutes">5 分钟</button>
+                    </div>
+                  </div>
+                  <div class="trend-readout">
+                    <span class="trend-all"><span data-i18n="admin.runtime.all">全部</span> <b id="trend-total"></b></span>
+                    <span class="trend-client">4xx <b id="trend-4xx"></b></span>
+                    <span class="trend-server">5xx <b id="trend-5xx"></b></span>
+                    <span id="trend-time"></span>
+                  </div>
+                  <div class="trend-chart" id="trend-chart">
+                    <div id="trend-y" aria-hidden="true"></div>
+                    <div class="trend-plot">
+                      <svg id="trend-svg" viewBox="0 0 600 160" preserveAspectRatio="none" aria-hidden="true"></svg>
+                      <input type="range" id="trend-cursor" min="0" step="1" aria-label="按时间查看每段请求数" data-i18n-attrs="aria-label:admin.runtime.inspect">
+                    </div>
+                    <div id="trend-x" aria-hidden="true"></div>
+                  </div>
+                  <p class="runtime-note" id="trend-note"></p>
+                </section>
+                <section class="panel runtime-panel capacity-panel">
+                  <h3 data-i18n="admin.runtime.capacity">资源用量</h3>
+                  <div id="runtime-capacity"></div>
+                </section>
+              </div>
+              <section class="panel runtime-panel latency-panel" aria-labelledby="latency-title">
+                <h3 id="latency-title" data-i18n="admin.runtime.latency">服务端耗时</h3>
+                <p class="runtime-note" data-i18n="admin.runtime.scope">每项取最近最多 256 次耗时，包含失败。累计次数从服务启动时算起。</p>
+                <table class="latency-table" aria-labelledby="latency-title">
+                  <thead><tr><th scope="col" data-i18n="admin.runtime.step">操作</th><th scope="col" class="latency-plot" data-i18n="admin.runtime.compare">耗时对比</th><th scope="col" class="p95">P95 <small>ms</small></th><th scope="col" class="p99">P99 <small>ms</small></th><th scope="col" data-i18n="admin.runtime.samples">样本 / 累计</th></tr></thead>
+                  <tbody id="latency-rows"></tbody>
+                </table>
+              </section>
+              <div class="runtime-grid" id="runtime-stats"></div>
             </div>
-          </div>
-          <div class="panel system-panel">
-            <dl class="system-details" id="system-details">
-              <div><dt data-i18n="admin.system.title">服务状态</dt><dd data-i18n="common.loadingEllipsis">正在读取…</dd></div>
-            </dl>
-          </div>
-          <div class="panel boundary-panel"><span data-icon="shield"></span><div><h3 data-i18n="admin.system.privacyTitle">密钥始终留在客户端</h3><p data-i18n="admin.system.privacy">管理台负责成员授权与房间协调，通话语音密钥仅保存在参与通话的客户端本地，服务端只负责协调分发与加密语音转发。</p><p data-i18n="admin.system.singleDevice">每位成员同一时间仅允许一台设备登录客户端。新设备登录、被封禁、删除或被强制下线后，旧会话将立即失效，相关语音连接也会由服务端自动移出。</p></div></div>
+          </section>
+          <section id="runtime-quality" aria-labelledby="quality-title" hidden>
+            <div class="runtime-heading quality-heading">
+              <div><h2 id="quality-title" data-i18n="admin.quality.audio">LiveKit 音频</h2><span class="pill neutral" id="quality-status" role="status"></span></div>
+              <div class="trend-range" id="quality-range" role="group" aria-label="趋势时间范围" data-i18n-attrs="aria-label:admin.runtime.range">
+                <button type="button" data-window="short" aria-pressed="true" data-i18n="admin.runtime.fiveMinutes">5 分钟</button>
+                <button type="button" data-window="hour" aria-pressed="false" data-i18n="admin.quality.hour">1 小时</button>
+              </div>
+            </div>
+            <p id="quality-source" class="runtime-note"></p>
+            <div id="quality-body" hidden>
+              <section class="panel runtime-panel quality-network">
+                <div class="runtime-heading">
+                  <h3 data-i18n="admin.quality.network">网络传输</h3>
+                  <div class="quality-legend"><span class="up" data-i18n="admin.quality.up">上行</span><span class="down" data-i18n="admin.quality.down">下行</span></div>
+                </div>
+                <div class="quality-inspection">
+                  <span id="quality-period"></span>
+                  <button type="button" id="quality-reset" data-i18n="admin.quality.reset" hidden>返回区间汇总</button>
+                </div>
+                <div id="quality-charts"></div>
+                <p class="runtime-note" id="quality-chart-note"></p>
+              </section>
+              <div class="runtime-grid" id="quality-details"></div>
+              <details class="panel runtime-panel quality-help">
+                <summary data-i18n="admin.quality.method">统计口径与限制</summary>
+                <p data-i18n="admin.quality.networkHelp"></p>
+                <p data-i18n="admin.quality.timingHelp"></p>
+                <p data-i18n="admin.quality.connectionHelp"></p>
+                <p data-i18n="admin.quality.eventHelp"></p>
+              </details>
+            </div>
+          </section>
+          <section id="runtime-maintenance" hidden>
+            <section class="panel runtime-panel" aria-labelledby="maintenance-title">
+              <div class="panel-heading"><span data-icon="radio"></span><h3 id="maintenance-title" data-i18n="admin.runtime.maintenance">维护窗口</h3><span class="pill" id="drain-status" role="status">—</span></div>
+              <p class="runtime-note" data-i18n="admin.runtime.help">维护期间暂停新入房和新附件，现有通话和传输可继续。到点仅提醒，重启后仍需手动解除。</p>
+              <dl id="maintenance-counts"></dl>
+              <p id="maintenance-since" class="runtime-note"></p>
+              <p id="maintenance-clock"></p>
+              <form id="maintenance-form" class="maintenance-controls">
+                <label><span data-i18n="admin.runtime.minutes">距计划维护时间（分钟）</span><input id="maintenance-minutes" type="number" min="1" max="1440" step="1" value="30" required></label>
+                <button class="button primary" id="maintenance-save" type="submit" disabled data-i18n="admin.runtime.start">开启维护</button>
+                <button class="button secondary" id="maintenance-stop" type="button" hidden disabled data-i18n="admin.runtime.stop">解除维护</button>
+              </form>
+            </section>
+            <section class="panel runtime-panel" aria-labelledby="operations-title">
+              <div class="panel-heading"><span data-icon="refresh"></span><h3 id="operations-title" data-i18n="admin.runtime.operations">管理操作进度</h3></div>
+              <p class="runtime-note" data-i18n="admin.runtime.retention">显示最近 24 小时内最多 100 项撤销操作。重试只清理原连接。</p>
+              <div id="operations-error" class="notice error" role="alert" hidden></div>
+              <div id="operation-list"></div>
+            </section>
+          </section>
+          <section id="runtime-settings" hidden>
+            <div class="section-title">
+              <h2 data-i18n="admin.runtime.config">服务配置</h2>
+              <div class="section-actions">
+                <a href="https://github.com/YouZiFeiLe/Chirp" target="_blank" rel="noopener noreferrer" class="button secondary" aria-label="在 GitHub 查看 Chirp 开源项目（新窗口打开）" data-i18n-attrs="aria-label:common.githubLabel"><svg class="github-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg><span data-i18n="admin.system.github">GitHub 仓库</span><span data-icon="external"></span></a>
+                <a href="/healthz" target="_blank" rel="noreferrer" class="button secondary"><span data-i18n="admin.system.health">健康检查接口</span><span data-icon="external"></span></a>
+              </div>
+            </div>
+            <div class="panel system-panel">
+              <dl class="system-details" id="system-details">
+                <div><dt data-i18n="admin.system.title">服务状态</dt><dd data-i18n="common.loadingEllipsis">正在读取…</dd></div>
+              </dl>
+            </div>
+            <div class="panel boundary-panel"><span data-icon="shield"></span><div><h3 data-i18n="admin.system.privacyTitle">密钥始终留在客户端</h3><p data-i18n="admin.system.privacy">管理台负责成员授权与房间协调，通话语音密钥仅保存在参与通话的客户端本地，服务端只负责协调分发与加密语音转发。</p><p data-i18n="admin.system.singleDevice">每位成员同一时间仅允许一台设备登录客户端。新设备登录、被封禁、删除或被强制下线后，旧会话将立即失效，相关语音连接也会由服务端自动移出。</p></div></div>
+          </section>
         </section>
 
         <footer class="page-footer"><div class="footer-brand"><span>CHIRP<span class="footer-divider">/</span><span data-i18n="common.builtForFriends">为朋友而建</span></span><a class="github-link" href="https://github.com/YouZiFeiLe/Chirp" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 查看 Chirp 开源项目（新窗口打开）" data-i18n-attrs="aria-label:common.githubLabel"><svg class="github-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg><span data-i18n="common.github">GitHub</span></a></div><span id="last-updated" role="status" data-i18n="admin.waitingSync">等待首次同步</span></footer>

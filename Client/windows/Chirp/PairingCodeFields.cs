@@ -25,8 +25,10 @@ public sealed partial class MainPage
             field.Header = Secondary(SecurityCodeGroupLabel(position), 12);
             field.MaxLength = PairingGroupLength;
             field.MinWidth = 0;
+            field.MinHeight = 44;
+            field.CornerRadius = new CornerRadius(6);
             field.TextAlignment = TextAlignment.Center;
-            field.FontFamily = new FontFamily("Consolas");
+            field.FontFamily = new FontFamily("Cascadia Mono, Consolas");
             field.FontSize = 22;
             field.InputScope = new InputScope { Names = { new InputScopeName { NameValue = InputScopeNameValue.Digits } } };
             AutomationProperties.SetName(field, T($"新设备安全码，第 {position} 组，4 位数字", $"New device security code, group {position}, 4 digits"));

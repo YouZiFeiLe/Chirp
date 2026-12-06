@@ -33,17 +33,37 @@ struct LoginView: View {
         desktopLayout
         #else
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                ChirpWordmark()
-                ChirpEyebrow(title: "只属于你们的林间密语").padding(.top, 12)
-                welcomeTitle
+            VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 14) {
+                    ChirpWordmark()
+                    ChirpEyebrow(title: "只属于你们的林间密语").padding(.top, 8)
+                    welcomeTitle
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .topTrailing) {
+                    QuietWave(size: 156)
+                        .opacity(0.58)
+                        .offset(x: 34, y: 6)
+                        .allowsHitTesting(false)
+                }
                 loginForm()
             }
             .frame(maxWidth: 440)
             .padding(.horizontal, 24).padding(.vertical, 28)
             .frame(maxWidth: .infinity)
         }
-        .background(ChirpTheme.canvas)
+        .background(alignment: .top) {
+            ZStack(alignment: .top) {
+                ChirpTheme.canvas
+                LinearGradient(
+                    colors: [ChirpTheme.hero.opacity(0.82), ChirpTheme.canvas],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 300)
+            }
+            .ignoresSafeArea()
+        }
         // The form avoids the keyboard while these buttons stay at the bottom.
         .safeAreaInset(edge: .bottom, spacing: 0) { phoneFooter.hidden() }
         .overlay {
@@ -119,13 +139,17 @@ struct LoginView: View {
                         .font(.body).lineSpacing(6).foregroundStyle(ChirpTheme.secondary)
                     QuietWave(size: 208).frame(maxWidth: .infinity).padding(.vertical, 12)
                     Spacer(minLength: 24)
-                    MessageLabel("端到端加密·唯有听筒两端知晓", systemImage: "waveform")
+                    MessageLabel("端到端加密 · 唯有听筒两端知晓", systemImage: "waveform")
                         .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                 }
                 .padding(44)
                 .frame(width: geometry.size.width - formWidth, height: geometry.size.height, alignment: .leading)
                 .background(LinearGradient(colors: [ChirpTheme.hero, ChirpTheme.surfaceSubtle],
                                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(ChirpTheme.border.opacity(0.75)).frame(width: 0.75)
+                        .allowsHitTesting(false)
+                }
 
                 desktopLoginForm(width: formWidth)
                     .frame(height: geometry.size.height)
@@ -168,7 +192,7 @@ struct LoginView: View {
             VStack(alignment: .leading, spacing: 10 * scale) {
                 #if os(macOS)
                 MessageText("欢迎回来")
-                    .font(cardFont(.title, scale: scale, weight: .semibold))
+                    .font(cardFont(.title, scale: scale, weight: .semibold, design: .rounded))
                     .foregroundStyle(ChirpTheme.ink)
                 #endif
                 MessageText("用通行密钥，和其他鸟儿相聚。")
@@ -232,11 +256,13 @@ struct LoginView: View {
                 operation = .login
             } label: {
                 MessageLabel(isAuthenticating ? "正在等待通行密钥…" : "使用 Passkey 登录", systemImage: "person.badge.key.fill")
-                    .font(cardFont(.body, scale: scale, weight: .medium))
+                    .font(cardFont(.body, scale: scale, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 32 * scale)
                     .modifier(ChirpProminentLabelStyle())
             }
-            .buttonStyle(.glassProminent).controlSize(.large)
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
             .tint(ChirpTheme.accent)
             .disabled(isBusy || application.networkClock.status != .ready)
             .accessibilityIdentifier("passkey-login")
@@ -251,7 +277,9 @@ struct LoginView: View {
                         .frame(maxWidth: .infinity, minHeight: 32 * scale)
                         .foregroundStyle(ChirpTheme.ink)
                 }
-                .buttonStyle(.glass).controlSize(.large)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
                 .tint(.clear)
                 .disabled(isBusy || application.networkClock.status != .ready)
                 .accessibilityIdentifier("phone-login")

@@ -7,6 +7,18 @@ import Testing
 @testable import Chirp
 #endif
 
+func setFixtureMaintenance(_ url: URL, path: String, revision: UInt64, minutes: Int) async throws -> MaintenanceWindow {
+    try #require(url.scheme == "http" && url.host == "localhost" && path.hasPrefix("test/maintenance/"))
+    var request = URLRequest(url: url.appendingPathComponent(path))
+    request.httpMethod = "POST"
+    request.httpBody = try JSONSerialization.data(withJSONObject: ["revision": Int(revision), "minutes": minutes])
+    let (data, response) = try await URLSession.shared.data(for: request)
+    try #require((response as? HTTPURLResponse)?.statusCode == 200)
+    let window = try JSONDecoder().decode(MaintenanceWindow.self, from: data)
+    try #require(window.isValid && window.active == (minutes > 0) && window.revision > revision)
+    return window
+}
+
 @MainActor private final class StateSnapshotGate {
     var entered = false
     private var continuation: CheckedContinuation<Void, Never>?
@@ -54,8 +66,10 @@ private func stateLogin(_ marker: String = "a") throws -> ClientSession {
     ]), connection: testServerConnection)
 }
 
-private func stateSnapshot(_ revision: UInt64, server: String = "server-one", name: String = "Room") -> ClientStateSnapshot {
-    ClientStateSnapshot(serverID: server, revision: revision,
+private func stateSnapshot(_ revision: UInt64, server: String = "server-one", name: String = "Room",
+                           time: Int64 = 1_800_000_000,
+                           window: MaintenanceWindow = .init(revision: 0, active: false, startedAt: 0, deadlineAt: 0)) -> ClientStateSnapshot {
+    ClientStateSnapshot(serverID: server, revision: revision, serverTime: time, maintenance: window,
         rooms: [RoomOverview(roomID: "friends", displayName: name, description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
                              participants: [], mediaStatus: "available", passwordRequired: false, isDefault: true)],
         members: [MemberProfile(id: "member_test", displayName: name, profileRevision: Int64(revision), avatarRevision: nil)])
@@ -67,6 +81,107 @@ private func stateSnapshot(_ revision: UInt64, server: String = "server-one", na
         guard ContinuousClock.now < deadline else { throw NSError(domain: "state synchronization timeout", code: 1) }
         try await Task.sleep(for: .milliseconds(5))
     }
+}
+
+@MainActor @Test func directoryResamplesWithoutReleasingMaintenanceAtTheDeadlineOrOnRollback() async throws {
+    let active = MaintenanceWindow(revision: 1, active: true, startedAt: 100, deadlineAt: 160)
+    let ended = MaintenanceWindow(revision: 2, active: false, startedAt: 0, deadlineAt: 0)
+    let fixture = StateFeedFixture([
+        .init(snapshot: stateSnapshot(2, time: 120, window: active)),
+        .init(snapshot: stateSnapshot(2, time: 180, window: active)),
+        .init(snapshot: stateSnapshot(1)),
+        .init(snapshot: stateSnapshot(3, time: 200, window: ended))
+    ])
+    let directory = RoomDirectory()
+    let sync = ClientStateSync(directory: directory, profiles: MemberProfiles(), makeSource: { fixture.source($0) }) { _ in
+        Issue.record("Invalidated a valid login")
+    }
+    let feedback = ServiceFeedback()
+    sync.onSnapshot = feedback.updateDirectory
+    sync.reset(for: try stateLogin())
+    sync.setVisible(UUID(), true)
+    defer { sync.reset(for: nil) }
+    try await waitForState { feedback.clock?.seconds == 120 }
+    sync.refresh()
+    try await waitForState { feedback.clock?.seconds == 180 }
+    #expect(feedback.clock?.remaining(until: active.deadlineAt) == 0 && feedback.maintenanceDeadline == 160)
+    sync.refresh()
+    try await waitForState { !directory.isFresh }
+    #expect(feedback.maintenanceDeadline == 160)
+    try await waitForState { directory.isFresh && feedback.maintenanceDeadline == nil }
+    #expect(feedback.clock?.seconds == 200)
+}
+
+private func diagnosticFixture(at start: ContinuousClock.Instant = .now, entry: String = "entry-a") throws -> DiagnosticReport {
+    let body: [String: Any] = [
+        "server_time": 100, "credential_expires_at": 1_900, "device_expires_at": 604_900,
+        "admission": ["room_id": "friends", "entry_id": entry, "admission_expires_at": 130,
+                      "attachment_stream": "grace", "uploads": 1, "paused_uploads": 2, "pending_downloads": 3]
+    ]
+    let data = try JSONSerialization.data(withJSONObject: body)
+    return DiagnosticReport(diagnostics: try JSONDecoder().decode(PersonalDiagnostics.self, from: data),
+                            clock: ServerTimeSample(seconds: 100, sampledAt: start), requestID: entry)
+}
+
+@MainActor @Test func expiryRemindersFollowServerTimeAndDeduplicateByLoginDeviceDeadlineAndThreshold() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let start = ContinuousClock.now, sample = try diagnosticFixture(at: start)
+    let login = try stateLogin()
+    let feedback = ServiceFeedback(defaults: defaults) { _ in sample }
+    feedback.reset(for: login)
+    try await waitForState { feedback.report != nil }
+    let notices = feedback.notices(at: start)
+    #expect(notices.map(\.threshold) == [1_800, 604_800])
+    for notice in notices { feedback.dismiss(notice) }
+    let restored = ServiceFeedback(defaults: defaults) { _ in sample }
+    restored.reset(for: login)
+    try await waitForState { restored.report != nil }
+    #expect(restored.notices(at: start).isEmpty)
+    #expect(restored.notices(at: start.advanced(by: .seconds(1_500))).map(\.threshold) == [300])
+    #expect(restored.notices(at: start.advanced(by: .seconds(518_400))).map(\.threshold) == [86_400])
+    #expect(restored.notices(at: start.advanced(by: .seconds(604_800))).isEmpty)
+    let changed = ExpiryNotice.due(.login, login: login, expiresAt: 1_901, remaining: 1_800)
+    #expect(changed?.id != notices.first?.id)
+    restored.reset(for: try stateLogin("b"))
+    try await waitForState { restored.report != nil }
+    #expect(restored.notices(at: start).map(\.subject) == [.login])
+    restored.reset(for: nil)
+    #expect(restored.notices(at: start).isEmpty)
+}
+
+@MainActor @Test func diagnosticsRejectRetiredLoginsUnmatchedEntriesFailedAndStaleSamples() async throws {
+    let old = try stateLogin(), new = try stateLogin("b"), gate = StateSnapshotGate()
+    let start = ContinuousClock.now
+    let first = try diagnosticFixture(at: start, entry: "retired"), current = try diagnosticFixture(at: start)
+    let fail = Mutex(false)
+    let feedback = ServiceFeedback { login in
+        if login.credential == old.credential { await gate.wait(); return first }
+        if fail.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
+        return current
+    }
+    defer { gate.release(); feedback.reset(for: nil) }
+    feedback.reset(for: old)
+    try await waitForState { gate.entered }
+    feedback.reset(for: new)
+    feedback.setAdmission(RoomAdmission(roomID: "friends", entryID: "entry-a", identity: "a"))
+    try await waitForState { feedback.matchingAdmission(at: start) != nil }
+    gate.release()
+    await Task.yield()
+    #expect(feedback.report?.requestID == "entry-a")
+    #expect(feedback.matchingAdmission(at: start)?.attachmentStream == .grace)
+    #expect(feedback.matchingAdmission(at: start.advanced(by: .seconds(15))) == nil)
+    fail.withLock { $0 = true }
+    feedback.refresh()
+    try await waitForState { feedback.failed }
+    #expect(feedback.matchingAdmission(at: start) == nil)
+    fail.withLock { $0 = false }
+    feedback.setAdmission(RoomAdmission(roomID: "friends", entryID: "entry-b", identity: "b"))
+    try await waitForState { !feedback.failed }
+    #expect(feedback.matchingAdmission(at: start) == nil)
+    feedback.setAdmission(RoomAdmission(roomID: "other", entryID: "entry-a", identity: "a"))
+    #expect(feedback.matchingAdmission(at: start) == nil)
 }
 
 @MainActor @Test func foregroundWindowsShareOneFeedAndReconnectFromAFullSnapshot() async throws {

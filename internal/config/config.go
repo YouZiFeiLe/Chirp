@@ -20,6 +20,7 @@ type Config struct {
 	AttachmentPath            string
 	PublicOrigin              string
 	LiveKitHTTPURL            string
+	LiveKitMetricsURL         string
 	LiveKitWSURL              string
 	LiveKitAPIKey             string
 	LiveKitAPISecret          string
@@ -29,10 +30,11 @@ type Config struct {
 
 func Load() (Config, error) {
 	c := Config{
-		ListenAddr:       env("CHIRP_LISTEN_ADDR", "127.0.0.1:18115"),
-		LiveKitHTTPURL:   env("LIVEKIT_HTTP_URL", "http://livekit:7880"),
-		LiveKitAPIKey:    os.Getenv("LIVEKIT_API_KEY"),
-		LiveKitAPISecret: os.Getenv("LIVEKIT_API_SECRET"),
+		ListenAddr:        env("CHIRP_LISTEN_ADDR", "127.0.0.1:18115"),
+		LiveKitHTTPURL:    env("LIVEKIT_HTTP_URL", "http://livekit:7880"),
+		LiveKitMetricsURL: os.Getenv("LIVEKIT_METRICS_URL"),
+		LiveKitAPIKey:     os.Getenv("LIVEKIT_API_KEY"),
+		LiveKitAPISecret:  os.Getenv("LIVEKIT_API_SECRET"),
 	}
 	if _, _, err := net.SplitHostPort(c.ListenAddr); err != nil {
 		return c, fmt.Errorf("invalid CHIRP_LISTEN_ADDR: %w", err)
@@ -98,6 +100,11 @@ func (c Config) ValidateServer() error {
 	}
 	if err := ValidateURL(c.LiveKitHTTPURL, false); err != nil {
 		return fmt.Errorf("LIVEKIT_HTTP_URL: %w", err)
+	}
+	if c.LiveKitMetricsURL != "" {
+		if err := ValidateURL(c.LiveKitMetricsURL, false); err != nil {
+			return fmt.Errorf("LIVEKIT_METRICS_URL: %w", err)
+		}
 	}
 	if err := ValidateURL(c.LiveKitWSURL, true); err != nil {
 		return fmt.Errorf("signaling URL derived from CHIRP_PUBLIC_ORIGIN: %w", err)

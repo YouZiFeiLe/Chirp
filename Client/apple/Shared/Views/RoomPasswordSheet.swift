@@ -1,20 +1,89 @@
 import SwiftUI
 
-struct RoomPasswordSheet: View {
+extension EnvironmentValues {
+    @Entry var passwordRoom: Binding<RoomOverview?> = .constant(nil)
+}
+
+// Keep the request alive when the password sheet closes or the user leaves the room page.
+struct RoomJoinPresentation: ViewModifier {
     @Environment(\.locale) private var locale
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var call: CallController
+    @State private var passwordRoom: RoomOverview?
+    @State private var passwordError: ClientFailure?
+    @State private var submission: Task<Void, Never>?
+    @State private var confirmation: NormalJoinConfirmation?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.passwordRoom, $passwordRoom)
+            .sheet(item: $passwordRoom, onDismiss: passwordSheetClosed) { room in
+                RoomPasswordSheet(call: call, room: room, isSubmitting: submission != nil, errorMessage: $passwordError) {
+                    submit(room, password: $0)
+                } cancel: {
+                    submission?.cancel()
+                    passwordRoom = nil
+                }
+                .environment(\.locale, locale)
+            }
+            .onChange(of: call.normalJoinConfirmation, initial: true) { _, request in
+                // Let the password sheet finish dismissing before presenting the confirmation.
+                if request != nil && passwordRoom != nil { passwordRoom = nil }
+                else { confirmation = request }
+            }
+            .onChange(of: confirmation) { previous, current in
+                // Swiping the sheet away cancels only a request that is still waiting.
+                if let previous, current == nil { call.resolveNormalJoin(previous, join: false) }
+            }
+            .sheet(item: $confirmation) { request in
+                NormalJoinSheet(call: call, request: request)
+                    .environment(\.locale, locale)
+            }
+    }
+
+    private func passwordSheetClosed() {
+        passwordError = nil
+        confirmation = call.normalJoinConfirmation
+    }
+
+    private func submit(_ room: RoomOverview, password: String?) {
+        guard submission == nil, !call.maintenanceActive else { return }
+        passwordError = nil
+        submission = Task {
+            defer { submission = nil }
+            do {
+                try await call.startJoin(room: room, password: password)
+                passwordRoom = nil
+            } catch is CancellationError {
+                passwordRoom = nil
+            } catch {
+                if passwordRoom != nil {
+                    let failure = ClientFailure.capture(error)
+                    if failure.code != ClientErrorCode.maintenanceActive.rawValue { passwordError = failure }
+                } else if (error as? APIError)?.needsRoomPassword == true {
+                    passwordRoom = room
+                } else {
+                    call.reportJoinError(error)
+                }
+            }
+        }
+    }
+}
+
+private struct RoomPasswordSheet: View {
+    @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var typeSize
     @ObservedObject var call: CallController
     let room: RoomOverview
+    let isSubmitting: Bool
+    @Binding var errorMessage: ClientFailure?
+    let join: (String?) -> Void
+    let cancel: () -> Void
     @State private var password = ""
-    @State private var isSubmitting = false
-    @State private var errorMessage: ClientFailure?
-    @State private var submission: Task<Void, Never>?
     @FocusState private var focused: Bool
 
     var body: some View {
         #if os(iOS)
-        let formHeight: CGFloat = call.hasSession || errorMessage != nil ? 348 : 284
+        let formHeight: CGFloat = isSubmitting ? 480 : (call.hasSession || errorMessage != nil || call.maintenanceActive ? 348 : 284)
         #endif
         VStack(spacing: 0) {
             #if os(macOS)
@@ -25,7 +94,6 @@ struct RoomPasswordSheet: View {
                 Button("取消", action: cancel)
                     .buttonStyle(.glass)
                     .keyboardShortcut(.cancelAction)
-                    .disabled(isSubmitting)
                 joinButton.keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24).padding(.vertical, 14)
@@ -60,7 +128,8 @@ struct RoomPasswordSheet: View {
         .interactiveDismissDisabled(isSubmitting)
         .logScreen("roomPassword")
         .task { focused = true }
-        .onDisappear { password = ""; submission?.cancel() }
+        .onChange(of: errorMessage) { _, error in if error != nil { focused = true } }
+        .onDisappear { password = "" }
     }
 
     private func form(compact: Bool = false) -> some View {
@@ -89,7 +158,6 @@ struct RoomPasswordSheet: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(ChirpTheme.secondary)
-                .disabled(isSubmitting)
                 .accessibilityIdentifier("cancel-room-password")
                 #endif
             }
@@ -127,6 +195,11 @@ struct RoomPasswordSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("room-password-error")
                 }
+                if call.maintenanceActive {
+                    MessageText("维护中，暂停新入房和发送新附件").foregroundStyle(ChirpTheme.warning)
+                } else if isSubmitting, call.preparingRoomID == room.roomID {
+                    JoinWaitDetails(call: call)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -136,7 +209,7 @@ struct RoomPasswordSheet: View {
         Button(action: submit) {
             HStack(spacing: 8) {
                 if isSubmitting { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                MessageText(isSubmitting ? "正在验证入房" : "验证并加入").fontWeight(.semibold)
+                MessageText(isSubmitting ? call.preparationStatus : "验证并加入").fontWeight(.semibold)
             }
             #if os(iOS)
             .frame(maxWidth: .infinity, minHeight: 32)
@@ -144,26 +217,14 @@ struct RoomPasswordSheet: View {
             .modifier(ChirpProminentLabelStyle())
         }
         .buttonStyle(.glassProminent)
-        .disabled(isSubmitting)
+        .disabled(isSubmitting || call.maintenanceActive)
         .accessibilityIdentifier("submit-room-password")
     }
 
-    private func cancel() {
-        password = ""
-        dismiss()
-    }
-
     private func submit() {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, !call.maintenanceActive else { return }
         guard password.utf8.count <= 512 else { errorMessage = ClientFailure(.passwordTooLong); return }
-        isSubmitting = true; errorMessage = nil
-        submission = Task {
-            defer { isSubmitting = false }
-            do {
-                try await call.startJoin(room: room, password: password.isEmpty ? nil : password)
-                password = ""; dismiss()
-            } catch is CancellationError { password = "" }
-            catch { errorMessage = ClientFailure.capture(error); focused = true }
-        }
+        focused = false
+        join(password.isEmpty ? nil : password)
     }
 }

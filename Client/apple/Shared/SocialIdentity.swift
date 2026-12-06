@@ -137,6 +137,7 @@ final class SocialIdentity {
     }
     var sendingDeadline: ContinuousClock.Instant? { voiceAllowed ? authorizationDeadline : nil }
     var isRefreshing: Bool { refreshID != nil }
+    var isLoadingInitialFriends: Bool { !hasSocialSnapshot && isRefreshing }
     init(identity: DeviceIdentityStore, persistence: any IdentityPersistence = KeychainIdentityPersistence(service: "cn.youzifeile.chirp.social.v5"), configuration: URLSessionConfiguration? = nil, authority: AuthorizationConfiguration? = nil) {
         self.identity = identity; self.persistence = persistence; self.configuration = configuration; self.authorityConfiguration = authority
         do {

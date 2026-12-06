@@ -47,6 +47,12 @@ private func callLogin(_ marker: String = "a") throws -> ClientSession {
     ]), connection: testServerConnection)
 }
 
+private func joinRoom(name: String = "Next", occupied: Bool = false, locked: Bool = false) -> RoomOverview {
+    RoomOverview(roomID: "room-next", displayName: name, description: "Chat", keyProtocol: VoiceRooms.keyProtocol,
+                 maxParticipants: 0, participants: occupied ? [MemberInfo(id: "peer", displayName: "Alex")] : [],
+                 mediaStatus: "available", passwordRequired: locked)
+}
+
 @MainActor
 private final class CallFixture {
     struct Cleanup {
@@ -58,6 +64,8 @@ private final class CallFixture {
     var preparing: CallGate?
     var validating: CallGate?
     var rejectedRoom: String?
+    var fallback: (rejected: Bool, timeout: Duration)?
+    let directory = RoomDirectory()
     var nextConnectGate: CallGate?
     var nextInstallGate: CallGate?
     var medias: [TestCallMedia] = []
@@ -80,7 +88,7 @@ private final class CallFixture {
 
     init(hardware: TestCallAudioHardware? = nil, defaults: UserDefaults = .standard, log: ClientLog = .shared) {
         self.hardware = hardware
-        call = CallController(dependencies: dependencies(), defaults: defaults, log: log)
+        call = CallController(dependencies: dependencies(), directory: directory, defaults: defaults, log: log)
     }
     func dependencies() -> CallDependencies {
         CallDependencies(authorizeIdentity: { true }, prepare: { [self] in await preparing?.wait() }, makeAPI: { [self] in
@@ -115,6 +123,12 @@ private final class CallFixture {
         try await start(room)
         try await eventually { self.call.phase == .active && self.call.currentRoomID == room }
     }
+    func confirmOrdinaryJoin(_ room: String, password: String? = nil) async throws {
+        async let admission: Void = call.startJoin(room: .loading(id: room), password: password)
+        try await waitUntil("ordinary join requires confirmation") { self.call.normalJoinConfirmation != nil }
+        call.resolveNormalJoin(try #require(call.normalJoinConfirmation), join: true)
+        try await admission
+    }
 }
 
 @MainActor
@@ -128,8 +142,12 @@ private final class TestCallAPI: CallRoomAPI {
         return "synthetic-fresh-token"
     }
     @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
+                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
         if fixture.rejectedRoom == roomID { throw APIError.roomAccess(ClientFailure(.roomPasswordIncorrect)) }
+        if let fallback = fixture.fallback {
+            try await progress(.fallback(deadline: .now.advanced(by: fallback.timeout), rejected: fallback.rejected))
+            try await progress(.committing)
+        }
         fixture.sequence = sequence
         let entry = "entry_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let response = JoinResponse(livekitURL: "wss://rtc.example.com", roomID: roomID, displayName: "Room " + roomID,
@@ -362,6 +380,7 @@ private final class TestCallAudioHardware: CallAudioHardware {
     var voiceActivation: VoiceActivationControl?
     func setVoiceActivation(_ control: VoiceActivationControl) { voiceActivation = control }
     func refresh() async { onEvent?(.devices(device)) }
+    func readDevices() async -> CallAudioSnapshot? { device }
     func selectInput(_ id: String) async throws { await changeGate?.wait(); device.inputID = id }
     func selectOutput(_ id: String) async throws { device.outputID = id }
     func preferOutput(_ output: CallAudioOutput) async throws {}
@@ -717,6 +736,88 @@ struct CallLifecycleTests {
         #expect(fixture.call.chat.draft == "keep this draft" && media.stopCount == 0)
         #expect(fixture.cleanups.isEmpty)
         await fixture.call.shutdown()
+    }
+
+    @Test func ordinaryJoinChecksTheLatestRoomAfterWaiting() async throws {
+        let fixture = CallFixture(), login = try callLogin(), gate = CallGate()
+        fixture.call.setClientSession(login)
+        fixture.directory.reset(for: login)
+        fixture.directory.apply([joinRoom()], credential: login.credential)
+        fixture.preparing = gate
+        fixture.fallback = (false, .seconds(10))
+        let joining = Task { try await fixture.call.startJoin(room: joinRoom()) }
+        try await eventually { gate.entered }
+        fixture.directory.apply([joinRoom(name: "Updated", occupied: true)], credential: login.credential)
+        gate.release()
+        try await eventually { fixture.call.normalJoinConfirmation != nil }
+        let request = try #require(fixture.call.normalJoinConfirmation)
+        #expect(request.roomName == "Updated" && fixture.committed.isEmpty)
+        fixture.call.resolveNormalJoin(request, join: true)
+        try await joining.value
+        #expect(fixture.call.normalJoinConfirmation == nil && fixture.committed.count == 1)
+        await fixture.call.shutdown()
+    }
+
+    @Test func onlyAFreshEmptyRoomSkipsOrdinaryJoinConfirmation() async throws {
+        let fixture = CallFixture(), login = try callLogin()
+        fixture.call.setClientSession(login)
+        fixture.directory.reset(for: login)
+        fixture.directory.apply([joinRoom()], credential: login.credential)
+        fixture.fallback = (true, .seconds(10))
+        let rejected = Task { try await fixture.call.startJoin(room: joinRoom()) }
+        try await eventually { fixture.call.normalJoinConfirmation != nil }
+        fixture.call.cancelPreparation()
+        await #expect(throws: CancellationError.self) { try await rejected.value }
+
+        fixture.fallback = (false, .seconds(10))
+        fixture.directory.markStale(credential: login.credential)
+        let stale = Task { try await fixture.call.startJoin(room: joinRoom()) }
+        try await eventually { fixture.call.normalJoinConfirmation != nil }
+        fixture.call.setMaintenance(true)
+        await #expect(throws: CancellationError.self) { try await stale.value }
+        #expect(fixture.call.normalJoinConfirmation == nil && fixture.committed.isEmpty)
+
+        fixture.call.setMaintenance(false)
+        fixture.directory.apply([joinRoom()], credential: login.credential)
+        try await fixture.call.startJoin(room: joinRoom(occupied: true))
+        #expect(fixture.call.currentRoomID == "room-next" && fixture.committed.count == 1)
+        await fixture.call.shutdown()
+    }
+
+    @Test func ordinaryJoinDecisionBelongsOnlyToThePendingSwitch() async throws {
+        let fixture = CallFixture()
+        try await fixture.active()
+        let login = try #require(fixture.call.clientSession)
+        fixture.directory.reset(for: login)
+        fixture.directory.apply([joinRoom()], credential: login.credential)
+        let media = try #require(fixture.medias.first)
+        fixture.call.toggleMute()
+        try await eventually { media.microphoneEnabled && !fixture.call.isChangingMicrophone }
+        fixture.fallback = (false, .seconds(10))
+        let first = Task { try await fixture.call.startJoin(room: joinRoom()) }
+        try await eventually { fixture.call.normalJoinConfirmation != nil }
+        let previous = try #require(fixture.call.normalJoinConfirmation)
+        fixture.call.resolveNormalJoin(previous, join: false)
+        await #expect(throws: CancellationError.self) { try await first.value }
+        #expect(fixture.call.currentRoomID == "friends" && media.microphoneEnabled && fixture.cleanups.isEmpty)
+
+        let second = Task { try await fixture.call.startJoin(room: joinRoom()) }
+        try await eventually { fixture.call.normalJoinConfirmation != nil }
+        let current = try #require(fixture.call.normalJoinConfirmation)
+        fixture.call.resolveNormalJoin(previous, join: true)
+        fixture.call.resolveNormalJoin(previous, join: false)
+        #expect(fixture.call.normalJoinConfirmation == current && fixture.committed.count == 1)
+        fixture.call.resolveNormalJoin(current, join: true)
+        try await second.value
+        #expect(fixture.call.currentRoomID == "room-next" && fixture.committed.count == 2)
+        await fixture.call.shutdown()
+    }
+
+    @Test func expiredOrdinaryJoinClosesConfirmationWithoutJoining() async throws {
+        let fixture = CallFixture()
+        fixture.fallback = (false, .milliseconds(100))
+        await #expect(throws: ClientFailure(.joinWaitExpired)) { try await fixture.start() }
+        #expect(fixture.call.normalJoinConfirmation == nil && fixture.committed.isEmpty && !fixture.call.hasPendingWork)
     }
 
     @Test func oldCallFailureCannotCancelTheNextRoomsAdmission() async throws {
@@ -1619,7 +1720,7 @@ private final class RealGroupCallAPI: CallRoomAPI {
     func joinSequence(for login: ClientSession) async throws -> Int64 { sequence }
     func freshMediaToken(_ admission: RoomAdmission) async throws -> String { "synthetic-fresh-token" }
     @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
+                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
         self.sequence = sequence
         let entry = "entry_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var request = URLRequest(url: endpoint.appendingPathComponent("test/admission")); request.httpMethod = "POST"
@@ -1961,8 +2062,29 @@ private final class EmptyIdentityURLProtocol: URLProtocol, @unchecked Sendable {
 #endif
 
 #if os(iOS) && !SWIFT_PACKAGE
-@MainActor
+@Suite(.serialized) @MainActor
 struct IOSRoomControlLayoutTests {
+    @Test func ordinaryJoinSheetClosesWhenTheRequestEnds() async throws {
+        let fixture = CallFixture(), call = try #require(fixture.call)
+        call.setClientSession(try callLogin())
+        fixture.fallback = (false, .seconds(15))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: Color.clear.modifier(RoomJoinPresentation(call: call)))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { call.leave(); window.isHidden = true; previous?.makeKey() }
+        let joining = Task { try await call.startJoin(room: joinRoom(occupied: true)) }
+        try await eventually { host.presentedViewController?.viewIfLoaded?.window != nil }
+        #expect(call.normalJoinConfirmation?.roomName == "Next")
+        #expect(fixture.committed.isEmpty)
+        call.setMaintenance(true)
+        await #expect(throws: CancellationError.self) { try await joining.value }
+        try await eventually { host.presentedViewController == nil }
+        #expect(fixture.committed.isEmpty)
+    }
+
     @Test func bluetoothNamesFitTheSameControlBarAsTheBuiltInRoutes() async throws {
         let hardware = TestCallAudioHardware()
         hardware.device.supportsReceiver = true
@@ -1996,6 +2118,181 @@ struct IOSRoomControlLayoutTests {
 #if os(macOS) && !SWIFT_PACKAGE
 @Suite(.serialized) @MainActor
 struct MacRoomControlLayoutTests {
+    private struct TestRoom: View {
+        let call: CallController
+        let directory: RoomDirectory
+        let showAudioSettings: () -> Void
+        @State private var settingsPresented = false
+
+        var body: some View {
+            MacClientView(call: call, directory: directory, settingsPresented: $settingsPresented,
+                          memberID: "local", memberName: "Mira", logout: {}, showAudioSettings: showAudioSettings)
+                .modifier(MacSettingsOverlay(isPresented: $settingsPresented))
+        }
+    }
+
+    // SwiftUI button nodes expose the AppKit accessibility selectors without
+    // adopting the full NSAccessibilityProtocol used by AppKit controls.
+    private func controls(in window: NSWindow) -> [String: AnyObject] {
+        guard let host = window.contentView else { return [:] }
+        host.layoutSubtreeIfNeeded()
+        var pending: [AnyObject] = [host, window]
+        var result: [String: AnyObject] = [:]
+        var seen = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+            if let id = node.accessibilityIdentifier?() { result[id] = node }
+            pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
+        }
+        return result
+    }
+
+    @Test(arguments: [AppLanguage.simplifiedChinese, .english])
+    func passwordSheetHandsOffToOrdinaryJoinConfirmation(_ language: AppLanguage) async throws {
+        let fixture = CallFixture(), call = try #require(fixture.call)
+        call.setClientSession(try callLogin())
+        fixture.fallback = (false, .seconds(15))
+        let name = language == .english ? "Next 100% 🎧" : "朋友客厅"
+        let page = CallControlsView(call: call, room: joinRoom(name: name, locked: true), showAudioSettings: {})
+            .modifier(RoomJoinPresentation(call: call))
+            .environment(\.locale, language.locale)
+            .environment(\.accessibilityEnabled, true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: page)
+        window.orderBack(nil)
+        defer { call.leave(); window.orderOut(nil) }
+
+        func press(_ id: String, in window: NSWindow) async throws {
+            try await eventually { controls(in: window)[id] != nil }
+            let button = try #require(controls(in: window)[id])
+            _ = button.accessibilityPerformPress?()
+        }
+
+        for choice in ["cancel-normal-join", "continue-normal-join"] {
+            try await press("join-call", in: window)
+            try await eventually { window.attachedSheet != nil }
+            let password = try #require(window.attachedSheet)
+            try await press("submit-room-password", in: password)
+            try await eventually { window.attachedSheet != nil && window.attachedSheet !== password }
+            let sheet = try #require(window.attachedSheet)
+            try await eventually { controls(in: sheet)["continue-normal-join"] != nil }
+            let items = controls(in: sheet)
+            let title = items["normal-join-title"]?.accessibilityLabel?()
+            let room: String? = items["normal-join-room"]?.accessibilityValue?()
+            #expect(title == (language == .english ? "Smooth join unavailable this time" : "本次无法平滑入房"))
+            #expect(room?.contains(name) == true)
+            let action = items["continue-normal-join"]?.accessibilityLabel?()
+            #expect(action == (language == .english ? "Join Normally" : "普通入房"))
+            #expect(call.normalJoinConfirmation?.roomName == name && fixture.committed.isEmpty)
+            try await press(choice, in: sheet)
+            try await eventually { window.attachedSheet == nil && call.preparingRoomID == nil }
+        }
+        #expect(fixture.committed.count == 1 && call.currentRoomID == "room-next")
+    }
+
+    @Test func languagePickerIsAnchoredAtTheTrailingEdgeOfItsRow() async throws {
+        let row = LanguagePicker(title: "界面语言", settingsRow: true)
+            .padding(20)
+            .environment(\.accessibilityEnabled, true)
+        let host = NSHostingView(rootView: row)
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 220),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        try await eventually { controls(in: window)["app-language-picker"] != nil }
+        let picker = try #require(controls(in: window)["app-language-picker"])
+        let frame = window.convertFromScreen(try #require(picker.accessibilityFrame?()))
+        #expect(picker.accessibilityRole?() == .popUpButton)
+        #expect(frame.width > 0)
+        #expect(frame.minX > host.bounds.midX)
+    }
+
+    @Test func settingsKeepTheSidebarWidthAndTitleBarInset() async throws {
+        let application = ApplicationSession(dependencies: CallFixture().dependencies())
+        let page = TestRoom(call: application.call, directory: application.directory, showAudioSettings: {})
+            .environment(application)
+            .environment(application.login)
+            .environment(\.accessibilityEnabled, true)
+        let host = NSHostingView(rootView: page)
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.toolbar = NSToolbar()
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        func splitView(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView { return split }
+            return view.subviews.lazy.compactMap { splitView(in: $0) }.first
+        }
+
+        try await eventually { controls(in: window)["client-settings"] != nil }
+        let split = try #require(splitView(in: host))
+        let sidebar = try #require(split.arrangedSubviews.first)
+        let width = sidebar.frame.width
+        let top = split.safeAreaInsets.top
+        #expect(abs(width - 252) <= 1)
+        #expect(top > 0)
+
+        for (button, next) in [("client-settings", "close-mac-settings"), ("close-mac-settings", "client-settings")] {
+            let control = try #require(controls(in: window)[button])
+            _ = control.accessibilityPerformPress?()
+            try await eventually { controls(in: window)[next] != nil }
+            #expect(split.safeAreaInsets.top == top)
+            #expect(sidebar.frame.width == width)
+        }
+    }
+
+    @Test func reopeningMainWindowRestoresTheOngoingCallAndDraft() async throws {
+        #expect(!ChirpAppDelegate().applicationShouldTerminateAfterLastWindowClosed(NSApp))
+        let fixture = CallFixture()
+        let application = ApplicationSession(dependencies: fixture.dependencies())
+        let call = application.call
+        defer { call.leave() }
+        let login = try callLogin()
+        call.setClientSession(login)
+        application.directory.reset(for: login)
+        let room = RoomOverview(roomID: "friends", displayName: "Friends", description: "Chat", keyProtocol: VoiceRooms.keyProtocol,
+                                maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: false)
+        application.directory.apply([.loading(id: "lobby"), room], credential: login.credential)
+        try await call.startJoin(room: room)
+        try await eventually { call.isConnected }
+        let entryID = try #require(call.chat.admission?.entryID)
+        call.setChatDraft("Keep this draft", entryID: entryID)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        func showRoom() {
+            let page = TestRoom(call: call, directory: application.directory, showAudioSettings: {})
+                .environment(application)
+                .environment(application.login)
+                .environment(\.accessibilityEnabled, true)
+            let host = NSHostingView(rootView: page)
+            host.sizingOptions = []
+            window.contentView = host
+            window.orderBack(nil)
+        }
+
+        showRoom()
+        try await eventually { controls(in: window)["leave-call"] != nil }
+        window.close()
+        window.contentView = nil
+        #expect(call.isConnected && !window.isVisible)
+
+        showRoom()
+        try await eventually { controls(in: window)["leave-call"] != nil }
+        #expect(application.directory.defaultRoomID != call.currentRoomID)
+        #expect(call.chat.admission?.entryID == entryID && call.chat.draft == "Keep this draft")
+        #expect(fixture.medias.count == 1 && fixture.medias.first?.stopCount == 0)
+    }
+
     @Test(arguments: [AppLanguage.simplifiedChinese, .english])
     func controlsStayCenteredInTheVisibleRoom(_ language: AppLanguage) async throws {
         let suiteName = "ChirpRoomControlTests.\(UUID().uuidString)"
@@ -2011,9 +2308,11 @@ struct MacRoomControlLayoutTests {
         let room = RoomOverview(roomID: "friends", displayName: "朋友客厅", description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol,
                                 maxParticipants: 0, participants: [], mediaStatus: "available", passwordRequired: false)
         directory.apply([room], credential: login.credential)
+        let application = ApplicationSession(dependencies: fixture.dependencies())
         var openedSettings = false
-        let page = MacClientView(call: call, directory: directory, memberID: "local", memberName: "Mira",
-                                 logout: {}, showAudioSettings: { openedSettings = true })
+        let page = TestRoom(call: call, directory: directory, showAudioSettings: { openedSettings = true })
+            .environment(application)
+            .environment(application.login)
             .environment(\.locale, language.locale)
             .environment(\.accessibilityEnabled, true)
         let host = NSHostingView(rootView: page)
@@ -2025,20 +2324,7 @@ struct MacRoomControlLayoutTests {
         window.orderBack(nil)
         defer { window.orderOut(nil) }
 
-        // SwiftUI button nodes expose the AppKit accessibility selectors without
-        // adopting the full NSAccessibilityProtocol used by AppKit controls.
-        func elements() -> [String: AnyObject] {
-            host.layoutSubtreeIfNeeded()
-            var pending: [AnyObject] = [host, window]
-            var result: [String: AnyObject] = [:]
-            var seen = Set<ObjectIdentifier>()
-            while let node = pending.popLast() {
-                guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
-                if let id = node.accessibilityIdentifier?() { result[id] = node }
-                pending += (node.accessibilityChildren?() ?? []).map { $0 as AnyObject }
-            }
-            return result
-        }
+        func elements() -> [String: AnyObject] { controls(in: window) }
 
         let ids = ["toggle-microphone", "toggle-call-listening", "audio-preset-settings", "leave-call"]
         func frame(_ id: String, in controls: [String: AnyObject]) throws -> NSRect {
@@ -2070,6 +2356,21 @@ struct MacRoomControlLayoutTests {
         _ = try centeredFrames(["join-call"])
         try press("join-call")
         try await eventually { call.isConnected && elements()["leave-call"] != nil }
+        let entryID = try #require(call.chat.admission?.entryID)
+        call.setChatDraft("Keep this draft", entryID: entryID)
+        try press("client-settings")
+        try await eventually { elements()["close-mac-settings"] != nil }
+        let settings = elements()
+        #expect(window.attachedSheet == nil)
+        #expect(settings["leave-call"] == nil)
+        let panel = try frame("mac-settings-overlay", in: settings)
+        #expect(abs(panel.midX - host.bounds.midX) <= 1)
+        #expect(panel.contains(try frame("close-mac-settings", in: settings)))
+        try press("close-mac-settings")
+        try await eventually { elements()["mac-settings-overlay"] == nil && elements()["leave-call"] != nil }
+        #expect(call.isConnected && call.chat.admission?.entryID == entryID)
+        #expect(call.chat.draft == "Keep this draft")
+
         let initial = try centeredFrames(ids)
         for width: CGFloat in [900, 1120, 1280, 1520, 900] {
             window.setContentSize(NSSize(width: width, height: 720))
@@ -2115,6 +2416,7 @@ struct MacRoomControlLayoutTests {
     }
     struct Fixture: Decodable {
         let url: URL, authorization_key: String, production_flow: Device, production_peer: Device, production_guest: Device
+        let maintenance_path: String
     }
     let path = try #require(ProcessInfo.processInfo.environment["CHIRP_SMOOTH_JOIN_FIXTURE"])
     let config = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
@@ -2132,12 +2434,12 @@ struct MacRoomControlLayoutTests {
         let requests = try JSONDecoder().decode([String: [Int]].self, from: data)
         return requests[fault + "POST " + actionPath + " " + operation]?.count ?? 0
     }
-    func waitForHeldPrepare(_ expected: Int) async throws {
-        let timeout = ContinuousClock.now.advanced(by: .seconds(3))
-        while try await count("admit_prepare", fault: "hold_ack ") < expected && ContinuousClock.now < timeout {
+    func waitForHeldReply(_ expected: Int, operation: String = "admit_prepare") async throws {
+        let timeout = ContinuousClock.now.advanced(by: .seconds(12))
+        while try await count(operation, fault: "hold_ack ") < expected && ContinuousClock.now < timeout {
             try await Task.sleep(for: .milliseconds(15))
         }
-        try #require(try await count("admit_prepare", fault: "hold_ack ") == expected)
+        try #require(try await count(operation, fault: "hold_ack ") == expected)
     }
     var peers: [CallFixture] = []
     defer { for peer in peers { peer.call.leave(); peer.call.roomIdentity?.social.reset(for: nil) } }
@@ -2178,16 +2480,28 @@ struct MacRoomControlLayoutTests {
         }
     }
     let a = peers[0], b = peers[1], c = peers[2]
-    try await a.active(roomID)
+    let apiC = APIClient(baseURL: config.url, credential: config.production_guest.credential)
+    defer { apiC.close() }
+    try await a.confirmOrdinaryJoin(roomID)
+    try await waitUntil("first participant") { a.call.isConnected }
     let micA = try #require(a.medias.first)
     a.call.toggleMute(); try await waitUntil("A speaks") { micA.microphoneEnabled && !a.call.isChangingMicrophone }
     let initialPauses = micA.suspensions
     try await fault("hold_ack", operation: "admit_prepare")
     let firstApplicant = Task { try await c.start(roomID) }
-    try await waitForHeldPrepare(1)
-    let waitingApplicant = Task { try await b.start(roomID) }
-    try await waitUntil("second applicant waits outside") { b.call.preparationStatus == "正在等待其他成员完成入房" }
+    try await waitForHeldReply(1)
+    func queued() -> Bool {
+        if case .queued(1, _) = b.call.preparationProgress { return true }
+        return false
+    }
+    let cancelled = Task { try await b.start(roomID) }
+    try await waitUntil("second applicant waits outside") { queued() }
     #expect(!b.call.hasSession && !c.call.hasSession && a.call.members.count == 1 && micA.microphoneEnabled)
+    b.call.cancelPreparation()
+    await #expect(throws: CancellationError.self) { try await cancelled.value }
+    #expect(try await count("admit_cancel") >= 1)
+    let waitingApplicant = Task { try await b.start(roomID) }
+    try await waitUntil("applicant rejoins the queue") { queued() }
     c.call.cancelPreparation()
     if case .success = await firstApplicant.result { Issue.record("Cancelled applicant entered the room") }
     try await waitingApplicant.value
@@ -2198,29 +2512,76 @@ struct MacRoomControlLayoutTests {
     let pairKeys = micA.senderKeys, bPauses = micB.suspensions
     // Cancel after the server accepted prepare but before C learns the target generation.
     let oldRoom = config.production_guest.locked_room_id
-    try await c.call.startJoin(room: .loading(id: oldRoom), password: config.production_guest.room_password)
+    try await c.confirmOrdinaryJoin(oldRoom, password: config.production_guest.room_password)
     try await waitUntil("C's original room") { c.call.isConnected }
     let originalMic = try #require(c.medias.last)
     c.call.toggleMute(); try await waitUntil("C speaks in the original room") { originalMic.microphoneEnabled && !c.call.isChangingMicrophone }
-    try await fault("hold_ack", operation: "admit_prepare")
+    try await fault("queue_full", operation: "admit_prepare")
+    let full = Task { try await c.start(roomID) }
+    try await waitUntil("queue full backoff") {
+        if case .full = c.call.preparationProgress { return true }
+        return false
+    }
+    c.call.cancelPreparation()
+    await #expect(throws: CancellationError.self) { try await full.value }
+    let oldEntry = try #require(c.call.chat.admission)
+    try await fault("queue_full", operation: "admit_prepare")
+    let retryStart = ContinuousClock.now
     let pending = Task { try await c.start(roomID) }
-    try await waitForHeldPrepare(2)
+    try await waitUntil("second backoff before retry") {
+        if case .full = c.call.preparationProgress { return true }
+        return false
+    }
+    try await fault("hold_ack", operation: "admit_prepare")
+    try await waitForHeldReply(2)
+    #expect(retryStart.duration(to: .now) >= .seconds(1))
     #expect(c.call.currentRoomID == oldRoom && c.call.isConnected && c.call.preparingRoomID == roomID && originalMic.microphoneEnabled)
     #expect(a.call.members.count == 2 && b.call.members.count == 2 && a.call.isConnected && b.call.isConnected)
     c.call.cancelPreparation()
     if case .success = await pending.result { Issue.record("Cancelled room reservation completed") }
     try #require(c.call.currentRoomID == oldRoom && c.call.preparingRoomID == nil && originalMic.microphoneEnabled)
+    var refreshes = 0
+    c.call.refreshDirectory = { refreshes += 1 }
+    try await fault("hold_ack", operation: "admit_prepare")
+    let expired = Task { try await c.start(roomID) }
+    try await waitForHeldReply(3)
+    let firstWindow = try await setFixtureMaintenance(config.url, path: config.maintenance_path, revision: 0, minutes: 1)
+    do {
+        try await expired.value
+        Issue.record("A reservation revoked by maintenance succeeded")
+    } catch {
+        #expect(ClientFailure.capture(error).code == ClientErrorCode.admissionExpired.rawValue)
+    }
+    #expect(refreshes == 1 && c.call.chat.admission == oldEntry && originalMic.microphoneEnabled)
+    do {
+        try await c.start(roomID)
+        Issue.record("A stale directory allowed a new join during maintenance")
+    } catch {
+        #expect(ClientFailure.capture(error).code == ClientErrorCode.maintenanceActive.rawValue)
+    }
+    #expect(c.call.maintenanceActive && refreshes == 2 && originalMic.microphoneEnabled)
+    await #expect(throws: ClientFailure(.maintenanceActive)) { try await c.start(roomID) }
+    #expect(try await apiC.state().maintenance == firstWindow)
+    #expect(try await apiC.diagnostics().diagnostics.admission?.entryID == oldEntry.entryID)
+    let resumed = try await setFixtureMaintenance(config.url, path: config.maintenance_path, revision: firstWindow.revision, minutes: 0)
+    c.call.setMaintenance(resumed.active)
+    #expect(c.call.preparingRoomID == nil && c.call.chat.admission == oldEntry)
     // The fixture's scheduled rotation is already staged for A and B when C retries.
     try await waitUntil("pair's scheduled keys are staged") { micA.preparedRotations > 0 && micB.preparedRotations > 0 }
     try #require(micA.switchedRotations == 0 && micB.switchedRotations == 0)
     try await fault("lost_ack", operation: "admit_prepare")
-    try await fault("lost_ack", operation: "admit_commit")
-    try await c.start(roomID)
+    // Start maintenance between the actual commit and recovery of the lost reply.
+    try await fault("hold_ack", operation: "admit_commit")
+    let committing = Task { try await c.start(roomID) }
+    try await waitForHeldReply(1, operation: "admit_commit")
+    let window = try await setFixtureMaintenance(config.url, path: config.maintenance_path, revision: resumed.revision, minutes: 1)
+    for peer in peers { peer.call.setMaintenance(window.active) }
+    try await committing.value
     try await waitUntil("three-member cutover") { peers.allSatisfy { $0.call.isConnected && $0.call.members.count == 3 } }
     let micC = try #require(c.medias.last)
     #expect(micC !== originalMic)
     #expect(try await count("admit_prepare", fault: "lost_ack ") == 1)
-    #expect(try await count("admit_commit", fault: "lost_ack ") == 1)
+    #expect(try await count("admit_commit", fault: "hold_ack ") == 1)
     // B started on slot 1. A pair rotation that entered switching before prepare must finish first.
     let firstSlot = Int32(micB.rotationsAtHandoff % 2)
     #expect(micA.handoffs == [1, firstSlot])
@@ -2233,9 +2594,10 @@ struct MacRoomControlLayoutTests {
         [micA, micB, micC].allSatisfy { $0.switchedRotations > $0.rotationsAtHandoff && $0.activeSlot == (firstSlot ^ 1) }
     }
     let admissionC = try #require(c.call.chat.admission)
-    let apiC = APIClient(baseURL: config.url, credential: config.production_guest.credential)
-    defer { apiC.close() }
+    #expect(try await apiC.diagnostics().diagnostics.admission?.entryID == admissionC.entryID)
     #expect(try await !apiC.freshMediaToken(admissionC).isEmpty)
+    _ = try await setFixtureMaintenance(config.url, path: config.maintenance_path, revision: window.revision, minutes: 0)
+    for peer in peers { peer.call.setMaintenance(false) }
     try #require(c.hardware).send(.takenOverByAnotherApp)
     try await waitUntil("C loses audio") { c.call.phase == .idle }
     #expect(c.call.errorMessage == ClientFailure(.audioTakenOver))
@@ -2246,7 +2608,7 @@ struct MacRoomControlLayoutTests {
     await socialB.change(operation: "untrust", friendID: loginC.member.id, device: deviceC, name: loginC.member.displayName)
     let committed = micA.handoffs.count
     let packages = try await count("admit_package")
-    try await c.start(roomID)
+    try await c.confirmOrdinaryJoin(roomID)
     try await waitUntil("untrusted entry falls back to SAS") { peers.allSatisfy { $0.call.phase == .verifying && $0.call.isMuted } }
     #expect(micA.handoffs.count == committed && !micA.microphoneEnabled && !micB.microphoneEnabled)
     #expect(try await count("admit_package") == packages)

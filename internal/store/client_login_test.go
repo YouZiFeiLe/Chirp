@@ -91,7 +91,8 @@ func TestClientLoginReplacementExpiryAndLogout(t *testing.T) {
 	if _, err := db.MemberByCredential(ctx, two.Credential); err != nil {
 		t.Fatal("old logout revoked newer login", err)
 	}
-	if err := db.RevokeParticipant(ctx, one.Member.ParticipantIdentity()); err != nil {
+	admin := operationAdminSession(t, db)
+	if _, err := db.RevokeAndTrack(ctx, admin, RevokeLogin, "", one.Member.ParticipantIdentity()); !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatal(err)
 	}
 	if _, err := db.MemberByCredential(ctx, two.Credential); err != nil {
@@ -104,7 +105,7 @@ func TestClientLoginReplacementExpiryAndLogout(t *testing.T) {
 		t.Fatal("20-hour deadline not enforced", err)
 	}
 	three := issue()
-	if err := db.RevokeParticipant(ctx, three.Member.ParticipantIdentity()); err != nil {
+	if _, err := db.RevokeAndTrack(ctx, admin, RevokeLogin, "", three.Member.ParticipantIdentity()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.MemberByCredential(ctx, three.Credential); !errors.Is(err, ErrNotFound) {

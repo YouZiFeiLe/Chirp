@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
@@ -26,12 +27,13 @@ import (
 // serialize writes to the same object, and exclude GC from in-flight IO. Never
 // hold a SQLite write transaction across disk/network IO.
 type AttachmentStorage struct {
-	db        *store.Store
-	root      *os.Root
-	mu        sync.RWMutex
-	writers   [64]sync.Mutex
-	transfers chan struct{}
-	feed      *attachmentFeed
+	db                               *store.Store
+	root                             *os.Root
+	mu                               sync.Mutex
+	inUse                            map[string]attachmentUse
+	transfers                        chan struct{}
+	feed                             *attachmentFeed
+	uploaded, downloaded, busy, full atomic.Uint64
 }
 
 func NewAttachmentStorage(db *store.Store, directory string, protectedPaths ...string) (*AttachmentStorage, error) {
@@ -74,7 +76,7 @@ func NewAttachmentStorage(db *store.Store, directory string, protectedPaths ...s
 	if err != nil {
 		return nil, err
 	}
-	f := &AttachmentStorage{db: db, root: root, transfers: make(chan struct{}, 16), feed: newAttachmentFeed()}
+	f := &AttachmentStorage{db: db, root: root, inUse: make(map[string]attachmentUse), transfers: make(chan struct{}, 16), feed: newAttachmentFeed()}
 	if err = db.ResetAttachmentTransfers(context.Background()); err != nil {
 		root.Close()
 		return nil, err
@@ -85,9 +87,9 @@ func NewAttachmentStorage(db *store.Store, directory string, protectedPaths ...s
 	}
 	return f, nil
 }
+
+// Call after requests have drained and the attachment monitor has stopped.
 func (f *AttachmentStorage) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	return f.root.Close()
 }
 func (f *AttachmentStorage) Monitor(ctx context.Context, logger *slog.Logger) {
@@ -112,18 +114,17 @@ func (f *AttachmentStorage) Monitor(ctx context.Context, logger *slog.Logger) {
 	}
 }
 func (f *AttachmentStorage) reap(ctx context.Context, logger *slog.Logger) error {
-	if err := f.reconcile(ctx); err != nil {
-		return err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	// Even if one transition fails, retry independent orphan removals.
+	reconcileErr := f.reconcile(ctx)
+	return errors.Join(reconcileErr, f.sweep(ctx, logger))
+}
+
+func (f *AttachmentStorage) sweep(ctx context.Context, logger *slog.Logger) error {
 	removed, err := f.db.ReapAttachments(ctx)
 	if err != nil {
 		return err
 	}
-	if len(removed) > 0 {
-		f.feed.notifyAll()
-	}
+	f.feed.notifyRooms(removed)
 	ids, err := f.db.AttachmentIDs(ctx)
 	if err != nil {
 		return err
@@ -137,19 +138,24 @@ func (f *AttachmentStorage) reap(ctx context.Context, logger *slog.Logger) error
 	if err != nil {
 		return err
 	}
-	orphans := 0
+	var failures []error
+	candidates := 0
 	for _, entry := range entries {
-		if !ids[entry.Name()] {
-			if err = f.root.RemoveAll(entry.Name()); err != nil {
-				return err
-			}
-			orphans++
+		if ids[entry.Name()] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		candidates++
+		if err := f.discard(ctx, entry.Name()); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	if len(removed) > 0 || orphans > 0 {
-		logger.Info("Attachment cache reclaimed", "event", "attachment.reclaimed", "expired_attachments", len(removed), "removed_directories", orphans)
+	if len(removed) > 0 || candidates > 0 {
+		logger.Info("Attachment cache swept", "event", "attachment.reclaimed", "expired_attachments", len(removed), "cleanup_candidates", candidates)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m store.Member) {
@@ -165,15 +171,19 @@ func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m stor
 		return
 	}
 	f := s.attachments
-	if !f.mu.TryLock() {
-		s.attachmentBusy(w)
+	if !store.ValidAttachmentID(request.ID) {
+		s.attachmentError(w, r, store.ErrAttachmentInvalid)
 		return
 	}
-	defer f.mu.Unlock()
 	if r.Header.Get("X-Chirp-Entry") != request.EntryID {
 		s.attachmentError(w, r, store.ErrAdmissionChanged)
 		return
 	}
+	if !f.acquire(request.ID, createFile) {
+		s.attachmentBusy(w)
+		return
+	}
+	defer f.release(request.ID, createFile)
 	f.feed.mu.Lock()
 	online := make(map[string]bool, len(request.Recipients))
 	for _, identity := range request.Recipients {
@@ -189,28 +199,57 @@ func (s *Server) createAttachment(w http.ResponseWriter, r *http.Request, m stor
 	if !a.State.Terminal() {
 		err = f.root.Mkdir(a.ID, 0700)
 	}
+	// The catalog reservation is already committed even if mkdir needs a retry.
+	f.feed.notify(a.RoomID)
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		s.internalError(w, r, fmt.Errorf("create attachment directory: %w", err))
 		return
 	}
-	f.feed.notify(a.RoomID)
 	logging.Request(r, s.logger).Info("Attachment created", "event", "attachment.created", "bytes", a.Size, "recipients", len(request.Recipients))
 	httpresponse.JSON(w, 201, attachmentResponse{Attachment: a.PublicState(time.Now()), Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes})
 }
 
 func (s *Server) attachment(w http.ResponseWriter, r *http.Request, m store.Member) {
-	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"))
+	token, roomID, entryID := httprequest.Bearer(r), r.PathValue("room"), r.Header.Get("X-Chirp-Entry")
+	list, err := s.store.AttachmentCatalog(r.Context(), token, m, roomID, entryID, r.PathValue("attachment"))
 	if err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
+	a := list[0]
 	logging.Annotate(r.Context(), "room_id", a.RoomID, "attachment_id", a.ID)
-	digests, err := s.store.AttachmentDigests(r.Context(), a)
+	digests, err := s.store.AttachmentDigests(r.Context(), a.Attachment)
 	if err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
-	httpresponse.JSON(w, 200, attachmentResponse{Attachment: a, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes, Digests: digests})
+	reply := attachmentResponse{Attachment: a.Attachment, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes, Digests: digests, Delivery: a.Delivery}
+	if a.Delivery != nil && a.State.Terminal() {
+		reply.ServerCopy = s.attachments.terminalCopy(a.ID)
+	}
+	if err := s.store.CheckAttachmentReport(r.Context(), token, m, entryID, a.Attachment); err != nil {
+		s.attachmentError(w, r, err)
+		return
+	}
+	httpresponse.JSON(w, 200, reply)
+}
+
+// A terminal database state may precede deferred filesystem cleanup. Observe
+// the staging directory while excluding recreation and never infer local copies.
+func (f *AttachmentStorage) terminalCopy(id string) string {
+	if !f.acquire(id, readFile) {
+		return "unknown"
+	}
+	defer f.release(id, readFile)
+	_, err := f.root.Stat(id)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "removed"
+	case err == nil:
+		return "cleanup_pending"
+	default:
+		return "unknown"
+	}
 }
 
 func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store.Member) {
@@ -226,35 +265,38 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 	case f.transfers <- struct{}{}:
 		defer func() { <-f.transfers }()
 	default:
+		f.full.Add(1)
 		s.attachmentBusy(w)
 		return
 	}
-	if !f.mu.TryRLock() {
-		s.attachmentBusy(w)
+	id := r.PathValue("attachment")
+	if !store.ValidAttachmentID(id) {
+		s.attachmentError(w, r, store.ErrNotFound)
 		return
 	}
-	defer f.mu.RUnlock()
+	access := readFile
 	if r.Method == http.MethodPut {
-		id := r.PathValue("attachment")
-		if !store.ValidAttachmentID(id) {
-			s.attachmentError(w, r, store.ErrNotFound)
-			return
-		}
-		stripe, _ := strconv.ParseUint(id[:2], 16, 8)
-		writer := &f.writers[stripe%uint64(len(f.writers))]
-		if !writer.TryLock() {
-			s.attachmentBusy(w)
-			return
-		}
-		defer writer.Unlock()
+		access = writeFile
 	}
-	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"))
+	held := f.acquire(id, access)
+	if held {
+		defer f.release(id, access)
+	}
+	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), id)
 	if err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
 	if a.State.Terminal() {
 		s.attachmentTerminal(w, a.State)
+		return
+	}
+	if access == writeFile && a.Owner != store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry")) {
+		s.attachmentError(w, r, store.ErrNotFound)
+		return
+	}
+	if !held {
+		s.attachmentBusy(w)
 		return
 	}
 	logging.Annotate(r.Context(), "room_id", a.RoomID, "attachment_id", a.ID, "chunk", index)
@@ -304,10 +346,6 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 		s.writeAttachmentChunk(w, r, m, a, reader, contentRange)
 		return
 	}
-	if a.Owner != store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry")) {
-		s.attachmentError(w, r, store.ErrNotFound)
-		return
-	}
 	if r.ContentLength != length || r.Header.Get("Content-Type") != "application/octet-stream" {
 		s.attachmentError(w, r, store.ErrAttachmentInvalid)
 		return
@@ -328,6 +366,7 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 		_, e1 := io.Copy(oldHash, io.NewSectionReader(file, index*store.AttachmentChunkBytes, length))
 		body := &attachmentUploadBody{Reader: http.MaxBytesReader(w, r.Body, length), controller: http.NewResponseController(w)}
 		n, e2 := io.Copy(newHash, body)
+		f.uploaded.Add(uint64(n))
 		if e1 != nil || e2 != nil || n != length || string(oldHash.Sum(nil)) != string(newHash.Sum(nil)) {
 			s.attachmentError(w, r, store.ErrAttachmentConflict)
 			return
@@ -380,6 +419,7 @@ func (s *Server) attachmentChunk(w http.ResponseWriter, r *http.Request, m store
 	hash := sha256.New()
 	body := &attachmentUploadBody{Reader: http.MaxBytesReader(w, r.Body, length), controller: http.NewResponseController(w)}
 	n, copyErr := io.CopyBuffer(io.MultiWriter(file, hash), body, make([]byte, 32*1024))
+	s.attachments.uploaded.Add(uint64(n))
 	if copyErr == nil {
 		copyErr = file.Sync()
 	}
@@ -492,6 +532,7 @@ func (s *Server) writeAttachmentChunk(w http.ResponseWriter, r *http.Request, m 
 		}
 		_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		n, err := w.Write(block)
+		s.attachments.downloaded.Add(uint64(n))
 		if err != nil || n != len(block) {
 			return
 		}
@@ -516,6 +557,8 @@ func (b *attachmentUploadBody) Read(p []byte) (int, error) {
 
 func (s *Server) attachmentError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, store.ErrMaintenance):
+		maintenanceError(w)
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrAdmissionChanged):
 		httpresponse.Error(w, 404, "ATTACHMENT_UNAVAILABLE", "附件已失效或不属于本次入房")
 	case errors.Is(err, store.ErrAttachmentInvalid):
@@ -530,6 +573,7 @@ func (s *Server) attachmentError(w http.ResponseWriter, r *http.Request, err err
 }
 
 func (s *Server) attachmentBusy(w http.ResponseWriter) {
+	s.attachments.busy.Add(1)
 	w.Header().Set("Retry-After", "1")
 	httpresponse.Error(w, 429, "ATTACHMENT_BUSY", "附件传输繁忙，请稍后重试")
 }

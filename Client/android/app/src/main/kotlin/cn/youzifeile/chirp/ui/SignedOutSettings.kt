@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -18,19 +19,33 @@ import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.SavedIdentity
 
 @Composable
-internal fun SignedOutSettings(activity: ComponentActivity, state: MainState, model: MainViewModel, back: () -> Unit) {
-    var logs by rememberSaveable { mutableStateOf(false) }
-    if (logs) {
-        androidx.activity.compose.BackHandler { logs = false }
-        LogSettings(activity) { logs = false }
+internal fun SignedOutSettings(
+    activity: ComponentActivity,
+    state: MainState,
+    model: MainViewModel,
+    back: () -> Unit,
+    onLogs: (() -> Unit)? = null,
+) {
+    var localLogs by rememberSaveable { mutableStateOf(false) }
+    if (onLogs == null && localLogs) {
+        androidx.activity.compose.BackHandler { localLogs = false }
+        LogSettings(activity) { localLogs = false }
         return
     }
     LogScreen(LogEvent.settings)
     SettingsPage(stringResource(R.string.security_settings), back) {
         SettingsGroup(stringResource(R.string.preferences)) {
+            SettingSwitchRow(
+                R.drawable.ic_palette,
+                stringResource(R.string.dynamic_color),
+                stringResource(R.string.dynamic_color_detail),
+                state.dynamicColor,
+                model::setDynamicColor,
+            )
+            SettingsDivider()
             LanguageSetting(activity)
             SettingsDivider()
-            LogSettingsRow { logs = true }
+            LogSettingsRow { if (onLogs != null) onLogs() else localLogs = true }
         }
         SettingsGroup(stringResource(R.string.device_security)) {
             key(state.selectedIdentity?.scope) { DeviceAuthorization(activity, model, state) }
@@ -73,10 +88,12 @@ internal fun SavedIdentitySettings(state: MainState, onSelect: (SavedIdentity?) 
         TextButton({ lookup = !lookup }) { Text(stringResource(R.string.parity_find_identity)) }
         if (lookup) {
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), singleLine = true,
+                shape = MaterialTheme.shapes.medium,
                 label = { Text(stringResource(R.string.parity_identity_origin)) })
             OutlinedTextField(account, { account = it }, Modifier.fillMaxWidth(), singleLine = true,
+                shape = MaterialTheme.shapes.medium,
                 label = { Text(stringResource(R.string.parity_account_id)) })
-            Button({ onFind(address.trim(), account.trim()) }, enabled = address.isNotBlank() && account.isNotBlank()) {
+            Button({ onFind(address.trim(), account.trim()) }, enabled = address.isNotBlank() && account.isNotBlank(), shape = CircleShape) {
                 Text(stringResource(R.string.parity_select_identity))
             }
         }

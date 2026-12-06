@@ -175,6 +175,7 @@ internal fun PasswordField(
     OutlinedSecureTextField(
         state, modifier.fillMaxWidth(),
         enabled = enabled, isError = isError,
+        shape = MaterialTheme.shapes.medium,
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Password,
             imeAction = imeAction,

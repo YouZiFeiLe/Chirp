@@ -15,6 +15,9 @@ func (s *Store) ReserveRoom(ctx context.Context, m Member, room string, seq, rev
 		return a, err
 	}
 	defer tx.Rollback()
+	if err := allowNewWork(ctx, tx); err != nil {
+		return a, err
+	}
 	now := time.Now().Unix()
 	var deadline, current, password int64
 	err = tx.QueryRowContext(ctx, "SELECT m.credential_expires_at,m.room_join_sequence,r.password_revision FROM members m,room_settings r WHERE m.id=? AND m.login_id=? AND m.enabled=1 AND m.credential_expires_at>? AND r.room_id=? AND r.deleted=0", m.ID, m.LoginID, now, room).Scan(&deadline, &current, &password)
@@ -70,6 +73,9 @@ func (s *Store) CommitReservation(ctx context.Context, room string, m Member, en
 		return err
 	}
 	defer tx.Rollback()
+	if err := allowNewWork(ctx, tx); err != nil {
+		return err
+	}
 	var sequence, expires int64
 	err = tx.QueryRowContext(ctx, "SELECT q.join_sequence,MIN(m.credential_expires_at,unixepoch()+?)"+validReservation, int64(AdmissionTTL/time.Second), room, m.ID, m.LoginID, entry).Scan(&sequence, &expires)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -5,6 +5,7 @@ import android.os.SystemClock
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.MainActivity
+import cn.youzifeile.chirp.data.JoinProgress
 import cn.youzifeile.chirp.data.RoomInfo
 import cn.youzifeile.chirp.data.obj
 import cn.youzifeile.chirp.data.text
@@ -137,6 +138,16 @@ class RoomStartupLatencyTest {
                     }.minBy { sample -> sample.first }
                     check(input.readLine() == "solo")
                     val start = join(target)
+                    // The first pair has not established mutual trust yet.
+                    // Subsequent timed admissions must proceed without a prompt.
+                    if (round == 0) {
+                        val state = runBlocking {
+                            withTimeout(30_000) {
+                                model.state.first { it.joinProgress == JoinProgress.ConfirmFallback || it.preparingRoom == null }
+                            }
+                        }
+                        if (state.joinProgress == JoinProgress.ConfirmFallback) activity.runOnUiThread { model.acceptFallback() }
+                    }
                     await("admission") { s -> s.entryID != null }
                     val admitted = SystemClock.elapsedRealtime()
                     val peer = peer()

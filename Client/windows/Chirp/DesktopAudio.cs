@@ -72,7 +72,9 @@ public sealed partial class MainPage
     private async Task RefreshNetwork()
     {
         if (member is null) return;
-        await Rpc("networkRestored"); if (directoryActive) await Refresh();
+        InvalidateDiagnostics();
+        await Rpc("networkRestored");
+        if (directoryActive) { RefreshDiagnostics(); await Refresh(); }
     }
     private async Task SuspendAudio()
     {
@@ -108,7 +110,7 @@ public sealed partial class MainPage
         nextPlaybackCheck = AudioService.Now + 1000;
         try { audio.OpenOutput(); }
         catch (Exception ex) when (ex is COMException or IOException or InvalidOperationException)
-        { nextPlaybackCheck += 4000; App.Shell.Page.ShowError(ex); }
+        { nextPlaybackCheck += 4000; ShowError(ex); }
     }
     internal async Task StopAudioRoutesAsync()
     {
@@ -171,7 +173,7 @@ public sealed partial class MainPage
     {
         LogUI("captureFailed", outcome: "failed");
         if (closed || routeSuspended) return;
-        if (audio.TestBusy) { audio.CancelTest(); App.Shell.Page.ShowError(message); return; }
+        if (audio.TestBusy) { audio.CancelTest(); ShowError(message); return; }
         try
         {
             var old = resolvedInput; RefreshRoutes();
@@ -189,7 +191,7 @@ public sealed partial class MainPage
             captureFailedEntry = entry;
             _ = Run(async () => { if (ownEntry == entry) await Rpc("mute", new { enabled = true, entry }); });
         }
-        App.Shell.Page.ShowError(message);
+        ShowError(message);
     }
 
     private static readonly List<(bool Joined, long Deadline)> cues = new();

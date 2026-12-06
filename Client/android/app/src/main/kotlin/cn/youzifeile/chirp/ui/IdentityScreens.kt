@@ -2,24 +2,33 @@ package cn.youzifeile.chirp.ui
 
 import cn.youzifeile.chirp.data.LogEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
@@ -31,8 +40,10 @@ import kotlinx.coroutines.launch
 @Composable internal fun ResetLocal(model: MainViewModel, resetting: Boolean) {
     var confirm by remember { mutableStateOf(false) }
     if (resetting) {
-        Text(stringResource(R.string.reset_in_progress))
-        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.reset_in_progress))
+            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
+        }
         return
     }
     SettingRow(R.drawable.ic_notice, stringResource(R.string.reset_local), stringResource(R.string.local_reset_hint),
@@ -68,20 +79,60 @@ import kotlinx.coroutines.launch
 }
 
 @Composable private fun FingerprintText(fingerprint: String) {
-    SelectionContainer { Text(fingerprint, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)) }
+    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surface) {
+        SelectionContainer {
+            Text(
+                fingerprint,
+                Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            )
+        }
+    }
 }
+
 internal fun displayTime(ms: Long) = DateFormat.getDateTimeInstance().format(Date(ms))
 
-@Composable internal fun FriendsScreen(state: MainState, model: MainViewModel, friend: Friend?, onSelect: (String?) -> Unit) {
-    LogScreen(if (friend == null) LogEvent.friends else LogEvent.friendDetails, friend?.root)
-    var change by remember { mutableStateOf<SocialChange?>(null) }
+@Composable
+internal fun FriendsScreen(state: MainState, model: MainViewModel, friend: Friend?, onSelect: (String?) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     BackHandler(enabled = friend != null) { onSelect(null) }
     if (friend == null) {
+        LogScreen(LogEvent.friends)
         FormPane { FriendDirectory(state, model, query, onQuery = { query = it }, onSelect = onSelect) }
-    } else SettingsPage(friend.name, { onSelect(null) }) {
-        if (state.identity.bans.any { it.blocks(friend.id, friend.root) }) Notice(stringResource(R.string.ban_account), isError = true)
-        SettingsDescription(stringResource(R.string.friend_private_status))
+    } else {
+        FriendDetailScreen(state, model, friend, back = { onSelect(null) })
+    }
+}
+
+@Composable
+internal fun FriendDetailScreen(state: MainState, model: MainViewModel, friend: Friend, back: (() -> Unit)?) {
+    LogScreen(LogEvent.friendDetails, friend.root)
+    var change by remember(friend.root) { mutableStateOf<SocialChange?>(null) }
+    val colors = MaterialTheme.colorScheme
+    SettingsPage(friend.name, back) {
+        if (state.identity.bans.any { it.blocks(friend.id, friend.root) }) {
+            Notice(stringResource(R.string.ban_account), isError = true)
+        }
+        Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow) {
+            Row(
+                Modifier.fillMaxWidth().padding(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Avatar(
+                    friend.id,
+                    friend.name,
+                    state.directory?.members?.find { it.id == friend.id },
+                    model::avatar,
+                    size = 54.dp,
+                    padded = false,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(friend.name, style = MaterialTheme.typography.titleLarge)
+                    SettingsDescription(stringResource(R.string.friend_private_status))
+                }
+            }
+        }
         SettingsGroup(stringResource(R.string.friend_manage_title)) {
             key(friend.root) {
                 SettingsDisclosure(R.drawable.ic_account, stringResource(R.string.parity_account_fingerprint), friend.id) {
@@ -96,33 +147,53 @@ internal fun displayTime(ms: Long) = DateFormat.getDateTimeInstance().format(Dat
                 SettingsDivider()
                 val revoked = state.identity.bans.any { it.blocks(friend.id, friend.root, device) }
                 val fingerprint = remember(device) { sha256(device.base64Bytes(32)).toHexString() }
-                SettingsDisclosure(R.drawable.ic_key, stringResource(if (revoked) R.string.device_revoked else R.string.trust_saved),
-                    fingerprint.take(12).chunked(4).joinToString(" "), summaryColor = if (revoked) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant) {
+                SettingsDisclosure(
+                    R.drawable.ic_key,
+                    stringResource(if (revoked) R.string.device_revoked else R.string.trust_saved),
+                    fingerprint.take(12).chunked(4).joinToString(" "),
+                    summaryColor = if (revoked) colors.error else colors.onSurfaceVariant,
+                ) {
                     Text(stringResource(R.string.verification_device_fp), style = MaterialTheme.typography.labelLarge)
                     FingerprintText(fingerprint)
                     TextButton({ change = SocialChange("untrust", friend.id, friend.root, device, friend.name) }) {
-                        Text(stringResource(R.string.untrust_device), color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.untrust_device), color = colors.error)
                     }
                 }
             }
         }
         SettingsGroup {
-            SettingRow(R.drawable.ic_group, stringResource(R.string.remove_friend), destructive = true,
-                onClick = { change = SocialChange("remove_friend", friend.id, friend.root, "", friend.name) })
+            SettingRow(
+                R.drawable.ic_group,
+                stringResource(R.string.remove_friend),
+                destructive = true,
+                onClick = { change = SocialChange("remove_friend", friend.id, friend.root, "", friend.name) },
+            )
         }
         IdentityStatus(state, model)
     }
     change?.let { event ->
         val actionLabel = if (event.operation == "untrust") R.string.untrust_device else R.string.friend_remove_all
-        ConfirmDestructiveAction(actionLabel, stringResource(R.string.friend_sync_warning), actionLabel,
-            close = { change = null }, action = { model.accountAction { it.change(event) } }, icon = R.drawable.ic_group)
+        ConfirmDestructiveAction(
+            actionLabel,
+            stringResource(R.string.friend_sync_warning),
+            actionLabel,
+            close = { change = null },
+            action = { model.accountAction { it.change(event) } },
+            icon = R.drawable.ic_group,
+        )
     }
 }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FriendDirectory(state: MainState, model: MainViewModel, query: String,
-    onQuery: (String) -> Unit, onSelect: (String) -> Unit) {
+internal fun FriendDirectory(
+    state: MainState,
+    model: MainViewModel,
+    query: String,
+    onQuery: (String) -> Unit,
+    onSelect: (String) -> Unit,
+    selectedRoot: String? = null,
+) {
     val friends = state.identity.friends
     val search = query.trim()
     val matches = remember(friends, search) {
@@ -130,64 +201,168 @@ private fun FriendDirectory(state: MainState, model: MainViewModel, query: Strin
     }
     val bar = TopAppBarDefaults.pinnedScrollBehavior()
     val focus = LocalFocusManager.current
-    Scaffold(Modifier.nestedScroll(bar.nestedScrollConnection),
-        topBar = { ScreenBar(stringResource(R.string.friends), scrollBehavior = bar) }) { insets ->
-        Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding(), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(Modifier.widthIn(max = 640.dp).fillMaxSize(), contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val colors = MaterialTheme.colorScheme
+    Scaffold(
+        Modifier.nestedScroll(bar.nestedScrollConnection),
+        topBar = {
+            ScreenBar(stringResource(R.string.friends), scrollBehavior = bar) {
+                TextButton(
+                    onClick = { model.accountAction { it.refresh() } },
+                    enabled = !state.identity.refreshing,
+                ) {
+                    Text(stringResource(R.string.identity_sync))
+                }
+            }
+        },
+    ) { insets ->
+        PullToRefreshBox(
+            isRefreshing = state.identity.refreshing,
+            onRefresh = { model.accountAction { it.refresh() } },
+            modifier = Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding(),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            LazyColumn(
+                Modifier.widthIn(max = 640.dp).fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 if (friends.isNotEmpty()) {
                     item {
                         val hint = stringResource(R.string.friends_search)
-                        TextField(query, onQuery, Modifier.fillMaxWidth(), singleLine = true,
-                            label = { Text(hint) }, leadingIcon = { Glyph(R.drawable.ic_search) },
+                        TextField(
+                            query,
+                            onQuery,
+                            Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            placeholder = { Text(hint, color = colors.onSurfaceVariant) },
+                            leadingIcon = { Glyph(R.drawable.ic_search, tint = colors.onSurfaceVariant) },
                             trailingIcon = if (query.isEmpty()) null else ({
-                                IconButton({ onQuery("") }) { Glyph(R.drawable.ic_close, label = stringResource(R.string.clear_search)) }
-                            }), shape = MaterialTheme.shapes.extraLarge,
-                            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+                                IconButton({ onQuery("") }) {
+                                    Glyph(R.drawable.ic_close, label = stringResource(R.string.clear_search))
+                                }
+                            }),
+                            shape = CircleShape,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = colors.surfaceContainerHigh,
+                                unfocusedContainerColor = colors.surfaceContainerHigh,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                            ),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }))
+                            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                        )
                     }
                     if (state.identity.synced) item {
-                        Text(stringResource(R.string.friends_total, matches.size), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        SectionHeading(
+                            stringResource(R.string.friends_total, matches.size),
+                            Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
                     }
                 }
                 if (matches.isEmpty() && state.identity.synced) item {
-                    EmptyState(if (search.isEmpty()) R.drawable.ic_group else R.drawable.ic_search,
+                    EmptyState(
+                        if (search.isEmpty()) R.drawable.ic_group_outlined else R.drawable.ic_search,
                         stringResource(if (search.isEmpty()) R.string.friends_empty_title else R.string.friends_no_matches),
-                        stringResource(if (search.isEmpty()) R.string.friends_guide else R.string.friends_search_help))
+                        stringResource(if (search.isEmpty()) R.string.friends_guide else R.string.friends_search_help),
+                    )
                 }
-                items(matches, key = { it.root }) { friend ->
-                    val summary = when {
-                        state.identity.bans.any { it.blocks(friend.id, friend.root) } -> stringResource(R.string.ban_account)
-                        friend.devices.isEmpty() -> stringResource(R.string.no_verified_devices)
-                        else -> stringResource(R.string.friend_device_count, friend.devices.size)
-                    }
-                    SettingsGroup {
-                        ListItem(modifier = Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) { focus.clearFocus(); onSelect(friend.root) },
-                            content = { Text(friend.name, style = MaterialTheme.typography.titleMedium) },
-                            supportingContent = { SettingsDescription(summary) },
-                            leadingContent = { Avatar(friend.id, friend.name, state.directory?.members?.find { it.id == friend.id }, model::avatar, 36.dp) },
-                            trailingContent = { Glyph(R.drawable.ic_chevron, Modifier.size(18.dp)) },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent))
+                if (matches.isNotEmpty()) {
+                    item {
+                        SettingsGroup {
+                            matches.forEachIndexed { index, item ->
+                                key(item.root) {
+                                    if (index > 0) SettingsDivider()
+                                    val blocked = state.identity.bans.any { it.blocks(item.id, item.root) }
+                                    val hasRevokedDevice = item.devices.any { dev ->
+                                        state.identity.bans.any { it.blocks(item.id, item.root, dev) }
+                                    }
+                                    val summary = when {
+                                        blocked -> stringResource(R.string.ban_account)
+                                        item.devices.isEmpty() -> stringResource(R.string.no_verified_devices)
+                                        else -> stringResource(R.string.friend_device_count, item.devices.size)
+                                    }
+                                    val isSelected = item.root == selectedRoot
+                                    val rowFill by animateColorAsState(
+                                        if (isSelected) colors.secondaryContainer else Color.Transparent,
+                                        animationSpec = tween(160),
+                                        label = "Friend selection",
+                                    )
+                                    ListItem(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(role = Role.Button) {
+                                                focus.clearFocus()
+                                                onSelect(item.root)
+                                            }
+                                            .semantics { selected = isSelected },
+                                        content = {
+                                            Text(
+                                                item.name,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        },
+                                        supportingContent = {
+                                            Text(
+                                                summary,
+                                                color = when {
+                                                    blocked || hasRevokedDevice -> colors.error
+                                                    item.devices.isNotEmpty() -> colors.primary
+                                                    else -> colors.onSurfaceVariant
+                                                },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                        },
+                                        leadingContent = {
+                                            Avatar(
+                                                item.id,
+                                                item.name,
+                                                state.directory?.members?.find { it.id == item.id },
+                                                model::avatar,
+                                                size = 44.dp,
+                                                padded = false,
+                                            )
+                                        },
+                                        trailingContent = { Glyph(R.drawable.ic_chevron, Modifier.size(18.dp)) },
+                                        colors = ListItemDefaults.colors(containerColor = rowFill),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                item { Column { IdentityStatus(state, model) } }
+                item { IdentityStatus(state, model, showSyncButton = false) }
             }
         }
     }
 }
 
-@Composable private fun IdentityStatus(state: MainState, model: MainViewModel) {
-    if (state.identity.refreshing) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-        Text(stringResource(R.string.identity_refreshing), style = MaterialTheme.typography.bodyMedium)
+@Composable
+private fun IdentityStatus(state: MainState, model: MainViewModel, showSyncButton: Boolean = true) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state.identity.refreshing) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
+            Text(stringResource(R.string.identity_refreshing), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else if (!state.identity.synced) {
+            Notice(stringResource(R.string.identity_unsynced), icon = R.drawable.ic_link)
+        }
+        if (state.identity.pending) {
+            Notice(stringResource(if (state.identity.pendingRevoke != null) R.string.device_revoke_pending else R.string.sync_pending))
+        }
+        state.error?.let { ErrorNote(it) }
+        if (showSyncButton) {
+            FilledTonalButton(
+                onClick = { model.accountAction { it.refresh() } },
+                enabled = !state.identity.refreshing,
+                shape = CircleShape,
+            ) {
+                Text(stringResource(R.string.identity_sync))
+            }
+        }
     }
-    else if (!state.identity.synced) Text(stringResource(R.string.identity_unsynced))
-    if (state.identity.pending) Text(stringResource(if (state.identity.pendingRevoke != null) R.string.device_revoke_pending else R.string.sync_pending))
-    state.error?.let { ErrorNote(it) }
-    TextButton({ model.accountAction { it.refresh() } }) { Text(stringResource(R.string.identity_sync)) }
 }
+
 @Composable internal fun DevicesScreen(state: MainState, model: MainViewModel, back: () -> Unit) {
     LogScreen(LogEvent.devices)
     var revoke by remember { mutableStateOf<String?>(null) }
@@ -228,16 +403,17 @@ private fun FriendDirectory(state: MainState, model: MainViewModel, query: Strin
         val changed = validName(trimmed) && trimmed != state.identity.devices[key]?.name.orEmpty()
         val close = { if (!saving) edit = null }
         ChirpDialog(icon = R.drawable.ic_tune, onDismissRequest = close, title = { Text(stringResource(R.string.device_rename)) },
-            text = { Column {
+            text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(stringResource(R.string.rename_device_hint))
                 val invalid = name.isNotBlank() && !validName(trimmed)
                 OutlinedTextField(name, { name = it; failure = null }, Modifier.fillMaxWidth(),
                     enabled = !saving, singleLine = true, isError = invalid,
+                    shape = MaterialTheme.shapes.medium,
                     label = { Text(stringResource(R.string.device_name)) },
                     supportingText = { if (invalid) Text(stringResource(R.string.device_name_rules)) })
                 failure?.let { ErrorNote(it) }
             } },
-            confirmButton = { TextButton({
+            confirmButton = { Button({
                 saving = true
                 scope.launch {
                     try {
@@ -249,6 +425,8 @@ private fun FriendDirectory(state: MainState, model: MainViewModel, query: Strin
             dismissButton = { TextButton(close, enabled = !saving) { Text(stringResource(R.string.cancel)) } })
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceSettingsRow(device: String, label: DeviceLabel?, identity: AccountView, onRename: () -> Unit, onRevoke: () -> Unit) {
     val platform = label?.platform?.takeIf { it.isNotBlank() }
@@ -264,8 +442,11 @@ private fun DeviceSettingsRow(device: String, label: DeviceLabel?, identity: Acc
     }
     val summary = listOfNotNull(platform?.takeIf { it != title },
         if (current) stringResource(R.string.device_current) else null, status).joinToString(" · ").ifEmpty { null }
-    SettingsDisclosure(R.drawable.ic_key, title, summary, summaryColor = if (revoked || revoking) MaterialTheme.colorScheme.error
-        else MaterialTheme.colorScheme.onSurfaceVariant) {
+    SettingsDisclosure(R.drawable.ic_key, title, summary, summaryColor = when {
+        revoked || revoking -> MaterialTheme.colorScheme.error
+        current -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }) {
         if (device in identity.enrollingDevices) Note(R.drawable.ic_key, stringResource(R.string.device_can_enroll))
         Text(stringResource(R.string.verification_device_fp), style = MaterialTheme.typography.labelLarge)
         IdentityFingerprint(device)
@@ -276,7 +457,7 @@ private fun DeviceSettingsRow(device: String, label: DeviceLabel?, identity: Acc
         if (!revoking && !revoked) {
             if (current) SettingsDescription(stringResource(R.string.device_no_self_revoke))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onRename) { Text(stringResource(R.string.device_rename)) }
+                FilledTonalButton(onRename, shape = CircleShape) { Text(stringResource(R.string.device_rename)) }
                 if (!current) TextButton(onRevoke, enabled = identity.currentKey in identity.enrollingDevices,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                     Text(stringResource(R.string.revoke_device))

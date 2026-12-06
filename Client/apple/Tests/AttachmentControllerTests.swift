@@ -23,6 +23,7 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
     private var cleanup: [String] = []
     private var pending: CheckedContinuation<Void, Never>?
     var failCreate = false, failUpload = false, holdUpload = false, completeWins = false
+    var rejectMaintenance = false
     var counts: (Int,Int,Int) { lock.withLock { (createCount, uploadCount, cancelCount) } }
     var uploadedBodies: [Data] { lock.withLock { bodies } }
     var cleaned: [String] { lock.withLock { cleanup } }
@@ -44,6 +45,7 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
             chunk_bytes: AttachmentTransport.chunkBytes, chunk_sha256: nil)
     }
     func create(_ info: AttachmentInfo, recipients: [String]) async throws -> RemoteAttachment {
+        if rejectMaintenance { throw ClientFailure(.maintenanceActive, httpStatus: 503) }
         let result = lock.withLock {
             createCount += 1; infos[info.id] = info
             let result = value(info, state: .reserved, revision: 1); values[info.id] = result
@@ -56,16 +58,27 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
         guard let value = values[info.id] else { throw ClientFailure(.attachmentUnavailable, httpStatus: 404) }; return value
     } }
     func catalog() async throws -> AttachmentCatalog { lock.withLock {
-        AttachmentCatalog(server_id: "fixture", room_id: "friends", revision: revision, attachments: Array(values.values))
+        AttachmentCatalog(server_id: "fixture", room_id: "friends", revision: revision, attachments: values.values.map {
+            var item = $0
+            item.server_copy = nil
+            return item
+        })
     } }
     func events() -> AttachmentEventSubscription {
         let pair = AsyncThrowingStream<HTTPEvent, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
         lock.withLock { continuations.append(pair.continuation) }
         return AttachmentEventSubscription(events: pair.stream, cancel: { pair.continuation.finish() })
     }
-    func publish(_ info: AttachmentInfo, state: RemoteAttachmentState, objectRevision: UInt64) throws {
+    func updateCopy(_ id: String, _ copy: ServerCopy) {
+        lock.withLock { values[id]?.server_copy = copy }
+    }
+    func publish(_ info: AttachmentInfo, state: RemoteAttachmentState?, objectRevision: UInt64,
+                 delivery: AttachmentDelivery? = nil) throws {
         let event = try lock.withLock {
-            infos[info.id] = info; values[info.id] = value(info, state: state, revision: objectRevision); revision += 1
+            infos[info.id] = info
+            values[info.id] = state.map { value(info, state: $0, revision: objectRevision) }
+            values[info.id]?.delivery = delivery
+            revision += 1
             return HTTPEvent(name: "state", data: try JSONSerialization.data(withJSONObject: [
                 "server_id": "fixture", "room_id": "friends", "revision": revision]))
         }
@@ -188,8 +201,9 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
     let h = try TransferControllerHarness(); defer { h.close() }
     let descriptor = try h.incomingFile(), info = descriptor.info
     #expect(h.controller.receive(descriptor))
-    try h.fixture.publish(info, state: .uploading, objectRevision: 2)
+    try h.fixture.publish(info, state: .uploading, objectRevision: 2, delivery: .init(pending: 1, received: 0, skipped: 0))
     try await h.wait { h.controller.states[info.id]?.remoteRevision == 2 }
+    #expect(h.controller.states[info.id]?.delivery == nil)
     #expect(h.fixture.deliveryCounts.0 == 0 && h.fixture.deliveryCounts.1 == 0)
     try h.fixture.publish(info, state: .completed, objectRevision: 5)
     try await h.wait { h.controller.states[info.id]?.remoteState == .delivered }
@@ -234,10 +248,60 @@ private final class TransferFixture: AttachmentServing, @unchecked Sendable {
     let id = try #require(h.controller.states.keys.first)
     let info = try #require(h.fixture.info(id))
     h.audience = AttachmentAudience(groupID: "friends/server/session/2", identities: [h.admission.identity,"late.login.entry"])
+    let picker = h.controller.selectionRevision
+    h.controller.setMaintenance(true)
+    #expect(h.controller.selectionRevision != picker && h.controller.canRetry(info))
+    try h.send()
+    #expect(!h.controller.isSending)
     h.controller.retry(info)
     try await h.wait { h.controller.states[info.id]?.phase == .completed && !h.controller.isSending }
     #expect(h.announcements == 1 && h.fixture.counts.0 == 1 && h.fixture.counts.1 == 2)
     #expect(h.fixture.uploadedBodies.count == 2 && h.fixture.uploadedBodies[0] == h.fixture.uploadedBodies[1])
+}
+
+@Test @MainActor func maintenanceRejectsNewReservationsWithoutPublishingOrQueuingTheFile() async throws {
+    let h = try TransferControllerHarness()
+    defer { h.close() }
+    h.fixture.rejectMaintenance = true
+    h.controller.onServiceFailure = { [weak controller = h.controller] failure in
+        if failure.code == ClientErrorCode.maintenanceActive.rawValue { controller?.setMaintenance(true) }
+    }
+    try h.send()
+    try await h.wait { !h.controller.isSending }
+    #expect(h.controller.maintenanceActive && h.controller.states.isEmpty && h.controller.unpublished.isEmpty)
+    h.controller.setMaintenance(false)
+    #expect(h.announcements == 0 && !h.controller.isSending)
+}
+
+@Test @MainActor func senderReadsCleanupWithoutARevisionAndRetainsVerifiedBytesWhenReportsDisappear() async throws {
+    let h = try TransferControllerHarness()
+    defer { h.close() }
+    h.audience = AttachmentAudience(groupID: h.audience.groupID, identities: [h.admission.identity, "peer.login.entry"])
+    try h.send()
+    try await h.wait { !h.controller.isSending }
+    let id = try #require(h.controller.states.keys.first)
+    let info = try #require(h.fixture.info(id))
+    let delivery = AttachmentDelivery(pending: 0, received: 1, skipped: 0)
+    try h.fixture.publish(info, state: .delivered, objectRevision: 6, delivery: delivery)
+    try await h.wait { h.controller.states[id]?.delivery == delivery }
+    h.fixture.updateCopy(id, .cleanupPending)
+    let page = Task { await h.controller.watchDelivery(info) }
+    defer { page.cancel() }
+    try await h.wait { h.controller.states[id]?.serverCopy == .cleanupPending }
+    page.cancel()
+    await page.value
+    h.fixture.updateCopy(id, .removed)
+    await h.controller.watchDelivery(info)
+    #expect(h.controller.states[id]?.serverCopy == .removed)
+    try h.fixture.publish(info, state: .delivered, objectRevision: 6)
+    try await h.wait { h.controller.states[id]?.delivery == nil }
+    #expect(h.controller.states[id]?.serverCopy == nil)
+    try h.fixture.publish(info, state: .delivered, objectRevision: 6, delivery: delivery)
+    try await h.wait { h.controller.states[id]?.delivery == delivery }
+    try h.fixture.publish(info, state: nil, objectRevision: 6)
+    try await h.wait { h.controller.states[id]?.delivery == nil }
+    #expect(h.controller.states[id]?.expiresAt == nil)
+    #expect(h.controller.available(info) && h.controller.states[id]?.cached == true)
 }
 
 @Test @MainActor func unpublishedReservationCannotRetryThroughANewGroupAndAmbiguousPublicationCancels() async throws {

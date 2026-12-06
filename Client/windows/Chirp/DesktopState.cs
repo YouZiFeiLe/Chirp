@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 
 namespace Chirp;
 
@@ -29,6 +30,10 @@ internal static class DesktopText
         }
         catch (FormatException) { return "—"; }
     }
+
+    internal static string Milliseconds(JsonNode? sample, IFormatProvider culture) =>
+        sample is JsonValue value && value.TryGetValue<double>(out var ms) && double.IsFinite(ms)
+            ? ms.ToString("F2", culture) + " ms" : "—";
 
     internal static string WireText(string value) => value.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     internal static bool FitsDraft(string value) => Encoding.UTF8.GetByteCount(value) <= 4096;

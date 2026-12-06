@@ -85,7 +85,7 @@ struct RoomInformationPreview: View {
                                 MemberCard(member: member, canAdjustAudio: true, allowsIdentityAction: false,
                                            requiresVerification: !member.identityVerified)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ChirpInteractiveCardStyle())
                             .accessibilityIdentifier("preview-member-information")
                             .popover(isPresented: $showMember) { memberInformation }
                             MemberCard(member: additionalMember, requiresVerification: !additionalMember.identityVerified)

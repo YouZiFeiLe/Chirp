@@ -145,7 +145,8 @@ func (e *engine) api(ctx context.Context, method, path string, body, out any) er
 	_, err := request(ctx, apiLogName(method, path), method, e.conn.api(path), body, e.session.Credential, nil, out, 2<<20)
 	return err
 }
-func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemptKey string) (resultErr error) {
+func (e *engine) prepareRoom(ctx, lifetime context.Context, target args) (resultErr error) {
+	id, password, attemptKey := target.ID, target.Password, target.Key
 	epoch := installationLog.epoch()
 	installationLog.lifecycle(epoch, "authorizationStarted", "authorizing", nil, nil)
 	defer func() {
@@ -225,12 +226,25 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 		return errJoinCancelled
 	}
 	r.snap.ServerID = cfg.Server
-	j, committed, err := e.tryPreparedJoin(ctx, lifetime, r, path, seq, pre.Proof)
-	if err == nil && !committed {
-		j, err = claimAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, pre.Proof)
-	}
+	j, outcome, err := e.tryPreparedJoin(ctx, lifetime, r, path, seq, pre.Proof)
 	if err != nil {
 		return err
+	}
+	committed := outcome == joinCommitted
+	if !committed {
+		if outcome != joinDirect && outcome != joinDeclined {
+			return invalid
+		}
+		if target.AskFallback {
+			if err = e.confirmFallback(ctx, r, pre.Expires, outcome); err != nil {
+				return err
+			}
+		}
+		e.joinProgress(r, "confirming", 0, 0)
+		j, err = claimAdmission(ctx, lifetime, e.conn.api(path), e.session.Credential, id, seq, pre.Proof)
+		if err != nil {
+			return err
+		}
 	}
 	if j.Room != id || !store.ValidEntryID(j.Entry) || j.Identity != e.session.Identity+"."+j.Entry || j.Sequence != seq {
 		return invalid
@@ -270,6 +284,7 @@ func (e *engine) prepareRoom(ctx, lifetime context.Context, id, password, attemp
 	}
 	// The group considers an entry live as soon as it accepts join. Finish
 	// RTC negotiation before starting that heartbeat obligation.
+	e.joinProgress(r, "joining", 0, 0)
 	installationLog.lifecycle(epoch, "mediaConnectStarted", "connecting", nil, nil)
 	if r.media, err = connectMedia(ctx, lifetime, j, e.notify); err != nil {
 		return err

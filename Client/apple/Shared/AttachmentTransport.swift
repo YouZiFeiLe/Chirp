@@ -216,7 +216,9 @@ final class AttachmentTransport: AttachmentServing {
         if let error = error as? URLError {
             return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(error.code)
         }
-        if let error = error as? ClientFailure, let status = error.httpStatus { return status == 408 || status == 429 || status >= 500 }
+        if let error = error as? ClientFailure, let status = error.httpStatus {
+            return error.code != ClientErrorCode.maintenanceActive.rawValue && (status == 408 || status == 429 || status >= 500)
+        }
         return false
     }
 

@@ -134,18 +134,12 @@ final class LiveKitAudioHardware: CallAudioHardware {
         observers.append((center, center.addObserver(forName: name, object: nil, queue: .main, using: action)))
     }
 
-    func refresh() async {
-        guard !changingRoute else { return }
-        #if os(macOS)
-        do { try await prepareDevices() }
-        catch { onEvent?(.failed(ClientFailure(.audioDeviceChangeFailed))); return }
-        #endif
-        snapshotRevision &+= 1
-        let revision = snapshotRevision
-        var snapshot: CallAudioSnapshot
+    // Opening diagnostics must never select a device or trigger route recovery.
+    func readDevices() async -> CallAudioSnapshot? {
+        guard !changingRoute else { return nil }
         #if os(macOS)
         let input = preferredInput, output = preferredOutput
-        guard let result = try? await CallAudioQueue.perform({
+        return try? await CallAudioQueue.perform {
             let manager = AudioManager.shared
             var snapshot = CallAudioSnapshot()
             let inputs = manager.inputDevices, outputs = manager.outputDevices
@@ -157,7 +151,36 @@ final class LiveKitAudioHardware: CallAudioHardware {
             snapshot.outputName = outputs.first { output == "system" ? $0.isDefault : $0.deviceId == output }?.name ?? ""
             snapshot.route = .other
             return snapshot
-        }) else { return }
+        }
+        #else
+        var snapshot = CallAudioSnapshot()
+        Self.readRoute(into: &snapshot)
+        return snapshot
+        #endif
+    }
+
+    #if os(iOS)
+    private static func readRoute(into snapshot: inout CallAudioSnapshot) {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        snapshot.activeInputID = route.inputs.first?.uid
+        snapshot.inputName = route.inputs.first?.portName ?? ""
+        snapshot.outputName = route.outputs.first?.portName ?? ""
+        snapshot.route = Self.routeKind(route.outputs.first?.portType)
+    }
+    #endif
+
+    func refresh() async {
+        guard !changingRoute else { return }
+        #if os(macOS)
+        do { try await prepareDevices() }
+        catch { onEvent?(.failed(ClientFailure(.audioDeviceChangeFailed))); return }
+        #endif
+        snapshotRevision &+= 1
+        let revision = snapshotRevision
+        var snapshot: CallAudioSnapshot
+        #if os(macOS)
+        let input = preferredInput, output = preferredOutput
+        guard let result = await readDevices() else { return }
         guard revision == snapshotRevision, input == preferredInput, output == preferredOutput else { return }
         if input != "system", !result.inputs.contains(where: { $0.id == input }) {
             do { try await selectInput("system"); fallback = true; await refresh() }
@@ -188,11 +211,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
         }
         let input = session.preferredInput?.uid
         if let input, snapshot.inputs.contains(where: { $0.id == input }) { snapshot.inputID = input }
-        let currentRoute = session.currentRoute
-        snapshot.activeInputID = currentRoute.inputs.first?.uid
-        snapshot.inputName = currentRoute.inputs.first?.portName ?? ""
-        snapshot.outputName = currentRoute.outputs.first?.portName ?? ""
-        snapshot.route = Self.routeKind(currentRoute.outputs.first?.portType)
+        Self.readRoute(into: &snapshot)
         snapshot.supportsReceiver = UIDevice.current.userInterfaceIdiom == .phone
         #endif
         guard revision == snapshotRevision else { return }

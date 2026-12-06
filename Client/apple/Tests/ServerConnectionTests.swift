@@ -27,14 +27,18 @@ func testClientConfiguration(origin: String = "https://keys.example.test:8443", 
     return try JSONSerialization.data(withJSONObject: ["service": "chirp", "protocol_version": 5, "passkey_origin": origin,
         "default_room_id": "friends", "endpoints": endpoints,
         "client_policy": ["platform": "macos", "latest_version": "0.14.0", "latest_build": 14, "minimum_version": "0.14.0", "minimum_build": 14],
-        "capabilities": ["registration": true, "device_login": true, "dynamic_rooms": true, "state_events": true, "attachment_protocol": 3, "max_members": 0, "max_room_participants": 0]])
+        "capabilities": ["registration": true, "device_login": true, "dynamic_rooms": true, "state_events": true,
+                         "attachment_protocol": 3, "diagnostics": true, "attachment_delivery_summary": true,
+                         "join_queue": true, "maintenance": true, "max_members": 0, "max_room_participants": 0]])
 }
 extension ServerConnection {
     init(apiURL: URL, passkeyOrigin: URL, overrides: [String: String] = [:]) throws {
         let endpoints = try JSONDecoder().decode(ClientEndpoints.self, from: JSONSerialization.data(withJSONObject:
             testEndpointValues(origin: passkeyOrigin.absoluteString).merging(overrides) { _, value in value }))
         try self.init(discoveryURL: apiURL, passkeyOrigin: passkeyOrigin, endpoints: endpoints, defaultRoomID: "friends",
-            capabilities: ClientCapabilities(registration: true, deviceLogin: true, dynamicRooms: true, stateEvents: true, attachmentProtocol: 3, maxMembers: 0, maxRoomParticipants: 0), client: testClientIdentity, clientPolicy: testClientPolicy)
+            capabilities: ClientCapabilities(registration: true, deviceLogin: true, dynamicRooms: true, stateEvents: true,
+                attachmentProtocol: 3, diagnostics: true, attachmentDeliverySummary: true, joinQueue: true, maintenance: true,
+                maxMembers: 0, maxRoomParticipants: 0), client: testClientIdentity, clientPolicy: testClientPolicy)
     }
 }
 
@@ -405,6 +409,21 @@ private final class ConnectionURLProtocol: URLProtocol, @unchecked Sendable {
         ConnectionURLProtocol.state.withLock { $0.replies["https://api.example.test/v1/client-config"] = .init(status: 200, body: body) }
         await #expect(throws: ClientFailure.self) { try await settings.prepareConnection(using: client) }
         #expect(settings.connection == nil && settings.failure?.code == "CLIENT_UPDATE_REQUIRED")
+    }
+
+    @Test func discoveryRequiresEachFeedbackCapability() async throws {
+        var value = try #require(JSONSerialization.jsonObject(with: testClientConfiguration()) as? [String: Any])
+        let original = try #require(value["capabilities"] as? [String: Any])
+        for key in ["diagnostics", "attachment_delivery_summary", "join_queue", "maintenance"] {
+            for enabled: Bool? in [nil, false] {
+                var capabilities = original
+                capabilities[key] = enabled
+                value["capabilities"] = capabilities
+                let body = try JSONSerialization.data(withJSONObject: value)
+                let client = try api(["https://api.example.test/v1/client-config": .init(status: 200, body: body)])
+                await #expect(throws: ClientFailure.self) { try await client.detect("https://api.example.test") }
+            }
+        }
     }
 
     @Test func minimumBuildDoesNotForceLatestOrAllowForeignPlatformPolicies() async throws {

@@ -46,11 +46,16 @@ struct ClientCapabilities: Codable, Equatable, Sendable {
     let dynamicRooms: Bool
     let stateEvents: Bool
     let attachmentProtocol: Int
+    let diagnostics: Bool
+    let attachmentDeliverySummary: Bool
+    let joinQueue: Bool
+    let maintenance: Bool
     let maxMembers: Int
     let maxRoomParticipants: Int
     enum CodingKeys: String, CodingKey {
         case registration, deviceLogin = "device_login", dynamicRooms = "dynamic_rooms", stateEvents = "state_events"
         case attachmentProtocol = "attachment_protocol"
+        case diagnostics, attachmentDeliverySummary = "attachment_delivery_summary", joinQueue = "join_queue", maintenance
         case maxMembers = "max_members", maxRoomParticipants = "max_room_participants"
     }
 }
@@ -79,6 +84,7 @@ struct ServerConnection: Codable, Equatable, Sendable {
         self.passkeyOrigin = try ServerAddress.origin(passkeyOrigin.absoluteString)
         self.endpoints = try endpoints.resolved(against: self.discoveryURL, passkeyOrigin: self.passkeyOrigin)
         guard VoiceRooms.validID(defaultRoomID), capabilities.dynamicRooms, capabilities.stateEvents, capabilities.attachmentProtocol == 3,
+              capabilities.diagnostics, capabilities.attachmentDeliverySummary, capabilities.joinQueue, capabilities.maintenance,
               capabilities.maxMembers == 0, capabilities.maxRoomParticipants == 0 else {
             throw ClientFailure(.invalidServerConfiguration)
         }

@@ -221,7 +221,7 @@ class CallService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val caller = Person.Builder().setName(getString(R.string.app_name)).setImportant(true).build()
         val notification = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_waveform)
+            .setSmallIcon(R.drawable.ic_chirp_mark)
             .setContentTitle(getString(R.string.call_notification))
             .setContentIntent(open)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

@@ -44,7 +44,41 @@ internal data class JoinTarget(val base: GroupPosition, val position: GroupPosit
     val roster: String, val slot: Int)
 
 internal data class AdmissionReply(val status: String, val base: GroupPosition? = null, val candidate: JsonObject? = null,
-    val revision: ULong = 0UL, val committed: GroupSnapshot? = null)
+    val revision: ULong = 0UL, val committed: GroupSnapshot? = null, val wait: QueueWait? = null)
+
+internal data class QueueWait(val position: Int, val retryMS: Long, val idleMS: Long) {
+    companion object {
+        fun parse(value: JsonObject) = QueueWait(value.int("queue_position"), value.long("retry_after_ms"),
+            value.long("queue_idle_ms")).also {
+            verify(it.position in 1..64 && it.idleMS in 1..30_000 && it.retryMS in 100 until it.idleMS, "INVALID_GROUP")
+        }
+    }
+}
+
+// Only prepare can be queued. Each attempt builds a new signed request with
+// the original entry and binding. A position is never used as a group snapshot.
+internal suspend fun awaitJoinTurn(deadline: Long, progress: (JoinProgress) -> Unit,
+    now: () -> Long = ::nowSeconds, pause: suspend (Long) -> Unit = { delay(it) },
+    prepare: suspend () -> AdmissionReply): AdmissionReply {
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        verify(now() < deadline, "JOIN_WAIT_TIMEOUT")
+        val reply = try { prepare() } catch (e: ChirpException) {
+            if (e.status != 429 || e.code != "JOIN_QUEUE_FULL") throw e
+            val seconds = e.retryAfterSeconds ?: 1L
+            currentCoroutineContext().ensureActive()
+            if (seconds !in 1 until (deadline - now())) throw e
+            progress(JoinProgress.Full(seconds, deadline))
+            pause(seconds * 1000)
+            continue
+        }
+        currentCoroutineContext().ensureActive()
+        if (reply.status != "busy") return reply
+        val wait = reply.wait ?: throw ChirpException("INVALID_GROUP")
+        progress(JoinProgress.Waiting(wait.position, deadline))
+        pause(wait.retryMS)
+    }
+}
 
 internal data class JoinAction(val name: String, val fields: JsonObject = JsonObject(emptyMap()))
 
@@ -240,19 +274,24 @@ internal class SmoothJoinProtocol(
         catch (e: IOException) { if (e is ChirpException && e.sessionFailure != null) throw e }
     }
 
-    suspend fun prepareEntry(config: GroupPosition): PreparedJoin? {
+    suspend fun prepareEntry(config: GroupPosition, deadline: Long, progress: (JoinProgress) -> Unit): PreparedJoin? {
         var prepared: PreparedJoin? = null
         var reservation: Pair<GroupPosition, ULong>? = null
         var transferred = false
+        var waiting = true
+        var full = false
         try {
-            val result = withTimeout(20_000) {
-                var reply = post(config, "admit_prepare", JsonObject(emptyMap()))
+            val now = nowSeconds()
+            val waitUntil = minOf(deadline, now + 20)
+            val result = withTimeout((waitUntil - now) * 1000L) {
+                var reply = awaitJoinTurn(waitUntil, {
+                    full = it is JoinProgress.Full
+                    progress(it)
+                }) { post(config, "admit_prepare", JsonObject(emptyMap())) }
+                waiting = false
+                progress(JoinProgress.Preparing)
                 while (reply.status != "committed") {
                     when (reply.status) {
-                        "busy" -> {
-                            delay(75)
-                            reply = post(config, "admit_prepare", JsonObject(emptyMap()))
-                        }
                         "fallback" -> return@withTimeout null
                         "pending" -> {
                             val base = requireNotNull(reply.base)
@@ -268,12 +307,14 @@ internal class SmoothJoinProtocol(
                             })
                             while (true) {
                                 try { reply = act(p.target, next); break } catch (e: IOException) {
-                                    if (next.name != "admit_commit" || e is ChirpException && e.status !in 500..599 && e.status != 408) throw e
+                                    if (next.name != "admit_commit" || e is ChirpException &&
+                                        (e.code == "MAINTENANCE_ACTIVE" || e.status !in 500..599 && e.status != 408)) throw e
                                     // The commit may have succeeded. Retry the exact target with a fresh request nonce.
-                                    delay(50)
+                                    delay(250)
                                 }
                             }
                         }
+                        "aborted" -> throw ChirpException("ADMISSION_EXPIRED")
                         else -> throw ChirpException("GROUP_CHANGED")
                     }
                 }
@@ -285,13 +326,16 @@ internal class SmoothJoinProtocol(
             return result
         } catch (_: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            throw ChirpException("GROUP_TRANSITION_TIMEOUT")
+            throw ChirpException(if (!waiting) "GROUP_TRANSITION_TIMEOUT" else if (full) "JOIN_QUEUE_FULL" else "JOIN_WAIT_TIMEOUT")
         } finally {
             if (!transferred) {
                 try {
-                    reservation?.let { (base, generation) ->
+                    (reservation ?: if (waiting) config to 0UL else null)?.let { (base, generation) ->
                         withContext(NonCancellable) {
-                            runCatching { post(base, "admit_cancel", buildJsonObject { put("join_generation", JsonPrimitive(generation)) }) }
+                            kotlinx.coroutines.withTimeoutOrNull(1_000) {
+                                try { post(base, "admit_cancel", buildJsonObject { put("join_generation", JsonPrimitive(generation)) }) }
+                                catch (_: IOException) { /* SessionRepository also releases the exact entry. */ }
+                            }
                         }
                     }
                 } finally { prepared?.close() }

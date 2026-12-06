@@ -288,6 +288,10 @@ class GroupProtocolTest {
     private suspend fun verifyAdmissionOwnership(session: SessionRepository, room: RoomInfo) = coroutineScope {
         val active = session.join(room, "")
         try {
+            val report = session.diagnostics()
+            assertEquals(session.login.expiresAt, report.loginExpires)
+            assertEquals(session.login.device!!.deadline, report.deviceExpires)
+            assertNotNull(report.current(room.id, active.entryID, report.time.seconds))
             val sequence = session.validateLogin()
             val mismatchedProfile = ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
                 if (chain.request().url.pathSegments.last() != "me") chain.proceed(chain.request())
@@ -446,6 +450,49 @@ class GroupProtocolTest {
         finish(c, a, last)
     }
 
+    // The fourth fixture member is already admitted to a different room.
+    // Check that waiting and cancelling leave that exact admission intact.
+    private class QueueProbe {
+        private val requests = java.util.concurrent.CopyOnWriteArrayList<Pair<JsonObject, String?>>()
+        private val leaves = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val http = ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.pathSegments.last()
+            if (path == "action" || path == "leave") {
+                val body = parseObject(Buffer().apply { request.body!!.writeTo(this) }.readByteArray())
+                if (path == "leave") leaves.add(body.text("entry_id"))
+                else requests.add(body to request.header("X-Chirp-Nonce"))
+            }
+            chain.proceed(request)
+        })
+
+        suspend fun waitAndCancel(session: SessionRepository, room: RoomInfo, original: String) = coroutineScope {
+            val queuedTwice = CompletableDeferred<Unit>()
+            var turns = 0
+            val job = launch {
+                session.join(room, "", progress = { status ->
+                    if (status is JoinProgress.Waiting) {
+                        assertEquals(1, status.position)
+                        if (++turns == 2) queuedTwice.complete(Unit)
+                    }
+                }, confirmFallback = { fail("A queue position cannot authorize an ordinary join") })
+                fail("Queued entry was admitted")
+            }
+            try { withTimeout(6_000) { queuedTwice.await() } } finally { job.cancelAndJoin() }
+            val prepares = requests.filter { it.first.text("operation") == "admit_prepare" }
+            assertTrue(prepares.size >= 2)
+            val target = prepares.first().first.text("entry_id")
+            assertNotEquals(original, target)
+            assertTrue(prepares.all { it.first == prepares.first().first && it.second != null })
+            assertEquals(prepares.size, prepares.map { it.second }.distinct().size)
+            val cancel = requests.single { it.first.text("operation") == "admit_cancel" }.first
+            assertEquals(target, cancel.text("entry_id"))
+            assertEquals(0UL, cancel.unsigned("join_generation"))
+            assertEquals(listOf(target), leaves.toList())
+            assertEquals(original, session.diagnostics().admission?.entry)
+        }
+    }
+
     @Test fun threeMembersVerifyBusyPeersAndKeepTheRoomUsableAfterOneLeaves() = runBlocking(Dispatchers.Main) {
         val fixture = fixture()
         val clients = (fixture["departure_clients"] as JsonArray).map { it as JsonObject }
@@ -574,10 +621,14 @@ class GroupProtocolTest {
             val residents = media.take(2)
             val hashes = residents.first()!!.activeHashes
             val scope = this
+            val other = (fixture["clients"] as JsonArray)[1] as JsonObject
+            val probe = QueueProbe()
+            val waiting = groupSession(fixture, connection, other, probe.http)
             holdPackage.set(true)
             withTimeout(12_000) { packageWaiting.await() }
             val cancelled = scope.launch { sessions.last().join(room, "") }
             withTimeout(7_000) { prepareAccepted.await() }
+            probe.waitAndCancel(waiting, room, other.text("entry_id"))
             assertEquals(hashes.keys, media[0]!!.activeHashes.keys)
             cancelled.cancelAndJoin()
             releasePrepare.countDown()

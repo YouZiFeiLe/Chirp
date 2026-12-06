@@ -23,8 +23,8 @@ public sealed partial class MainPage
     private static bool CanClearHello => resumption is "enabled" or "clearPending" || (resumption == "unavailable" && hasHelloKey);
     private static int helloKeyGeneration;
     private static long NowSeconds => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    private static MainPage? ForegroundPage => sessionLocked ? null :
-        App.Pages.FirstOrDefault(p => p.loaded && !p.closed && p.Owner.AtFront());
+    private static MainPage? ForegroundPage =>
+        !sessionLocked && App.Page is { loaded: true, closed: false } page && page.Owner.AtFront() ? page : null;
 
     private async Task<JsonNode?> CompletePasskey(string op, string? url = null, string? id = null)
     {
@@ -49,11 +49,10 @@ public sealed partial class MainPage
         finally { helloChanges.Release(); }
     }
 
-    private static void RefreshHelloSettings()
+    private void RefreshHelloSettings()
     {
         if (App.Exiting || member is null) return;
-        foreach (var page in App.Pages)
-            if (page.selectionType == "settings") page.Render();
+        if (selectionType == "settings") Render();
     }
 
     private async Task EnableLoginResumption()
@@ -198,7 +197,7 @@ public sealed partial class MainPage
         if (member is not null && onlineExpires > 0 && onlineExpires <= now)
         {
             protocol?.Notify("checkLogin", new { });
-            App.Primary.Page.SignedOut(restore: false, reason: "CLIENT_LOGIN_EXPIRED");
+            App.Page?.SignedOut(restore: false, reason: "CLIENT_LOGIN_EXPIRED");
         }
         else if (loginLock.Locked && loginLock.Expires <= now)
         {
@@ -207,17 +206,15 @@ public sealed partial class MainPage
             SetLoginDeadline(0);
             protocol?.Notify("savedLogin", new { });
             UpdateLockControls();
-            foreach (var page in App.Pages) page.ShowError("CLIENT_LOGIN_EXPIRED");
+            App.Page?.ShowError("CLIENT_LOGIN_EXPIRED");
         }
     }
 
     private static void UpdateLockControls()
     {
-        foreach (var page in App.Pages)
-        {
-            page.UpdateLoginStage();
-            page.UpdateLoginBusy();
-        }
+        if (App.Page is not { } page) return;
+        page.UpdateLoginStage();
+        page.UpdateLoginBusy();
     }
 
     internal static void SessionLockChanged(bool locked)

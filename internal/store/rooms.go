@@ -204,6 +204,9 @@ func (s *Store) JoinRoom(ctx context.Context, m Member, roomID string, sequence,
 	}
 	// Recheck under the same write lock as password changes. Previously admitted
 	// exact retries above remain valid; an unused old proof cannot admit anyone.
+	if err := allowNewWork(ctx, tx); err != nil {
+		return a, err
+	}
 	var newer bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM room_join_reservations WHERE member_id=? AND login_id=? AND join_sequence>? AND expires_at>unixepoch())", m.ID, m.LoginID, sequence).Scan(&newer); err != nil {
 		return a, err
@@ -340,31 +343,6 @@ func (s *Store) LeaveRoom(ctx context.Context, m Member, roomID, entryID string)
 	}
 	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", m.ID, m.LoginID, roomID, entryID)
 	return s.notifyAccessRows(result, err, "member/"+m.ID)
-}
-func (s *Store) RemoveAdmission(ctx context.Context, roomID, identity string) error {
-	memberID, loginID, entryID, ok := SplitAdmissionIdentity(identity)
-	if !ok || !ValidRoomID(roomID) {
-		return ErrAdmissionChanged
-	}
-	result, err := s.write(ctx, "DELETE FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND entry_id=?", memberID, loginID, roomID, entryID)
-	return s.notifyAccessRows(result, err, "member/"+memberID)
-}
-func (s *Store) EndRoom(ctx context.Context, roomID string) error {
-	if _, err := s.Room(ctx, roomID); err != nil {
-		return err
-	}
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM room_join_reservations WHERE room_id=?", roomID); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM room_admissions WHERE room_id=?", roomID); err != nil {
-		return err
-	}
-	return s.commitChange(tx, "room/"+roomID)
 }
 
 type RoomMember struct {

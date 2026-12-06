@@ -38,6 +38,27 @@ func TestDirectoryPresenceContract(t *testing.T) {
 	}
 }
 
+func TestOnlyKnownEmptyTargetSkipsOrdinaryJoinPrompt(t *testing.T) {
+	var missing *directoryState
+	if missing.knownEmpty("target") {
+		t.Fatal("unreachable directory treated as empty")
+	}
+	state := &directoryState{Rooms: []room.Overview{{MediaStatus: "available", Participants: []room.Participant{}}}}
+	target := &state.Rooms[0]
+	target.RoomID = "target"
+	if !state.knownEmpty("target") || state.knownEmpty("other") {
+		t.Fatal("empty status must match the exact room")
+	}
+	target.Participants = []room.Participant{{ID: "peer", DisplayName: "Peer"}}
+	if state.knownEmpty("target") {
+		t.Fatal("occupied room treated as empty")
+	}
+	target.MediaStatus, target.Participants = "unavailable", nil
+	if state.knownEmpty("target") {
+		t.Fatal("unknown presence treated as empty")
+	}
+}
+
 func TestDirectoryReconnectImmediatelyRequestsSnapshot(t *testing.T) {
 	var streams atomic.Uint32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

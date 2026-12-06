@@ -85,6 +85,7 @@ protocol CallAudioHardware: AnyObject {
     var isTestPlaying: Bool { get }
     func acquireSettingsSession() throws -> () -> Void
     func setVoiceActivation(_ control: VoiceActivationControl)
+    func readDevices() async -> CallAudioSnapshot?
     func refresh() async
     func selectInput(_ id: String) async throws
     func selectOutput(_ id: String) async throws
@@ -144,6 +145,7 @@ final class CallAudioController: ObservableObject {
         try? await hardware?.preferOutput(.system); devices = CallAudioSnapshot(); await hardware?.refresh()
     }
     func refresh() async { await hardware?.refresh() }
+    func readDevices() async -> CallAudioSnapshot? { await hardware?.readDevices() }
 
     /// The settings screen owns listening/routing until its task ends. iOS
     /// cannot keep a receiver route when its audio session is inactive.

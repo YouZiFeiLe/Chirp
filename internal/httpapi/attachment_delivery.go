@@ -18,20 +18,17 @@ func (s *Server) receiveAttachment(w http.ResponseWriter, r *http.Request, m sto
 		return
 	}
 	f := s.attachments
-	if !f.mu.TryRLock() {
-		s.attachmentBusy(w)
-		return
-	}
-	defer f.mu.RUnlock()
-	a, err := s.store.ReceiveAttachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"), body.Digest)
+	a, changed, err := s.store.ReceiveAttachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"), body.Digest)
 	if err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
-	f.feed.notify(a.RoomID)
+	if changed {
+		f.feed.notify(a.RoomID)
+	}
 	logging.Request(r, s.logger).Info("Attachment receipt accepted", "event", "attachment.received", "room_id", a.RoomID, "attachment_id", a.ID, "state", a.State)
 	if a.State == store.AttachmentDelivered {
-		if err := f.root.RemoveAll(a.ID); err != nil {
+		if err := f.discard(r.Context(), a.ID); err != nil {
 			s.internalError(w, r, err)
 			return
 		}

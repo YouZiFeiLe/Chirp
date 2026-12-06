@@ -21,7 +21,7 @@ public sealed partial class MainPage
         if (!ClockReady) throw new ClockRequiredException();
     }
 
-    private static void StartNetworkClock()
+    private void StartNetworkClock()
     {
         if (clockTimer is null)
         {
@@ -32,20 +32,18 @@ public sealed partial class MainPage
         _ = CheckNetworkClock();
     }
 
-    private static async Task CheckNetworkClock(bool manual = false)
+    private async Task CheckNetworkClock(bool manual = false)
     {
         var query = networkClock.RefreshAsync(manual);
-        UpdateClockWindows();
+        UpdateClock();
         if (query.IsCompletedSuccessfully) return;
         await query;
-        if (!App.Exiting) UpdateClockWindows();
+        if (!App.Exiting) UpdateClock();
     }
 
-    private static void UpdateClockWindows()
+    private void UpdateClock()
     {
-        var reading = networkClock.Read();
-        foreach (var page in App.Pages)
-            if (page.loaded && !page.closed) page.RenderClock(reading);
+        if (loaded && !closed) RenderClock(networkClock.Read());
         UpdateUnlockActivity();
     }
 

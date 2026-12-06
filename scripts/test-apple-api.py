@@ -67,7 +67,7 @@ def main():
                             "CHIRP_PASSWORD_TEST_PASSWORD": config["password"],
                             "CHIRP_PASSWORD_TEST_LOGIN": json.dumps(config["login"])}, timeout=120)
         else:
-            with go_fixture(binary, work) as config:
+            with go_fixture(binary, work, CHIRP_FIXTURE_FEEDBACK="1") as config:
                 path = work / "clients.json"
                 write_config(path, config)
                 swift_test("AttachmentHTTPTests", {"CHIRP_ATTACHMENT_TEST_CONFIG": str(path)})

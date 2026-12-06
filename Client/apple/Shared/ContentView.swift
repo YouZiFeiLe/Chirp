@@ -8,6 +8,9 @@ struct ContentView: View {
     @State private var windowID = UUID()
     @State private var activeSheet: SettingsSheet?
     @State private var resetConfirmation = false
+    #if os(macOS)
+    @State private var settingsPresented = false
+    #endif
     private var directory: RoomDirectory { application.directory }
 
     private enum SettingsSheet: Identifiable, Equatable {
@@ -28,8 +31,22 @@ struct ContentView: View {
         Group {
             if let session = login.session {
                 client(member: session.member)
-            } else { loginScreen }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        ServiceNotices(call: call)
+                            #if os(macOS)
+                            .blurredForSettings(settingsPresented)
+                            #endif
+                    }
+            } else {
+                loginScreen
+                    #if os(macOS)
+                    .blurredForSettings(settingsPresented)
+                    #endif
+            }
         }
+        #if os(macOS)
+        .modifier(MacSettingsOverlay(isPresented: $settingsPresented))
+        #endif
         .sheet(item: Binding(get: { application.roomIdentity.verificationPresentation }, set: { if $0 == nil { application.roomIdentity.dismissVerification() } })) { presentation in
             SASVerificationView(room: application.roomIdentity, peer: presentation.peer)
         }
@@ -46,7 +63,7 @@ struct ContentView: View {
             if activeSheet != .logs && activeSheet?.isIdentity != true { activeSheet = nil }
         }
         .onChange(of: scenePhase, initial: true) {
-            application.stateSync.setVisible(windowID, scenePhase == .active)
+            application.setVisible(windowID, scenePhase == .active)
             switch scenePhase {
             case .active:
                 ClientLog.shared.maintain()
@@ -59,10 +76,19 @@ struct ContentView: View {
             @unknown default: break
             }
         }
-        .onAppear { application.stateSync.setVisible(windowID, scenePhase == .active) }
-        .onDisappear { application.stateSync.setVisible(windowID, false) }
+        .onAppear { application.setVisible(windowID, scenePhase == .active) }
+        .onDisappear { application.setVisible(windowID, false) }
+        #if os(macOS)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            application.stateSync.refresh()
+            application.feedback.refresh()
+        }
+        #endif
         .onChange(of: login.profiles.names, initial: true) { call.updateProfileNames(login.profiles.names) }
-        .onChange(of: application.identity.revision) { call.refreshVerifiedNames() }
+        .onChange(of: application.identity.revision) {
+            call.refreshVerifiedNames()
+            application.feedback.refresh()
+        }
         .onReceive(directory.$rooms) { rooms in
             call.updateRoomNames(rooms)
             if directory.isFresh, let id = call.currentRoomID, !rooms.contains(where: { $0.roomID == id }) { call.leave() }
@@ -99,7 +125,7 @@ struct ContentView: View {
     private func client(member: MemberInfo) -> some View {
         Group {
             #if os(macOS)
-            MacClientView(call: call, directory: directory, memberID: member.id,
+            MacClientView(call: call, directory: directory, settingsPresented: $settingsPresented, memberID: member.id,
                           memberName: login.profiles.displayName(for: member.id, fallback: member.displayName), logout: logout,
                           showProfileSettings: { activeSheet = .profile },
                           showAudioSettings: { activeSheet = .audio })

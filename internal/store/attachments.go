@@ -61,9 +61,10 @@ const attachmentColumns = "f.id,f.room_id,f.owner_identity,f.ciphertext_size,f.u
 
 type attachmentScanner interface{ Scan(...any) error }
 
-func scanAttachment(row attachmentScanner) (Attachment, error) {
+func scanAttachment(row attachmentScanner, extra ...any) (Attachment, error) {
 	var a Attachment
-	err := row.Scan(&a.ID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt)
+	dest := []any{&a.ID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt}
+	err := row.Scan(append(dest, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -168,6 +169,10 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 	if !errors.Is(err, ErrNotFound) {
 		return Attachment{}, err
 	}
+	// Exact retries of an existing reservation remain possible while draining.
+	if err := allowNewWork(ctx, tx); err != nil {
+		return Attachment{}, err
+	}
 	var total, roomSize, count, totalCount int64
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN state NOT IN ('cancelled','expired','delivered') THEN ciphertext_size ELSE 0 END),0),
         COALESCE(SUM(CASE WHEN room_id=? AND state NOT IN ('cancelled','expired','delivered') THEN ciphertext_size ELSE 0 END),0),
@@ -217,26 +222,12 @@ func (s *Store) Attachment(ctx context.Context, member Member, roomID, entryID, 
 	if !ValidRoomID(roomID) || !ValidEntryID(entryID) || !ValidAttachmentID(id) {
 		return Attachment{}, ErrNotFound
 	}
-	list, err := s.attachmentQuery(ctx, member, roomID, entryID, id)
+	a, err := scanAttachment(s.db.QueryRowContext(ctx, "SELECT "+attachmentColumns+attachmentAudience+" AND f.id=?",
+		entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID), id))
 	if err != nil {
 		return Attachment{}, err
 	}
-	if len(list) != 1 {
-		return Attachment{}, ErrNotFound
-	}
-	return list[0], nil
-}
-func (s *Store) Attachments(ctx context.Context, member Member, roomID, entryID string) ([]Attachment, error) {
-	if !ValidRoomID(roomID) || !ValidEntryID(entryID) {
-		return nil, ErrAdmissionChanged
-	}
-	if ok, err := s.AdmissionAllowed(ctx, roomID, AdmissionIdentity(member, entryID)); err != nil || !ok {
-		if err != nil {
-			return nil, err
-		}
-		return nil, ErrAdmissionChanged
-	}
-	return s.attachmentQuery(ctx, member, roomID, entryID, "")
+	return a.PublicState(time.Now()), nil
 }
 
 const attachmentAudience = ` FROM room_attachments f JOIN attachment_recipients p ON p.attachment_id=f.id
@@ -255,31 +246,101 @@ func (s *Store) AttachmentDownloadAllowed(ctx context.Context, member Member, ro
 	return allowed, err
 }
 
-func (s *Store) attachmentQuery(ctx context.Context, member Member, roomID, entryID, id string) ([]Attachment, error) {
-	query := "SELECT " + attachmentColumns + attachmentAudience
-	args := []any{entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID)}
+type DeliverySummary struct {
+	Pending  int `json:"pending"`
+	Received int `json:"received"`
+	Skipped  int `json:"skipped"`
+}
+
+type AttachmentReport struct {
+	Attachment
+	Delivery *DeliverySummary
+}
+
+// AttachmentCatalog reads the current revision and receipt totals together.
+// Only the original sender entry can see counts. Chunk IO uses Attachment
+// directly and never scans the audience for totals.
+func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Member, roomID, entryID, id string) ([]AttachmentReport, error) {
+	if !ValidRoomID(roomID) || !ValidEntryID(entryID) || (id != "" && !ValidAttachmentID(id)) {
+		return nil, ErrNotFound
+	}
+	viewer := AdmissionIdentity(member, entryID)
+	visible := "SELECT " + attachmentColumns + attachmentAudience + " AND m.credential_hash=?"
+	args := []any{entryID, member.ID, member.LoginID, roomID, viewer, tokenHash(token)}
 	if id != "" {
-		query += " AND f.id=?"
+		visible += " AND f.id=?"
 		args = append(args, id)
 	}
-	query += " ORDER BY f.id"
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	query := "SELECT " + attachmentColumns + `,
+        count(*) FILTER (WHERE q.state='pending'),
+        count(*) FILTER (WHERE q.state='received'),
+        count(*) FILTER (WHERE q.state='skipped')
+        FROM (` + visible + `) f
+        LEFT JOIN attachment_recipients q ON f.owner_identity=? AND q.attachment_id=f.id AND q.identity<>f.owner_identity
+        GROUP BY f.id ORDER BY f.id`
+	rows, err := s.db.QueryContext(ctx, query, append(args, viewer)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	list := []Attachment{}
+	list := []AttachmentReport{}
+	now := time.Now()
 	for rows.Next() {
-		a, err := scanAttachment(rows)
+		var counts DeliverySummary
+		a, err := scanAttachment(rows, &counts.Pending, &counts.Received, &counts.Skipped)
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, a.PublicState(time.Now()))
+		report := AttachmentReport{Attachment: a.PublicState(now)}
+		if a.Owner == viewer {
+			// Cancellation and timeout close pending deliveries without needing
+			// to rewrite each recipient's immutable audience record.
+			if report.State.Terminal() {
+				counts.Skipped += counts.Pending
+				counts.Pending = 0
+			}
+			report.Delivery = &counts
+		}
+		list = append(list, report)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if id != "" {
+		if len(list) != 1 {
+			return nil, ErrNotFound
+		}
+		return list, nil
+	}
+	// Reject a stale entry even when its catalog is empty.
+	if _, err := s.StreamAdmission(ctx, token, member, roomID, entryID); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
+
+// A detail read also consults the chunk table and the filesystem. Check the
+// same object and viewer again before returning, including a concurrent skip,
+// login resumption or recreation of an expired ID.
+func (s *Store) CheckAttachmentReport(ctx context.Context, token string, member Member, entryID string, a Attachment) error {
+	var visible bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+attachmentAudience+
+		" AND m.credential_hash=? AND f.id=? AND f.owner_identity=? AND f.ciphertext_sha256=? AND f.ciphertext_size=?)",
+		entryID, member.ID, member.LoginID, a.RoomID, AdmissionIdentity(member, entryID), tokenHash(token),
+		a.ID, a.Owner, a.Digest, a.Size).Scan(&visible)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) AttachmentDigests(ctx context.Context, a Attachment) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chunk_index,sha256 FROM attachment_chunks WHERE attachment_id=? AND chunk_index<? ORDER BY chunk_index`, a.ID, a.Uploaded)
+	rows, err := s.db.QueryContext(ctx, `SELECT c.chunk_index,c.sha256 FROM attachment_chunks c JOIN room_attachments f ON f.id=c.attachment_id
+        WHERE c.attachment_id=? AND c.chunk_index<? AND f.room_id=? AND f.owner_identity=? AND f.ciphertext_sha256=? AND f.ciphertext_size=?
+        ORDER BY c.chunk_index`, a.ID, a.Uploaded, a.RoomID, a.Owner, a.Digest, a.Size)
 	if err != nil {
 		return nil, err
 	}

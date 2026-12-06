@@ -136,6 +136,18 @@ class AttachmentProtocolTest {
                 assertTrue(sender.unpublished.isEmpty())
                 withTimeout(8000) { while (received[info.id]?.remote != "delivered") delay(25) }
                 assertEquals(TransferPhase.Available, received[info.id]?.phase)
+                val report = withTimeout(8000) {
+                    while (sent[info.id]?.delivery?.terminal != true) delay(25)
+                    requireNotNull(sent[info.id]?.delivery)
+                }
+                assertEquals(DeliverySummary(0, 1, 0), report.counts)
+                assertNull(report.copyState)
+                assertNull(received[info.id]?.delivery)
+                assertNull(receiver.delivery(info.id, report.revision))
+                withTimeout(8000) {
+                    while (sender.delivery(info.id, report.revision)?.copyState != ServerCopy.Removed) delay(100)
+                }
+                assertEquals(TransferPhase.Available, sent[info.id]?.phase)
                 http.json(Request.Builder().url(origin.newBuilder().addPathSegments("test/fault").build()).jsonPost(reserveFault).build(), setOf(204))
                 var changedPublications = 0
                 try { sender.send(uri, senderAccess) { changedPublications++ }; fail("Expected interrupted reservation") }

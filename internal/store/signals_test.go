@@ -2,12 +2,35 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testidentity"
 )
+
+func TestIdentitySignalQueryPlans(t *testing.T) {
+	db := openTestStore(t)
+	// sequence is the INTEGER PRIMARY KEY, so SQLite already orders a
+	// recipient's index entries by sequence without a second index column.
+	for _, tc := range []struct {
+		query, index string
+		args         []any
+	}{
+		{countSenderSignals, "COVERING INDEX identity_signals_sender", []any{"sender"}},
+		{readRecipientSignals, "INDEX identity_signals_recipient", []any{"recipient", 10, time.Now().Unix()}},
+	} {
+		var id, parent, unused int
+		var detail string
+		if err := db.db.QueryRowContext(t.Context(), "EXPLAIN QUERY PLAN "+tc.query, tc.args...).Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(detail, tc.index) {
+			t.Errorf("expected %s, got %s", tc.index, detail)
+		}
+	}
+}
 
 func TestIdentitySignalsAreSignedAndBoundToBothCurrentRoomEntries(t *testing.T) {
 	db := openTestStore(t)

@@ -14,10 +14,11 @@ import (
 )
 
 // SchemaVersion is the only supported authorization database format.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 const schemaDDL = `CREATE TABLE authorization_accounts(
-	root TEXT PRIMARY KEY, version INTEGER NOT NULL, head TEXT NOT NULL, receipt TEXT NOT NULL
+	root TEXT PRIMARY KEY, version INTEGER NOT NULL, head TEXT NOT NULL, receipt TEXT NOT NULL,
+	account_bytes INTEGER NOT NULL CHECK(account_bytes >= 0)
 );
 CREATE TABLE authorization_records(
 	root TEXT NOT NULL REFERENCES authorization_accounts(root), version INTEGER NOT NULL,
@@ -26,9 +27,9 @@ CREATE TABLE authorization_records(
 
 var schemaSQL = schemaDDL + fmt.Sprintf("\nPRAGMA user_version=%d;\n", SchemaVersion)
 
-const insertHead = "INSERT INTO authorization_accounts(root,version,head,receipt) VALUES(?,0,'','')"
+const insertHead = "INSERT INTO authorization_accounts(root,version,head,receipt,account_bytes) VALUES(?,0,'','',0)"
 const insertRecord = "INSERT INTO authorization_records(root,version,record) VALUES(?,?,?)"
-const advanceHead = `UPDATE authorization_accounts SET version=?,head=?,receipt=?
+const advanceHead = `UPDATE authorization_accounts SET version=?,head=?,receipt=?,account_bytes=?
 	WHERE root=? AND version=? AND head=? AND receipt=?`
 
 func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {

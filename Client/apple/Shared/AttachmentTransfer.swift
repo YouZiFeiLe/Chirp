@@ -3,6 +3,23 @@ import Foundation
 enum RemoteAttachmentState: String, Decodable, Sendable { case reserved, uploading, paused, completed, delivered, cancelled, expired
     var isTerminal: Bool { self == .cancelled || self == .expired }
     var isUploaded: Bool { self == .completed || self == .delivered }
+    var distributionEnded: Bool { isTerminal || self == .delivered }
+}
+
+struct AttachmentDelivery: Decodable, Equatable, Sendable {
+    let pending: Int
+    let received: Int
+    let skipped: Int
+
+    func validate(ended: Bool) throws {
+        guard [pending, received, skipped].allSatisfy({ (0...255).contains($0) }),
+              pending + received + skipped <= 255, !ended || pending == 0 else { throw ClientFailure(.attachmentInvalid) }
+    }
+}
+
+enum ServerCopy: String, Decodable, Sendable {
+    case cleanupPending = "cleanup_pending"
+    case removed, unknown
 }
 
 struct RemoteAttachment: Decodable, Sendable {
@@ -19,18 +36,22 @@ struct RemoteAttachment: Decodable, Sendable {
     let protocol_version: Int
     let chunk_bytes: Int
     let chunk_sha256: [String]?
+    var delivery: AttachmentDelivery?
+    var server_copy: ServerCopy?
     var chunkCount: Int { Int((ciphertext_size + Int64(AttachmentTransport.chunkBytes) - 1) / Int64(AttachmentTransport.chunkBytes)) }
 
     func validate(_ info: AttachmentInfo, requireDigests: Bool = false) throws {
         guard protocol_version == 3, chunk_bytes == AttachmentTransport.chunkBytes,
               id == info.id, room_id == info.roomID, ciphertext_size == info.ciphertextSize,
-              ciphertext_sha256 == info.digest, revision > 0, updated_at > 0, expires_at > 0,
+              ciphertext_sha256 == info.digest, revision > 0, updated_at > 0, ServerTimeSample.valid(expires_at),
+              server_copy == nil || (state.distributionEnded && delivery != nil),
               (0...chunkCount).contains(uploaded_chunks), completed_at >= 0,
               state != .reserved || uploaded_chunks == 0,
               !state.isUploaded || (uploaded_chunks == chunkCount && completed_at > 0),
               state != .cancelled || completed_at == 0,
               completed_at == 0 || (state.isUploaded || state == .expired),
               state.isTerminal || state == .delivered || expires_at > Int64(Date().timeIntervalSince1970) else { throw ClientFailure(.attachmentInvalid) }
+        try delivery?.validate(ended: state.distributionEnded)
         if requireDigests {
             let hashes = chunk_sha256 ?? []
             guard hashes.count == uploaded_chunks, hashes.allSatisfy(Self.validDigest) else { throw ClientFailure(.attachmentIntegrity) }
@@ -73,6 +94,9 @@ struct AttachmentTransferState: Equatable {
     var remoteState: RemoteAttachmentState?
     var remoteRevision: UInt64 = 0
     var completedAt: Int64 = 0
+    var expiresAt: Int64?
+    var delivery: AttachmentDelivery?
+    var serverCopy: ServerCopy?
     var outgoing = false
     var busy: Bool { phase.busy }
     var failed: Bool { phase == .retryableFailure || phase == .failed }

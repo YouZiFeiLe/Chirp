@@ -41,6 +41,22 @@ func (b *actorMailbox[T]) take(limit int) []T {
 	}
 	return batch
 }
+
+// A paused join still owns its candidate and login. Keep account mutations
+// and other joins in FIFO order until it unwinds. Only the actor dequeues.
+func canServeDuringJoin(b *actorMailbox[command]) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) == 0 {
+		return true
+	}
+	switch b.pending[0].Op {
+	case "state", "watchDirectory", "unwatchDirectory", "diagnostics", "getAvatar", "room", "mute", "setListening", "audioSuspended",
+		"chat", "upload", "download", "pauseFile", "resumeFile", "cancelFile", "deliveryDetail", "previewFile", "prepareExport":
+		return true
+	}
+	return false
+}
 func (e *engine) acceptChat(delivery chatDelivery, send func(string, any)) {
 	s, msg := e.fileScope.Load(), delivery.message
 	if e.room == nil || msg.localEntry != e.room.join.Identity {
@@ -104,6 +120,9 @@ func (e *engine) enqueueCommand(ctx context.Context, commands *actorMailbox[comm
 		}
 	case "logout", "clearLocalData":
 		e.stopResume("")
+		e.joins.stopCurrent()
+	case "leave", "untrust", "removeFriend", "revoke":
+		e.joins.stopCurrent()
 	case "join":
 		if c.Args.Key != "" {
 			c.join = e.joins.begin(ctx, c.Args.Key)

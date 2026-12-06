@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -117,8 +118,9 @@ func TestUnsupportedSchemaLeavesDatabaseUntouched(t *testing.T) {
 		{"unversioned", "CREATE TABLE authorization_accounts(root TEXT PRIMARY KEY, document BLOB NOT NULL); INSERT INTO authorization_accounts VALUES('owner', x'01')"},
 		{"orphaned sequence", "CREATE TABLE unused(n INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE unused"},
 		{"foreign application", "PRAGMA application_id=42"},
-		{"future version", "PRAGMA user_version=2"},
-		{"missing tables", "PRAGMA user_version=1"},
+		{"previous version", "PRAGMA user_version=1"},
+		{"future version", "PRAGMA user_version=3"},
+		{"missing tables", "PRAGMA user_version=2"},
 		{"missing records", schemaSQL + "DROP TABLE authorization_records"},
 		{"wrong primary key", strings.Replace(schemaSQL, "KEY(root, version)", "KEY(root)", 1)},
 		{"unexpected objects", schemaSQL + "CREATE TABLE extra(n)"},
@@ -164,6 +166,31 @@ func TestEmptyAccountCannotSignOrRestartHistory(t *testing.T) {
 	snapshotResponse(t, s, request, nil, 503)
 	if appendStatus(t, s, signedEvent(emptyState(root), owner, "enroll", "", nil)) != 503 {
 		t.Fatal("empty committed history was treated as a new account")
+	}
+}
+
+func TestCapacityUsesVerifiedHistorySize(t *testing.T) {
+	s := openAuthority(t, filepath.Join(t.TempDir(), "capacity.db"))
+	defer s.Close()
+	account, _, _ := historyFixture(t)
+	seedHistory(t, s, account)
+	data, err := json.Marshal(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := s.RuntimeStats(t.Context())
+	if err != nil || stats.Accounts != 1 || stats.Records != int64(len(account.Records)) || stats.Bytes != int64(len(data)) || stats.NearByteLimit != 0 {
+		t.Fatal(stats, err)
+	}
+	if _, err = s.db.Exec("UPDATE authorization_accounts SET account_bytes=?", maxOrdinaryBytes); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = s.RuntimeStats(t.Context())
+	if err != nil || stats.NearByteLimit != 1 || stats.NearVersionLimit != 0 {
+		t.Fatal(stats, err)
+	}
+	if _, err = s.account(t.Context(), account.Root); err == nil {
+		t.Fatal("mismatched byte summary accepted")
 	}
 }
 

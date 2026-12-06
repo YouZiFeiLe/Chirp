@@ -144,6 +144,7 @@ enum GroupRequestError: LocalizedError, ClientFailureProviding {
     var temporarilyUnavailable: Bool { if case .unavailable = self { true } else { false } }
     var clientFailure: ClientFailure {
         switch self {
+        case .conflict("ADMISSION_EXPIRED"): ClientFailure(.admissionExpired, httpStatus: 409)
         case .conflict: ClientFailure(.groupStateChanged)
         case .unavailable: ClientFailure(.groupUnavailable)
         case let .throttled(seconds): ClientFailure(.groupRequestRejected, retryAfter: seconds)
@@ -186,8 +187,24 @@ struct GroupTransport: Sendable {
         return result
     }
 
+    func admissionAction(_ action: GroupRequest, until deadline: ContinuousClock.Instant) async throws -> JoinReply {
+        guard deadline > .now else { throw ClientFailure(.joinWaitExpired) }
+        return try await withThrowingTaskGroup(of: JoinReply.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await admissionAction(action) }
+            group.addTask {
+                try await Task.sleep(until: deadline)
+                throw ClientFailure(.joinWaitExpired)
+            }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
+        }
+    }
+
     func admissionAction(_ action: GroupRequest) async throws -> JoinReply {
+        try Task.checkCancellation()
         let request = try await signedRequest(action, endpoint: "action")
+        try Task.checkCancellation()
         let data = try await response(request, operation: action.logOperation)
         let reply = try JSONDecoder().decode(JoinReply.self, from: data)
         guard reply.roomID == admission.roomID, reply.protocolName == VoiceRooms.keyProtocol,
@@ -233,6 +250,13 @@ struct GroupTransport: Sendable {
         guard let response = result as? HTTPURLResponse, data.count <= 256 * 1024 else { throw ClientFailure(.invalidGroupResponse) }
         if response.statusCode == 401 { throw APIError.unauthorized }
         if response.statusCode == 403 { throw ClientFailure(.groupIdentityInvalid) }
+        if response.statusCode == 503 || response.statusCode == 429 {
+            let failure = ClientFailure.response(data: data, status: response.statusCode,
+                                                 retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+            if failure.code == ClientErrorCode.maintenanceActive.rawValue || failure.code == ClientErrorCode.joinQueueFull.rawValue {
+                throw failure
+            }
+        }
         if response.statusCode == 409 {
             struct Failure: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
             let code = (try? JSONDecoder().decode(Failure.self, from: data).error.code) ?? "GROUP_CONFLICT"

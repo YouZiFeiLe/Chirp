@@ -8,7 +8,7 @@ internal enum ClockStatus { Checking, Ready, OutOfSync, Unavailable }
 internal readonly record struct ClockReading(ClockStatus Status, TimeSpan LocalOffset = default);
 internal readonly record struct NetworkTimeSample(DateTimeOffset Utc, long Timestamp, TimeSpan RoundTrip);
 
-// Shared by all windows on the UI dispatcher. Only elapsed time advances the network reference.
+// Only elapsed time advances the network reference.
 internal sealed class NetworkClock(TimeProvider time, Func<TimeProvider, CancellationToken, Task<NetworkTimeSample?[]>> query)
 {
     // A new pairing code uses 297 seconds of the protocol's 300-second window.

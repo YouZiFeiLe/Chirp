@@ -12,6 +12,7 @@ struct CallTrackDiagnostic: Equatable, Sendable, Identifiable {
     var quality: CallNetworkQuality
     // Time of the SDK's last E2EE .ok event, not a timestamp for every audio frame.
     var lastDecryption: ContinuousClock.Instant?
+    var lastAuthenticatedVoiceNS: UInt64?
     var packetsReceived: UInt64?
     var packetsLost: Int64?
     var jitterMS: Double?

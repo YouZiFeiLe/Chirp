@@ -17,6 +17,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpstream"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 type logBuffer struct {
@@ -51,7 +52,7 @@ func TestHTTPLogCorrelatesNestedRoutesAndErrorsWithoutCredentials(t *testing.T) 
 	request.Header.Set("Cookie", "session=secret-cookie")
 	request.Header.Set("X-Request-ID", "untrusted-client-id")
 	response := httptest.NewRecorder()
-	logging.HTTP(mux, logger).ServeHTTP(response, request)
+	logging.HTTP(mux, logger, nil).ServeHTTP(response, request)
 	id := response.Header().Get("X-Request-ID")
 	if id == "" || id == "untrusted-client-id" {
 		t.Fatal("request ID missing or trusted caller input", id)
@@ -76,7 +77,7 @@ func TestHTTPLogCorrelatesNestedRoutesAndErrorsWithoutCredentials(t *testing.T) 
 			t.Fatal("credential appeared in logs", secret)
 		}
 	}
-	logging.HTTP(mux, logger).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/unknown/secret-path?token=hidden", nil))
+	logging.HTTP(mux, logger, nil).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/unknown/secret-path?token=hidden", nil))
 	if strings.Contains(output.snapshot(), "secret-path") || strings.Contains(output.snapshot(), "token=hidden") {
 		t.Fatal("unmatched URL leaked into logs")
 	}
@@ -85,9 +86,13 @@ func TestHTTPLogCorrelatesNestedRoutesAndErrorsWithoutCredentials(t *testing.T) 
 func TestHTTPPanicReturnsSafeErrorAndRecordsStack(t *testing.T) {
 	var output logBuffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil))
-	handler := logging.HTTP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("handler broke") }), logger)
+	traffic := telemetry.NewHTTP()
+	handler := logging.HTTP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("handler broke") }), logger, traffic)
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest("GET", "/panic", nil))
+	handler.ServeHTTP(response, httptest.NewRequest("GET", "/v1/panic", nil))
+	if got := traffic.Stats(); got.Totals.ServerErrors != 1 || got.InFlight != 0 {
+		t.Fatal(got)
+	}
 	if response.Code != 500 || !strings.Contains(response.Body.String(), "INTERNAL_ERROR") || strings.Contains(response.Body.String(), "handler broke") {
 		t.Fatal("panic leaked or was not handled", response.Code, response.Body.String())
 	}
@@ -101,7 +106,8 @@ func TestHTTPPanicReturnsSafeErrorAndRecordsStack(t *testing.T) {
 func TestHTTPAbortPreservesNetHTTPContract(t *testing.T) {
 	var output logBuffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil))
-	handler := logging.HTTP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }), logger)
+	traffic := telemetry.NewHTTP()
+	handler := logging.HTTP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }), logger, traffic)
 	defer func() {
 		if value := recover(); value != http.ErrAbortHandler {
 			t.Fatal("abort sentinel swallowed", value)
@@ -109,8 +115,11 @@ func TestHTTPAbortPreservesNetHTTPContract(t *testing.T) {
 		if strings.Contains(output.snapshot(), "http.panic") {
 			t.Fatal("intentional abort logged as a handler panic")
 		}
+		if got := traffic.Stats(); got.Interrupted != 1 || got.Totals.Total != 0 || got.InFlight != 0 {
+			t.Fatal(got)
+		}
 	}()
-	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/abort", nil))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/v1/abort", nil))
 }
 
 type deadlineRecorder struct {
@@ -125,7 +134,7 @@ func TestHTTPPreservesSSEFlushAndResponseControllerDeadlines(t *testing.T) {
 	handler := logging.HTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpstream.Start(w)
 		streamError = errors.Join(httpstream.Write(w, "state", 1, map[string]int{"revision": 1}), httpstream.Ping(w))
-	}), slog.New(slog.NewJSONHandler(&logBuffer{}, nil)))
+	}), slog.New(slog.NewJSONHandler(&logBuffer{}, nil)), nil)
 	response := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	handler.ServeHTTP(response, httptest.NewRequest("GET", "/events", nil))
 	if streamError != nil || !response.Flushed || response.deadlines != 4 || !strings.Contains(response.Body.String(), "event: state") {
@@ -136,6 +145,7 @@ func TestHTTPPreservesSSEFlushAndResponseControllerDeadlines(t *testing.T) {
 func TestHTTPEventStreamRemainsLiveUntilClientCancels(t *testing.T) {
 	exited := make(chan struct{})
 	logger := slog.New(slog.NewJSONHandler(&logBuffer{}, nil))
+	traffic := telemetry.NewHTTP()
 	server := httptest.NewServer(logging.HTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(exited)
 		httpstream.Start(w)
@@ -143,11 +153,11 @@ func TestHTTPEventStreamRemainsLiveUntilClientCancels(t *testing.T) {
 			return
 		}
 		<-r.Context().Done()
-	}), logger))
+	}), logger, traffic))
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
+	request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/v1/events", nil)
 	client := &http.Client{Timeout: 2 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
@@ -157,6 +167,9 @@ func TestHTTPEventStreamRemainsLiveUntilClientCancels(t *testing.T) {
 	line, err := bufio.NewReader(response.Body).ReadString('\n')
 	if err != nil || line != "event: state\n" {
 		t.Fatal("stream not flushed immediately", line, err)
+	}
+	if got := traffic.Stats(); got.Streams != 1 || got.InFlight != 0 {
+		t.Fatal(got)
 	}
 	select {
 	case <-exited:
@@ -168,5 +181,26 @@ func TestHTTPEventStreamRemainsLiveUntilClientCancels(t *testing.T) {
 	case <-exited:
 	case <-time.After(time.Second):
 		t.Fatal("stream did not stop after client cancellation")
+	}
+	server.Close()
+	if got := traffic.Stats(); got.Streams != 0 || got.Latency.Count != 0 || got.Totals.Total != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestOnlyBusinessAPIsContributeTraffic(t *testing.T) {
+	traffic := telemetry.NewHTTP()
+	handler := logging.HTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/state" && traffic.Stats().InFlight != 1 {
+			t.Error("missing active request")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}), slog.New(slog.DiscardHandler), traffic)
+	for _, path := range []string{"/v1/state", "/api/session", "/authorization/v5/snapshot", "/authorization/healthz",
+		"/healthz", "/livez", "/admin/api/runtime", "/assets/icon.svg", "/internal/livekit/webhook"} {
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+	}
+	if got := traffic.Stats(); got.InFlight != 0 || got.Totals.Total != 3 || got.Totals.ClientErrors != 3 || got.Latency.Count != 3 {
+		t.Fatal(got)
 	}
 }

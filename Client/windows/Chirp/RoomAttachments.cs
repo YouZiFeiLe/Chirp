@@ -37,8 +37,9 @@ public sealed partial class MainPage
         if (replaced) DrawMessages();
     }
 
-    private static void ResetAttachmentScope()
+    private void ResetAttachmentScope()
     {
+        ResetDeliveries();
         StopAttachmentPreparation();
         attachmentRevision = clearingRevision = "";
         retiredRevisions.Clear();
@@ -46,14 +47,14 @@ public sealed partial class MainPage
         ClosePreviews();
     }
 
-    private static void ClosePreviews(string? id = null)
+    private void ClosePreviews(string? id = null)
     {
-        foreach (var page in App.Pages)
-            if (id is null || page.previewId == id) page.attachmentPreview?.Hide();
+        if (id is null || previewId == id) attachmentPreview?.Hide();
     }
 
-    private static void RetireAttachments(string previous)
+    private void RetireAttachments(string previous)
     {
+        ResetDeliveries();
         StopAttachmentPreparation();
         if (previous.Length != 0) retiredRevisions.Add(previous);
         ClosePreviews();
@@ -101,6 +102,7 @@ public sealed partial class MainPage
         if (ReferenceEquals(last, state)) return;
         var wasSending = SendingAttachment;
         transfers[id] = state;
+        if (state.Error == "MAINTENANCE_ACTIVE") RefreshAfterRejection(state.Error);
         if (state.Terminal)
         {
             unavailableFiles.Add(id); ClosePreviews(id); thumbnails.Remove(id);
@@ -126,23 +128,39 @@ public sealed partial class MainPage
     private sealed class AttachmentView(ChatTimeline.Message message)
     {
         internal readonly ChatTimeline.Message Message = message;
-        internal readonly StackPanel Details = new() { Spacing = 4 };
-        internal readonly TextBlock Caption = Secondary("");
-        internal readonly StackPanel Actions = new() { Spacing = 4 };
+        internal readonly StackPanel Details = new() { Spacing = 6 };
+        internal readonly ProgressBar Progress = new() { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
+        internal readonly TextBlock Caption = Secondary("", 12);
+        internal readonly StackPanel DeliveryPanel = new() { Spacing = 4, Visibility = Visibility.Collapsed };
+        internal readonly TextBlock DeliveryLine = Secondary("", 12);
+        internal readonly ActionWrapPanel Actions = new();
         internal (JsonNode? File, string Name, ImageSource? Image, bool Open)? LastDetails;
         internal (JsonNode? File, bool Open, bool Pause, bool Retry, bool Cancel, bool Cancelling)? LastActions;
     }
     private readonly Dictionary<string, AttachmentView> attachmentViews = new();
 
-    private static void RefreshAttachment(string id)
+    private static string FormatAttachmentSize(long bytes)
     {
-        var sending = SendingAttachment;
-        foreach (var page in App.Pages) page.UpdateAttachmentView(id, sending);
+        if (bytes < 1024) return $"{Math.Max(0, bytes)} B";
+        if (bytes < 1024 * 1024) return $"{Math.Ceiling(bytes / 1024d):N0} KB";
+        return $"{bytes / (1024d * 1024d):F1} MB";
     }
+
+    private Button CompactFileButton(string label, string glyph, Func<Task> action)
+    {
+        var btn = ActionButton(label, action, glyph: glyph);
+        btn.MinHeight = 30;
+        btn.Padding = new Thickness(9, 4, 9, 4);
+        btn.FontSize = 12;
+        return btn;
+    }
+
+    private void RefreshAttachment(string id) => UpdateAttachmentView(id, SendingAttachment);
 
     private void UpdateAttachmentView(string id, bool sending)
     {
         if (!attachmentViews.TryGetValue(id, out var view)) return;
+        UpdateDeliveryView(id, view);
         var file = view.Message.File;
         var state = transfers.GetValueOrDefault(id);
         var name = file?.Str("name") ?? state?.Name ?? "";
@@ -155,12 +173,52 @@ public sealed partial class MainPage
             view.Details.Children.Clear();
             if (image is not null)
             {
-                var preview = new Image { Source = image, MaxHeight = 100, MaxWidth = 150, HorizontalAlignment = HorizontalAlignment.Left };
-                if (open) preview.Tapped += async (_, _) => await Run(() => PreviewAttachment(id, name));
-                view.Details.Children.Add(preview);
+                var preview = new Image { Source = image, MaxHeight = 140, MaxWidth = 210, Stretch = Stretch.Uniform };
+                var frame = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    BorderBrush = ThemeBrush("EdgeBrush"),
+                    BorderThickness = new Thickness(1),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Child = preview
+                };
+                if (open)
+                {
+                    frame.Tapped += async (_, _) => await Run(() => PreviewAttachment(id, name));
+                    ToolTipService.SetToolTip(frame, T("点击预览原图", "Click to preview image"));
+                }
+                view.Details.Children.Add(frame);
             }
-            view.Details.Children.Add(Text(file is null ? name : name + " · " + Math.Ceiling(file.Num("size") / 1024d) + " KB"));
+            var isImage = file?.Str("mimeType") is "image/jpeg" or "image/png" or "image/gif" or "image/webp" or "image/heic" or "image/heif";
+            var fileIcon = Glyph(isImage || image is not null ? "\uEB9F" : "\uE7C3", 16);
+            fileIcon.Style = Design("ChirpBrandIcon");
+            var iconBox = new Border
+            {
+                Background = ThemeBrush("PanelBrush"),
+                BorderBrush = ThemeBrush("EdgeBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Width = 34, Height = 34,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = fileIcon
+            };
+            var title = Text(name.Length > 0 ? name : T("附件", "Attachment"), 13.5, "ChirpHeading");
+            title.MaxLines = 2;
+            title.TextTrimming = TextTrimming.CharacterEllipsis;
+            var meta = Stack(title);
+            meta.Spacing = 1;
+            if (file is not null) meta.Children.Add(Secondary(FormatAttachmentSize(file.Num("size")), 11.5));
+            view.Details.Children.Add(Line(meta, iconBox));
         }
+
+        if (state is { Running: true })
+        {
+            view.Progress.Visibility = Visibility.Visible;
+            var indeterminate = state.Operation == "export" || (state.Operation == "download" && state.Progress >= 100);
+            view.Progress.IsIndeterminate = indeterminate;
+            if (!indeterminate) view.Progress.Value = Math.Clamp(state.Progress, 0, 100);
+        }
+        else view.Progress.Visibility = Visibility.Collapsed;
 
         var caption = state is null ? "" : TransferCaption(state);
         if (view.Caption.Text != caption) view.Caption.Text = caption;
@@ -175,9 +233,9 @@ public sealed partial class MainPage
         var buttons = view.Actions;
         buttons.Children.Clear();
         if (open) AddOpenActions(buttons, file!);
-        if (pause) buttons.Children.Add(ActionButton(T("暂停下载", "Pause download"), () => FileAction("pauseFile", id)));
-        if (retry) buttons.Children.Add(ActionButton(state!.Mine ? T("重试上传", "Retry upload") : T("继续下载", "Resume download"), () => FileAction("resumeFile", id)));
-        if (cancel) buttons.Children.Add(ActionButton(cancelling ? T("重试取消", "Retry cancellation") : T("取消上传", "Cancel upload"), () => CancelFile(id)));
+        if (pause) buttons.Children.Add(CompactFileButton(T("暂停下载", "Pause"), "\uE769", () => FileAction("pauseFile", id)));
+        if (retry) buttons.Children.Add(CompactFileButton(state!.Mine ? T("重试上传", "Retry upload") : T("继续下载", "Resume"), "\uE72C", () => FileAction("resumeFile", id)));
+        if (cancel) buttons.Children.Add(CompactFileButton(cancelling ? T("重试取消", "Retry cancel") : T("取消上传", "Cancel"), "\uE711", () => CancelFile(id)));
         buttons.Visibility = Visible(buttons.Children.Count != 0);
     }
 
@@ -193,7 +251,7 @@ public sealed partial class MainPage
         { Running: true } => (t.Operation == "upload" ? T("上传", "Uploading") : T("下载", "Downloading")) + " " + t.Progress + "%",
         { Error: "ATTACHMENT_PAUSED" } => T("下载已暂停", "Download paused"),
         { Error.Length: > 0 } => ErrorText(t.Error),
-        { Complete: true, Remote: "delivered" } => T("服务器副本已删除，本地仍可用", "Server copy removed. Local copy available."),
+        { Complete: true, Remote: "delivered" } => T("分发已结束，本地仍可用", "Delivery ended. Available on this device."),
         { Complete: true, Remote: "expired" } => T("服务器副本已过期，本地仍可用", "Server copy expired. Local copy available."),
         { Complete: true } => T("已完成", "Complete"),
         { Remote: "delivered" or "expired", Cached: false } => T("附件已不可用", "File unavailable"),
@@ -202,13 +260,13 @@ public sealed partial class MainPage
         _ => T("等待上传完成", "Waiting for upload")
     };
 
-    private void AddOpenActions(StackPanel content, JsonNode file)
+    private void AddOpenActions(ActionWrapPanel content, JsonNode file)
     {
         var id = file.Str("id");
         var name = file.Str("name");
         if (file.Str("mimeType") is "image/jpeg" or "image/png" or "image/gif" or "image/webp" or "image/heic" or "image/heif")
-            content.Children.Add(ActionButton(T("预览原图", "Preview image"), () => PreviewAttachment(id, name)));
-        content.Children.Add(ActionButton(T("保存到文件夹", "Save to folder"), async () =>
+            content.Children.Add(CompactFileButton(T("预览原图", "Preview"), "\uE8B9", () => PreviewAttachment(id, name)));
+        content.Children.Add(CompactFileButton(T("保存到文件夹", "Save"), "\uE792", async () =>
         {
             var entry = ownEntry; var revision = attachmentRevision;
             var ready = await Rpc("prepareExport", new { id, entry, revision });

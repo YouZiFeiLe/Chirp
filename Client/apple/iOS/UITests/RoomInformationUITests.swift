@@ -34,6 +34,34 @@ final class RoomInformationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["apply-audio-preset"].waitForExistence(timeout: 5))
     }
 
+    func testDiagnosticsOpensBeforeJoiningAndKeepsTheRoomToolbarAccessible() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--design-preview", "-appLanguage", "en"]
+        app.launch()
+        let room = app.buttons["voice-room-friends"]
+        XCTAssertTrue(room.waitForExistence(timeout: 10))
+        room.tap()
+        let diagnostics = app.buttons["room-diagnostics"]
+        XCTAssertTrue(diagnostics.waitForExistence(timeout: 5))
+        diagnostics.tap()
+        XCTAssertTrue(app.staticTexts["Not in a room"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Sign-in time left"].exists)
+        XCTAssertTrue(app.staticTexts["Device certificate time left"].exists)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["room-audio-settings"].waitForExistence(timeout: 5))
+    }
+
+    func testSenderCanExpandTerminalDeliveryDetails() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--attachment-transfer-preview", "-appLanguage", "en"]
+        app.launch()
+        let summary = app.buttons.matching(NSPredicate(format: "label == %@", "Confirmed 2 · Pending 0 · Skipped 1")).firstMatch
+        XCTAssertTrue(summary.waitForExistence(timeout: 10))
+        summary.tap()
+        let status = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "The last check found no staging folder on the server.")).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+    }
+
     func testEmptyRoomShowsTheEntireAudioCardAboveTheJoinControls() {
         let app = XCUIApplication()
         app.launchArguments = ["--design-preview", "-appLanguage", "zh-Hans"]

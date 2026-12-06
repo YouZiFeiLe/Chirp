@@ -78,19 +78,33 @@ struct SASDecimalGroups: View {
                 HStack(spacing: 10) { groups }
             }
         }
-        .padding(16).background(ChirpTheme.hero, in: .rect(cornerRadius: 20))
+        .padding(14)
+        .background(ChirpTheme.hero, in: .rect(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ChirpTheme.accent.opacity(0.16), lineWidth: 0.85)
+                .allowsHitTesting(false)
+        }
         .accessibilityIdentifier("sas-decimal-groups")
     }
 
     private var groups: some View {
         ForEach(Array(decimals.enumerated()), id: \.offset) { index, value in
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 MessageText("第 \(index + 1) 组").font(.caption).foregroundStyle(ChirpTheme.secondary)
                 Text(verbatim: String(value)).font(.system(size: digitSize, weight: .semibold, design: .monospaced))
                     .foregroundStyle(ChirpTheme.accent).textSelection(.enabled)
                     .minimumScaleFactor(0.7).lineLimit(1)
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 8)
+            .background(ChirpTheme.surface.opacity(0.82), in: .rect(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(ChirpTheme.border.opacity(0.65), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
             .accessibilityElement(children: .ignore)
             .messageAccessibilityLabel("第 \(index + 1) 组安全码")
             .accessibilityValue(Text(verbatim: String(value).map(String.init).joined(separator: " ")))
@@ -140,9 +154,13 @@ struct SASVerificationActionBar: View {
             case .comparison:
                 primary("三组数字全部一致", symbol: "checkmark", action: .confirm)
                 Button(role: .destructive) { action(.mismatch) } label: {
-                    MessageLabel("数字不一致，停止核验", systemImage: "xmark.shield").frame(maxWidth: .infinity, minHeight: 44)
+                    MessageLabel("数字不一致，停止核验", systemImage: "xmark.shield").frame(maxWidth: .infinity, minHeight: 34)
                 }
-                .buttonStyle(.bordered).tint(ChirpTheme.danger).accessibilityIdentifier("sas-mismatch")
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .tint(ChirpTheme.danger)
+                .accessibilityIdentifier("sas-mismatch")
             case .waitingForPeer, .exchanging, .confirmation, .saving:
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
@@ -169,9 +187,12 @@ struct SASVerificationActionBar: View {
     private func primary(_ title: LocalizedMessage, symbol: String, action value: SASVerificationAction) -> some View {
         Button { action(value) } label: {
             MessageLabel(title, systemImage: symbol).font(.body.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44).modifier(ChirpProminentLabelStyle())
+                .frame(maxWidth: .infinity, minHeight: 34).modifier(ChirpProminentLabelStyle())
         }
-        .buttonStyle(.borderedProminent).controlSize(.large)
+        .buttonStyle(.glassProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(ChirpTheme.accent)
         .accessibilityIdentifier("sas-primary-action")
     }
     private func secondary(_ title: LocalizedMessage, action value: SASVerificationAction) -> some View {

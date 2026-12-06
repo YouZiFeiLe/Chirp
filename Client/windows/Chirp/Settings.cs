@@ -11,7 +11,7 @@ public sealed partial class MainPage
 {
     private InfoBar? profileSyncNotice;
     private async Task<bool> Confirm(string title, string body, string action) =>
-        await Dialogs.Box(XamlRoot, title, Text(body), T("取消", "Cancel"), action).ShowAsync() == ContentDialogResult.Primary;
+        await Dialogs.Box(XamlRoot, title, Text(body), T("取消", "Cancel"), action, defaultPrimary: false).ShowAsync() == ContentDialogResult.Primary;
     private async Task<string?> Prompt(string title, string label, string value = "")
     {
         var input = new TextBox { Header = label, Text = value, MaxLength = 4096 };
@@ -22,15 +22,18 @@ public sealed partial class MainPage
     }
     private static Grid SettingsRowContent(string title, string detail, Border icon, string trailingGlyph)
     {
-        var copy = Stack(Text(title, 15, "ChirpHeading"), Secondary(detail));
+        var copy = Stack(Text(title, 14.5, "ChirpHeading"), Secondary(detail, 12.5));
         copy.Spacing = 2;
-        return Line(copy, icon, Glyph(trailingGlyph, 12));
+        copy.VerticalAlignment = VerticalAlignment.Center;
+        var chevron = Glyph(trailingGlyph, 12);
+        chevron.Foreground = ThemeBrush("QuietBrush");
+        return Line(copy, icon, chevron);
     }
 
     private Button SettingsRow(string title, string detail, string glyph, Func<Task> action)
     {
         var button = ActionButton(title, action);
-        button.Style = Design("ChirpSurfaceButton");
+        button.Style = Design("ChirpSettingsButton");
         button.Content = SettingsRowContent(title, detail, IconTile(glyph), "\uE76C");
         AutomationProperties.SetName(button, title);
         AutomationProperties.SetHelpText(button, detail);
@@ -39,8 +42,10 @@ public sealed partial class MainPage
 
     private static StackPanel SettingsGroup(string title, params UIElement[] rows)
     {
-        var group = new StackPanel { Spacing = 8 };
-        group.Children.Add(Heading(title, 17));
+        var group = new StackPanel { Spacing = 6 };
+        var heading = Heading(title, 15.5);
+        heading.Margin = new Thickness(2, 0, 0, 2);
+        group.Children.Add(heading);
         foreach (var row in rows) group.Children.Add(row);
         return group;
     }
@@ -48,12 +53,12 @@ public sealed partial class MainPage
     private static Border SettingsPicker(string label, string glyph, ComboBox picker)
     {
         AutomationProperties.SetName(picker, label);
-        picker.MinWidth = 130;
+        picker.MinWidth = 148;
         picker.VerticalAlignment = VerticalAlignment.Center;
         return new Border
         {
-            Style = Design("ChirpCard"), Padding = new Thickness(12),
-            Child = Line(Text(label, 15, "ChirpHeading"), IconTile(glyph), picker)
+            Style = Design("ChirpSettingsCard"),
+            Child = Line(Text(label, 14.5, "ChirpHeading"), IconTile(glyph), picker)
         };
     }
 
@@ -71,7 +76,9 @@ public sealed partial class MainPage
             Content = SettingsRowContent(title, address, IconTile(mark), "\uE8A7"),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(12)
+            MinHeight = 62,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 11, 14, 11)
         };
         AutomationProperties.SetAutomationId(link, "ProjectRepository");
         AutomationProperties.SetName(link, title);
@@ -83,23 +90,31 @@ public sealed partial class MainPage
     {
         var id = member.Str("id");
         var name = DisplayName(id, member.Str("display_name"));
-        var identityName = Text(name, 21, "ChirpHeading");
+        var identityName = Text(name, 20, "ChirpHeading");
         identityName.SetBinding(TextBlock.TextProperty, new Binding { Source = SidebarName, Path = new PropertyPath(nameof(TextBlock.Text)) });
         identityName.MaxLines = 2;
         identityName.TextTrimming = TextTrimming.CharacterEllipsis;
-        var identity = Stack(identityName, Secondary(connection.Str("origin")));
-        identity.Spacing = 3;
+        var originPill = StatusPill(connection.Str("origin"), "\uE774");
+        var identity = Stack(identityName, originPill);
+        identity.Spacing = 5;
+        identity.VerticalAlignment = VerticalAlignment.Center;
         var profile = ActionButton(T("编辑资料", "Edit profile"), Profile, glyph: "\uE70F");
-        Stage.Children.Add(new Border { Style = Design("ChirpCard"), Child = Line(identity, ProfilePicture(id, 48, name), profile) });
+        profile.VerticalAlignment = VerticalAlignment.Center;
+        Stage.Children.Add(new Border
+        {
+            Style = Design("ChirpCard"),
+            Padding = new Thickness(18, 16, 18, 16),
+            Child = Line(identity, ProfilePicture(id, 56, name), profile)
+        });
 
         var theme = themeChoice = Choice("", [T("跟随系统", "System"), T("浅色", "Light"), T("深色", "Dark")], GetInt("theme", 0));
         theme.SelectionChanged += (_, _) =>
         {
             if (theme.SelectedIndex < 0 || theme.SelectedIndex == GetInt("theme", 0)) return;
             Set("theme", theme.SelectedIndex);
-            foreach (var page in App.Pages) page.ApplyTheme();
+            ApplyTheme();
         };
-        var lang = Choice("", ["系统 / System", "简体中文", "English"], LanguageChoice.SelectedIndex);
+        var lang = Choice("", LanguageOptions(), LanguageChoice.SelectedIndex);
         lang.SelectionChanged += (_, _) => LanguageChoice.SelectedIndex = lang.SelectedIndex;
         var preferences = Stack(
             SettingsGroup(T("常规", "General"),
@@ -236,8 +251,17 @@ public sealed partial class MainPage
             if (action == ContentDialogResult.Primary && await LogPicker("selectAvatar", () => Dialogs.Open(Owner, ".png", ".jpg", ".jpeg", ".heic", ".heif")) is { } path)
             {
                 var bytes = await AvatarImage.Prepare(path);
-                var preview = await Dialogs.Image(bytes, 192);
-                if (ReferenceEquals(login, member) && await Dialogs.Box(XamlRoot, T("头像预览", "Avatar preview"), preview, T("取消", "Cancel"), T("保存头像", "Save avatar")).ShowAsync() == ContentDialogResult.Primary && ReferenceEquals(login, member))
+                var preview = await Dialogs.Image(bytes, 184);
+                var circularFrame = new Border
+                {
+                    Width = 184, Height = 184,
+                    CornerRadius = new CornerRadius(92),
+                    BorderBrush = ThemeBrush("EdgeBrush"),
+                    BorderThickness = new Thickness(1),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Child = preview
+                };
+                if (ReferenceEquals(login, member) && await Dialogs.Box(XamlRoot, T("头像预览", "Avatar preview"), circularFrame, T("取消", "Cancel"), T("保存头像", "Save avatar")).ShowAsync() == ContentDialogResult.Primary && ReferenceEquals(login, member))
                 {
                     ApplyOwnProfile(login, await Rpc("avatar", new { file = bytes }));
                     if (ReferenceEquals(login, member)) Show(() => L("头像已更新"), InfoBarSeverity.Success);
@@ -277,31 +301,54 @@ public sealed partial class MainPage
             {
                 var id = f.Str("id"); var root = f.Str("root"); var name = f.Str("name");
                 if (!name.Contains(value, StringComparison.CurrentCultureIgnoreCase) && !id.Contains(value, StringComparison.OrdinalIgnoreCase)) continue;
-                var details = Stack(Secondary(T("账号", "Account")), CopyText(id), Secondary(T("账号指纹", "Account fingerprint")), CopyText(DesktopText.Fingerprint(root)));
                 var accountBlocked = bans.Any(b => b.Str("kind") == "account" && (b.Str("subject") == id || b.Str("account_key") == root));
-                if (accountBlocked) details.Children.Add(Text(T("账号已被管理员禁用", "Account blocked by administrator")));
+                var details = Stack(
+                    FingerprintBox(id, T("账号", "Account")),
+                    FingerprintBox(DesktopText.Fingerprint(root), T("账号指纹", "Account fingerprint")));
+                if (accountBlocked) details.Children.Add(StatusPill(T("账号已被管理员禁用", "Account blocked by administrator"), "\uE8F8", danger: true));
+                var deviceIndex = 0;
                 foreach (var key in f.List("devices"))
                 {
-                    var leaf = key!.ToString(); details.Children.Add(Secondary(T("设备指纹", "Device fingerprint"))); details.Children.Add(CopyText(DesktopText.Fingerprint(leaf)));
-                    if (accountBlocked || bans.Any(b => b.Str("kind") == "device" && b.Str("subject") == leaf))
-                        details.Children.Add(Text(T("设备已被禁用", "Device blocked")));
-                    details.Children.Add(ActionButton(T("取消设备信任", "Remove device trust"), async () =>
+                    var leaf = key!.ToString();
+                    var blocked = accountBlocked || bans.Any(b => b.Str("kind") == "device" && b.Str("subject") == leaf);
+                    var num = ++deviceIndex;
+                    var untrustBtn = ActionButton(T("取消设备信任", "Remove device trust"), async () =>
                     {
                         if (await Confirm(name, T("下次通话需要重新验证此设备。", "You will need to verify this device again."), T("取消信任", "Remove trust"))) { await Rpc("untrust", new { id, root, key = leaf }); await RefreshFriendNames(); Filter(); }
-                    }));
+                    });
+                    untrustBtn.MinHeight = 32;
+                    untrustBtn.Padding = new Thickness(10, 4, 10, 4);
+                    var deviceHead = Line(
+                        Text(T($"受信任设备 {num}", $"Trusted device {num}"), 13.5, "ChirpHeading"),
+                        trailing: blocked
+                            ? StatusPill(T("设备已被禁用", "Device blocked"), "\uE8F8", danger: true)
+                            : StatusPill(T("已核验", "Verified"), "\uE8D7", emphasized: true));
+                    var deviceCard = new Border
+                    {
+                        Style = Design("ChirpCard"),
+                        Padding = new Thickness(12, 10, 12, 10),
+                        Child = Stack(deviceHead, FingerprintBox(DesktopText.Fingerprint(leaf)), Row(untrustBtn))
+                    };
+                    details.Children.Add(deviceCard);
                 }
-                details.Children.Add(ActionButton(T("移除好友", "Remove friend"), async () =>
+                var removeBtn = ActionButton(T("移除好友", "Remove friend"), async () =>
                 {
                     if (await Confirm(name, T("从好友列表中移除，并取消对其设备的信任。", "Remove this friend and their trusted devices."), T("移除", "Remove"))) { await Rpc("removeFriend", new { id, root }); await RefreshFriendNames(); Filter(); }
-                }));
+                }, glyph: "\uE74D");
+                removeBtn.Style = Design("ChirpLeaveButton");
+                details.Children.Add(Row(removeBtn));
                 var devices = f.List("devices").Count;
                 var summary = accountBlocked ? T("账号已被管理员禁用", "Account blocked by administrator") : devices == 0 ? L("尚未核验设备") :
                     T($"{devices} 台受信任设备", devices == 1 ? "1 trusted device" : $"{devices} trusted devices");
-                var identity = Stack(Text(name, 16, "ChirpHeading"), Secondary(summary));
+                var identity = Stack(Text(name, 15.5, "ChirpHeading"), Secondary(summary, 12.5));
                 identity.Spacing = 2;
+                var badge = accountBlocked
+                    ? StatusPill(T("已禁用", "Blocked"), "\uE8F8", danger: true)
+                    : devices > 0 ? StatusPill(devices.ToString(), "\uE8D7", emphasized: true) : null;
                 var friend = new Expander
                 {
-                    Header = Line(identity, ProfilePicture(id, 40, name)), Content = details,
+                    Header = Line(identity, ProfilePicture(id, 40, name), badge), Content = details,
+                    Padding = new Thickness(16, 12, 16, 12),
                     HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
                 };
                 AutomationProperties.SetName(friend, name + " · " + summary);
@@ -352,28 +399,40 @@ public sealed partial class MainPage
         while (true)
         {
             var state = await Rpc("devices");
+            RefreshDiagnostics();
             string? selectedKey = null; string selectedName = ""; var revoke = false;
-            var rows = Stack(Secondary(T("账号指纹", "Account fingerprint")), CopyText(DesktopText.Fingerprint(state.Str("root"))));
-            var box = Dialogs.Box(XamlRoot, T("管理设备", "Manage devices"), new ScrollViewer { Content = rows, MaxHeight = 440 }, T("完成", "Done"));
+            var rows = Stack(FingerprintBox(DesktopText.Fingerprint(state.Str("root")), T("账号指纹", "Account fingerprint")));
+            var box = Dialogs.Box(XamlRoot, T("管理设备", "Manage devices"), new ScrollViewer { Content = rows, MaxHeight = 460 }, T("完成", "Done"));
             if (state.List("devices").Count == 0)
                 rows.Children.Add(EmptyState(L("暂无设备"), L("已登记的个人设备将在这里显示。"), IconTile("\uE772")));
             foreach (var d in state.List("devices"))
             {
                 var key = d.Str("device_key"); var current = key == state.Str("current"); var revoked = d.Bool("revoked");
-                var device = Stack(Line(Text(d.Str("name") + (current ? T("（本设备）", " (this device)") : ""), 17, "ChirpHeading"), IconTile("\uE772")));
-                if (key == state.Str("pendingRevocation")) device.Children.Add(Text(T("本机已禁用，等待签名授权服务确认撤销。", "Disabled locally. Awaiting signed revocation.")));
+                var badge = revoked
+                    ? StatusPill(T("已撤销", "Revoked"), "\uE8F8", danger: true)
+                    : current ? StatusPill(T("本设备", "This device"), "\uE73E", emphasized: true) : null;
+                var device = Stack(Line(Text(d.Str("name"), 16, "ChirpHeading"), IconTile("\uE772"), badge));
+                if (key == state.Str("pendingRevocation"))
+                    device.Children.Add(StatusPill(T("本机已禁用，等待签名授权服务确认撤销。", "Disabled locally. Awaiting signed revocation."), "\uE7BA"));
                 var platform = d.Str("platform") switch
                 {
                     "ios" => "iOS", "macos" => "macOS", "windows" => "Windows", "android" => "Android",
                     "" => T("设备平台未知", "Unknown platform"), var name => name
                 };
-                device.Children.Add(Secondary(platform + (revoked ? T(" · 已撤销", " · Revoked") : "")));
-                device.Children.Add(CopyText(DesktopText.Fingerprint(key)));
                 string Date(string field) => d.Num(field) is > 0 and <= 253402300799 ? DateTimeOffset.FromUnixTimeSeconds(d.Num(field)).ToLocalTime().ToString("g", DisplayCulture) : "—";
-                device.Children.Add(Text(T("首次登记", "Registered") + "   " + Date("created_at")));
-                device.Children.Add(Text(T("最后上线", "Last seen") + "   " + Date("last_login_at")));
-                var buttons = Row(ActionButton(T("重命名", "Rename"), () => { selectedKey = key; selectedName = d.Str("name"); box.Hide(); return Task.CompletedTask; }));
-                if (!current && !revoked && state.Bool("canEnroll")) buttons.Children.Add(ActionButton(T("撤销设备", "Revoke device"), () => { selectedKey = key; selectedName = d.Str("name"); revoke = true; box.Hide(); return Task.CompletedTask; }));
+                device.Children.Add(FingerprintBox(DesktopText.Fingerprint(key), T("设备指纹", "Device fingerprint")));
+                device.Children.Add(KeyValueGroup([
+                    (T("设备平台", "Platform"), platform),
+                    (T("首次登记", "Registered"), Date("created_at")),
+                    (T("最后上线", "Last seen"), Date("last_login_at"))
+                ]));
+                var buttons = Row(ActionButton(T("重命名", "Rename"), () => { selectedKey = key; selectedName = d.Str("name"); box.Hide(); return Task.CompletedTask; }, glyph: "\uE70F"));
+                if (!current && !revoked && state.Bool("canEnroll"))
+                {
+                    var revokeBtn = ActionButton(T("撤销设备", "Revoke device"), () => { selectedKey = key; selectedName = d.Str("name"); revoke = true; box.Hide(); return Task.CompletedTask; }, glyph: "\uE8F8");
+                    revokeBtn.Style = Design("ChirpLeaveButton");
+                    buttons.Children.Add(revokeBtn);
+                }
                 device.Children.Add(buttons);
                 rows.Children.Add(Card(device));
             }
@@ -397,19 +456,22 @@ public sealed partial class MainPage
         {
             var entries = group.OrderBy(b => b.Num("sequence")).ToList();
             var name = entries.LastOrDefault(b => b.Str("username").Length > 0).Str("username");
-            var account = Stack(Text(name.Length > 0 ? name : group.Key.Id, 17, "ChirpHeading"));
-            account.Children.Add(CopyText(group.Key.Id));
-            account.Children.Add(CopyText(T("账号指纹", "Account fingerprint") + "  " + DesktopText.Fingerprint(group.Key.Root)));
-            if (entries.Any(b => b.Str("kind") == "account")) account.Children.Add(Text(T("账号已禁用", "Account blocked")));
+            var accountBlocked = entries.Any(b => b.Str("kind") == "account");
+            var account = Stack(Line(
+                Text(name.Length > 0 ? name : group.Key.Id, 16, "ChirpHeading"),
+                trailing: accountBlocked ? StatusPill(T("账号已禁用", "Account blocked"), "\uE8F8", danger: true) : null));
+            account.Children.Add(FingerprintBox(group.Key.Id, T("账号", "Account")));
+            account.Children.Add(FingerprintBox(DesktopText.Fingerprint(group.Key.Root), T("账号指纹", "Account fingerprint")));
             foreach (var b in entries.Where(b => b.Str("kind") == "device"))
             {
-                account.Children.Add(CopyText(T("禁用的设备", "Blocked device") + "  " + DesktopText.Fingerprint(b.Str("subject"))));
-                if (b.Num("created_at") is > 0 and <= 253402300799)
-                    account.Children.Add(Text(DateTimeOffset.FromUnixTimeSeconds(b.Num("created_at")).ToLocalTime().ToString("g", DisplayCulture)));
+                var timeLabel = b.Num("created_at") is > 0 and <= 253402300799
+                    ? " · " + DateTimeOffset.FromUnixTimeSeconds(b.Num("created_at")).ToLocalTime().ToString("g", DisplayCulture)
+                    : "";
+                account.Children.Add(FingerprintBox(DesktopText.Fingerprint(b.Str("subject")), T("禁用的设备", "Blocked device") + timeLabel));
             }
             panel.Children.Add(Card(account));
         }
-        await Dialogs.Box(XamlRoot, T("黑名单", "Blacklist"), new ScrollViewer { Content = panel, MaxHeight = 400 }, T("关闭", "Close")).ShowAsync();
+        await Dialogs.Box(XamlRoot, T("黑名单", "Blacklist"), new ScrollViewer { Content = panel, MaxHeight = 440 }, T("关闭", "Close")).ShowAsync();
     }
     private async Task<JsonNode?> Pair(bool newDevice, string targetID)
     {
@@ -453,14 +515,14 @@ public sealed partial class MainPage
                         panel.Children.Add(Text(L("在其他已授权设备的设置中选择授权新设备。扫描二维码后，请保持两台设备的授权页面打开。")));
                         var qr = await Dialogs.Qr(value);
                         AutomationProperties.SetName(qr, T("设备授权二维码", "Device authorization QR code"));
-                        panel.Children.Add(qr);
-                        panel.Children.Add(new TextBox { Header = T("设备授权请求", "Device authorization request"), Text = value, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 64 });
+                        panel.Children.Add(QrSurface(qr));
+                        panel.Children.Add(FingerprintBox(value, T("设备授权请求", "Device authorization request")));
                         panel.Children.Add(ActionButton(L("保存二维码为 PNG"), async () =>
                         {
                             if (await LogPicker("savePairingImage", () => Dialogs.Save(Owner, "Chirp-device-pairing.png", ".png")) is not { } path) return;
                             await File.WriteAllBytesAsync(path, Dialogs.QrBytes(value));
                             Show(() => T("配对二维码已保存。", "Pairing QR code saved."), InfoBarSeverity.Success);
-                        }));
+                        }, glyph: "\uE792"));
                     }
                     var box = Dialogs.Box(XamlRoot, title, new ScrollViewer { Content = panel, MaxHeight = 440 }, T("取消", "Cancel"));
                     var dismissed = false;
@@ -519,10 +581,19 @@ public sealed partial class MainPage
         }
         finally { if (state.Str("step") is "pair" or "paired") await Rpc("pairCancel", new { id }); }
     }
-    private static Slider VolumeSlider(string name, double value, Action<double> update, int min = 0, int max = 200)
+    private static Slider VolumeSlider(string name, double value, Action<double> update, string unit = "%", int min = 0, int max = 200)
     {
-        var slider = new Slider { Header = name, Minimum = min, Maximum = max, Value = value, StepFrequency = 1, MinWidth = 150 };
-        slider.ValueChanged += (_, args) => update(args.NewValue); return slider;
+        var readout = Secondary($"{(int)Math.Round(value)}{unit}", 12.5);
+        readout.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas");
+        var header = Line(Text(name, 13.5), trailing: readout);
+        var slider = new Slider { Header = header, Minimum = min, Maximum = max, Value = value, StepFrequency = 1, MinWidth = 150 };
+        AutomationProperties.SetName(slider, name);
+        slider.ValueChanged += (_, args) =>
+        {
+            readout.Text = $"{(int)Math.Round(args.NewValue)}{unit}";
+            update(args.NewValue);
+        };
+        return slider;
     }
     private static ToggleSwitch AudioSwitch(string label, bool enabled)
     {
@@ -612,43 +683,54 @@ public sealed partial class MainPage
         var cues = AudioSwitch(T("成员进出房间提示音", "Room join and leave sounds"), GetInt("sounds", 1) == 1);
         cues.Toggled += (_, _) => { Set("sounds", cues.IsOn ? 1 : 0); if (!cues.IsOn) StopCues(); };
         gate.Toggled += (_, _) => { audio.Activation = gate.IsOn; Set("activation", audio.Activation ? 1 : 0); };
-        var currentRoutes = Secondary("");
-        var resume = ActionButton(T("恢复音频", "Resume audio"), ResumeAudio);
-        var routes = Card(Heading(T("音频设备", "Audio devices"), 16), input, output, currentRoutes, routeNotice, resume);
-        var playback = Card(Heading(T("收听与提示", "Playback and sounds"), 16), listen, Secondary(L("收听开关只影响本机播放，麦克风静音状态保持不变。")), cues,
-            VolumeSlider(T("输出音量", "Output volume"), audio.Master, v => { audio.Master = (int)v; Set("volume", (int)v); }));
-        var meter = new ProgressBar { Minimum = -96, Maximum = 0, Value = -96 };
+        var currentRoutesHost = new StackPanel { Spacing = 6 };
+        var resume = ActionButton(T("恢复音频", "Resume audio"), ResumeAudio, primary: true);
+        var routes = Card(Heading(T("音频设备", "Audio devices"), 16), input, output, currentRoutesHost, routeNotice, resume);
+        var playback = Card(Heading(T("收听与提示", "Playback and sounds"), 16), listen, Secondary(L("收听开关只影响本机播放，麦克风静音状态保持不变。"), 12.5), cues,
+            VolumeSlider(T("输出音量", "Output volume"), audio.Master, v => { audio.Master = (int)v; Set("volume", (int)v); }, "%"));
+        var meter = new ProgressBar { Minimum = -96, Maximum = 0, Value = -96, MinHeight = 6 };
         AutomationProperties.SetName(meter, T("麦克风输入电平", "Microphone input level"));
-        var gateState = Secondary("");
+        var gateState = Secondary("", 12.5);
         var threshold = VolumeSlider(T("激活阈值（dBFS）", "Activation threshold (dBFS)"), audio.Threshold,
-            v => { audio.Threshold = (int)v; Set("threshold", (int)v); }, -80, -10);
+            v => { audio.Threshold = (int)v; Set("threshold", (int)v); }, " dBFS", -80, -10);
         var thresholdHint = Secondary(T("提高阈值可减少底噪触发。如果轻声说话时声音被截断，请降低阈值。",
-            "Raise the threshold if background noise opens the microphone. Lower it if quiet speech is cut off."));
+            "Raise the threshold if background noise opens the microphone. Lower it if quiet speech is cut off."), 12.5);
         void ShowThreshold() => threshold.Visibility = thresholdHint.Visibility = Visible(gate.IsOn);
         gate.Toggled += (_, _) => ShowThreshold();
         ShowThreshold();
-        var presetHint = Secondary("");
+        var presetHint = Secondary("", 12.5);
         var capture = Card(Heading(T("麦克风输入", "Microphone input"), 16), preset,
             presetHint,
-            VolumeSlider(T("输入增益", "Input gain"), audio.InputGain, v => { audio.InputGain = (int)v; Set("gain", (int)v); }), gate,
+            VolumeSlider(T("输入增益", "Input gain"), audio.InputGain, v => { audio.InputGain = (int)v; Set("gain", (int)v); }, "%"), gate,
             threshold, thresholdHint, meter, gateState);
-        var start = ActionButton(T("测试麦克风", "Test microphone"), () => { if (call is null && joiningKey == "" && !routeSuspended) { LogUI("microphoneTestStarted"); audio.StartTest(owner); } return Task.CompletedTask; });
-        var stop = ActionButton(T("停止测试", "Stop test"), () => { LogUI("microphoneTestStopped"); audio.EndTest(owner); return Task.CompletedTask; });
-        var replay = ActionButton(T("停止并试听", "Stop and play sample"), () => { LogUI("playMicrophoneTest"); audio.PlayTest(owner); return Task.CompletedTask; });
-        var sampleState = Secondary("");
-        var sample = Card(Heading(L("麦克风测试"), 16), Secondary(L("仅在本机测试，最长采集十秒。试听最近三秒，不上传、不保存文件。")),
+        var start = ActionButton(T("测试麦克风", "Test microphone"), () => { if (call is null && joinProgress is null && !routeSuspended) { LogUI("microphoneTestStarted"); audio.StartTest(owner); } return Task.CompletedTask; }, glyph: "\uE720");
+        var stop = ActionButton(T("停止测试", "Stop test"), () => { LogUI("microphoneTestStopped"); audio.EndTest(owner); return Task.CompletedTask; }, glyph: "\uE71A");
+        var replay = ActionButton(T("停止并试听", "Stop and play sample"), () => { LogUI("playMicrophoneTest"); audio.PlayTest(owner); return Task.CompletedTask; }, glyph: "\uE768");
+        var sampleState = Secondary("", 12.5);
+        var sample = Card(Heading(L("麦克风测试"), 16), Secondary(L("仅在本机测试，最长采集十秒。试听最近三秒，不上传、不保存文件。"), 12.5),
             sampleState, Row(start, stop, replay));
         var pane = Stack(routes, playback, capture, sample);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        string lastRouteDigest = "";
         void Update()
         {
             audio.UpdateTest(owner);
-            var canChange = !audio.TestBusy && !changingMicrophone && !routeSuspended && joiningKey.Length == 0;
+            var canChange = !audio.TestBusy && !changingMicrophone && !routeSuspended && joinProgress is null;
             input.IsEnabled = output.IsEnabled = canChange; preset.IsEnabled = canChange && (call is null || call.Bool("ready"));
             var inputName = inputs.FirstOrDefault(d => d.Id == resolvedInput)?.Name ?? "—";
             var outputName = outputs.FirstOrDefault(d => d.Id == resolvedOutput)?.Name ?? "—";
-            currentRoutes.Text = T("当前输入", "Current input") + "   " + inputName + "\n" + T("当前输出", "Current output") + "   " + outputName
-                + (routeFellBack ? "\n" + T("原设备已断开，已回退到系统默认设备。", "The selected device disconnected. Using the system default.") : "");
+            var routeDigest = $"{inputName}|{outputName}|{routeFellBack}";
+            if (routeDigest != lastRouteDigest)
+            {
+                lastRouteDigest = routeDigest;
+                currentRoutesHost.Children.Clear();
+                currentRoutesHost.Children.Add(KeyValueGroup([
+                    (T("当前输入", "Current input"), inputName),
+                    (T("当前输出", "Current output"), outputName)
+                ]));
+                if (routeFellBack)
+                    currentRoutesHost.Children.Add(StatusPill(T("原设备已断开，已回退到系统默认设备。", "The selected device disconnected. Using the system default."), "\uE7BA"));
+            }
             resume.Visibility = Visible(routeSuspended && call is not null); resume.IsEnabled = !resumingAudio;
             presetHint.Text = preset.SelectedIndex switch
             {
@@ -662,7 +744,7 @@ public sealed partial class MainPage
                 audio.GateOpen ? T("已检测到声音", "Voice detected") : L("等待声音超过阈值");
             sampleState.Text = audio.IsTesting(owner) ? T("正在采集本机麦克风…", "Recording a local microphone sample…") :
                 audio.OwnsTest(owner) ? L("正在试听本机录音") : call is not null ? L("离开语音后可测试麦克风") :
-                audio.TestBusy ? T("另一窗口正在测试麦克风。", "Another window is testing the microphone.") : "";
+                audio.TestBusy ? T("麦克风测试进行中。", "Microphone test in progress.") : "";
             sampleState.Visibility = Visible(sampleState.Text.Length > 0);
             start.IsEnabled = call is null && canChange && !audio.HasInput;
             stop.IsEnabled = audio.OwnsTest(owner); replay.IsEnabled = audio.HasClip(owner);
@@ -681,7 +763,7 @@ public sealed partial class MainPage
         var body = Stack(Heading(T($"本机缓存占用 {storage:N0} KB", $"Local cache size: {storage:N0} KB"), 16),
             Text(L("清理此设备上全部房间的附件缓存并取消传输。当前聊天中的附件将失效，语音和文字消息保留。你保存到其他文件夹的文件不会被删除。")),
             Secondary(L("离房时自动清理附件缓存；如果应用意外退出，下次启动时也会自动清理。")));
-        var dialog = Dialogs.Box(XamlRoot, T("附件缓存", "Attachment cache"), body, T("取消", "Cancel"), T("清空缓存", "Clear cache"));
+        var dialog = Dialogs.Box(XamlRoot, T("附件缓存", "Attachment cache"), body, T("取消", "Cancel"), T("清空缓存", "Clear cache"), defaultPrimary: false);
         if (await dialog.ShowAsync() == ContentDialogResult.Primary && await ClearAttachmentCache(entry, revision))
             Show(() => L("附件缓存已清空"), InfoBarSeverity.Success);
     }

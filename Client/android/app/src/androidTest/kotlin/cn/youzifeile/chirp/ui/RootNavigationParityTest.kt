@@ -18,6 +18,7 @@ import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.media.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -108,6 +109,21 @@ class RootNavigationParityTest {
         openTab(R.string.account)
         compose.onNodeWithText(text(R.string.log_management)).performScrollTo().performClick()
         compose.onNodeWithText(text(R.string.log_recording)).assertIsDisplayed()
+    }
+
+    @Test fun aboutChirpShowsTheApiHostEvenWhenDiscoveryUsesAnotherAddress() {
+        val origin = "https://login.example.org/".toHttpUrl()
+        val api = "https://api.example.org:8443/v1/".toHttpUrl()
+        val connection = ServerConnection(origin, api, origin, null, origin, origin, origin, origin, "main", null)
+        show(screenState = state.copy(address = origin.toString(), connection = connection))
+        openTab(R.string.account)
+        compose.onNode(hasText(text(R.string.server)) and hasText("api.example.org")).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun aboutChirpDoesNotUseTheSavedAddressWithoutAConnection() {
+        show(screenState = state.copy(address = "https://previous.example.org/"))
+        openTab(R.string.account)
+        compose.onNode(hasText(text(R.string.server)) and hasText("—")).performScrollTo().assertIsDisplayed()
     }
 
     @Test fun aboutChirpOpensTheDisplayedProjectUrlInABrowser() {

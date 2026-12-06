@@ -194,7 +194,7 @@ func TestSeparateWritersShareLastAccountSlot(t *testing.T) {
 	defer tx.Rollback()
 	for i := range maxAccounts - 1 {
 		root := identity.Hash([]byte(strconv.Itoa(i)))
-		if _, err = tx.Exec("INSERT INTO authorization_accounts VALUES(?,0,'','')", root); err != nil {
+		if _, err = tx.Exec(insertHead, root); err != nil {
 			t.Fatal(err)
 		}
 	}

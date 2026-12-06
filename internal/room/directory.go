@@ -14,6 +14,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 type Overview struct {
@@ -34,7 +35,27 @@ type Directory struct {
 	cached              map[string][]Participant
 	cacheKey            string
 	health              logging.FailureTracker
+	refreshLatency      telemetry.Latency
+	refreshStats        RefreshStats
 }
+
+// A successful partial refresh says nothing about rooms it did not query.
+// Count failed attempts once, even when several rooms were unavailable.
+type RefreshStats struct {
+	Failures          uint64 `json:"failures"`
+	LastFailureAt     int64  `json:"last_failure_at"`
+	LastFullSuccessAt int64  `json:"last_full_success_at"`
+}
+
+func (d *Directory) RefreshStats() RefreshStats {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refreshStats
+}
+
+// RefreshLatency includes partial refreshes and failed media lookups. Reading
+// the metric does not trigger directory work.
+func (d *Directory) RefreshLatency() telemetry.LatencyStats { return d.refreshLatency.Stats() }
 
 func NewDirectory(media DirectoryBackend, liveGroupIdentities func(string) []string, logger *slog.Logger) *Directory {
 	return &Directory{media: media, liveGroupIdentities: liveGroupIdentities, health: logging.FailureTracker{Logger: logger, Event: "media.directory"}}
@@ -87,8 +108,15 @@ func (d *Directory) mediaSnapshot(ctx context.Context, configs []store.RoomConfi
 		d.mu.Lock()
 		if ctx.Err() == nil {
 			d.cached, d.cacheKey = snapshot, key
+			if err != nil {
+				d.refreshStats.Failures++
+				d.refreshStats.LastFailureAt = time.Now().Unix()
+			}
 			if full {
 				d.fetched = time.Now()
+				if err == nil {
+					d.refreshStats.LastFullSuccessAt = d.fetched.Unix()
+				}
 			}
 		} else {
 			// A cancelled reader must not poison the shared cache or lose a hint.
@@ -102,6 +130,7 @@ func (d *Directory) mediaSnapshot(ctx context.Context, configs []store.RoomConfi
 }
 
 func (d *Directory) refresh(ctx context.Context, ids []string, full bool, previous map[string][]Participant, dirty map[string]bool) (map[string][]Participant, error) {
+	defer d.refreshLatency.ObserveSince(time.Now())
 	var snapshot map[string][]Participant
 	var open map[string]bool
 	if full {

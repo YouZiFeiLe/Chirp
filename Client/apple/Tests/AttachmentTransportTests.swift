@@ -159,13 +159,16 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
             let credential: String; let room_id: String; let entry_id: String; let identity: String
             var admission: RoomAdmission { RoomAdmission(roomID: room_id, entryID: entry_id, identity: identity) }
         }
-        struct Fixture: Decodable { let url: URL; let clients: [Client] }
+        struct Fixture: Decodable { let url: URL; let clients: [Client]; let maintenance_path: String }
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(filePath: path)))
         let a = fixture.clients[0], b = fixture.clients[1], late = fixture.clients[2]
         let budget = AttachmentBandwidth()
         let sender = AttachmentTransport(baseURL: fixture.url, credential: a.credential, admission: a.admission, bandwidth: budget)
         let receiver = AttachmentTransport(baseURL: fixture.url, credential: b.credential, admission: b.admission, bandwidth: budget)
         let outsider = AttachmentTransport(baseURL: fixture.url, credential: late.credential, admission: late.admission)
+        let senderAPI = APIClient(baseURL: fixture.url, credential: a.credential)
+        let receiverAPI = APIClient(baseURL: fixture.url, credential: b.credential)
+        defer { senderAPI.close(); receiverAPI.close() }
         let control = URLSession(configuration: .ephemeral)
         defer { sender.close(); receiver.close(); outsider.close(); control.invalidateAndCancel() }
         func fault(method: String, path: String, kind: String, remaining: Int) async throws {
@@ -204,6 +207,9 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         _ = try await sender.create(info, recipients: [b.identity, a.identity, b.identity])
         let pending = try await receiver.status(info)
         #expect(pending.uploaded_chunks == 0 && pending.chunk_sha256 == nil)
+        #expect(pending.delivery == nil && pending.server_copy == nil)
+        #expect(try await senderAPI.diagnostics().diagnostics.admission?.uploads == 1)
+        #expect(try await sender.status(info).delivery == AttachmentDelivery(pending: 1, received: 0, skipped: 0))
         let base = "/v1/rooms/\(a.room_id)/attachments/\(info.id)"
         try await fault(method: "PUT", path: base + "/chunks/0", kind: "lost_ack", remaining: 1)
         try await fault(method: "PUT", path: base + "/chunks/1", kind: "busy", remaining: 1)
@@ -220,8 +226,21 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         do { _ = try await sender.upload(info, lease: alice, authorize: {}, progress: { _ in }); Issue.record("Mismatching committed prefix accepted") }
         catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentIntegrity.rawValue) }
         #expect(try await counts() == before)
+        let window = try await setFixtureMaintenance(fixture.url, path: fixture.maintenance_path, revision: 0, minutes: 1)
+        _ = try await sender.create(info, recipients: [a.identity, b.identity])
+        let cancelInfo = AttachmentInfo(version: 1, id: String(repeating: "f", count: 32), roomID: a.room_id,
+            sender: a.identity, name: "cancel.bin", mimeType: "application/octet-stream", size: 32,
+            digest: String(repeating: "0", count: 64), hasThumbnail: false)
+        do {
+            _ = try await sender.create(cancelInfo, recipients: [a.identity, b.identity])
+            Issue.record("New reservation accepted during maintenance")
+        } catch let failure as ClientFailure {
+            #expect(failure.code == ClientErrorCode.maintenanceActive.rawValue && failure.httpStatus == 503)
+            #expect(!AttachmentTransport.retryable(failure))
+        }
         let completed = try await sender.upload(info, lease: alice, authorize: {}, progress: { _ in })
         #expect(completed.state == .completed && completed.uploaded_chunks == completed.chunkCount)
+        #expect(try await receiverAPI.diagnostics().diagnostics.admission?.pendingDownloads == 1)
         let afterUpload = try await counts()
         #expect(afterUpload["PUT " + base + "/chunks/0"] == before["PUT " + base + "/chunks/0"])
         #expect(afterUpload["PUT " + base + "/chunks/1"] == before["PUT " + base + "/chunks/1"])
@@ -265,9 +284,7 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         let beforeNoop = try await counts()
         _ = try await sender.upload(info, lease: alice, authorize: {}, progress: { _ in })
         #expect(try await counts() == beforeNoop)
-        let cancelInfo = AttachmentInfo(version: 1, id: String(repeating: "f", count: 32), roomID: a.room_id,
-            sender: a.identity, name: "cancel.bin", mimeType: "application/octet-stream", size: 32,
-            digest: String(repeating: "0", count: 64), hasThumbnail: false)
+        _ = try await setFixtureMaintenance(fixture.url, path: fixture.maintenance_path, revision: window.revision, minutes: 0)
         _ = try await sender.create(cancelInfo, recipients: [a.identity,b.identity])
         let cancelled = try await sender.cancel(cancelInfo)
         let receiverCancelled = try await receiver.status(cancelInfo)
@@ -278,7 +295,15 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         try await fault(method: "POST", path: base + "/received", kind: "lost_ack", remaining: 1)
         let delivered = try await receiver.received(info)
         #expect(delivered.state == .delivered)
+        #expect(try await receiverAPI.diagnostics().diagnostics.admission?.pendingDownloads == 0)
         #expect(try await receiver.received(info).state == .delivered)
+        let detail = try await sender.status(info)
+        #expect(detail.delivery == AttachmentDelivery(pending: 0, received: 1, skipped: 0))
+        #expect(detail.server_copy == .removed)
+        let catalog = try await sender.catalog()
+        let row = try #require(catalog.attachments.first { $0.id == info.id })
+        #expect(row.delivery == detail.delivery && row.server_copy == nil)
+        #expect(try await receiver.status(info).delivery == nil)
         #expect(try await sender.upload(info, lease: alice, authorize: {}, progress: { _ in }).state == .delivered)
         var stillLocal = Data()
         try AttachmentCrypto.decrypt(info: info, lease: bob) { stillLocal.append($0) }
@@ -335,6 +360,7 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
             finalState = try await sender.status(large).state
         }
         #expect(finalState == .delivered)
+        #expect(try await sender.status(large).delivery == AttachmentDelivery(pending: 0, received: 1, skipped: 1))
         func seconds(_ duration: Duration) -> Double {
             Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
         }
@@ -342,8 +368,7 @@ private final class ChunkURLProtocol: URLProtocol, @unchecked Sendable {
         let downloadSeconds = seconds(downloadStart.duration(to: downloadEnd))
         print(String(format: "Attachment loopback benchmark: 32 MiB, upload %.2f MiB/s, download %.2f MiB/s, total %.2f s (8 MiB/s policy; no voice or WAN).",
             32 / uploadSeconds, 32 / downloadSeconds, uploadSeconds + downloadSeconds))
-        let api = APIClient(baseURL: fixture.url, credential: b.credential)
-        try await api.leave(b.admission); api.close()
+        try await receiverAPI.leave(b.admission)
         do { _ = try await receiver.status(info); Issue.record("Departed entry retained permission") }
         catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentUnavailable.rawValue) }
         try cache.clearAll()

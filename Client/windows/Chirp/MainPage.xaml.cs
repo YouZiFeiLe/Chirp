@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage;
 using Windows.System;
 
@@ -14,12 +13,9 @@ namespace Chirp;
 public sealed partial class MainPage : Page
 {
     private const string RecoveryFileExtension = ".chirpkey";
-    // All windows live on the same UI dispatcher and share one authenticated engine and audio session.
     private static ProtocolClient? protocol => App.Protocol;
     private static AudioService audio => App.Audio;
     internal MainWindow Owner { get; init; } = null!;
-    internal static MainWindow? LoginWindow { get; private set; }
-    internal bool InEnglish => english;
     private readonly DispatcherTimer refresh = new() { Interval = TimeSpan.FromSeconds(30) };
 #if CHIRP_UNPACKAGED
     private static readonly ApplicationData data = ApplicationData.GetForUnpackaged("cn.youzifeile.Chirp", "Windows");
@@ -38,7 +34,8 @@ public sealed partial class MainPage : Page
     private int pageGeneration;
     private long lastReadSequence;
     private string lastRoomRender = "";
-    private static string lastDirectory = "", ownEntry = "", joiningKey = "", joiningRoom = "";
+    private int lastCallCount;
+    private static string lastDirectory = "", ownEntry = "";
     private static readonly ChatTimeline transcript = new();
     private static readonly RoomPresence presence = new();
     private static JsonArray friends = new();
@@ -46,17 +43,19 @@ public sealed partial class MainPage : Page
     public MainPage()
     {
         InitializeComponent();
+        // Windows 11 draws ThemeShadow from elevation. A shadow receiver cannot be the caster's parent.
+        LoginCard.Translation = new(0, 0, 20);
         RoomVerificationNotice.Translation = new(0, 0, 16);
-        ((ThemeShadow)RoomVerificationNotice.Shadow).Receivers.Add(WorkspaceGrid);
-        LanguageChoice.ItemsSource = new[] { "系统 / System", "简体中文", "English" };
-        LanguageChoice.SelectedIndex = Math.Clamp(GetInt("language", 1), 0, 2);
+        LoginBrandMark.Content = BrandEmblem(30);
+        ReturnCallIcon.Content = CallWaveIcon();
         Nav.RegisterPropertyChangedCallback(NavigationView.IsPaneOpenProperty, (_, _) => UpdatePaneChrome());
         UpdatePaneChrome();
-        UpdateLanguage();
+        ApplyLanguage(Math.Clamp(GetInt("language", 1), 0, 2));
         ApplyTheme();
         SetAddressText(GetString("address"));
         Address.LostFocus += (_, _) => editingAddress = false;
         refresh.Tick += async (_, _) => await Run(Refresh);
+        feedbackTimer.Tick += (_, _) => TickFeedback();
         SizeChanged += (_, args) =>
         {
             var shortWindow = args.NewSize.Height < 500;
@@ -78,13 +77,6 @@ public sealed partial class MainPage : Page
         if (member is null) MoveSurface(LoginCard, y: 12);
         try
         {
-            if (protocol is not null)
-            {
-                ApproveSaved.Visibility = Visible(hasSavedAccounts);
-                if (member is not null) ShowWorkspace();
-                else if (connection is not null) ShowConnection();
-                return;
-            }
             LoadAudio();
 #if CHIRP_UNPACKAGED
             var logCache = data.LocalPath;
@@ -108,7 +100,7 @@ public sealed partial class MainPage : Page
                 {
                     loginInitialized = true;
                     UpdateLockControls();
-                    foreach (var page in App.Pages) page.ResumePendingCallback();
+                    ResumePendingCallback();
                     UpdateUnlockActivity();
                 }
                 ApplyLogState(await Rpc("logState"));
@@ -120,6 +112,7 @@ public sealed partial class MainPage : Page
     }
 
     private string T(string zh, string en) => english ? en : zh;
+    internal string TrayExitLabel => T("退出 Chirp", "Exit Chirp");
     private string L(string key) => SharedCopy.Text(key, english);
     private CultureInfo DisplayCulture => CultureInfo.GetCultureInfo(english ? "en-US" : "zh-CN");
     private string GetString(string key) => settings.Values.TryGetValue(key, out var value) && value is string s ? s : "";
@@ -136,7 +129,7 @@ public sealed partial class MainPage : Page
         };
         if (action is not null) LogUI(action);
     }
-    private Task<JsonNode?> Rpc(string op, object? args = null)
+    private static Task<JsonNode?> Rpc(string op, object? args = null)
     {
         // A browser callback, picker or Windows Hello prompt can outlive the last clock check.
         if (op is "browser" or "exchange" or "phone" or "pollPhone" or "finishPhone" or "recover"
@@ -149,7 +142,6 @@ public sealed partial class MainPage : Page
 
     private void UpdateLanguage()
     {
-        english = DesktopText.English(LanguageChoice.SelectedIndex, Windows.System.UserProfile.GlobalizationPreferences.Languages);
         Language = english ? "en-US" : "zh-CN";
         WelcomeHeading.Text = L("和朋友，随时碰头。");
         WelcomeDesc.Text = L("通行密钥登录 · 端到端加密通话");
@@ -160,7 +152,7 @@ public sealed partial class MainPage : Page
         UsePasskey.Content = T("使用通行密钥重新登录", "Sign in again with a passkey");
         ButtonLabel(Phone, T("用手机扫码登录", "Sign in with your phone"), "\uE8EA");
         Register.Content = T("申请注册", "Request an account");
-        LanguageChoice.Header = T("界面语言", "Display language");
+        Label(LanguageChoice, T("界面语言", "Display language"));
         AutomationProperties.SetName(Working, T("正在处理登录请求", "Processing sign-in request"));
         LocalOptions.Content = T("本机选项", "This device");
         ManageLogs.Text = T("日志管理", "Log management");
@@ -168,6 +160,8 @@ public sealed partial class MainPage : Page
         ApproveSaved.Text = T("本机已保存的身份与设备授权", "Saved identities and device approval");
         ProfileLabel.Text = T("个人资料", "My profile");
         Label(ProfileButton, T("编辑个人资料", "Edit profile"));
+        ReturnCallTitle.Text = T("返回通话", "Return to call");
+        Label(ReturnCallButton, T("返回当前通话", "Return to current call"));
         Nav.PaneTitle = T("工作区", "Workspace");
         Label(RoomDetails, T("房间信息", "Room information"));
         Label(DockAudio, T("声音设置", "Audio settings"));
@@ -175,7 +169,8 @@ public sealed partial class MainPage : Page
         ChatLifetime.Text = L("消息仅在本次相聚时保留，离房后清空。");
         EmptyChatLabel.Text = T("还没有消息", "No messages yet");
         EmptyChatDetail.Text = L("只显示本次加入后收到的消息。");
-        Draft.PlaceholderText = T("输入消息", "Write a message");
+        Draft.PlaceholderText = T("输入消息（Enter 发送）", "Write a message (Enter to send)");
+        ToolTipService.SetToolTip(Draft, T("Enter 发送，Shift+Enter 换行", "Enter to send · Shift+Enter for a new line"));
         AutomationProperties.SetName(Draft, T("房间聊天消息", "Room chat message"));
         Label(SendChat, T("发送消息 (Enter)", "Send message (Enter)"));
         Label(Attach, T("添加附件", "Add attachment"));
@@ -193,6 +188,17 @@ public sealed partial class MainPage : Page
         LoginIntro.Text = locked ? T("通过 Windows Hello 验证身份，继续上次登录。", "Use Windows Hello to resume your sign-in.") :
             confirmed ? T("服务器已连接。请选择登录方式。", "Connected to your server. Choose how to sign in.")
             : T("输入你的 Chirp 服务器地址，即可开始登录。", "Enter your Chirp server address to get started.");
+        LockEmblem.Visibility = Visible(locked);
+        LoginSteps.Visibility = Visible(loginInitialized && !locked);
+        StepConnectIcon.Glyph = confirmed ? "\uE73E" : "\uE774";
+        StepConnectText.Text = confirmed ? T("已连接服务", "Connected") : T("1 · 连接服务", "1 · Connect");
+        StepAuthText.Text = T("2 · 验证身份", "2 · Verify");
+        StepConnectPill.Background = ThemeBrush(confirmed ? "SpeakingSurfaceBrush" : "SubtleBrush");
+        StepConnectPill.BorderBrush = ThemeBrush(confirmed ? "SpeakingInkBrush" : "EdgeBrush");
+        StepConnectIcon.Foreground = StepConnectText.Foreground = ThemeBrush(confirmed ? "SpeakingInkBrush" : "InkBrush");
+        StepAuthPill.Background = ThemeBrush(confirmed ? "SpeakingSurfaceBrush" : "SubtleBrush");
+        StepAuthPill.BorderBrush = ThemeBrush(confirmed ? "SpeakingInkBrush" : "EdgeBrush");
+        StepAuthIcon.Foreground = StepAuthText.Foreground = ThemeBrush(confirmed ? "SpeakingInkBrush" : "QuietBrush");
         Address.Visibility = LocalOptions.Visibility = Visible(loginInitialized && !locked);
         UnlockActions.Visibility = Visible(locked);
         ConnectButton.Visibility = Visible(loginInitialized && !locked && !confirmed);
@@ -220,10 +226,32 @@ public sealed partial class MainPage : Page
                 _ => Microsoft.UI.Windowing.TitleBarTheme.UseDefaultAppMode
             };
         }
+        LoginBrandMark.Content = BrandEmblem(30);
+        UpdateLoginStage();
         if (themeChoice is not null) themeChoice.SelectedIndex = (int)theme;
     }
 
-    private void UpdatePaneChrome() => SidebarIdentity.Visibility = Visible(Nav.IsPaneOpen);
+    internal void TogglePane()
+    {
+        if (Nav.Visibility == Visibility.Visible) Nav.IsPaneOpen = !Nav.IsPaneOpen;
+    }
+
+    private void UpdatePaneChrome()
+    {
+        var open = Nav.IsPaneOpen;
+        SidebarIdentity.Visibility = ProfileChevron.Visibility = Visible(open);
+        ReturnCallIdentity.Visibility = ReturnCallArrow.Visibility = Visible(open);
+        ReturnCallButton.Padding = open ? new Thickness(10, 7, 10, 7) : new Thickness(6, 7, 6, 7);
+        foreach (var item in Nav.MenuItems.OfType<NavigationViewItem>())
+            if (item.Tag is string tag && tag.StartsWith("room:", StringComparison.Ordinal))
+                item.MinHeight = open ? 48 : 40;
+    }
+
+    private void ReturnCallClick(object sender, RoutedEventArgs args)
+    {
+        if (call is null) return;
+        Nav.SelectedItem = Nav.MenuItems.OfType<NavigationViewItem>().FirstOrDefault(item => Equals(item.Tag, "room:" + call.Str("room")));
+    }
 
     private async void ProfileClick(object sender, RoutedEventArgs args) => await Run(Profile);
     private async void RoomDetailsClick(object sender, RoutedEventArgs args) => await Run(RoomInfo);
@@ -232,14 +260,26 @@ public sealed partial class MainPage : Page
     {
         if (LanguageChoice.SelectedIndex < 0 || !loaded || syncingLanguage) return;
         Set("language", LanguageChoice.SelectedIndex);
-        foreach (var page in App.Pages) page.ApplyLanguage(LanguageChoice.SelectedIndex);
+        ApplyLanguage(LanguageChoice.SelectedIndex);
     }
     private bool syncingLanguage;
+    private string[] LanguageOptions() => [T("跟随系统", "System"), "简体中文", "English"];
+
     private void ApplyLanguage(int choice)
     {
         syncingLanguage = true;
-        try { LanguageChoice.SelectedIndex = choice; UpdateLanguage(); Owner?.RefreshMenuLanguage(); }
+        try
+        {
+            var useEnglish = DesktopText.English(choice, Windows.System.UserProfile.GlobalizationPreferences.Languages);
+            var refreshOptions = LanguageChoice.Items.Count == 0 || english != useEnglish;
+            english = useEnglish;
+            if (refreshOptions) LanguageChoice.ItemsSource = LanguageOptions();
+            LanguageChoice.SelectedIndex = choice;
+            UpdateLanguage();
+        }
         finally { syncingLanguage = false; }
+        Label(DiagnosticsButton, T("连接与音频诊断", "Connection and audio diagnostics"));
+        RenderFeedback();
         if (member is not null) { BuildNav(); Render(); DrawMessagesHere(languageChanged: true); }
     }
     private void LoginSizeChanged(object sender, SizeChangedEventArgs e)
@@ -289,11 +329,8 @@ public sealed partial class MainPage : Page
         authGeneration++; connection = null;
         if (protocol is not null) _ = Run(async () => await Rpc("invalidateConnection"));
         if (string.IsNullOrWhiteSpace(lastAddressText)) settings.Values.Remove("address");
-        foreach (var page in App.Pages)
-        {
-            page.UpdateLoginStage();
-            page.LoginNotice.IsOpen = false;
-        }
+        UpdateLoginStage();
+        LoginNotice.IsOpen = false;
     }
     private async void AddressKey(object sender, KeyRoutedEventArgs e)
     {
@@ -323,7 +360,9 @@ public sealed partial class MainPage : Page
             helloClearPending = true;
             ApplyLogState(await Rpc("logState"));
             settings.Values.Clear(); SignedOut();
-            foreach (var page in App.Pages) { page.SetAddressText(""); page.ApplyLanguage(1); page.ApplyTheme(); }
+            SetAddressText("");
+            ApplyLanguage(1);
+            ApplyTheme();
             LoadAudio();
             await FinishHelloClear(WinRT.Interop.WindowNative.GetWindowHandle(Owner));
             Show(() => T("本地数据已清空", "Local data cleared"), InfoBarSeverity.Success);
@@ -354,7 +393,7 @@ public sealed partial class MainPage : Page
     {
         var generation = authGeneration;
         hasSavedAccounts = await Rpc("savedAccounts") is JsonArray { Count: > 0 };
-        foreach (var page in App.Pages) page.ApproveSaved.Visibility = Visible(hasSavedAccounts);
+        ApproveSaved.Visibility = Visible(hasSavedAccounts);
         if (generation != authGeneration || member is not null || closed) return;
         var saved = await Rpc("restoreConnection");
         if (generation != authGeneration || saved is null || member is not null || closed) return;
@@ -363,10 +402,10 @@ public sealed partial class MainPage : Page
     private void ApplyConfirmed(JsonNode? saved)
     {
         var confirmed = saved.Str("address");
-        foreach (var page in App.Pages) page.SetAddressText(confirmed);
+        SetAddressText(confirmed);
         Set("address", confirmed);
         connection = saved;
-        foreach (var page in App.Pages) page.ShowConnection();
+        ShowConnection();
     }
     private async void ApproveSavedClick(object sender, RoutedEventArgs e) => await Run(async () =>
     {
@@ -375,14 +414,16 @@ public sealed partial class MainPage : Page
         if (generation != authGeneration || closed) return;
         var identities = saved.Select(s => s.Str("origin") + " · " + s.Str("id")).ToArray();
         var choice = Choice(T("已保存的账号身份", "Saved account identity"), identities, 0);
-        var fingerprint = CopyText("");
+        var fingerprints = new StackPanel { Spacing = 8 };
         var permission = Secondary("");
-        var box = Dialogs.Box(XamlRoot, T("本机已保存的身份", "Saved identities"), Stack(choice, fingerprint, permission), T("关闭", "Close"), T("授权新设备", "Approve a device"));
+        var box = Dialogs.Box(XamlRoot, T("本机已保存的身份", "Saved identities"), Stack(choice, fingerprints, permission), T("关闭", "Close"), T("授权新设备", "Approve a device"));
         void SelectIdentity()
         {
+            fingerprints.Children.Clear();
             if (choice.SelectedIndex < 0) { box.IsPrimaryButtonEnabled = false; return; }
             var selected = saved[choice.SelectedIndex];
-            fingerprint.Text = T("账号指纹", "Account fingerprint") + "\n" + DesktopText.Fingerprint(selected.Str("root")) + "\n" + T("设备指纹", "Device fingerprint") + "\n" + DesktopText.Fingerprint(selected.Str("key"));
+            fingerprints.Children.Add(FingerprintBox(DesktopText.Fingerprint(selected.Str("root")), T("账号指纹", "Account fingerprint")));
+            fingerprints.Children.Add(FingerprintBox(DesktopText.Fingerprint(selected.Str("key")), T("设备指纹", "Device fingerprint")));
             var sameServer = connection is not null && selected.Str("origin") == connection.Str("origin");
             box.IsPrimaryButtonEnabled = selected.Bool("canApprove") && sameServer;
             permission.Text = !selected.Bool("canApprove") ? T("此身份没有授权新设备的权限。", "This identity cannot approve a new device.") :
@@ -411,7 +452,6 @@ public sealed partial class MainPage : Page
     private async void PasskeyClick(object sender, RoutedEventArgs e) => await Run(OpenPasskey, true, requiresClock: true);
     private async Task OpenPasskey()
     {
-        LoginWindow = Owner;
         var generation = authGeneration;
         var r = await Rpc("browser");
         if (generation != authGeneration || closed) return;
@@ -442,11 +482,14 @@ public sealed partial class MainPage : Page
                 var qr = await Dialogs.Qr(start.Str("url"));
                 RequireNetworkClock();
                 AutomationProperties.SetName(qr, T("手机扫码登录二维码", "Phone sign-in QR code"));
-                var countdown = Secondary("");
+                var countdown = Secondary("", 12.5);
+                countdown.HorizontalAlignment = HorizontalAlignment.Center;
                 var waiting = T("等待手机确认，完成后会自动登录。", "Waiting for confirmation on your phone. You will be signed in automatically.");
                 var status = Secondary(waiting);
+                status.HorizontalAlignment = HorizontalAlignment.Center;
+                status.TextAlignment = TextAlignment.Center;
                 var instructions = Text(T("用手机扫描二维码，在手机浏览器中使用通行密钥确认登录。", "Scan the code and confirm with a passkey in your phone’s browser."));
-                var box = Dialogs.Box(XamlRoot, T("用手机扫码登录", "Sign in with your phone"), Stack(instructions, qr, countdown, status), T("取消", "Cancel"));
+                var box = Dialogs.Box(XamlRoot, T("用手机扫码登录", "Sign in with your phone"), Stack(instructions, QrSurface(qr), countdown, status), T("取消", "Cancel"));
                 box.SecondaryButtonText = T("刷新二维码", "Refresh QR code");
                 using var cancel = new CancellationTokenSource();
                 box.Closing += (_, _) => cancel.Cancel();
@@ -521,7 +564,7 @@ public sealed partial class MainPage : Page
         onlineLogin = result.Str("login");
         resumption = result.Str("resumption");
         member = result?["member"]; canEnroll = result.Bool("canEnroll"); lastDirectory = ""; directoryStale = false;
-        foreach (var page in App.Pages) page.ShowWorkspace();
+        ShowWorkspace();
         await SyncForeground();
     }
 
@@ -551,7 +594,9 @@ public sealed partial class MainPage : Page
         lastRoomRender = "";
         LoginGrid.Visibility = Visibility.Collapsed;
         Nav.Visibility = Visibility.Visible;
+        Owner?.SetWorkspaceChrome(true);
         LoginNotice.IsOpen = Notice.IsOpen = false;
+        ResetFeedback();
         BuildNav(); Render(); DrawMessagesHere(); SynchronizeDraft();
         MoveSurface(HeaderContent, y: 8);
         MoveSurface(StageScroll, y: 12);
@@ -639,7 +684,7 @@ public sealed partial class MainPage : Page
             Stack(Text(T("确认文件和密码都已妥善保存，即可完成身份设置。", "Make sure your file and password are safely stored to finish setting up your identity.")),
                 new InfoBar { IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning,
                     Message = T("恢复加密身份需要文件和密码。文件密码只有你能保管，遗忘后无法找回。", "Recovering your encrypted identity requires both the file and its password. Keep the password safe. It cannot be recovered if you forget it.") }),
-            T("返回检查", "Back"), T("完成设置", "Finish setup"));
+            T("返回检查", "Back"), T("完成设置", "Finish setup"), defaultPrimary: false);
         var clock = new BackupConfirmationClock();
         void Update()
         {
@@ -700,7 +745,7 @@ public sealed partial class MainPage : Page
         if (loginBusy)
         {
             busy = true;
-            foreach (var page in App.Pages) page.UpdateLoginBusy();
+            UpdateLoginBusy();
         }
         if (requiresClock) activeAuthFlows++;
         try
@@ -714,7 +759,7 @@ public sealed partial class MainPage : Page
             if (member is null && ex is ProtocolException { Message: "CLIENT_UPDATE_REQUIRED" })
             {
                 connection = null;
-                foreach (var page in App.Pages) page.UpdateLoginStage();
+                UpdateLoginStage();
             }
             if (!closed) ShowError(ex);
         }
@@ -724,11 +769,8 @@ public sealed partial class MainPage : Page
             if (loginBusy)
             {
                 busy = false;
-                foreach (var page in App.Pages)
-                {
-                    if (!page.closed) page.UpdateLoginBusy();
-                    page.ResumePendingCallback();
-                }
+                if (!closed) UpdateLoginBusy();
+                ResumePendingCallback();
             }
         }
     }
@@ -757,7 +799,11 @@ public sealed partial class MainPage : Page
             if (owner is { IsOpen: true, Tag: Func<string> text }) owner.Message = text();
     }
     private void ShowError(Exception error) => Show(() => ErrorText(error), InfoBarSeverity.Error);
-    private void ShowError(string code) => Show(() => ErrorText(code), InfoBarSeverity.Error);
+    private void ShowError(string code)
+    {
+        RefreshAfterRejection(code);
+        Show(() => ErrorText(code), InfoBarSeverity.Error);
+    }
     private string ErrorText(Exception error)
     {
         if (error is UnauthorizedAccessException)
@@ -824,6 +870,10 @@ public sealed partial class MainPage : Page
         "IDENTITY_KEY_CHANGED" => T("成员的身份密钥已变化。请通过可信渠道确认对方身份并重新核验。", "A participant’s identity key changed. Contact them through a trusted channel and verify their device again."),
         "INVALID_MESSAGE" => SharedCopy.Error("CLIENT_CHAT_PREPARATION_FAILED", english),
         "JOIN_CANCELLED" => T("已取消加入房间。", "Joining the room was cancelled."),
+        "MAINTENANCE_ACTIVE" => T("服务器正在维护，暂停新入房和发送新附件。解除后请重新发起。", "Maintenance is in progress. Try joining or sending a new file again when it ends."),
+        "JOIN_QUEUE_FULL" => T("入房队列已满，请稍后重试。", "The room queue is full. Try again later."),
+        "JOIN_TIMED_OUT" => T("本次入房等待已超时，请重新加入。", "The join request timed out. Join again to retry."),
+        "JOIN_ABORTED" or "ADMISSION_EXPIRED" => T("本次入房申请已失效，请重新加入。", "This join request is no longer valid. Join again to retry."),
         "LOGIN_REQUIRED" => T("请重新登录以继续。", "Sign in again to continue."),
         "NATIVE_MEDIA_BUILD_REQUIRED" => T("安装包缺少语音组件，请重新安装完整的 Windows 客户端。", "Reinstall the full Windows client to restore the missing voice components."),
         "RECOVERY_EXPORT_PENDING" => T("请先保存恢复文件并确认已妥善保管，再继续登录。", "Save your recovery file and confirm you have stored it safely to finish signing in."),
@@ -851,6 +901,7 @@ public sealed partial class MainPage : Page
     {
         if (closed) return;
         closed = true;
+        ResetFeedback();
         motionSettings.AnimationsEnabledChanged -= MotionPreferenceChanged;
         StopMotions();
         refresh.Stop();

@@ -13,11 +13,12 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 // LiveKitWebhook is mounted on the internal service address. Acknowledging a
 // join requires checking its current admission and completing any needed kick.
-func LiveKitWebhook(db *store.Store, media sessionMedia, directory *room.Directory, key, secret string, logger *slog.Logger) http.HandlerFunc {
+func LiveKitWebhook(db *store.Store, media sessionMedia, directory *room.Directory, key, secret string, logger *slog.Logger, quality *telemetry.LiveKit) http.HandlerFunc {
 	provider := auth.NewSimpleKeyProvider(key, secret)
 	return func(w http.ResponseWriter, r *http.Request) {
 		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -36,7 +37,7 @@ func LiveKitWebhook(db *store.Store, media sessionMedia, directory *room.Directo
 			return
 		}
 		switch event.Event {
-		case webhook.EventRoomStarted, webhook.EventRoomFinished, webhook.EventParticipantJoined, webhook.EventParticipantLeft:
+		case webhook.EventRoomStarted, webhook.EventRoomFinished, webhook.EventParticipantJoined, webhook.EventParticipantLeft, webhook.EventParticipantConnectionAborted:
 		default:
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -51,6 +52,17 @@ func LiveKitWebhook(db *store.Store, media sessionMedia, directory *room.Directo
 		defer cancel()
 		known, err := db.KnownRoom(ctx, id)
 		if err == nil && known {
+			// A fresh admission changes the entry suffix. Correlate only
+			// within the same member login, never across devices.
+			loginKey := ""
+			if member, login, _, ok := store.SplitAdmissionIdentity(participant); ok {
+				loginKey = member + "." + login
+			}
+			quality.ObserveEvent(event, loginKey)
+			if event.Event == webhook.EventParticipantConnectionAborted {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			directory.Invalidate(id)
 			db.Changes().StateChanged()
 			if event.Event == webhook.EventParticipantJoined {

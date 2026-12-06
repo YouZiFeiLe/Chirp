@@ -58,6 +58,11 @@ func TestLocalWinUIDesktop(t *testing.T) {
 		}
 		target.ServeHTTP(w, r)
 	})
+	// The fixture directory controls maintenance without exposing an operator
+	// endpoint to the client. Only the disposable database is affected.
+	admin := feedbackAdmin(t, f)
+	window, err := f.db.Maintenance(f.ctx)
+	ok(t, err)
 	account := f.account(t, "Desktop")
 	e, _ := f.client(t)
 	file := f.enroll(t, e, account, false)
@@ -91,6 +96,15 @@ func TestLocalWinUIDesktop(t *testing.T) {
 	for time.Now().Before(end) {
 		if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
 			return
+		}
+		_, marker := os.Stat(filepath.Join(dir, "maintenance"))
+		if active := marker == nil; active != window.Active {
+			minutes := 0
+			if active {
+				minutes = 5
+			}
+			window, err = f.db.SetMaintenance(f.ctx, admin, window.Revision, minutes)
+			ok(t, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "replace-login")); err == nil && !replaced {
 			e.reset(f.ctx)

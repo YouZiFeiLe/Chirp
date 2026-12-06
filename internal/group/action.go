@@ -28,6 +28,7 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) { s.request(w, r
 func (s *Server) events(w http.ResponseWriter, r *http.Request) { s.request(w, r, true) }
 
 func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
+	started := time.Now()
 	m, ok := s.member(w, r)
 	if !ok {
 		return
@@ -81,12 +82,25 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		httpresponse.Error(w, 400, "BAD_REQUEST", "入房必须支持平滑入房和平滑换钥")
 		return
 	}
+	switch request.Operation {
+	case "lease":
+		defer s.leaseLatency.ObserveSince(started)
+	case "admit_commit":
+		defer s.commitLatency.ObserveSince(started)
+	}
 	if request.Operation == "admit_status" && request.Revision != 0 {
 		hub.waitAdmission(r.Context(), identity, base64.StdEncoding.EncodeToString(key), request)
 	}
-	allowed, err := s.db.AdmissionAllowed(r.Context(), hub.roomID, identity)
-	if err == nil && !allowed && reservedOp {
+	var allowed bool
+	if request.Operation == "admit_prepare" {
+		// Each poll must still own the original reservation. A live entry can
+		// participate as a resident but cannot enqueue itself as an entrant.
 		allowed, err = s.db.ReservationAllowed(r.Context(), hub.roomID, m, request.EntryID)
+	} else {
+		allowed, err = s.db.AdmissionAllowed(r.Context(), hub.roomID, identity)
+		if err == nil && !allowed && reservedOp {
+			allowed, err = s.db.ReservationAllowed(r.Context(), hub.roomID, m, request.EntryID)
+		}
 	}
 	if err != nil {
 		logging.Request(r, s.logger).Warn("Admission authority unavailable", "event", "group.admission_failed", "error", err)
@@ -95,7 +109,7 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		// nor an authority outage renew persistent admission or grant a media lease.
 		if request.Operation == "snapshot" || request.Operation == "heartbeat" || request.Operation == "lease" {
 			state, applyErr := hub.apply(m, key, identity+"|"+nonce, request)
-			if applyErr == nil && state.LeaseMS == 0 {
+			if applyErr == nil && state.Suspended && state.LeaseMS == 0 {
 				reply(w, request, state)
 				return
 			}
@@ -119,6 +133,10 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		state, err = hub.apply(m, key, identity+"|"+nonce, request)
 	}
 	if err != nil {
+		if errors.Is(err, store.ErrMaintenance) {
+			httpresponse.Error(w, 503, "MAINTENANCE_ACTIVE", "服务维护中，暂不接受新的入房")
+			return
+		}
 		if errors.Is(err, store.ErrAdmissionChanged) {
 			httpresponse.Error(w, 409, "ADMISSION_EXPIRED", "本次入房已失效")
 			return
@@ -126,6 +144,11 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 		if errors.Is(err, ErrBudget) {
 			w.Header().Set("Retry-After", "1")
 			httpresponse.Error(w, 429, "GROUP_BUDGET", "成员请求过于频繁")
+			return
+		}
+		if errors.Is(err, errQueueFull) {
+			w.Header().Set("Retry-After", "1")
+			httpresponse.Error(w, 429, "JOIN_QUEUE_FULL", "入房等待人数已满，请稍后重试")
 			return
 		}
 		code := "GROUP_CONFLICT"
@@ -147,7 +170,7 @@ func (s *Server) request(w http.ResponseWriter, r *http.Request, stream bool) {
 			if errors.Is(err, store.ErrAdmissionChanged) {
 				hub.remove(identity)
 				httpresponse.Error(w, 409, "ADMISSION_EXPIRED", "本次入房已失效，请重新加入")
-			} else if paused, ok := hub.suspendSnapshot(identity); ok {
+			} else if paused, ok := hub.suspendSnapshot(identity, request.Operation == "heartbeat"); ok {
 				reply(w, request, paused)
 			} else {
 				httpresponse.Error(w, 503, "UNAVAILABLE", "无法续期入房授权")
@@ -193,6 +216,15 @@ func reply(w http.ResponseWriter, request Request, state Snapshot) {
 	httpresponse.JSON(w, 200, state)
 }
 
+type roomEvent struct {
+	RoomID           string `json:"room_id"`
+	ServerID         string `json:"server_id"`
+	Revision         uint64 `json:"revision"`
+	RotationRevision uint64 `json:"rotation_revision,omitempty"`
+	Generation       uint64 `json:"generation,omitempty"`
+	JoinSource       uint64 `json:"join_source,omitempty"`
+}
+
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *roomHub, m store.Member, key ed25519.PublicKey, request Request) {
 	identity := store.AdmissionIdentity(m, request.EntryID)
 	stop, unregister := hub.registerStream(identity)
@@ -226,18 +258,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, hub *roomHub, m 
 			return
 		}
 		if sent != state.Revision || sentRotation != state.RotationRevision {
-			var promoted, source uint64
-			if state.JoinSource != 0 && !state.Suspended && state.Phase == "ready" {
-				promoted, source = state.Generation, state.JoinSource
-			}
-			if err := httpstream.Write(w, "state", state.Revision, struct {
-				RoomID           string `json:"room_id"`
-				ServerID         string `json:"server_id"`
-				Revision         uint64 `json:"revision"`
-				RotationRevision uint64 `json:"rotation_revision,omitempty"`
-				Generation       uint64 `json:"generation,omitempty"`
-				JoinSource       uint64 `json:"join_source,omitempty"`
-			}{state.RoomID, state.ServerID, state.Revision, state.RotationRevision, promoted, source}); err != nil {
+			if err := httpstream.Write(w, "state", state.Revision, state); err != nil {
 				return
 			}
 			sent = state.Revision
