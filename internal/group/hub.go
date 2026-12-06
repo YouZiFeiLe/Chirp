@@ -96,6 +96,9 @@ type Snapshot struct {
 	RoomInformation  *RoomInformation  `json:"room_information,omitempty"`
 	Join             *JoinCandidate    `json:"join_candidate,omitempty"`
 	JoinStatus       string            `json:"join_status,omitempty"`
+	QueuePosition    int               `json:"queue_position,omitempty"`
+	RetryAfterMS     int64             `json:"retry_after_ms,omitempty"`
+	QueueIdleMS      int64             `json:"queue_idle_ms,omitempty"`
 	JoinSource       uint64            `json:"join_source,omitempty"`
 	FirstSlot        byte              `json:"first_slot,omitempty"`
 	// Internal barrier result only. Full snapshots never issue a media lease.
@@ -114,6 +117,8 @@ type roomHub struct {
 	generation        uint64
 	generationCounter uint64
 	pending           *pendingJoin
+	queue             []*queuedJoin
+	totals            *runtimeTotals
 	joinSource        uint64
 	firstSlot         byte
 	phase             string
@@ -154,6 +159,7 @@ func newHub(roomID string, policy Policy, origin string, logger *slog.Logger) *r
 		roomID: roomID, serverID: randomID(), policy: policy, identityPolicy: &identityPolicy,
 		members: make(map[string]*participant), used: make(map[string]map[string]time.Time),
 		now: time.Now, phase: "empty", revision: 1, changed: make(chan struct{}), streams: make(map[string]chan struct{}),
+		totals: &runtimeTotals{},
 	}
 	if logger != nil {
 		h.logger = logger.With("room_id", roomID, "group_server_id", h.serverID)
@@ -209,14 +215,17 @@ func (h *roomHub) apply(m store.Member, key ed25519.PublicKey, nonce string, r R
 	}
 	if r.Operation == "heartbeat" {
 		p.lastSeen = now
+		return h.summaryLocked(now), nil
 	}
-	if r.Operation == "snapshot" || r.Operation == "heartbeat" || r.Operation == "watch" {
+	if r.Operation == "watch" {
+		// The stream reads the latest revision and wake channel together.
+		return Snapshot{}, nil
+	}
+	if r.Operation == "snapshot" {
 		return h.snapshotLocked(identity, now), nil
 	}
 	if r.Operation == "lease" && h.joinSource != 0 && r.Generation == h.joinSource {
-		s := h.snapshotLocked(identity, now)
-		s.LeaseMS = 0
-		return s, nil
+		return h.summaryLocked(now), nil
 	}
 	if r.Generation != h.generation {
 		return Snapshot{}, ErrStale
@@ -235,6 +244,9 @@ func (h *roomHub) apply(m store.Member, key ed25519.PublicKey, nonce string, r R
 		if r.KeyEpoch != p.keyEpoch {
 			return Snapshot{}, ErrStale
 		}
+		s := h.summaryLocked(now)
+		s.LeaseMS = h.leaseLocked(p, now)
+		return s, nil
 	case "refresh":
 		h.restartLocked(now, "client_refresh")
 	default:
@@ -371,10 +383,35 @@ func (h *roomHub) maybeReadyLocked(now time.Time) {
 	}
 }
 
+// Summaries never copy per-recipient material or grant a lease by themselves.
+func (h *roomHub) summaryLocked(now time.Time) Snapshot {
+	return Snapshot{
+		RoomID: h.roomID, Protocol: Protocol, ServerID: h.serverID, SessionID: h.sessionID,
+		Generation: h.generation, Revision: h.revision, Suspended: h.suspended, Phase: h.phase,
+		KeyEpoch: h.keyEpoch, JoinSource: h.joinSource, RotationRevision: h.rotationRevision,
+		RoomInformation: h.roomInformationLocked(now),
+	}
+}
+
+func (h *roomHub) leaseLocked(p *participant, now time.Time) int64 {
+	if p == nil || h.phase != "ready" || p.confirmation != h.confirmation || h.suspended {
+		return 0
+	}
+	lease := h.policy.Lease.Milliseconds()
+	if h.rotation != nil {
+		return min(lease, max(0, h.rotation.deadline.Sub(now).Milliseconds()))
+	}
+	if h.pending != nil {
+		deadline := h.readyAt.Add(h.policy.Rotation + h.policy.Lease)
+		return min(lease, max(0, deadline.Sub(now).Milliseconds()))
+	}
+	return lease
+}
+
 func (h *roomHub) snapshotLocked(identity string, now time.Time) Snapshot {
-	s := Snapshot{RoomID: h.roomID, Protocol: Protocol, ServerID: h.serverID, SessionID: h.sessionID, Generation: h.generation, Revision: h.revision, Suspended: h.suspended, Phase: h.phase, Leader: h.leader, Members: []Member{}}
-	s.KeyEpoch = h.keyEpoch
-	s.JoinSource, s.FirstSlot = h.joinSource, h.firstSlot
+	s := h.summaryLocked(now)
+	s.Leader, s.FirstSlot = h.leader, h.firstSlot
+	s.Members = make([]Member, 0, len(h.members))
 	if h.members[identity] != nil && h.pending != nil {
 		s.Join = h.pending.view(identity)
 		if h.rotation != nil && s.Join.Phase == "collecting" {
@@ -382,8 +419,6 @@ func (h *roomHub) snapshotLocked(identity string, now time.Time) Snapshot {
 		}
 	}
 	s.IdentityPolicy = h.identityPolicy
-	s.RoomInformation = h.roomInformationLocked(now)
-	s.RotationRevision = h.rotationRevision
 	s.Rotation = h.rotationSnapshotLocked(identity)
 	for _, p := range h.members {
 		member := p.Member
@@ -397,15 +432,7 @@ func (h *roomHub) snapshotLocked(identity string, now time.Time) Snapshot {
 		s.Welcome = h.welcome
 	}
 	s.Confirmation = h.confirmation
-	if p := h.members[identity]; p != nil && h.phase == "ready" && p.confirmation == h.confirmation && !h.suspended {
-		s.LeaseMS = h.policy.Lease.Milliseconds()
-		if h.rotation != nil {
-			s.LeaseMS = min(s.LeaseMS, max(0, h.rotation.deadline.Sub(now).Milliseconds()))
-		} else if h.pending != nil {
-			deadline := h.readyAt.Add(h.policy.Rotation + h.policy.Lease)
-			s.LeaseMS = min(s.LeaseMS, max(0, deadline.Sub(now).Milliseconds()))
-		}
-	}
+	s.LeaseMS = h.leaseLocked(h.members[identity], now)
 	return s
 }
 
@@ -462,6 +489,20 @@ func (h *roomHub) identities() []string {
 	return ids
 }
 
+func (h *roomHub) setSuspendedLocked(suspended bool, reason string) {
+	if h.suspended == suspended {
+		return
+	}
+	h.pending = nil
+	h.queue = nil
+	if suspended && len(h.members) != 0 {
+		h.totals.authorityPauses.Add(1)
+	}
+	h.suspended = suspended
+	h.changedLocked()
+	h.logState(reason)
+}
+
 // reconcile also suspends lease issuance when the membership authority is down.
 func (h *roomHub) reconcile(allowed map[string]bool, authorityAvailable bool) {
 	h.mu.Lock()
@@ -469,12 +510,7 @@ func (h *roomHub) reconcile(allowed map[string]bool, authorityAvailable bool) {
 	// Authority recovery must never renew a round whose native media keys
 	// may already have been retired by paused clients.
 	changed := h.suspended && authorityAvailable && len(h.members) > 0
-	if h.suspended != !authorityAvailable {
-		h.pending = nil
-		h.suspended = !authorityAvailable
-		h.changedLocked()
-		h.logState("authority_changed")
-	}
+	h.setSuspendedLocked(!authorityAvailable, "authority_changed")
 	for id, ok := range allowed {
 		if !ok {
 			if _, exists := h.members[id]; exists {
@@ -493,12 +529,14 @@ func (h *roomHub) end() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	clear(h.members)
+	h.queue = nil
 	h.rosterChangedLocked(h.now(), "room_ended")
 }
 
 func (h *roomHub) remove(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.queue = slices.DeleteFunc(h.queue, func(q *queuedJoin) bool { return q.identity == identity })
 	if h.pending != nil && h.pending.entrant == identity {
 		h.pending = nil
 		h.rotationChangedLocked()
@@ -513,6 +551,7 @@ func (h *roomHub) remove(identity string) {
 func (h *roomHub) removeLogin(identity string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.queue = slices.DeleteFunc(h.queue, func(q *queuedJoin) bool { return strings.HasPrefix(q.identity, identity+".") })
 	if h.pending != nil && strings.HasPrefix(h.pending.entrant, identity+".") {
 		h.pending = nil
 		h.rotationChangedLocked()
@@ -531,17 +570,15 @@ func (h *roomHub) removeLogin(identity string) {
 
 // A previously bound peer may receive only a paused public snapshot while the
 // authority is unavailable. Recovery always rebuilds the round in reconcile.
-func (h *roomHub) suspendSnapshot(identity string) (Snapshot, bool) {
+func (h *roomHub) suspendSnapshot(identity string, heartbeat bool) (Snapshot, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.suspended {
-		h.pending = nil
-		h.suspended = true
-		h.changedLocked()
-		h.logState("authority_unavailable")
-	}
+	h.setSuspendedLocked(true, "authority_unavailable")
 	if h.members[identity] == nil {
 		return Snapshot{}, false
+	}
+	if heartbeat {
+		return h.summaryLocked(h.now()), true
 	}
 	return h.snapshotLocked(identity, h.now()), true
 }
@@ -611,15 +648,19 @@ func (h *roomHub) consumeNonceLocked(member, nonce string, now time.Time) error 
 
 // Watchers retain one wake-up channel, never a queue of snapshots. Replacing
 // a stream closes its predecessor without extending the heartbeat or lease.
-func (h *roomHub) watch(identity, publicKey, session string) (Snapshot, <-chan struct{}, bool) {
+func (h *roomHub) watch(identity, publicKey, session string) (roomEvent, <-chan struct{}, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.expireLocked(h.now())
 	p := h.members[identity]
 	if p == nil || p.PublicKey != publicKey || session != h.sessionID {
-		return Snapshot{}, nil, false
+		return roomEvent{}, nil, false
 	}
-	return h.snapshotLocked(identity, h.now()), h.changed, true
+	event := roomEvent{RoomID: h.roomID, ServerID: h.serverID, Revision: h.revision, RotationRevision: h.rotationRevision}
+	if h.joinSource != 0 && !h.suspended && h.phase == "ready" {
+		event.Generation, event.JoinSource = h.generation, h.joinSource
+	}
+	return event, h.changed, true
 }
 
 func (h *roomHub) registerStream(identity string) (<-chan struct{}, func()) {

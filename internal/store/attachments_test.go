@@ -39,9 +39,9 @@ func TestAttachmentQuotaExpiryAndRecipientIsolation(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, "UPDATE room_attachments SET terminal_at=?", time.Now().Add(-6*time.Minute).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := s.ReapAttachments(ctx)
-	if err != nil || len(ids) != 5 {
-		t.Fatal("pending uploads did not expire", ids, err)
+	rooms, err := s.ReapAttachments(ctx)
+	if err != nil || len(rooms) != 5 {
+		t.Fatal("pending uploads did not expire", rooms, err)
 	}
 	var recipients int
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM attachment_recipients").Scan(&recipients); err != nil || recipients != 0 {
@@ -66,8 +66,8 @@ func TestAttachmentQuotaExpiryAndRecipientIsolation(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, "UPDATE room_attachments SET terminal_at=?", time.Now().Add(-6*time.Minute).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	ids, err = s.ReapAttachments(ctx)
-	if err != nil || len(ids) != 1 {
-		t.Fatal("completed upload did not expire", ids, err)
+	rooms, err = s.ReapAttachments(ctx)
+	if err != nil || len(rooms) != 1 || rooms[0] != "friends" {
+		t.Fatal("completed upload did not expire", rooms, err)
 	}
 }

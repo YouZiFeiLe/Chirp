@@ -11,15 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/sqliteutil"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 const SQLiteVersion = "3.54.1"
-const SchemaVersion = 24
+const SchemaVersion = 26
 const DefaultRoomID = "friends"
 const DefaultRoomDisplayName = "公开大厅"
 const DefaultRoomDescription = "一个房间，几个朋友，随时聊聊。"
@@ -36,9 +38,11 @@ var schemaDDL string
 var schemaSQL = schemaDDL + fmt.Sprintf("\nPRAGMA user_version=%d;\n", SchemaVersion)
 
 type Store struct {
-	db      *sql.DB
-	path    string
-	changes Changes
+	db         *sql.DB
+	path       string
+	changes    Changes
+	checkpoint atomic.Pointer[CheckpointStats]
+	writerWait telemetry.Latency
 }
 
 type Member struct {
@@ -123,6 +127,7 @@ func (s *Store) Engine(ctx context.Context) (Engine, error) {
 func (s *Store) beginWrite(ctx context.Context) (*sql.Tx, error) {
 	// The driver uses BEGIN IMMEDIATE on every connection, waiting up to 10s
 	// for other processes. No read snapshot is taken before the writer lock.
+	defer s.writerWait.ObserveSince(time.Now())
 	return s.db.BeginTx(ctx, nil)
 }
 

@@ -37,6 +37,10 @@ final class RoomAttachmentController: ObservableObject {
     @Published private(set) var isSending = false
     @Published private(set) var error: ClientFailure?
     @Published private(set) var revision = UUID()
+    @Published private(set) var selectionRevision = UUID()
+    @Published var serverTime: ServerTimeSample?
+    @Published private(set) var maintenanceActive = false
+    var onServiceFailure: ((ClientFailure) -> Void)?
     @Published private(set) var networkPolicy: AttachmentNetworkPolicy = .normal
     @Published var preview: AttachmentPreview?
     private var login: ClientSession?
@@ -57,6 +61,9 @@ final class RoomAttachmentController: ObservableObject {
     private var watcher: Task<Void, Never>?
     private var subscription: AttachmentEventSubscription?
     private var refresh: Task<Void, Never>?
+    private var refreshRequested = false
+    private var lastCatalog: (server: String, revision: UInt64, started: ContinuousClock.Instant)?
+    private var hiddenSince: [String: ContinuousClock.Instant] = [:]
     private var automaticDownloads: Task<Void, Never>?
     private var downloadQueue: [String] = []
     private var receipts: [String: Task<Void, Never>] = [:]
@@ -64,6 +71,24 @@ final class RoomAttachmentController: ObservableObject {
 
     var unpublished: [AttachmentInfo] {
         outgoing.values.filter { !$0.publicationAttempted }.map(\.info).sorted { $0.id < $1.id }
+    }
+
+    func setMaintenance(_ active: Bool) {
+        guard maintenanceActive != active else { return }
+        maintenanceActive = active
+        if active {
+            selectionRevision = UUID()
+            // Do not let an open picker, encryption job or blocked authorization
+            // create a new reservation after the window closes.
+            if isSending, sendingID.flatMap({ outgoing[$0] })?.reservationAttempted != true {
+                cancelPreparation()
+            }
+            for record in outgoing.values where !record.reservationAttempted {
+                discardUnpublished(record.info)
+            }
+        } else if error?.code == ClientErrorCode.maintenanceActive.rawValue {
+            error = nil
+        }
     }
 
     func begin(login: ClientSession, admission: RoomAdmission,
@@ -94,11 +119,12 @@ final class RoomAttachmentController: ObservableObject {
         for download in downloads.values { download.task.cancel() }; downloads.removeAll()
         for cancellation in cancellations.values { cancellation.cancel() }; cancellations.removeAll()
         watcher?.cancel(); watcher = nil; subscription?.cancel(); subscription = nil
-        refresh?.cancel(); refresh = nil
+        refresh?.cancel(); refresh = nil; refreshRequested = false
+        lastCatalog = nil; hiddenSince.removeAll()
         automaticDownloads?.cancel(); automaticDownloads = nil; downloadQueue.removeAll()
         for receipt in receipts.values { receipt.cancel() }; receipts.removeAll(); acknowledged.removeAll()
         infos.removeAll(); outgoing.removeAll(); states.removeAll()
-        preview = nil; isSending = false; error = nil; revision = UUID()
+        preview = nil; isSending = false; error = nil; revision = UUID(); selectionRevision = UUID()
     }
 
     func end() {
@@ -190,7 +216,7 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     private func send(prepare: @escaping @Sendable (AttachmentLease, RoomAdmission) async throws -> AttachmentDescriptor) {
-        guard !isSending, outgoing.count < 16, infos.count < RoomChat.maxMessages,
+        guard !maintenanceActive, !isSending, outgoing.count < 16, infos.count < RoomChat.maxMessages,
               let lease, let admission, let audience, let authorize else { return }
         let token = revision, job = UUID()
         sendingJob = job; isSending = true; error = nil
@@ -228,9 +254,16 @@ final class RoomAttachmentController: ObservableObject {
             guard beforePublish.groupID == record.audience.groupID, Set(beforePublish.identities) == Set(record.audience.identities) else {
                 throw ClientFailure(.groupStateChanged)
             }
-            outgoing[id]?.reservationAttempted = true
-            let remote = try await transport.create(record.info, recipients: record.audience.identities)
+            let remote: RemoteAttachment
+            if maintenanceActive {
+                guard record.reservationAttempted else { throw ClientFailure(.maintenanceActive) }
+                remote = try await transport.status(record.info)
+            } else {
+                outgoing[id]?.reservationAttempted = true
+                remote = try await transport.create(record.info, recipients: record.audience.identities)
+            }
             try check(token, job: job); try lease.check(); try apply(remote)
+            requestSnapshot()
             try remote.requireActive()
             let current = try audience()
             guard current.groupID == record.audience.groupID, Set(current.identities) == Set(record.audience.identities) else {
@@ -250,6 +283,7 @@ final class RoomAttachmentController: ObservableObject {
             await self?.update(id, progress: progress, token: token, job: job, upload: true)
         }
         try check(token, job: job); try lease.check(); try apply(remote)
+        requestSnapshot()
         guard remote.state.isUploaded else { throw ClientFailure(.attachmentInvalid) }
         ClientLog.shared.record(.attachment, "upload", outcome: .succeeded)
         states[id]?.phase = .completed; states[id]?.progress = 1
@@ -260,7 +294,14 @@ final class RoomAttachmentController: ObservableObject {
         ClientLog.shared.record(.attachment, "upload", outcome: .failed, failure: ClientFailure.capture(error))
         guard let record = outgoing[id], revision == token else { return }
         if states[id]?.remoteState?.isTerminal == true { return }
-        self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
+        let failure = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
+        self.error = failure
+        onServiceFailure?(failure)
+        if !record.publicationAttempted,
+           failure.code == ClientErrorCode.maintenanceActive.rawValue || failure.httpStatus == 404 {
+            discardUnpublished(record.info)
+            return
+        }
         // Only a known unpublished reservation or an announced immutable file
         // may retry. An ambiguous key publication always resolves via cancel.
         if (record.publicationAttempted && !record.announced) || !AttachmentTransport.retryable(error) {
@@ -272,6 +313,14 @@ final class RoomAttachmentController: ObservableObject {
                 Task { await transport.pause(id) }
             }
         }
+    }
+
+    private func discardUnpublished(_ info: AttachmentInfo) {
+        lease?.discard(info)
+        outgoing[info.id] = nil
+        infos[info.id] = nil
+        states[info.id] = nil
+        hiddenSince[info.id] = nil
     }
 
     private func finishSending(_ job: UUID) {
@@ -342,6 +391,7 @@ final class RoomAttachmentController: ObservableObject {
                 try check(token)
                 let remote = try await transport.cancel(info)
                 try check(token); try apply(remote)
+                requestSnapshot()
                 guard remote.state.isUploaded || remote.state.isTerminal else { throw ClientFailure(.attachmentInvalid) }
                 outgoing[info.id] = nil
             } catch {
@@ -411,7 +461,9 @@ final class RoomAttachmentController: ObservableObject {
         try await task.value
     }
 
-    private func apply(_ remote: RemoteAttachment) throws {
+    private enum ResponseSource { case write, catalog, detail }
+
+    private func apply(_ remote: RemoteAttachment, source: ResponseSource = .write) throws {
         guard let info = infos[remote.id], var state = states[remote.id] else { return }
         try remote.validate(info)
         guard remote.revision >= state.remoteRevision else { return }
@@ -419,6 +471,19 @@ final class RoomAttachmentController: ObservableObject {
         if state.remoteState?.isTerminal == true, !remote.state.isTerminal { return }
         if state.remoteState == .delivered, remote.state != .delivered { return }
         if state.remoteState == .completed, !remote.state.isUploaded && remote.state != .expired { return }
+        // Write replies omit sender statistics. A same-revision write cannot
+        // erase a newer read, and the catalog never reports disk cleanup.
+        if remote.revision > state.remoteRevision {
+            state.delivery = nil
+            state.serverCopy = nil
+        }
+        if source != .write {
+            state.delivery = state.outgoing && info.sender == admission?.identity ? remote.delivery : nil
+            if source == .detail || state.delivery == nil {
+                state.serverCopy = state.delivery == nil ? nil : remote.server_copy
+            }
+        }
+        state.expiresAt = remote.expires_at
         state.remoteState = remote.state; state.remoteRevision = remote.revision; state.completedAt = remote.completed_at
         if remote.state == .cancelled || (remote.state == .expired && (!state.cached || remote.completed_at == 0))
             || (remote.state == .delivered && !state.cached) {
@@ -436,18 +501,72 @@ final class RoomAttachmentController: ObservableObject {
         states[info.id] = state
     }
 
-    private func apply(_ catalog: AttachmentCatalog, token: UUID) throws {
+    private func forgetReport(_ id: String) {
+        hiddenSince[id] = .now
+        states[id]?.delivery = nil
+        states[id]?.serverCopy = nil
+        states[id]?.expiresAt = nil
+    }
+
+    /// Owned by the expanded row. The disk cleanup result can change without
+    /// a revision or SSE event. The SwiftUI task cancels the request on exit.
+    func watchDelivery(_ info: AttachmentInfo) async {
+        guard let transport, info.sender == admission?.identity, infos[info.id] == info else { return }
+        let token = revision
+        while !Task.isCancelled, revision == token, states[info.id]?.delivery != nil,
+              states[info.id]?.remoteState?.distributionEnded == true {
+            let started = ContinuousClock.now
+            do {
+                let detail = try await transport.status(info)
+                try check(token)
+                guard states[info.id]?.delivery != nil else { return }
+                if let hidden = hiddenSince[info.id], started < hidden { return }
+                try apply(detail, source: .detail)
+                if detail.delivery == nil { forgetReport(info.id); return }
+                if detail.server_copy == .removed { return }
+            } catch {
+                guard !Task.isCancelled, revision == token else { return }
+                let failure = ClientFailure.capture(error)
+                if [401, 403, 404, 410].contains(failure.httpStatus) || failure.code == ClientErrorCode.admissionChanged.rawValue {
+                    forgetReport(info.id)
+                    return
+                }
+                if states[info.id]?.delivery != nil { states[info.id]?.serverCopy = .unknown }
+            }
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+        }
+    }
+
+    private func readCatalog(_ transport: any AttachmentServing, token: UUID) async throws -> AttachmentCatalog {
+        let started = ContinuousClock.now
+        let known = states.mapValues(\.remoteRevision)
+        let catalog = try await transport.catalog()
         try check(token)
         guard let admission else { throw CancellationError() }
         try catalog.validate(room: admission.roomID)
-        for remote in catalog.attachments { try apply(remote) }
+        if let last = lastCatalog, last.server == catalog.server_id,
+           catalog.revision < last.revision || (catalog.revision == last.revision && started < last.started) {
+            return catalog
+        }
+        lastCatalog = (catalog.server_id, catalog.revision, started)
+        // A slow list must not restore counts after a newer detail denied access,
+        // or expire a file created while this request was in flight.
+        for remote in catalog.attachments where infos[remote.id] != nil {
+            if let hidden = hiddenSince[remote.id], started < hidden { continue }
+            try apply(remote, source: .catalog)
+        }
         let present = Set(catalog.attachments.map(\.id))
-        for (id, info) in infos where !present.contains(id) && outgoing[id] == nil
-            && states[id]?.remoteState != nil && states[id]?.cached != true {
+        for (id, info) in infos where !present.contains(id) {
+            guard let previous = known[id], previous > 0, previous == states[id]?.remoteRevision else { continue }
+            // A previously visible object cannot return after access ends.
+            // Fence detail and list requests already in flight when it vanished.
+            forgetReport(id)
+            guard outgoing[id] == nil, states[id]?.remoteState != nil, states[id]?.cached != true else { continue }
             states[id]?.phase = .expired
             lease?.discard(info)
         }
         scheduleAutomaticDownloads()
+        return catalog
     }
 
     private func scheduleAutomaticDownloads() {
@@ -488,6 +607,7 @@ final class RoomAttachmentController: ObservableObject {
                     try lease.check()
                     let remote = try await transport.received(info)
                     try check(token); try lease.check(); try apply(remote)
+                    requestSnapshot()
                     acknowledged.insert(info.id); return
                 } catch {
                     guard revision == token, AttachmentTransport.retryable(error) else { return }
@@ -498,13 +618,20 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     private func requestSnapshot() {
+        refreshRequested = true
         guard refresh == nil, let transport else { return }
         let token = revision
         refresh = Task { [weak self] in
             guard let self else { return }
             defer { if revision == token { refresh = nil } }
-            do { try apply(try await transport.catalog(), token: token) }
-            catch { /* The owned stream reconnects with a fresh full snapshot. */ }
+            while refreshRequested, revision == token, !Task.isCancelled {
+                refreshRequested = false
+                do { _ = try await readCatalog(transport, token: token) }
+                catch {
+                    guard revision == token, !Task.isCancelled else { return }
+                    subscription?.cancel()
+                }
+            }
         }
     }
     private func startEvents() {
@@ -516,7 +643,7 @@ final class RoomAttachmentController: ObservableObject {
             while !Task.isCancelled, revision == token {
                 let stream = transport.events(); subscription = stream
                 do {
-                    var catalog = try await transport.catalog(); try apply(catalog, token: token)
+                    var catalog = try await readCatalog(transport, token: token)
                     for try await event in stream.events {
                         try check(token)
                         if event.name == "revoked" { end(); return }
@@ -527,7 +654,7 @@ final class RoomAttachmentController: ObservableObject {
                               hint.revision > 0 else { throw ClientFailure(.attachmentInvalid) }
                         failures = 0
                         if hint.server_id != catalog.server_id || hint.revision > catalog.revision {
-                            catalog = try await transport.catalog(); try apply(catalog, token: token)
+                            catalog = try await readCatalog(transport, token: token)
                         }
                     }
                     throw URLError(.networkConnectionLost)
@@ -538,6 +665,7 @@ final class RoomAttachmentController: ObservableObject {
                     if case APIError.unauthorized = error { end(); return }
                     if case APIError.disabled = error { end(); return }
                     if let failure = error as? ClientFailure, [401, 403].contains(failure.httpStatus) { end(); return }
+                    for id in infos.keys { forgetReport(id) }
                     failures = min(4, failures + 1)
                     do { try await Task.sleep(for: .milliseconds([500, 1_000, 2_000, 5_000][failures - 1])) } catch { return }
                 }
@@ -619,7 +747,10 @@ final class RoomAttachmentController: ObservableObject {
     static func transferReference() -> (RoomAttachmentController, [AttachmentInfo]) {
         let controller = RoomAttachmentController(cache: AttachmentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         controller.lease = try? controller.cache.begin()
+        let now: Int64 = 1_800_000_000
+        controller.serverTime = ServerTimeSample(seconds: now, sampledAt: .now)
         let samples: [(AttachmentTransferPhase, Bool, RemoteAttachmentState)] = [
+            (.completed, true, .delivered),
             (.uploading, true, .uploading), (.retryableFailure, true, .paused),
             (.downloadPaused, false, .completed), (.cancelling, true, .uploading),
             (.cancelled, false, .cancelled), (.expired, false, .expired), (.completed, false, .completed)]
@@ -629,12 +760,15 @@ final class RoomAttachmentController: ObservableObject {
                 digest: String(repeating: "0", count: 64), hasThumbnail: false)
             controller.infos[info.id] = info
             if !sample.2.isTerminal { try? controller.lease?.register(info, key: Data(repeating: 7, count: 32)) }
-            if sample.1 {
+            if sample.1 && !sample.2.distributionEnded {
                 controller.outgoing[info.id] = Outgoing(info: info, audience: AttachmentAudience(groupID: "friends/preview/1", identities: [info.sender]),
                     publicationAttempted: true, announced: true)
             }
-            controller.states[info.id] = AttachmentTransferState(phase: sample.0, progress: 0.42,
-                remoteState: sample.2, outgoing: sample.1)
+            let ended = sample.2 == .delivered
+            let delivery = AttachmentDelivery(pending: ended ? 0 : 2, received: ended ? 2 : 0, skipped: 1)
+            controller.states[info.id] = AttachmentTransferState(phase: sample.0, progress: ended ? 1 : 0.42,
+                cached: ended, remoteState: sample.2, expiresAt: now + 900, delivery: sample.1 ? delivery : nil,
+                serverCopy: ended ? .removed : nil, outgoing: sample.1)
             return info
         }
         return (controller, infos)

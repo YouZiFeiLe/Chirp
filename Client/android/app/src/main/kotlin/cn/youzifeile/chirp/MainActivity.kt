@@ -122,7 +122,7 @@ class MainActivity : ComponentActivity() {
                 }
                 model.browserOpened(launched)
             }
-            ChirpTheme { ChirpApp(this@MainActivity, state, call, model) }
+            ChirpTheme(dynamicColor = state.dynamicColor) { ChirpApp(this@MainActivity, state, call, model) }
         }
     }
 }

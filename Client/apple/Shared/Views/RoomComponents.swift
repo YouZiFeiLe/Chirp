@@ -25,19 +25,33 @@ extension AudioPreset {
 
 struct RoomEmblem: View {
     var size: CGFloat = 56
+    var prominent = true
+    var systemImage = "waveform"
 
     var body: some View {
-        Image(systemName: "waveform")
+        Image(systemName: systemImage)
             .font(.system(size: size * 0.42, weight: .medium))
-            .foregroundStyle(ChirpTheme.onAccent)
+            .foregroundStyle(prominent ? ChirpTheme.onAccent : ChirpTheme.accent)
             .frame(width: size, height: size)
-            .background(ChirpTheme.accent, in: .rect(cornerRadius: size * 0.32))
+            .background(
+                prominent ? ChirpTheme.accent : ChirpTheme.hero,
+                in: .rect(cornerRadius: size * 0.32, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                    .strokeBorder(
+                        prominent ? Color.white.opacity(0.14) : ChirpTheme.accent.opacity(0.18),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
             .accessibilityHidden(true)
     }
 }
 
 struct IdentityAvatar: View {
     @Environment(\.memberProfiles) private var profiles
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let name: String
     let identity: String
     var size: CGFloat = 40
@@ -58,8 +72,21 @@ struct IdentityAvatar: View {
             .background(colors.fill, in: .circle)
             .clipShape(.circle)
             .overlay {
-                Circle().strokeBorder(isSpeaking ? ChirpTheme.accent : .clear, lineWidth: 2)
-                    .padding(-4)
+                Circle()
+                    .strokeBorder(colors.ink.opacity(0.14), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                ZStack {
+                    Circle()
+                        .strokeBorder(ChirpTheme.accent.opacity(isSpeaking ? 0.18 : 0), lineWidth: 5)
+                        .padding(-6)
+                    Circle()
+                        .strokeBorder(ChirpTheme.accent.opacity(isSpeaking ? 1 : 0), lineWidth: 2)
+                        .padding(-3.5)
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isSpeaking)
+                .allowsHitTesting(false)
             }
             .accessibilityHidden(true)
     }
@@ -156,52 +183,134 @@ struct MemberRow: View {
 }
 
 struct MemberCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
     let member: CallMember
     var canAdjustAudio = false
     var allowsIdentityAction = true
     var requiresVerification = false
 
+    private var needsExplicitStatus: Bool { requiresVerification || !member.identityVerified }
     private var status: LocalizedMessage {
-        if requiresVerification { return "待你核验" }
-        return member.identityVerified ? "身份签名已核验" : "等待身份核验"
+        requiresVerification ? "待你核验" : "等待身份核验"
     }
     private var statusTint: Color {
-        if requiresVerification { return ChirpTheme.roomVerificationInk }
-        return member.identityVerified ? ChirpTheme.accent : ChirpTheme.secondary
+        requiresVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.secondary
     }
-    private var border: Color {
-        if requiresVerification { return ChirpTheme.roomVerificationInk.opacity(0.46) }
-        return member.isSpeaking ? ChirpTheme.accent : ChirpTheme.border
+    private var topGlowColor: Color {
+        if requiresVerification { return ChirpTheme.roomVerificationSurface.opacity(0.55) }
+        if member.isSpeaking { return ChirpTheme.accent.opacity(colorScheme == .dark ? 0.16 : 0.10) }
+        if isHovered && canAdjustAudio { return ChirpTheme.accent.opacity(colorScheme == .dark ? 0.08 : 0.05) }
+        return .clear
+    }
+    private var borderStroke: AnyShapeStyle {
+        if requiresVerification {
+            return AnyShapeStyle(ChirpTheme.roomVerificationInk.opacity(0.50))
+        }
+        if member.isSpeaking {
+            return AnyShapeStyle(ChirpTheme.accent.opacity(0.82))
+        }
+        if isHovered && canAdjustAudio {
+            return AnyShapeStyle(ChirpTheme.accent.opacity(0.45))
+        }
+        let isDark = colorScheme == .dark
+        return AnyShapeStyle(
+            LinearGradient(
+                colors: [
+                    isDark ? Color.white.opacity(0.09) : ChirpTheme.border.opacity(0.85),
+                    ChirpTheme.border.opacity(isDark ? 0.65 : 0.55)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+    }
+    private var borderWidth: CGFloat {
+        if requiresVerification || member.isSpeaking { return 1.5 }
+        if isHovered && canAdjustAudio { return 1.1 }
+        return 0.85
     }
 
     var body: some View {
-        VStack(spacing: 18) {
-            MemberAvatar(member: member, size: 60, allowsIdentityAction: allowsIdentityAction).padding(.top, 8)
+        VStack(spacing: 14) {
+            MemberAvatar(member: member, size: 60, allowsIdentityAction: allowsIdentityAction)
+                .padding(.top, 6)
             VStack(spacing: 8) {
-                Text(member.name).font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                MessageLabel(status, systemImage: member.identityVerified && !requiresVerification ? "checkmark.shield" : "exclamationmark.shield")
-                    .font(.caption).foregroundStyle(statusTint)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(member.name)
+                        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        .foregroundStyle(ChirpTheme.ink)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if member.identityVerified && !requiresVerification {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(ChirpTheme.accent)
+                            .messageAccessibilityLabel("身份签名已核验")
+                    }
+                }
+                if needsExplicitStatus {
+                    MessageLabel(status, systemImage: "exclamationmark.shield.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusTint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            requiresVerification ? ChirpTheme.roomVerificationSurface : ChirpTheme.surfaceSubtle,
+                            in: .capsule
+                        )
+                }
                 MemberAudioStatus(member: member)
                     .font(.callout.weight(.semibold))
                     .labelStyle(.iconOnly)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        member.isSpeaking ? ChirpTheme.accent.opacity(0.13) : ChirpTheme.surfaceSubtle.opacity(0.78),
+                        in: .capsule
+                    )
             }
         }
         .frame(maxWidth: .infinity, minHeight: 148)
         .padding(16)
-        .background(member.isSpeaking ? ChirpTheme.surfaceSubtle : ChirpTheme.surface,
-                    in: .rect(cornerRadius: ChirpTheme.Radius.card))
+        .background(ChirpTheme.surface, in: .rect(cornerRadius: ChirpTheme.Radius.card, style: .continuous))
+        .background {
+            if topGlowColor != .clear {
+                RoundedRectangle(cornerRadius: ChirpTheme.Radius.card, style: .continuous)
+                    .fill(
+                        LinearGradient(colors: [topGlowColor, .clear], startPoint: .top, endPoint: .bottom)
+                    )
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: ChirpTheme.Radius.card)
-                .strokeBorder(border, lineWidth: requiresVerification || member.isSpeaking ? 1.5 : 0.5)
+            RoundedRectangle(cornerRadius: ChirpTheme.Radius.card, style: .continuous)
+                .strokeBorder(borderStroke, lineWidth: borderWidth)
+                .allowsHitTesting(false)
         }
         .overlay(alignment: .topTrailing) {
             if canAdjustAudio {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.caption).foregroundStyle(ChirpTheme.secondary)
-                    .padding(14).accessibilityHidden(true)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isHovered ? ChirpTheme.accent : ChirpTheme.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        isHovered ? ChirpTheme.accent.opacity(0.12) : ChirpTheme.surfaceSubtle.opacity(0.75),
+                        in: .circle
+                    )
+                    #if os(macOS)
+                    .opacity(isHovered ? 1 : 0.55)
+                    #endif
+                    .padding(11)
+                    .accessibilityHidden(true)
             }
         }
+        .onHover { hovering in
+            if canAdjustAudio { isHovered = hovering }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: member.isSpeaking)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovered)
         .accessibilityElement(children: .combine)
     }
 }
@@ -210,11 +319,21 @@ struct DirectoryMemberCard: View {
     let member: MemberInfo
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             IdentityAvatar(name: member.displayName, identity: member.id, size: 56)
+                .padding(.top, 4)
             VStack(spacing: 6) {
-                Text(member.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.ink).lineLimit(2)
-                MessageText("房间成员").font(.caption).foregroundStyle(ChirpTheme.secondary)
+                Text(member.displayName)
+                    .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                    .foregroundStyle(ChirpTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                MessageText("房间成员")
+                    .font(.caption)
+                    .foregroundStyle(ChirpTheme.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(ChirpTheme.surfaceSubtle.opacity(0.75), in: .capsule)
             }
         }
         .frame(maxWidth: .infinity, minHeight: 142)
@@ -232,7 +351,9 @@ struct ConnectionStatusLabel: View {
         Label {
             MessageText(preparing ? call.preparationStatus : call.status)
         } icon: {
-            if call.canResumeAudio {
+            if preparing && call.normalJoinConfirmation != nil {
+                Image(systemName: "questionmark.circle")
+            } else if call.canResumeAudio {
                 Image(systemName: "pause.circle")
             } else if call.phase == .verifying {
                 Image(systemName: "exclamationmark.shield")
@@ -267,6 +388,7 @@ struct CallNotice: View {
 
 struct CallControlsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.passwordRoom) private var passwordRoom
     #if DEBUG
     @Environment(\.chirpDesignPreview) private var isDesignPreview
     #endif
@@ -275,7 +397,6 @@ struct CallControlsView: View {
     #if os(macOS)
     let showAudioSettings: () -> Void
     #endif
-    @State private var passwordRoom: RoomOverview?
 
     private var layout: AnyLayout {
         dynamicTypeSize.isAccessibilitySize
@@ -292,10 +413,12 @@ struct CallControlsView: View {
                     .labelStyle(RoomCallLabelStyle())
                 #endif
             } else {
-                standardControls { entryButtons }
+                VStack(spacing: 8) {
+                    if call.preparingRoomID == room.roomID { JoinWaitDetails(call: call) }
+                    standardControls { entryButtons }
+                }
             }
         }
-        .sheet(item: $passwordRoom) { target in RoomPasswordSheet(call: call, room: target) }
     }
 
     private func standardControls<Controls: View>(@ViewBuilder _ controls: () -> Controls) -> some View {
@@ -336,7 +459,7 @@ struct CallControlsView: View {
             }
             .buttonStyle(.glassProminent)
             .tint(ChirpTheme.accent)
-            .disabled(call.isChangingAudioPreset || call.preparingRoomID != nil)
+            .disabled(call.maintenanceActive || call.isChangingAudioPreset || call.preparingRoomID != nil)
             .accessibilityIdentifier("join-call")
             .keyboardShortcut(.return, modifiers: .command)
         }
@@ -345,7 +468,11 @@ struct CallControlsView: View {
     #if os(iOS)
     private func progressBadge(_ status: LocalizedMessage) -> some View {
         HStack(spacing: 10) {
-            ProgressView().controlSize(.small)
+            if call.preparingRoomID == room.roomID && call.normalJoinConfirmation != nil {
+                Image(systemName: "questionmark.circle")
+            } else {
+                ProgressView().controlSize(.small)
+            }
             MessageText(status).font(.callout)
         }
         .padding(.horizontal, 18)
@@ -387,11 +514,12 @@ struct CallControlsView: View {
     #endif
 
     private func requestJoin() {
+        guard !call.maintenanceActive else { return }
         let target = room
-        if target.passwordRequired { passwordRoom = target; return }
+        if target.passwordRequired { passwordRoom.wrappedValue = target; return }
         Task {
             do { try await call.startJoin(room: target) }
-            catch let error as APIError where error.needsRoomPassword { passwordRoom = target }
+            catch let error as APIError where error.needsRoomPassword { passwordRoom.wrappedValue = target }
             catch { call.reportJoinError(error) }
         }
     }
@@ -407,6 +535,7 @@ struct RoomCallLabelStyle: LabelStyle {
                 .lineLimit(2, reservesSpace: dynamicTypeSize.isAccessibilitySize)
                 .multilineTextAlignment(.center)
         }
+        .padding(.horizontal, 4)
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 48)
         .contentShape(.rect)
     }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
@@ -83,7 +84,8 @@ func loadHistory(ctx context.Context, tx *sql.Tx, origin, root string) (*history
 	}
 	var version int64
 	var head, receipt string
-	err = tx.QueryRowContext(ctx, "SELECT version,head,receipt FROM authorization_accounts WHERE root=?", root).Scan(&version, &head, &receipt)
+	var storedBytes int
+	err = tx.QueryRowContext(ctx, "SELECT version,head,receipt,account_bytes FROM authorization_accounts WHERE root=?", root).Scan(&version, &head, &receipt, &storedBytes)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -113,7 +115,9 @@ func loadHistory(ctx context.Context, tx *sql.Tx, origin, root string) (*history
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if h.state.Version != version || h.state.Head != head || h.receipt(h.state.Version) != receipt {
+	// The summary is for capacity reporting. Always reconstruct and enforce
+	// the actual byte budget from verified records, including reserved revocations.
+	if h.state.Version != version || h.state.Head != head || h.receipt(h.state.Version) != receipt || (version > 0 && storedBytes != h.size) {
 		return nil, errInvalidHistory
 	}
 	return h, nil
@@ -125,8 +129,9 @@ func loadHistory(ctx context.Context, tx *sql.Tx, origin, root string) (*history
 // even a change to an old record's acceptance time with the same event hash.
 type historyConn struct {
 	*sql.Conn
-	generation int64
-	recent     []*history
+	generation   int64
+	recent       []*history
+	hits, misses atomic.Uint64
 }
 
 func (c *historyConn) begin(ctx context.Context, readOnly bool) (*sql.Tx, error) {
@@ -148,11 +153,13 @@ func (c *historyConn) begin(ctx context.Context, readOnly bool) (*sql.Tx, error)
 func (c *historyConn) get(ctx context.Context, tx *sql.Tx, origin, root string) (*history, error) {
 	for i, h := range c.recent {
 		if h.account.Root == root {
+			c.hits.Add(1)
 			copy(c.recent[1:i+1], c.recent[:i])
 			c.recent[0] = h
 			return h, nil
 		}
 	}
+	c.misses.Add(1)
 	h, err := loadHistory(ctx, tx, origin, root)
 	if err == nil && h.state.Version > 0 {
 		c.remember(h)

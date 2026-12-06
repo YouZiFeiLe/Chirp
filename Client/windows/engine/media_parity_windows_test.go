@@ -266,33 +266,50 @@ func TestStagedVoiceSlotAndTimedRetirement(t *testing.T) {
 		b := k.aead.Seal([]byte{0xf8}, iv, []byte{0xff, 0xfe}, []byte{0xf8})
 		return append(append(b, iv...), 12, index)
 	}
-	if out, _, _ := m.decryptVoice("speaker", frame(next, 1), nil); out != nil {
+	if out, _ := m.decryptTestVoice("speaker", frame(next, 1)); out != nil {
 		t.Fatal("staged receiver authorized before epoch lease")
 	}
 	ok(t, m.beginSwitch(1))
 	m.grant("generation", 0, ticks()+3000)
-	if m.index != 1 || m.slots[1].until > 0 {
-		t.Fatal("in-flight old-epoch lease opened the candidate or switched the sender back")
-	}
 	m.mu.Lock()
+	switched, authorized := m.index == 1, m.slots[1].until > 0
 	m.switching = false
 	m.mu.Unlock()
+	if !switched || authorized {
+		t.Fatal("in-flight old-epoch lease opened the candidate or switched the sender back")
+	}
 	m.grant("generation", 1, ticks()+3000)
 	m.retirePrevious()
 	for i, k := range []*senderKey{old, next} {
-		if out, _, _ := m.decryptVoice("speaker", frame(k, byte(i)), nil); out == nil {
+		if out, _ := m.decryptTestVoice("speaker", frame(k, byte(i))); out == nil {
 			t.Fatal("missing overlap", i)
 		}
 	}
-	time.Sleep(1100 * time.Millisecond)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.slots[0].keys != nil || m.slots[1].keys["speaker"] != next {
-		t.Fatal("old receiver key was not retired independently")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		retired, current := m.slots[0].keys == nil, m.slots[1].keys["speaker"] == next
+		m.mu.Unlock()
+		if !current {
+			t.Fatal("retiring the old receiver key disturbed the current key")
+		}
+		if retired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old receiver key was not retired")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func TestInFlightAdmissionCancellationReleasesExactEntry(t *testing.T) {
+	for _, op := range []string{"join", "reserve"} {
+		t.Run(op, func(t *testing.T) { checkLateAdmission(t, op) })
+	}
+}
+
+func checkLateAdmission(t *testing.T, op string) {
 	entered, respond, left := make(chan struct{}), make(chan struct{}), make(chan string, 1)
 	var once sync.Once
 	deferReply := func() { once.Do(func() { close(respond) }) }
@@ -302,7 +319,7 @@ func TestInFlightAdmissionCancellationReleasesExactEntry(t *testing.T) {
 			t.Error("wrong credential")
 		}
 		switch r.URL.Path {
-		case "/rooms/room/join":
+		case "/rooms/room/" + op:
 			close(entered)
 			<-respond
 			w.Header().Set("Content-Type", "application/json")
@@ -332,7 +349,7 @@ func TestInFlightAdmissionCancellationReleasesExactEntry(t *testing.T) {
 	a := joins.begin(t.Context(), "operation")
 	done := make(chan error, 1)
 	go func() {
-		_, err := claimAdmission(a.ctx, t.Context(), server.URL+"/rooms/room", "fixture", "room", 19, "proof")
+		_, err := requestAdmission(a.ctx, t.Context(), server.URL+"/rooms/room", "fixture", "room", 19, "proof", op)
 		done <- err
 	}()
 	select {

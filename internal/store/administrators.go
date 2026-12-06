@@ -10,6 +10,23 @@ import (
 var ErrAdminNotInitialized = errors.New("initialize the first administrator with admin bootstrap first")
 var ErrAdminInitialized = errors.New("the first administrator has already been initialized")
 var ErrLastAdministrator = errors.New("the last enabled administrator cannot be disabled, deleted or demoted")
+var ErrAdminSession = errors.New("administrator session no longer active")
+
+// Recheck the actor inside the write transaction. The browser session or
+// administrator role may have changed while the request waited for a writer.
+func requireAdminSession(ctx context.Context, q rowReader, session string) error {
+	var admin bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM passkey_sessions s
+ JOIN passkey_accounts a ON a.id=s.account_id JOIN members m ON m.id=a.member_id
+ WHERE s.token_hash=? AND s.expires_at>unixepoch() AND m.enabled=1 AND m.is_admin=1)`, tokenHash(session)).Scan(&admin)
+	if err != nil {
+		return err
+	}
+	if !admin {
+		return ErrAdminSession
+	}
+	return nil
+}
 
 // BootstrapAdministrator is a local CLI operation, never an HTTP endpoint.
 // The registration approval and the one-time marker commit in one writer transaction.

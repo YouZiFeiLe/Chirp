@@ -285,9 +285,25 @@ class ProductionFlowTest {
         password.performTextReplacement(data.text("room_password"))
         hideKeyboard()
         confirm.performClick()
+        awaitState("ordinary switch needs confirmation") { model.state.value.joinProgress == JoinProgress.ConfirmFallback }
+        assertEquals(rejoined, calls.state.value.entryID)
+        compose.onNode(hasText(text(R.string.cancel)) and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
+        awaitState("cancelled switch") { model.state.value.preparingRoom == null }
+        assertEquals(rejoined, calls.state.value.entryID)
+        assertEquals(CallPhase.Connected, calls.state.value.phase)
+        click(text(R.string.room_switch))
+        password.performTextReplacement(data.text("room_password"))
+        hideKeyboard()
+        confirm.performClick()
+        awaitState("fresh switch needs its own confirmation") { model.state.value.joinProgress == JoinProgress.ConfirmFallback }
+        assertEquals(rejoined, calls.state.value.entryID)
+        click(text(R.string.feedback_continue))
         awaitState("second secure call") { calls.state.value.let { it.room?.id == data.text("locked_room_id") && it.phase == CallPhase.Connected } }
         val lockedEntry = requireNotNull(calls.state.value.entryID)
         assertNotEquals(rejoined, lockedEntry)
+        awaitState("diagnostics follow the new admission") {
+            model.state.value.feedback.diagnostics?.admission?.entry == lockedEntry
+        }
         assertFalse(calls.state.value.micOn)
         val recorder = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION).build()
         try {

@@ -61,9 +61,18 @@ struct NewDevicePairingView: View {
                         if session.localConfirmed {
                             MessageLabel("已确认，等待旧设备完成授权", systemImage: "hourglass")
                         } else {
-                            Button { Task { await session.confirmNewDevice() } } label: { MessageText("两台设备安全码一致，确认") }
-                                .buttonStyle(.borderedProminent).controlSize(.large).disabled(!session.canConfirm)
-                                .accessibilityIdentifier("confirm-new-device-pairing-code")
+                            Button { Task { await session.confirmNewDevice() } } label: {
+                                MessageText("两台设备安全码一致，确认")
+                                    .fontWeight(.semibold)
+                                    .frame(maxWidth: .infinity, minHeight: 32)
+                                    .modifier(ChirpProminentLabelStyle())
+                            }
+                            .buttonStyle(.glassProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
+                            .tint(ChirpTheme.accent)
+                            .disabled(!session.canConfirm)
+                            .accessibilityIdentifier("confirm-new-device-pairing-code")
                         }
                     } else { ProgressView { MessageText("等待旧设备扫描或导入二维码…") } }
                     Button(role: .cancel) { setup.stopPairing() } label: { MessageText("取消本次设备授权") }
@@ -71,8 +80,16 @@ struct NewDevicePairingView: View {
                 } else if session.completed {
                     MessageLabel("双向认证已完成", systemImage: "checkmark.shield")
                     if setup.failure != nil {
-                        Button { Task { await setup.completePairingLogin() } } label: { MessageText("重试完成登录") }
-                            .buttonStyle(.borderedProminent).disabled(setup.busy)
+                        Button { Task { await setup.completePairingLogin() } } label: {
+                            MessageText("重试完成登录")
+                                .fontWeight(.semibold)
+                                .modifier(ChirpProminentLabelStyle())
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .tint(ChirpTheme.accent)
+                        .disabled(setup.busy)
                     } else { ProgressView { MessageText("正在完成新设备登录…") } }
                 } else {
                     MessageText("本次授权已停止，请重新生成二维码。")
@@ -108,10 +125,19 @@ struct NewDevicePairingView: View {
 
     private var startButton: some View {
         Button { Task { await setup.startPairing() } } label: {
-            HStack { if setup.busy { ProgressView().controlSize(.small) }; MessageLabel("获取设备授权二维码", systemImage: "qrcode") }
-                .frame(maxWidth: .infinity, minHeight: 28)
+            HStack(spacing: 8) {
+                if setup.busy { ProgressView().controlSize(.small) }
+                MessageLabel("获取设备授权二维码", systemImage: "qrcode")
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .modifier(ChirpProminentLabelStyle())
         }
-        .buttonStyle(.borderedProminent).controlSize(.large).disabled(setup.busy)
+        .buttonStyle(.glassProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(ChirpTheme.accent)
+        .disabled(setup.busy)
         .accessibilityIdentifier("start-device-pairing")
     }
 }
@@ -187,8 +213,18 @@ private struct PairingSafetyCode: View {
     }
     private var groups: some View {
         ForEach(Array(decimals.enumerated()), id: \.offset) { _, value in
-            Text(verbatim: String(format: "%04d", value)).font(.title3.monospaced().weight(.semibold))
-                .padding(12).background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 10)).fixedSize()
+            Text(verbatim: String(format: "%04d", value))
+                .font(.title3.monospaced().weight(.semibold))
+                .foregroundStyle(ChirpTheme.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(ChirpTheme.border.opacity(0.65), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+                .fixedSize()
         }
     }
 }
@@ -587,18 +623,22 @@ private struct DevicePairingApprovalView: View {
             #if os(iOS)
             MessageText(session.importedImage ? "确认并发起核验" : "核对安全码并批准设备")
                 .font(.headline).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 32)
                 .padding(.horizontal, 12)
+                .modifier(ChirpProminentLabelStyle())
             #else
             MessageText("核对安全码并批准设备")
+                .fontWeight(.semibold)
+                .modifier(ChirpProminentLabelStyle())
             #endif
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.glassProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(ChirpTheme.accent)
         .disabled(!session.canConfirm || (session.importedImage && enteredCode.isEmpty))
         .accessibilityIdentifier("approve-device-pairing")
         #if os(iOS)
-        .controlSize(.large)
-        .buttonBorderShape(.roundedRectangle(radius: ChirpTheme.Radius.control))
-        .frame(maxWidth: .infinity)
         .padding(.vertical, 4)
         #endif
         .alert("批准此设备？", isPresented: $confirming) {

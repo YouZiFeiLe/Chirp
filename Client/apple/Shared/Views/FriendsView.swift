@@ -3,6 +3,7 @@ import SwiftUI
 
 struct FriendsView: View {
     @Environment(ApplicationSession.self) private var application
+    var showsToolbar = true
     @State private var query = ""
     #if DEBUG
     @Environment(\.chirpDesignPreview) private var isPreview
@@ -33,7 +34,7 @@ struct FriendsView: View {
                     SettingsPageHeading(title: "只向信任的人开口", subtitle: "声音只属于你们，其余皆是风声", systemImage: "person.2")
                     if let failure { SettingsFailure(message: failure) }
                     if friends.isEmpty {
-                        if social.isRefreshing {
+                        if social.isLoadingInitialFriends {
                             ProgressView().frame(maxWidth: .infinity).padding(32)
                         } else {
                             SettingsEmptyState(title: "还没有好友", subtitle: "进入房间，点击成员头像即可添加好友。", systemImage: "person.2")
@@ -43,13 +44,10 @@ struct FriendsView: View {
                         SettingsEmptyState(title: "没有找到好友", subtitle: "试试其他昵称或用户编号。", systemImage: "magnifyingglass")
                     } else {
                         ChirpSectionHeading(title: "好友", detail: "\(filteredFriends.count) 位好友")
-                        LazyVStack(spacing: 12) {
-                            ForEach(filteredFriends) { friend in
-                                NavigationLink {
-                                    FriendDetailView(friend: friend)
-                                } label: { FriendRow(friend: friend, blocked: isBlocked(friend)) }
-                                .buttonStyle(.plain).accessibilityIdentifier("friend-\(friend.id)")
-                            }
+                        if filteredFriends.count <= 40 {
+                            VStack(spacing: 12) { friendRows }
+                        } else {
+                            LazyVStack(spacing: 12) { friendRows }
                         }
                     }
                 }
@@ -59,23 +57,39 @@ struct FriendsView: View {
             .messageNavigationTitle("好友")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.large)
-            #endif
-            #if os(iOS)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("搜索好友"))
             #else
-            .searchable(text: $query, prompt: Text("搜索好友"))
+            // Remove the native toolbar field without replacing the list or its navigation links.
+            .background {
+                if showsToolbar { Color.clear.searchable(text: $query, prompt: Text("搜索好友")) }
+            }
             #endif
             .refreshable { await social.refresh() }
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { Task { await social.refresh() } } label: { MessageLabel("刷新好友", systemImage: "arrow.clockwise") }
-                        .disabled(social.isRefreshing).accessibilityIdentifier("refresh-friends")
+                if showsToolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { Task { await social.refresh() } } label: { MessageLabel("刷新好友", systemImage: "arrow.clockwise") }
+                            .disabled(social.isRefreshing).accessibilityIdentifier("refresh-friends")
+                    }
                 }
             }
         }
         .tint(ChirpTheme.accent)
         .task { await social.refresh() }
         .accessibilityIdentifier("friends-page")
+    }
+
+    @ViewBuilder
+    private var friendRows: some View {
+        ForEach(filteredFriends) { friend in
+            NavigationLink {
+                FriendDetailView(friend: friend)
+                    #if os(macOS)
+                    .navigationBarBackButtonHidden(!showsToolbar)
+                    #endif
+            } label: { FriendRow(friend: friend, blocked: isBlocked(friend)) }
+            .buttonStyle(ChirpInteractiveCardStyle()).accessibilityIdentifier("friend-\(friend.id)")
+        }
     }
 
     private func isBlocked(_ friend: IdentityFriend) -> Bool {
@@ -91,7 +105,7 @@ private struct FriendRow: View {
         HStack(spacing: 16) {
             IdentityAvatar(name: friend.name, identity: friend.accountID, size: 48)
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: friend.name).font(.headline).foregroundStyle(ChirpTheme.ink)
+                Text(verbatim: friend.name).font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 if blocked {
                     MessageLabel("账号已被拉黑", systemImage: "hand.raised").font(.caption).foregroundStyle(ChirpTheme.danger)
@@ -138,7 +152,7 @@ private struct FriendDetailView: View {
                     HStack(spacing: 16) {
                         IdentityAvatar(name: current.name, identity: current.accountID, size: 64)
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: current.name).font(.title2.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
+                            Text(verbatim: current.name).font(.system(.title2, design: .rounded, weight: .semibold)).foregroundStyle(ChirpTheme.ink)
                             Text(verbatim: current.accountID).font(.caption).foregroundStyle(ChirpTheme.secondary).textSelection(.enabled)
                         }
                     }

@@ -152,6 +152,8 @@ internal class ServerRepository(private val http: ChirpHttp) {
         val caps = config.obj("capabilities")
         val deviceLogin = caps.bool("device_login")
         verify(caps.bool("android_native_login") && caps.bool("dynamic_rooms") && caps.bool("state_events") &&
+            caps.bool("diagnostics") && caps.bool("attachment_delivery_summary") &&
+            caps.bool("join_queue") && caps.bool("maintenance") &&
             caps.int("attachment_protocol") == 3 && caps.int("max_members") == 0 && caps.int("max_room_participants") == 0)
         val endpoints = config.obj("endpoints")
         fun endpoint(key: String, auth: Boolean = false) =

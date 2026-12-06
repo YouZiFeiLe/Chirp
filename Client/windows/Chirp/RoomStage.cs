@@ -3,7 +3,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Windows.Foundation;
 using Windows.System;
 
 namespace Chirp;
@@ -155,9 +154,9 @@ public sealed partial class MainPage
         {
             var switchRoom = ActionButton(T("切换到此房间", "Switch to this room"), () => Join(room), true, "\uE717");
             switchRoom.KeyboardAccelerators.Add(new KeyboardAccelerator { Key = VirtualKey.Enter, Modifiers = VirtualKeyModifiers.Control });
-            switchRoom.IsEnabled = joiningKey.Length == 0;
+            switchRoom.IsEnabled = joinProgress is null && !feedbackState.Maintenance;
             Stage.Children.Add(Card(Heading(T("切换房间", "Switch rooms"), 17),
-                Secondary(joiningRoom == room.Str("room_id") && joiningKey.Length != 0 ? T("密钥协调中，即将进入房间", "Coordinating keys before joining") : T("新房间通过入房检查后会接替当前通话，麦克风默认静音。",
+                Secondary(T("新房间通过入房检查后会接替当前通话，麦克风默认静音。",
                     "After access is verified, you’ll move to the new room with your microphone muted.")), switchRoom));
         }
 
@@ -175,7 +174,7 @@ public sealed partial class MainPage
             });
 
         var rosterTitle = Heading(T("房间成员", "Participants"), 18);
-        Stage.Children.Add(Line(rosterTitle, trailing: known ? Secondary(MemberCount(members.Count)) : null));
+        Stage.Children.Add(Line(rosterTitle, trailing: known ? StatusPill(MemberCount(members.Count), "\uE716") : null));
         if (members.Count == 1)
             Stage.Children.Add(MemberTile(members[0], joined, solo: true));
         else if (members.Count > 1)
@@ -187,7 +186,7 @@ public sealed partial class MainPage
                 ItemsSource = tiles,
                 Layout = new UniformGridLayout
                 {
-                    MinItemWidth = 174, MinRowSpacing = 12, MinColumnSpacing = 12,
+                    MinItemWidth = 176, MinRowSpacing = 12, MinColumnSpacing = 12,
                     ItemsStretch = UniformGridLayoutItemsStretch.Fill, Orientation = Orientation.Horizontal
                 }
             });
@@ -198,10 +197,14 @@ public sealed partial class MainPage
             var detail = joined ? CallStatus() : known
                 ? T("你可以先静音加入，等朋友进来。", "Join with your microphone muted and wait for a friend.")
                 : T("连接恢复后会自动更新成员名单。", "Participants will appear when the connection resumes.");
-            var copy = Stack(IconTile("\uE716"), Heading(title, 21), Secondary(detail, 14));
+            var badge = BrandEmblem(48);
+            badge.HorizontalAlignment = HorizontalAlignment.Center;
+            var copy = Stack(badge, Heading(title, 20), Secondary(detail, 14));
+            copy.Spacing = 8;
+            copy.MaxWidth = 420;
             copy.HorizontalAlignment = HorizontalAlignment.Center;
             foreach (var child in copy.Children.OfType<TextBlock>()) child.TextAlignment = TextAlignment.Center;
-            Stage.Children.Add(new Border { Style = Design("ChirpCard"), Padding = new Thickness(20, 34, 20, 34), Child = copy });
+            Stage.Children.Add(new Border { Style = Design("ChirpCard"), Padding = new Thickness(24, 34, 24, 34), Child = copy });
         }
     }
 
@@ -210,33 +213,81 @@ public sealed partial class MainPage
         var id = person.Str("id");
         var name = DisplayName(id, person.Str(joined ? "name" : "display_name"));
         var self = joined && person.Bool("self");
-        var title = Text(name + (self ? T("（你）", " (you)") : ""), solo ? 21 : 16, "ChirpHeading");
+        var trusted = self || (joined && person.Bool("trusted"));
+        var title = Text(name + (self ? T("（你）", " (you)") : ""), solo ? 19 : 15.5, "ChirpHeading");
         title.TextAlignment = TextAlignment.Center;
         title.MaxLines = 2;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
-        var status = Secondary(joined ? PeerIdentityStatus(person) : T("已加入房间", "In the room"), 12);
-        status.TextAlignment = TextAlignment.Center;
-        var avatarSize = solo ? 72 : 50;
-        var portrait = new Grid { Width = avatarSize + 32, Height = avatarSize + 32, HorizontalAlignment = HorizontalAlignment.Center };
+        FrameworkElement nameHeader = title;
+        if (trusted)
+        {
+            var shield = Glyph("\uE8D7", 13);
+            shield.Style = Design("ChirpBrandIcon");
+            shield.VerticalAlignment = VerticalAlignment.Center;
+            var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, HorizontalAlignment = HorizontalAlignment.Center };
+            nameRow.Children.Add(title);
+            nameRow.Children.Add(shield);
+            nameHeader = nameRow;
+        }
+        var statusText = joined ? PeerIdentityStatus(person) : T("已加入房间", "In the room");
+        FrameworkElement statusView;
+        if (joined && !trusted)
+        {
+            var unverifiedPill = StatusPill(statusText, "\uE7BA");
+            unverifiedPill.HorizontalAlignment = HorizontalAlignment.Center;
+            statusView = unverifiedPill;
+        }
+        else
+        {
+            var status = Secondary(statusText, 12);
+            status.TextAlignment = TextAlignment.Center;
+            statusView = status;
+        }
+        var avatarSize = solo ? 68 : 54;
+        var portrait = new Grid { Width = avatarSize + 28, Height = avatarSize + 28, HorizontalAlignment = HorizontalAlignment.Center };
         portrait.Children.Add(ProfilePicture(id, avatarSize, name));
-        var copy = Stack(title, status);
-        copy.Spacing = 3;
+        var copy = Stack(nameHeader, statusView);
+        copy.Spacing = 4;
         var identity = Stack(portrait, copy);
-        identity.Spacing = solo ? 10 : 5;
-        var tile = new Grid { Padding = new Thickness(4, solo ? 18 : 6, 4, solo ? 18 : 6) };
+        identity.Spacing = solo ? 10 : 7;
+        var tile = new Grid { Padding = new Thickness(4, solo ? 14 : 6, 4, solo ? 14 : 6) };
         tile.Children.Add(identity);
-        if (!joined) return new Border { Style = Design("ChirpCard"), Padding = new Thickness(12), Child = tile };
+        if (!joined)
+        {
+            var card = new Border { Style = Design("ChirpCard"), Padding = new Thickness(14), Child = tile };
+            if (solo) card.MaxWidth = 340;
+            return card;
+        }
         var audioStatus = MemberAudioIndicators(showLabels: false);
         identity.Children.Add(audioStatus.View);
-        var chevron = Glyph("\uE76C", 12);
-        chevron.HorizontalAlignment = HorizontalAlignment.Right;
-        chevron.VerticalAlignment = VerticalAlignment.Top;
-        tile.Children.Add(chevron);
         var halo = new SpeakingHalo();
         portrait.Children.Add(halo);
-        var button = ActionButton(name, () => MemberInfo(id));
-        button.Style = Design("ChirpSurfaceButton");
-        button.Content = tile;
+        var button = new Button { Style = Design("ChirpSurfaceButton"), Content = tile };
+        if (solo) button.MaxWidth = 340;
+        button.Click += (_, _) => ShowMemberFlyout(button, id);
+        var menu = new MenuFlyout();
+        var infoItem = new MenuFlyoutItem { Text = T("成员详情与诊断", "Details and diagnostics"), Icon = new FontIcon { Glyph = "\uE946" } };
+        infoItem.Click += async (_, _) => await Run(() => MemberInfo(id));
+        menu.Items.Add(infoItem);
+        if (!self)
+        {
+            var muteItem = new MenuFlyoutItem { Icon = new FontIcon { Glyph = "\uE74F" } };
+            muteItem.Click += (_, _) =>
+            {
+                var nextVol = audio.PeerVolume(id) == 0 ? 100 : 0;
+                audio.SetPeerVolume(id, nextVol);
+                LogUI("memberVolume");
+            };
+            var resetItem = new MenuFlyoutItem { Text = T("恢复 100% 音量", "Reset to 100%"), Icon = new FontIcon { Glyph = "\uE767" } };
+            resetItem.Click += (_, _) =>
+            {
+                if (audio.PeerVolume(id) != 100) { audio.SetPeerVolume(id, 100); LogUI("memberVolume"); }
+            };
+            menu.Opening += (_, _) => muteItem.Text = audio.PeerVolume(id) == 0 ? T("取消本机静音", "Unmute locally") : T("本机静音此成员", "Mute locally");
+            menu.Items.Add(muteItem);
+            menu.Items.Add(resetItem);
+        }
+        button.ContextFlyout = menu;
         var action = self ? T("成员信息", "Participant details") : T("成员信息与音量", "Participant details and volume");
         AutomationProperties.SetName(button, name + " · " + action);
         ToolTipService.SetToolTip(button, action);
@@ -251,7 +302,7 @@ public sealed partial class MainPage
                 button.Style = Design(speaking ? "ChirpSpeakingTile" : "ChirpSurfaceButton");
                 wasSpeaking = speaking;
             }
-            AutomationProperties.SetHelpText(button, status.Text + " · " + audioSummary);
+            AutomationProperties.SetHelpText(button, statusText + " · " + audioSummary);
         }
         peerStatus[id] = Update;
         Update(person);
@@ -260,26 +311,47 @@ public sealed partial class MainPage
 
     private readonly HashSet<Button> pendingDockActions = new();
     private bool lastDockMuted;
+    private bool lastDockListening = true;
+
+    private async Task ToggleListen()
+    {
+        if (call is null) return;
+        audio.Listen = !audio.Listen;
+        SyncLogAudio();
+        if (!audio.Listen) StopCues();
+        RenderDock();
+        if (ownEntry.Length != 0) await PublishListening();
+    }
+
+    private bool JoiningInDock => call is null && joinProgress is { } progress &&
+        selectionType == "room" && selected == progress.Room && RoomDock.Visibility == Visibility.Visible;
 
     private void RenderDock()
     {
+        UpdateReturnCallBanner();
         var joined = call is not null;
         var room = selectionType == "room" ? SelectedRoom() : null;
         RoomDock.Visibility = Visible(joined || room is not null);
-        if (RoomDock.Visibility == Visibility.Collapsed) return;
+        if (RoomDock.Visibility == Visibility.Collapsed) { RenderJoinProgress(); return; }
 
-        var joining = joiningKey.Length > 0;
+        var joining = joinProgress is not null;
+        var joiningHere = JoiningInDock;
+        DockDetail.MaxLines = joiningHere ? 3 : 1;
         var here = joined && selectionType == "room" && selected == call.Str("room");
         var muted = lastDockMuted = call.Bool("muted");
+        var listening = lastDockListening = audio.Listen;
         var ready = call.Bool("ready") && !routeSuspended;
         var activeName = here ? "" : directory.List("rooms").FirstOrDefault(r => r.Str("room_id") == call.Str("room")).Str("display_name");
         DockStatusIcon.Glyph = !joined ? "\uE717" : routeSuspended ? "\uE7BA" : !ready ? "\uE72E" : muted ? "\uEC54" : "\uE720";
+        DockStatusTile.Style = Design(joined && ready && !muted ? "ChirpActiveInset" : "ChirpInset");
         if (joined)
         {
             var microphone = muted ? T("麦克风已静音", "Microphone muted") : ready
                 ? T("麦克风已开启", "Microphone on") : T("麦克风暂停发送", "Microphone transmission paused");
+            var playback = listening ? "" : " · " + T("收听已暂停", "Deafened");
+            if (!listening && ready) microphone = muted ? T("已静音", "Muted") : T("已开麦", "Mic on");
             DockTitle.Text = activeName.Length > 0 ? activeName : CallStatus();
-            DockDetail.Text = activeName.Length > 0 ? $"{CallStatus()} · {microphone}" : microphone;
+            DockDetail.Text = (activeName.Length > 0 ? $"{CallStatus()} · {microphone}" : microphone) + playback;
         }
         else
         {
@@ -289,9 +361,8 @@ public sealed partial class MainPage
         var pendingMic = pendingDockActions.Contains(DockMic);
         var leaving = pendingDockActions.Contains(DockLeave);
         var resuming = resumingAudio || pendingDockActions.Contains(DockResume);
-        var pending = joining || pendingMic || leaving || resuming || joined && !routeSuspended &&
+        var pending = joiningHere || pendingMic || leaving || resuming || joined && !routeSuspended &&
             call.Str("status") is "connecting" or "reconnecting" or "securing";
-        if (joining && room.Str("room_id") == joiningRoom) DockTitle.Text = T("密钥协调中，即将进入房间", "Coordinating keys before joining");
         DockProgress.IsActive = pending;
         DockProgress.Visibility = Visible(pending);
         DockStatusIcon.Visibility = Visible(!pending);
@@ -301,7 +372,15 @@ public sealed partial class MainPage
         DockResume.Content = T("恢复音频", "Resume audio");
         DockCancel.Content = T("取消加入", "Cancel joining");
         ButtonLabel(DockJoin, T("加入语音", "Join voice"), "\uE717");
-        ButtonLabel(DockMic, muted ? T("开启麦克风", "Unmute") : T("静音", "Mute"), muted ? "\uE720" : "\uEC54");
+        DockUnmuteText.Text = T("开启麦克风", "Unmute");
+        DockMuteText.Text = T("静音", "Mute");
+        DockUnmuteAction.Opacity = muted ? 1 : 0;
+        DockMuteAction.Opacity = muted ? 0 : 1;
+        Label(DockMic, muted ? DockUnmuteText.Text : DockMuteText.Text);
+        DockMic.Style = Design(joined && !muted && ready ? "ChirpActiveButton" : "ChirpButton");
+        DockListenIcon.Glyph = listening ? "\uE767" : "\uE74F";
+        DockListen.Style = Design(joined && !listening ? "ChirpActiveButton" : "ChirpButton");
+        Label(DockListen, listening ? T("暂停本机收听", "Pause room audio") : T("恢复本机收听", "Resume room audio"));
         ButtonLabel(DockLeave, T("离开房间", "Leave room"), "\uE778");
         void Present(Button button, bool visible, bool enabled = true)
         {
@@ -310,11 +389,13 @@ public sealed partial class MainPage
         }
         Present(DockAudio, true);
         Present(DockResume, joined && routeSuspended, !resumingAudio);
-        Present(DockCancel, joining);
-        Present(DockJoin, !joined, !joining);
+        Present(DockCancel, joiningHere, joinProgress?.Cancelling != true);
+        Present(DockJoin, !joined && !joiningHere, !joining && !feedbackState.Maintenance);
         Present(DockMic, joined, ready || !muted);
+        Present(DockListen, joined, !routeSuspended);
         Present(DockLeave, joined);
-        FitDock();
+        ToolTipService.SetToolTip(DockStatus, $"{DockTitle.Text}\n{DockDetail.Text}");
+        RenderJoinProgress();
     }
 
     private async void DockActionClick(object sender, RoutedEventArgs args)
@@ -327,6 +408,7 @@ public sealed partial class MainPage
             await Run(button.Name switch
             {
                 nameof(DockAudio) => AudioSettings,
+                nameof(DockListen) => ToggleListen,
                 nameof(DockResume) => ResumeAudio,
                 nameof(DockCancel) => CancelJoin,
                 nameof(DockJoin) => () => SelectedRoom() is { } room ? Join(room) : Task.CompletedTask,
@@ -342,19 +424,4 @@ public sealed partial class MainPage
         }
     }
 
-    private void DockResized(object sender, SizeChangedEventArgs e) => FitDock();
-
-    private void FitDock()
-    {
-        if (DockCommands is null || DockLayout.ActualWidth <= 0) return;
-        var unconstrained = new Size(double.PositiveInfinity, double.PositiveInfinity);
-        DockCommands.Measure(unconstrained);
-        DockStatus.Measure(unconstrained);
-        var stacked = DockLayout.ActualWidth < DockCommands.DesiredSize.Width + DockLayout.ColumnSpacing + Math.Min(270, DockStatus.DesiredSize.Width);
-        Grid.SetColumn(DockCommands, stacked ? 0 : 1);
-        Grid.SetColumnSpan(DockCommands, stacked ? 2 : 1);
-        Grid.SetRow(DockCommands, stacked ? 1 : 0);
-        Grid.SetColumnSpan(DockStatus, stacked ? 2 : 1);
-        DockLayout.RowSpacing = stacked ? 8 : 0;
-    }
 }

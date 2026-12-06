@@ -223,14 +223,3 @@ func ParticipantMemberID(identity string) string {
 	memberID, _, _ := strings.Cut(identity, ".")
 	return memberID
 }
-
-// RevokeParticipant revokes only the matching login generation; stale identities
-// cannot revoke a newer login. Room kicks remove a scoped admission instead.
-func (s *Store) RevokeParticipant(ctx context.Context, identity string) error {
-	memberID, loginID, found := strings.Cut(identity, ".")
-	if !found || loginID == "" {
-		return nil
-	}
-	result, err := s.write(ctx, "UPDATE members SET login_id = '', credential_expires_at = 0 WHERE id = ? AND login_id = ?", memberID, loginID)
-	return s.notifyAccessRows(result, err, "member/"+memberID)
-}

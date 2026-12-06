@@ -127,6 +127,7 @@ struct IdentitySettingsContent: View {
                 let api = APIClient(baseURL: session.connection.apiURL, credential: session.credential)
                 defer { api.close() }
                 try await api.renameIdentityDevice(device.deviceKey, name: name)
+                application.feedback.refresh()
                 await social.refresh()
             }
         }
@@ -248,7 +249,7 @@ struct IdentitySettingsContent: View {
         guard canRevoke(device), let session = login.session, !isRevoking else { return }
         isRevoking = true; error = nil; defer { isRevoking = false }
         let api = APIClient(baseURL: session.connection.apiURL, credential: session.credential); defer { api.close() }
-        do { try await social.revokeDevice(device.deviceKey) }
+        do { try await social.revokeDevice(device.deviceKey); application.feedback.refresh() }
         catch { self.error = error.localizedDescription }
     }
 }

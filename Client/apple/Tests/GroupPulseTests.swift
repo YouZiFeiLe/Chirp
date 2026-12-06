@@ -11,6 +11,22 @@ private let pulsePolicy = V5RoomPolicy.mutual(origin: "https://keys.example.test
 private let pulseInformation = GroupRoomInformation(serverTimeMS: 1_800_000_000_000, rotationIntervalMS: 60_000,
                                                      keyEpoch: 0, memberCount: 1, updateReason: "initial_connection")
 
+@Test func queueRepliesRequireAValidPositionAndTimeToRefreshBeforeEviction() throws {
+    func reply(_ position: Int, retry: Int = 500, idle: Int? = 4_000, status: String = "busy") throws -> JoinReply {
+        var body: [String: Any] = ["room_id": "friends", "protocol": VoiceRooms.keyProtocol, "server_id": "server",
+            "session_id": "session", "generation": 1, "join_status": status, "queue_position": position, "retry_after_ms": retry]
+        body["queue_idle_ms"] = idle
+        return try JSONDecoder().decode(JoinReply.self, from: JSONSerialization.data(withJSONObject: body))
+    }
+    #expect(try reply(64).queue == JoinQueueWait(position: 64, retry: .milliseconds(500)))
+    #expect(throws: ClientFailure.self) { try reply(0) }
+    #expect(throws: ClientFailure.self) { try reply(65) }
+    #expect(throws: ClientFailure.self) { try reply(1, retry: -1) }
+    #expect(throws: ClientFailure.self) { try reply(1, retry: 4_000) }
+    #expect(throws: DecodingError.self) { try reply(1, idle: nil) }
+    #expect(throws: ClientFailure.self) { try reply(1, status: "fallback") }
+}
+
 @Test func onlyAnExactCurrentRoundCanGrantMediaPermission() throws {
     let expected = GroupSnapshot(roomID: "friends", protocolName: VoiceRooms.keyProtocol, serverID: "server", sessionID: "session",
                                  generation: 3, phase: "ready", leader: "member", members: [], welcome: "", confirmation: "confirmed", revision: 9, suspended: false, identityPolicy: pulsePolicy, roomInformation: pulseInformation)

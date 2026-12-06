@@ -38,7 +38,7 @@ class FeaturePreviewActivity : ComponentActivity() {
                 identity = AccountView(synced = true, friends = profiles.filter { it != profiles[1] }.mapIndexed { index, profile ->
                     Friend(profile.id, base64(ByteArray(32) { (index + 1).toByte() }), profile.name)
                 }))
-            ChirpTheme {
+            ChirpTheme(dynamicColor = state.dynamicColor) {
                 when (screen) {
                     "audio" -> AudioSettings(this@FeaturePreviewActivity, call, model) { screen = "rooms" }
                     "storage" -> StorageSettings(model) { screen = "rooms" }

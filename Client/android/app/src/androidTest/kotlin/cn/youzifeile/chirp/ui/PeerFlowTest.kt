@@ -143,6 +143,19 @@ class PeerFlowTest {
         }
         compose.onAllNodes(room).onFirst().performClick()
         click(hasText(text(R.string.join_room)))
+        confirmOrdinaryJoinIfNeeded(model)
+    }
+
+    private fun confirmOrdinaryJoinIfNeeded(model: MainViewModel) {
+        compose.waitUntil(30_000) {
+            val state = model.state.value
+            state.joinProgress == JoinProgress.ConfirmFallback ||
+                calls.state.value.entryID != null || state.joinFailure != null
+        }
+        model.state.value.joinFailure?.let { throw AssertionError("Join failed (${it.reason.code})") }
+        if (model.state.value.joinProgress == JoinProgress.ConfirmFallback) {
+            click(hasText(text(R.string.feedback_continue)))
+        }
     }
 
     private fun verifyPeer(peer: String) {
@@ -382,6 +395,8 @@ class PeerFlowTest {
                 compose.runOnUiThread {
                     compose.activity.model.join(requireNotNull(entered.room), "")
                 }
+                // An immediate return can reach the resident during key rotation.
+                confirmOrdinaryJoinIfNeeded(compose.activity.model)
                 val rejoined = awaitCall("rejoined without verification") { state ->
                     state.phase == CallPhase.Connected && state.entryID != entered.entryID && peer in state.trust.trusted &&
                         state.members.any { it.identity == peer && it.listening == false }

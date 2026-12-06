@@ -112,10 +112,29 @@ test('every page and script translation reference exists in both dictionaries', 
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
     assert.equal(new Set(ids).size, ids.length, `Duplicate IDs in ${path}`);
   }
-  for (const path of ['adminhttp/web/app.js', 'passkeyhttp/web/app.js', 'webui/i18n.js']) {
+  for (const path of ['adminhttp/web/app.js', 'adminhttp/web/runtime.js', 'passkeyhttp/web/app.js', 'webui/i18n.js']) {
     const source = read(`internal/${path}`);
     for (const match of source.matchAll(/'((?:common|admin|passkey|errors)\.[\w.]+)'/g)) assert.ok(Object.hasOwn(dictionaries.en, match[1]), `${path}: ${match[1]}`);
   }
+});
+
+test('runtime metrics and server-supplied operation states have display labels', () => {
+  const source = read('internal/adminhttp/web/runtime.js') + read('internal/adminhttp/web/runtime-chart.js');
+  const names = ['off', 'draining', 'unknown', 'ready', 'remove_participant', 'revoke_login', 'end_room',
+    'pending', 'completed', 'needs_attention', 'done', 'unfinished'];
+  // Match translation calls and the [label, value] rows in metric panels.
+  for (const match of source.matchAll(/(?:tr\(|panel\(|capacity\()'(\w+)'|\['(\w+)', (?!')/g)) names.push(match[1] ?? match[2]);
+  for (const name of names) assert.ok(Object.hasOwn(dictionaries.en, `admin.runtime.${name}`), name);
+});
+
+test('call quality states, metric names and disconnect reasons have display labels', () => {
+  const names = ['starting', 'baseline', 'ok', 'unreachable', 'http_error', 'invalid', 'stale', 'disabled', 'waiting',
+    'up', 'down', 'loss', 'jitter', 'rtt', 'publish', 'subscribe', 'start', 'timeout', 'media', 'signal', 'mismatch',
+    'join', 'shutdown', 'success', 'failure', 'failureRate', 'signalFailure', 'active', 'resumes', 'aborted', 'abnormal',
+    'unknown', 'rejoined', 'lastRejoin'];
+  const source = read('internal/adminhttp/web/runtime-quality.js');
+  for (const match of source.matchAll(/(?:tr|panel)\('(\w+)'/g)) names.push(match[1]);
+  for (const name of names) assert.ok(Object.hasOwn(dictionaries.en, `admin.quality.${name}`), name);
 });
 
 test('API error translations preserve codes and disambiguate operation-specific messages', () => {

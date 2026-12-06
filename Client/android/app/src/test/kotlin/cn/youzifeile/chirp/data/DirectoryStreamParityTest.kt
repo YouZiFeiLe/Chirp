@@ -23,6 +23,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DirectoryStreamParityTest {
+    @Test fun timeAndMaintenanceCannotBeOmittedFromTheWire() {
+        val full = wireJson.encodeToJsonElement(Directory.serializer(),
+            Directory("a".repeat(48), 1UL, emptyList(), emptyList(), serverTime = 100)).jsonObject
+        for (field in listOf("server_time", "maintenance")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                wireJson.decodeFromJsonElement(Directory.serializer(), JsonObject(full - field))
+            }
+        }
+    }
+
+    @Test fun snapshotAlreadyInFlightCannotReopenAfterARefusal() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+        val count = AtomicInteger()
+        val stream = Pipe(4096)
+        val room = RoomInfo("main", "Main", false, true, GROUP_PROTOCOL, 0, "available", emptyList(), "Main room")
+        val http = ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = when (request.url.encodedPath) {
+                "/v1/events" -> stream.source.buffer().asResponseBody("text/event-stream".toMediaType())
+                "/v1/state" -> {
+                    val revision = count.incrementAndGet()
+                    val window = if (revision == 1) {
+                        reading.complete(Unit)
+                        check(resume.await(4, TimeUnit.SECONDS))
+                        Maintenance.Off
+                    } else Maintenance(1, true, 100, 200)
+                    wireJson.encodeToString(Directory("a".repeat(48), revision.toULong(), listOf(room), emptyList(),
+                        serverTime = 150, maintenance = window)).toResponseBody("application/json".toMediaType())
+                }
+                else -> error("Unexpected directory request")
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK").code(200).body(body).build()
+        })
+        val origin = "https://example.test/".toHttpUrl()
+        val session = SessionRepository(ServerConnection(origin, origin, origin, null, origin, origin, origin, origin, room.id, null),
+            Login("credential", "identity", "Fixture", nowSeconds() + 600), http)
+        val output = Channel<Directory>(Channel.UNLIMITED)
+        val reader = launch { session.followDirectory().filterNotNull().collect { output.send(it) } }
+        try {
+            withTimeout(4000) { reading.await() }
+            session.refreshAfter(ChirpException("MAINTENANCE_ACTIVE", 503))
+            resume.countDown()
+            assertTrue(withTimeout(4000) { output.receive() }.maintenance.active)
+            assertTrue(session.maintenanceActive.value)
+            assertEquals(2, count.get())
+        } finally {
+            resume.countDown()
+            stream.sink.close()
+            reader.cancelAndJoin()
+        }
+    }
+
     @Test fun roomDescriptionsAreRequiredAndVerbatimOnTheWire() {
         val room = wireJson.parseToJsonElement("""{
             "room_id":"main","display_name":"Main room","password_required":false,"is_default":true,
@@ -60,13 +113,16 @@ class DirectoryStreamParityTest {
                 }
                 "/v1/state" -> {
                     if (!listening.await(3, TimeUnit.SECONDS)) throw java.io.IOException("SSE was never opened")
-                    val revision = when (requests.incrementAndGet()) { 1 -> 7UL; 2 -> 8UL; 3 -> 4UL; else -> 9UL }
+                    val attempt = requests.incrementAndGet()
+                    val revision = when (attempt) { 1, 2 -> 7UL; 3 -> 8UL; 4 -> 4UL; else -> 9UL }
+                    val window = if (revision == 7UL) Maintenance(2, true, 100, 200) else Maintenance(3, false, 0, 0)
                     val main = when (revision) {
                         8UL -> room.copy(description = updatedDescription)
                         9UL -> room.copy(description = "一个房间，几个朋友，随时聊聊。")
                         else -> room
                     }
-                    wireJson.encodeToString(Directory(serverID, revision, listOf(main, garden), emptyList())).toResponseBody("application/json".toMediaType())
+                    wireJson.encodeToString(Directory(serverID, revision, listOf(main, garden), emptyList(),
+                        serverTime = 1800000000L + attempt, maintenance = window)).toResponseBody("application/json".toMediaType())
                 }
                 else -> throw java.io.IOException("Unexpected " + request.url)
             }
@@ -75,6 +131,10 @@ class DirectoryStreamParityTest {
         val origin = "https://example.test/".toHttpUrl()
         val session = SessionRepository(ServerConnection(origin, origin, origin, null, origin, origin, origin, origin, room.id, null),
             Login("credential", "identity", "Fixture", nowSeconds() + 600), http)
+        val beforeWindow = session.newWorkGuard()
+        session.refreshAfter(ChirpException("MAINTENANCE_ACTIVE", 503))
+        assertTrue(session.maintenanceActive.value)
+        assertThrows(ChirpException::class.java) { session.newWorkGuard() }
         val output = Channel<Directory>(Channel.UNLIMITED)
         val reader = launch { session.followDirectory().filterNotNull().collect { output.send(it) } }
         try {
@@ -82,11 +142,18 @@ class DirectoryStreamParityTest {
             assertTrue(initial.fresh)
             assertEquals(7UL, initial.revision)
             assertEquals(listOf(room, garden), initial.rooms)
+            assertTrue(session.maintenanceActive.value)
+            // The refusal queued a complete read even before the stream was opened.
+            assertEquals(initial.copy(serverTime = initial.serverTime + 1), withTimeout(4000) { output.receive() })
+            assertTrue(session.maintenanceActive.value)
             assertEquals(1, eventConnections.get())
             events.writeUtf8("event: state\ndata: {\"server_id\":\"$serverID\",\"revision\":8}\n\n").flush()
             val refreshed = withTimeout(4000) { output.receive() }
             assertTrue(refreshed.fresh)
             assertEquals(8UL, refreshed.revision)
+            assertFalse(session.maintenanceActive.value)
+            assertEquals("MAINTENANCE_CHANGED", assertThrows(ChirpException::class.java) { beforeWindow() }.code)
+            session.newWorkGuard().invoke()
             assertEquals(listOf(room.copy(description = updatedDescription), garden), refreshed.rooms)
             assertEquals(1, eventConnections.get())
             events.writeUtf8("event: unexpected\ndata: {}\n\n").close()

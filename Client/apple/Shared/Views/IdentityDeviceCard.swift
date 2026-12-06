@@ -12,7 +12,7 @@ struct IdentityDeviceCard: View {
             HStack(alignment: .top, spacing: 14) {
                 SettingsIcon(systemImage: platformIcon)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: device.name).font(.headline).foregroundStyle(ChirpTheme.ink)
+                    Text(verbatim: device.name).font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(verbatim: platformName).font(.caption).foregroundStyle(ChirpTheme.secondary)
                 }
@@ -100,7 +100,7 @@ struct BlacklistUserCard: View {
             HStack(alignment: .top, spacing: 14) {
                 IdentityAvatar(name: user.name, identity: user.accountID, size: 44)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: user.name).font(.headline).foregroundStyle(ChirpTheme.ink)
+                    Text(verbatim: user.name).font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
                     Text(verbatim: user.accountID).font(.caption).foregroundStyle(ChirpTheme.secondary)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }

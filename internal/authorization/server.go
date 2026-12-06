@@ -14,20 +14,22 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 const snapshotReaders = 4
 
 type Server struct {
-	db            *sql.DB
-	key           ed25519.PrivateKey
-	origin        string
-	now           func() time.Time
-	readers       chan *historyConn
-	checks        chan *historyConn
-	writer        chan *historyConn
-	writeRequests chan struct{}
-	connections   []*historyConn
+	db              *sql.DB
+	key             ed25519.PrivateKey
+	origin          string
+	now             func() time.Time
+	readers         chan *historyConn
+	checks          chan *historyConn
+	writer          chan *historyConn
+	writeRequests   chan struct{}
+	connections     []*historyConn
+	snapshotLatency telemetry.Latency
 }
 
 func Open(path, origin string, key ed25519.PrivateKey) (*Server, error) {
@@ -84,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v5/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		defer s.snapshotLatency.ObserveSince(time.Now())
 		select {
 		case c := <-s.readers:
 			defer func() { s.readers <- c }()
@@ -249,7 +252,7 @@ func (s *Server) append(ctx context.Context, c *historyConn, e Event) (err error
 	if err = execOne(ctx, tx, insertRecord, h.account.Root, e.Version, data); err != nil {
 		return err
 	}
-	if err = execOne(ctx, tx, advanceHead, e.Version, h.state.Head, h.receipt(e.Version), h.account.Root, version, e.PreviousHash, h.receipt(version)); err != nil {
+	if err = execOne(ctx, tx, advanceHead, e.Version, h.state.Head, h.receipt(e.Version), h.size, h.account.Root, version, e.PreviousHash, h.receipt(version)); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

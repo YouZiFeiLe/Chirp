@@ -21,10 +21,11 @@ import (
 )
 
 type clientState struct {
-	ServerID string                `json:"server_id"`
-	Revision uint64                `json:"revision"`
-	Rooms    []room.Overview       `json:"rooms"`
-	Members  []store.MemberProfile `json:"members"`
+	Maintenance store.MaintenanceWindow `json:"maintenance"`
+	ServerID    string                  `json:"server_id"`
+	Revision    uint64                  `json:"revision"`
+	Rooms       []room.Overview         `json:"rooms"`
+	Members     []store.MemberProfile   `json:"members"`
 }
 
 // Readers share one content revision. Capture the invalidation generation before
@@ -68,6 +69,10 @@ func (s *Server) stateSnapshot(ctx context.Context) (clientState, error) {
 	if err == nil {
 		profiles, err = s.store.MemberProfiles(ctx)
 	}
+	var window store.MaintenanceWindow
+	if err == nil {
+		window, err = s.store.Maintenance(ctx)
+	}
 	// A departing reader cannot cache its cancellation for other connections.
 	if ctx.Err() != nil {
 		return clientState{}, ctx.Err()
@@ -78,12 +83,13 @@ func (s *Server) stateSnapshot(ctx context.Context) (clientState, error) {
 		f.err = err
 		return clientState{}, err
 	}
-	next := clientState{ServerID: f.current.ServerID, Rooms: rooms, Members: profiles}
+	next := clientState{ServerID: f.current.ServerID, Rooms: rooms, Members: profiles, Maintenance: window}
 	// Version the public value, not database write counts or lease renewals.
 	encoded, err := json.Marshal(struct {
-		Rooms   []room.Overview
-		Members []store.MemberProfile
-	}{rooms, profiles})
+		Rooms       []room.Overview
+		Members     []store.MemberProfile
+		Maintenance store.MaintenanceWindow
+	}{rooms, profiles, window})
 	if err == nil && len(encoded) > 2*1024*1024 {
 		err = errors.New("client state exceeds size limit")
 	}
@@ -114,7 +120,11 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request, _ store.Member
 		s.internalError(w, r, err)
 		return
 	}
-	httpresponse.JSON(w, 200, state)
+	// The clock is sampled at delivery and never contributes to the revision.
+	httpresponse.JSON(w, 200, struct {
+		clientState
+		ServerTime int64 `json:"server_time"`
+	}{state, time.Now().Unix()})
 }
 
 func (f *stateFeed) register(identity string) (<-chan struct{}, func()) {

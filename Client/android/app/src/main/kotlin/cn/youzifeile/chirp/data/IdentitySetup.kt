@@ -2,8 +2,13 @@ package cn.youzifeile.chirp.data
 
 import android.os.Build
 import cn.youzifeile.chirp.media.MlsNative
+import java.io.IOException
+import java.net.ProtocolException
 import java.time.Instant
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
@@ -11,6 +16,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
+import okhttp3.HttpUrl
 
 private const val SETUP_LIFETIME_SECONDS = 300L
 
@@ -92,9 +99,11 @@ internal class IdentitySetup(
         private set
     val filename get() = grant.username.map { if (it.isLetterOrDigit() || it in "_-") it else '_' }
         .joinToString("").take(64) + "_${java.time.LocalDate.now()}_Android.chirpkey"
+    private val candidateForLogin get() = record.candidate?.takeIf { grant.root.isEmpty() || it.device.accountKey == grant.root }
+    val usesActiveDevice get() = step == SetupStep.Activate && candidateForLogin == null
     val step: SetupStep get() = when {
         locked -> SetupStep.Resume
-        record.candidate != null && (grant.root.isEmpty() || record.candidate?.device?.accountKey == grant.root) ->
+        candidateForLogin != null ->
             if (record.backup != null && !record.confirmed) {
                 when {
                     !record.exported -> SetupStep.Export
@@ -258,8 +267,7 @@ internal class IdentitySetup(
         requireClock()
         grant.validate(connection)
         verify(step == SetupStep.Activate, "IDENTITY_INVALID")
-        val local = record.candidate?.takeIf { grant.root.isEmpty() || it.device.accountKey == grant.root }
-            ?: requireNotNull(record.active)
+        val local = candidateForLogin ?: requireNotNull(record.active)
         local.validate()
         OriginHistoryStore(vault, grant.origin).requireAllowed(local.device)
         verify(grant.root.isNotEmpty() || (record.confirmed && record.exported && record.backup != null &&
@@ -267,21 +275,17 @@ internal class IdentitySetup(
         val body = buildJsonObject {
             put("setup_token", grant.token); put("code_verifier", verifier); put("device", local.device.toWire())
         }
-        suspend fun post(action: String, value: JsonObject): JsonObject {
-            val request = connection.passkeyOrigin.path("api", "client", "identity", action).request().clientVersion()
-                .header("Cache-Control", "no-store")
-            if (action == "complete" && requestResumption) request.header("X-Chirp-Login-Resumption", "1")
-            return http.json(request.jsonPost(value).build(),
-                operation = if (action == "challenge") LogEvent.identityChallenge else LogEvent.identityComplete).second
+        val response = http.completeIdentityLogin(connection.passkeyOrigin, body, requestResumption, checkLogin = {
+            requireClock()
+            grant.validate(connection)
+        }) { challenge ->
+            val proof = message("Chirp identity activation v1", grant.origin, grant.account, "chirp-android",
+                digest(grant.token.encodeToByteArray()), digest(verifier.encodeToByteArray()), challenge,
+                local.device.accountKey, local.device.hash())
+            buildJsonObject {
+                body.forEach { (k,v) -> put(k,v) }; put("signature", local.sign(proof)); put("device_name", Build.MODEL.take(64))
+            }
         }
-        val challenge = post("challenge", body).text("challenge")
-        requireClock()
-        val proof = message("Chirp identity activation v1", grant.origin, grant.account, "chirp-android",
-            digest(grant.token.encodeToByteArray()), digest(verifier.encodeToByteArray()), challenge,
-            local.device.accountKey, local.device.hash())
-        val response = post("complete", buildJsonObject {
-            body.forEach { (k,v) -> put(k,v) }; put("signature", local.sign(proof)); put("device_name", Build.MODEL.take(64))
-        })
         val login = Login.fromResponse(response, grant.account, local.device)
         val saved = if (requestResumption) SavedLogin.fromActivation(response, login, connection) else null
         rememberIdentity(local)
@@ -300,6 +304,37 @@ internal class IdentitySetup(
         suspend fun activeForLogin(vault: IdentityVault, origin: String, account: String): LocalDevice? =
             loadRecord(vault, scope(origin, account)).active?.also { OriginHistoryStore(vault, origin).requireAllowed(it.device) }
     }
+}
+
+internal suspend fun ChirpHttp.completeIdentityLogin(
+    origin: HttpUrl,
+    body: JsonObject,
+    requestResumption: Boolean,
+    checkLogin: () -> Unit,
+    complete: (String) -> JsonObject,
+): JsonObject {
+    // The browser can outlive the discovery socket. Share a fresh connection only within this attempt.
+    fun newTransport() = client.newBuilder().connectionPool(ConnectionPool(1, 5, TimeUnit.SECONDS)).build()
+    var transport = newTransport()
+    suspend fun post(action: String, value: JsonObject, event: LogEvent): JsonObject {
+        val request = origin.path("api", "client", "identity", action).request().clientVersion()
+            .header("Cache-Control", "no-store")
+        if (action == "complete" && requestResumption) request.header("X-Chirp-Login-Resumption", "1")
+        return json(request.post(OneShotJsonBody(value)).build(), operation = event, transport = transport).second
+    }
+    val response = try {
+        post("challenge", body, LogEvent.identityChallenge)
+    } catch (e: IOException) {
+        // The server returns the same challenge for the same pending device. Completion consumes it.
+        if (e is ChirpException || e is SSLException || e is ProtocolException) throw e
+        delay(250)
+        checkLogin()
+        transport = newTransport()
+        post("challenge", body, LogEvent.identityChallenge)
+    }
+    val challenge = response.text("challenge")
+    checkLogin()
+    return post("complete", complete(challenge), LogEvent.identityComplete)
 }
 
 internal fun validRecoveryPassword(password: String) = password.codePointCount(0, password.length) >= 16 &&

@@ -7,12 +7,10 @@ import (
 	"net"
 	"net/http"
 	"time"
-
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 )
 
 func Serve(parent context.Context, address string, handler http.Handler, logger *slog.Logger) error {
-	server := &http.Server{Addr: address, Handler: logging.HTTP(handler, logger.With("module", "http")), ErrorLog: slog.NewLogLogger(logger.With("module", "http", "event", "http.server_error").Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{Addr: address, Handler: handler, ErrorLog: slog.NewLogLogger(logger.With("module", "http", "event", "http.server_error").Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
 	server.BaseContext = func(net.Listener) context.Context { return ctx }

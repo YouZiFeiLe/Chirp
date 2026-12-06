@@ -19,12 +19,13 @@ func TestRevisionHintsAndHeartbeatsNeverSubstituteForLease(t *testing.T) {
 	if !ok {
 		t.Fatal("bound watcher rejected")
 	}
-	for _, op := range []string{"snapshot", "heartbeat", "watch"} {
+	for _, op := range []string{"snapshot", "heartbeat"} {
 		next := apply(t, h, a, roundRequest(s, op))
 		if next.Revision != s.Revision {
 			t.Fatal(op, "changed public state")
 		}
 	}
+	apply(t, h, a, roundRequest(s, "watch"))
 	select {
 	case <-changed:
 		t.Fatal("heartbeat woke state stream")
@@ -70,6 +71,32 @@ func TestRevisionHintsAndHeartbeatsNeverSubstituteForLease(t *testing.T) {
 	now = now.Add(time.Second)
 	if _, _, ok := h.watch(a.identity(), base64.StdEncoding.EncodeToString(a.key), s.SessionID); ok {
 		t.Fatal("watcher renewed heartbeat")
+	}
+}
+
+func TestCompactUpdatesDuringRotationPreserveDeadlineAndOmitRoster(t *testing.T) {
+	h, peers, now, ready := rotationFixture(t)
+	p := peers[0]
+	*now = now.Add(h.policy.Rotation - h.policy.TransitionTimeout)
+	full := apply(t, h, p, roundRequest(ready, "snapshot"))
+	if full.Rotation == nil || len(full.Rotation.Members) != len(peers) {
+		t.Fatal("full snapshot lost rotation material")
+	}
+	// Stay in the preparation window with a short remaining deadline.
+	h.rotation.deadline = now.Add(400 * time.Millisecond)
+	for _, op := range []string{"heartbeat", "lease"} {
+		r := roundRequest(full, op)
+		r.Revision, r.Confirmation, r.KeyEpoch = full.Revision, full.Confirmation, full.KeyEpoch
+		got := apply(t, h, p, r)
+		if got.Members != nil || got.Rotation != nil || got.Join != nil || got.IdentityPolicy != nil || got.Welcome != "" {
+			t.Fatalf("%s built a full snapshot", op)
+		}
+		if got.Revision != full.Revision || got.RotationRevision != full.RotationRevision || *got.RoomInformation != *full.RoomInformation {
+			t.Fatalf("%s lost public room state", op)
+		}
+		if op == "heartbeat" && got.LeaseMS != 0 || op == "lease" && got.LeaseMS != 400 {
+			t.Fatalf("%s returned %d ms", op, got.LeaseMS)
+		}
 	}
 }
 

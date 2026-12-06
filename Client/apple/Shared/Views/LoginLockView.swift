@@ -110,19 +110,37 @@ struct LoginLockView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 336)
             #if os(macOS)
-            .chirpSurface(padding: compact ? ChirpTheme.Space.xl : ChirpTheme.Space.section, cornerRadius: ChirpTheme.Radius.hero)
+            .chirpSurface(padding: compact ? ChirpTheme.Space.xl : ChirpTheme.Space.section,
+                          cornerRadius: ChirpTheme.Radius.hero,
+                          elevated: true)
             #endif
             .padding(ChirpTheme.Space.xl)
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.center, for: .alignment)
         .scrollBounceBehavior(.basedOnSize)
-        .background(ChirpTheme.canvas)
+        .background(alignment: .top) {
+            ZStack(alignment: .top) {
+                ChirpTheme.canvas
+                LinearGradient(
+                    colors: [ChirpTheme.hero.opacity(0.65), ChirpTheme.canvas],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 320)
+            }
+            .ignoresSafeArea()
+        }
         .tint(ChirpTheme.accent)
     }
 
     private func welcome(compact: Bool) -> some View {
         let smallEmblem = compact || dynamicTypeSize.isAccessibilitySize
+        #if os(macOS)
+        let badgeCutout = ChirpTheme.surface
+        #else
+        let badgeCutout = ChirpTheme.canvas
+        #endif
         return VStack(spacing: compact ? ChirpTheme.Space.lg : ChirpTheme.Space.xl) {
             QuietWave(size: smallEmblem ? 80 : 144)
                 .background(Circle().fill(ChirpTheme.hero.opacity(0.55)).padding(5))
@@ -132,7 +150,7 @@ struct LoginLockView: View {
                         .foregroundStyle(ChirpTheme.onAccent)
                         .frame(width: 32, height: 32)
                         .background(ChirpTheme.accent, in: .circle)
-                        .overlay { Circle().strokeBorder(ChirpTheme.canvas, lineWidth: 3) }
+                        .overlay { Circle().strokeBorder(badgeCutout, lineWidth: 3) }
                         .padding(smallEmblem ? 0 : 12)
                 }
                 .accessibilityHidden(true)
@@ -165,17 +183,26 @@ struct LoginLockView: View {
     private var unlockButton: some View {
         Button(action: unlock) {
             ZStack {
-                unlockLabel.opacity(isUnlocking ? 0 : 1)
+                unlockLabel
+                    .fontWeight(.semibold)
+                    .modifier(ChirpProminentLabelStyle())
+                    .opacity(isUnlocking ? 0 : 1)
                     .accessibilityHidden(isUnlocking)
                 if isUnlocking {
                     HStack(spacing: ChirpTheme.Space.sm) {
                         ProgressView().controlSize(.small).tint(ChirpTheme.accent).accessibilityHidden(true)
                         MessageText("正在解锁")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(ChirpTheme.ink)
                     }
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: 34)
         }
-        .buttonStyle(UnlockButtonStyle(isUnlocking: isUnlocking))
+        .buttonStyle(.glassProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(ChirpTheme.accent)
         #if os(macOS)
         .keyboardShortcut(.defaultAction)
         #endif
@@ -194,27 +221,5 @@ struct LoginLockView: View {
         default: MessageLabel("解锁 Chirp", systemImage: "lock.open")
         }
         #endif
-    }
-}
-
-private struct UnlockButtonStyle: ButtonStyle {
-    let isUnlocking: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            #if os(macOS)
-            .font(.title3.weight(.semibold))
-            #else
-            .font(.headline)
-            #endif
-            .foregroundStyle(isUnlocking ? ChirpTheme.accent : ChirpTheme.onAccent)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, ChirpTheme.Space.lg)
-            .padding(.vertical, ChirpTheme.Space.md)
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(isUnlocking ? ChirpTheme.surfaceSubtle : ChirpTheme.accent,
-                        in: .rect(cornerRadius: ChirpTheme.Radius.control))
-            .contentShape(.rect(cornerRadius: ChirpTheme.Radius.control))
-            .opacity(configuration.isPressed ? 0.82 : 1)
     }
 }

@@ -8,7 +8,7 @@ import Testing
 #endif
 
 private final class AdmissionURLProtocol: URLProtocol, @unchecked Sendable {
-    struct Reply: Sendable { let status: Int; let body: Data; var held = false }
+    struct Reply: Sendable { let status: Int; let body: Data; var held = false; var lost = false }
     struct Record: Sendable { let path: String; let body: Data; let query: String? }
     static let state = Mutex((replies: [Reply](), records: [Record]()))
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -31,6 +31,7 @@ private final class AdmissionURLProtocol: URLProtocol, @unchecked Sendable {
         }
         guard let reply else { client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse)); return }
         if reply.held { return }
+        if reply.lost { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: reply.body)
@@ -116,6 +117,25 @@ private func passwordTestLogin() throws -> ClientSession {
         #expect(Set(second.keys) == Set(["join_sequence", "preflight_proof"]))
     }
 
+    @Test func lostOrdinaryJoinOnlyRepeatsTheExactProofForTheCommittedSequence() async throws {
+        let login = try passwordTestLogin()
+        for sequence in [1, 2, 3] {
+            let state = try json(["member": ["id": login.member.id, "display_name": "Name"],
+                                  "participant_identity": login.participantIdentity, "join_sequence": sequence])
+            let client = try api([.init(status: 200, body: preflight()), .init(status: 200, body: Data(), lost: true),
+                                  .init(status: 200, body: state), .init(status: 200, body: joined())])
+            defer { client.close() }
+            let result = try? await client.authorizeRoom(roomID: "room-2", sequence: 2, login: login, password: nil)
+            let joins = AdmissionURLProtocol.state.withLock { $0.records.filter { $0.path.hasSuffix("/join") } }
+            #expect((result != nil) == (sequence == 2))
+            #expect(joins.count == (sequence == 2 ? 2 : 1))
+            for retry in joins.dropFirst() {
+                let original = try JSONSerialization.jsonObject(with: joins[0].body) as? NSDictionary
+                #expect(try JSONSerialization.jsonObject(with: retry.body) as? NSDictionary == original)
+            }
+        }
+    }
+
     @Test func invalidPreflightCannotAdvanceToJoinAndBadPolicyCleansOnlyTargetEntry() async throws {
         let login = try passwordTestLogin()
         for changed in [["room_id": "room-3"], ["join_sequence": 1], ["expires_at": 1], ["preflight_proof": "invalid proof"]] as [[String: Any]] {
@@ -160,6 +180,10 @@ func roomPasswordAdmissionIntegration() async throws {
     // against the loopback Go API, in addition to admission mutations.
     let publicState = try await api.state().validated(defaultRoomID: login.connection.defaultRoomID)
     #expect(publicState.members.contains { $0.id == login.member.id })
+    let idle = try await api.diagnostics()
+    #expect(idle.diagnostics.admission == nil)
+    #expect(idle.diagnostics.credentialExpiresAt > idle.clock.seconds)
+    #expect(idle.diagnostics.deviceExpiresAt > idle.clock.seconds)
     let source = ClientStateSource.live(login), stream = source.connect()
     defer { stream.cancel(); source.close() }
     var receivedHint = false
@@ -173,6 +197,9 @@ func roomPasswordAdmissionIntegration() async throws {
     #expect(receivedHint)
     stream.cancel()
     let first = try await api.authorizeRoom(roomID: "friends", sequence: 1, login: login, password: nil)
+    let joined = try await api.diagnostics()
+    #expect(joined.diagnostics.admission?.entryID == first.entryID)
+    #expect(joined.diagnostics.admission?.roomID == "friends")
     do {
         _ = try await api.authorizeRoom(roomID: roomID, sequence: 2, login: login, password: "incorrect password")
         Issue.record("Wrong password switched real server admission")
@@ -184,6 +211,7 @@ func roomPasswordAdmissionIntegration() async throws {
     let retry = try await api.authorizeRoom(roomID: roomID, sequence: 2, login: login, password: password)
     #expect(retry.entryID == second.entryID)
     try await api.leave(second.admission)
+    #expect(try await api.diagnostics().diagnostics.admission == nil)
 }
 
 private extension APIClient {

@@ -14,6 +14,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 type Server struct {
@@ -32,6 +33,7 @@ type Server struct {
 	deviceRevoked    store.DeviceRevocationCheck
 	passkeyOrigin    string
 	state            *stateFeed
+	joinLatency      telemetry.Latency
 }
 
 // Services are shared with the admin, group and authorization handlers.
@@ -59,6 +61,7 @@ func New(db *store.Store, media room.Backend, services Services, logger *slog.Lo
 	mux.HandleFunc("DELETE /v1/me/avatar", s.authorized(s.deleteAvatar))
 	mux.HandleFunc("GET /v1/members/{member}/avatar/{revision}", s.authorized(s.getAvatar))
 	mux.HandleFunc("GET /v1/session", s.authorized(s.session))
+	mux.HandleFunc("GET /v1/diagnostics", s.authorized(s.diagnostics))
 	mux.HandleFunc("POST /v1/logout", s.authorized(s.logout))
 	mux.HandleFunc("GET /v1/identity/devices", s.authorized(s.getDevices))
 	mux.HandleFunc("PATCH /v1/identity/devices/{device}", s.authorized(s.renameDevice))
@@ -133,6 +136,10 @@ func readRoomJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 }
 
 func (s *Server) roomError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrMaintenance) {
+		maintenanceError(w)
+		return
+	}
 	if passwordError(w, err) {
 		return
 	}
@@ -146,7 +153,13 @@ func (s *Server) roomError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	s.internalError(w, r, err)
 }
+func maintenanceError(w http.ResponseWriter) {
+	httpresponse.Error(w, http.StatusServiceUnavailable, "MAINTENANCE_ACTIVE", "服务正在维护，暂不接受新入房或新附件，请等待维护结束")
+}
 func (s *Server) join(w http.ResponseWriter, r *http.Request, m store.Member) {
+	if strings.HasSuffix(r.URL.Path, "/join") {
+		defer s.joinLatency.ObserveSince(time.Now())
+	}
 	var request struct {
 		Sequence int64  `json:"join_sequence"`
 		Proof    string `json:"preflight_proof"`
@@ -183,6 +196,10 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request, m store.Member) {
 			Name     string `json:"display_name"`
 			URL      string `json:"livekit_url"`
 		}{a, a.Identity(), cfg.DisplayName, s.wsURL})
+		return
+	}
+	if err = s.store.CheckJoinStart(ctx, m, cfg.RoomID, request.Sequence); err != nil {
+		s.roomError(w, r, err)
 		return
 	}
 	if err = s.media.EnsureRoom(ctx, cfg.RoomID); err != nil {

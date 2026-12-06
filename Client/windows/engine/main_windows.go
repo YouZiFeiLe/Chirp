@@ -16,8 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
@@ -26,6 +24,7 @@ type args struct {
 	File, Packet                                                                                                []byte
 	AudioLevel                                                                                                  *uint8
 	Enabled                                                                                                     bool
+	AskFallback                                                                                                 bool
 
 	DurationUs                               *int64
 	Generation                               uint64
@@ -59,6 +58,7 @@ type engine struct {
 	audio               atomic.Pointer[mediaSession]
 	fileScope           atomic.Pointer[attachmentSession]
 	joins               joinRequests
+	pump                func(joinPause) error
 	loginPath           string
 	pendingLoginGrant   string // Held only for the current online session until the user enables Hello.
 	resuming            atomic.Pointer[resumeAttempt]
@@ -68,6 +68,7 @@ type engine struct {
 	notify              func(string, any)
 	directoryRev        uint64
 	directoryServer     string
+	maintenance         store.MaintenanceWindow
 	stopDirectory       context.CancelFunc
 	directoryWatch      atomic.Uint64
 	avatarContext       context.Context
@@ -251,39 +252,18 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		e.stopWatchingDirectory()
 		return nil, nil
 	case "state":
-		var s struct {
-			Server   string          `json:"server_id"`
-			Revision uint64          `json:"revision"`
-			Rooms    []room.Overview `json:"rooms"`
-			Members  []wireProfile   `json:"members"`
-		}
-		if err := e.api(ctx, "GET", "v1/state", nil, &s); err != nil {
-			return nil, err
-		}
-		if s.Server == "" || len(s.Server) > 128 || s.Revision == 0 || s.Server == e.directoryServer && s.Revision < e.directoryRev || len(s.Rooms) == 0 || s.Rooms[0].RoomID != e.conn.defaultRoom || s.Members == nil {
-			return nil, invalid
-		}
-		seen := map[string]bool{}
-		for i, r := range s.Rooms {
-			if !store.ValidRoomID(r.RoomID) || !validName(r.DisplayName) || strings.TrimSpace(r.Description) == "" ||
-				seen[r.RoomID] || r.KeyProtocol != identity.Protocol || r.IsDefault != (i == 0) || r.MaxParticipants != 0 || !validRoomPresence(r) {
-				return nil, invalid
-			}
-			seen[r.RoomID] = true
-		}
-		seen = map[string]bool{}
-		for _, p := range s.Members {
-			if seen[p.ID] {
-				return nil, invalid
-			}
-			seen[p.ID] = true
-		}
-		e.directoryRev = s.Revision
-		e.directoryServer = s.Server
-		return s, nil
+		return e.readDirectory(ctx)
+	case "diagnostics":
+		return personalDiagnostics(ctx, e.conn, e.session)
 	case "networkRestored":
 		return nil, e.refreshAmbient(ctx)
 	case "join":
+		if e.maintenance.Active {
+			if c.join != nil {
+				e.joins.finish(c.join)
+			}
+			return nil, errMaintenance
+		}
 		return nil, e.runJoin(ctx, c)
 	case "cancelJoin":
 		return nil, e.cancelCommittedJoin(ctx, a.Key)
@@ -348,12 +328,15 @@ func (e *engine) handle(ctx context.Context, c command) (any, error) {
 		}
 		return nil, e.room.media.sendTo(ctx, a.Group, a.Text, nil)
 	case "upload":
+		if e.maintenance.Active {
+			return nil, errMaintenance
+		}
 		s := e.fileScope.Load()
 		if s == nil || a.Entry != s.entry || a.Revision != s.revision || e.room == nil || a.Group != groupID(e.room.snap) {
 			return nil, errors.New("ATTACHMENT_UNAVAILABLE")
 		}
 		return e.upload(ctx, a.Path, a.File)
-	case "download", "resumeFile", "pauseFile", "cancelFile", "previewFile", "prepareExport":
+	case "download", "resumeFile", "pauseFile", "cancelFile", "previewFile", "prepareExport", "deliveryDetail":
 		s := e.fileScope.Load()
 		if s == nil {
 			return nil, errors.New("ATTACHMENT_UNAVAILABLE")
@@ -542,6 +525,7 @@ func (e *engine) reset(ctx context.Context) {
 	e.account = nil
 	e.auth = authority{}
 	e.directoryServer = ""
+	e.maintenance = store.MaintenanceWindow{}
 	e.directoryRev = 0
 }
 
@@ -650,7 +634,7 @@ func main() {
 		}
 	}
 	commands := newActorMailbox[command]()
-	avatarResults := make(chan avatarReply, 4)
+	loginResults := make(chan loginReply, 4)
 	go func() {
 		defer cancel()
 		s := bufio.NewScanner(os.Stdin)
@@ -660,6 +644,15 @@ func main() {
 			if json.Unmarshal(s.Bytes(), &c) != nil {
 				return
 			}
+			// The actor may be waiting for this decision. Acknowledge the pipe
+			// request separately from the eventual result of the join itself.
+			if c.Op == "continueJoin" {
+				e.joins.approveFallback(c.Args.Key)
+				if c.ID != 0 {
+					write(obj{"id": c.ID})
+				}
+				continue
+			}
 			if !installationLog.dispatch(c, write) {
 				e.enqueueCommand(root, commands, c)
 			}
@@ -668,118 +661,158 @@ func main() {
 	ticker := time.NewTicker(roomTickInterval)
 	defer ticker.Stop()
 	var lastAmbient time.Time
-	for {
-		work := root
-		var loginDone <-chan struct{}
-		if e.session != nil {
-			if e.loginLifetime == nil {
-				e.watchLogin(root, 3*time.Second)
+	// During a queue delay or a fallback prompt, run this same actor loop.
+	// There is no second writer to the active room, login or trust state.
+	e.pump = func(p joinPause) error {
+		ownerAtPause := e.session
+		wake := commands.wake
+		for {
+			if p.done != nil && (e.session == nil || e.session != ownerAtPause) {
+				return context.Canceled
 			}
-			work = e.loginLifetime
-			loginDone = work.Done()
-		}
-		var roomChanges <-chan struct{}
-		var roomDue <-chan time.Time
-		if r := e.room; r != nil {
-			roomChanges, roomDue = r.progress, r.progressDue
-		}
-		select {
-		case <-root.Done():
+			if p.approved != nil && e.maintenance.Active {
+				return errMaintenance
+			}
+			work := root
+			var loginDone <-chan struct{}
 			if e.session != nil {
-				installationLog.record(installationLog.epoch(), logEntry{op: logOp{"account", "sessionEnded"}})
+				if e.loginLifetime == nil {
+					e.watchLogin(root, 3*time.Second)
+				}
+				work = e.loginLifetime
+				loginDone = work.Done()
 			}
-			cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
-			e.reset(cleanup)
-			done()
-			return
-		case <-loginDone:
-			if root.Err() == nil {
-				e.endLogin(root, e.session, context.Cause(work).Error())
+			var roomChanges <-chan struct{}
+			var roomDue <-chan time.Time
+			if r := e.room; r != nil {
+				roomChanges, roomDue = r.progress, r.progressDue
 			}
-		case reply := <-avatarResults:
-			if e.session != reply.owner {
-				write(clientErrorReply(reply.id, context.Canceled))
-			} else if reply.err != nil {
-				write(clientErrorReply(reply.id, reply.err))
-				e.endLogin(root, reply.owner, signedOutReason(reply.err))
-			} else {
-				write(obj{"id": reply.id, "data": reply.data})
-			}
-		case <-inbox.wake:
-			for _, delivery := range inbox.take(32) {
-				e.acceptChat(delivery, send)
-			}
-		case <-revoked:
-			if s := e.fileScope.Load(); s != nil && s.ctx.Err() != nil {
-				_ = e.closeFiles()
-				send("cacheCleared", obj{"entry": s.entry, "previous": s.revision, "revision": ""})
-			}
-		case <-commands.wake:
-			batch := commands.take(1)
-			if len(batch) == 0 {
-				continue
-			}
-			c := batch[0]
-			if c.Op == "getAvatar" && e.session != nil {
-				e.startAvatar(root, c, avatarResults)
-				continue
-			}
-			if c.Op == "previewFile" || c.Op == "prepareExport" {
-				if s := e.fileScope.Load(); s != nil {
-					s.workers.Go(func() {
-						data, err := s.command(s.ctx, c.Op, c.Args)
+			select {
+			case <-p.done:
+				return context.Canceled
+			case <-p.timer:
+				return p.timeout()
+			case <-p.approved:
+				return nil
+			case <-root.Done():
+				if p.done != nil {
+					return context.Canceled
+				}
+				if e.session != nil {
+					installationLog.record(installationLog.epoch(), logEntry{op: logOp{"account", "sessionEnded"}})
+				}
+				cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
+				e.reset(cleanup)
+				done()
+				return nil
+			case <-loginDone:
+				if root.Err() == nil {
+					e.endLogin(root, e.session, context.Cause(work).Error())
+				}
+			case reply := <-loginResults:
+				if e.session != reply.owner {
+					write(clientErrorReply(reply.id, context.Canceled))
+				} else if reply.err != nil {
+					write(clientErrorReply(reply.id, reply.err))
+					e.endLogin(root, reply.owner, signedOutReason(reply.err))
+				} else {
+					write(obj{"id": reply.id, "data": reply.data})
+				}
+			case <-inbox.wake:
+				for _, delivery := range inbox.take(32) {
+					e.acceptChat(delivery, send)
+				}
+			case <-revoked:
+				if s := e.fileScope.Load(); s != nil && s.ctx.Err() != nil {
+					_ = e.closeFiles()
+					send("cacheCleared", obj{"entry": s.entry, "previous": s.revision, "revision": ""})
+				}
+			case <-wake:
+				if p.done != nil && !canServeDuringJoin(commands) {
+					wake = nil
+					defer signalWorker(commands.wake)
+					continue
+				}
+				batch := commands.take(1)
+				if len(batch) == 0 {
+					continue
+				}
+				c := batch[0]
+				available := e.vault == nil || !e.vault.unavailable
+				if c.Op == "diagnostics" && available && e.session != nil {
+					owner, conn := e.session, e.conn
+					go func(lifetime context.Context) {
+						data, err := personalDiagnostics(lifetime, conn, owner)
 						c.finishLog(err)
-						if err != nil {
-							write(clientErrorReply(c.ID, err))
-						} else {
-							write(obj{"id": c.ID, "data": data})
-							if result, ok := data.(obj); ok {
-								if b, ok := result["file"].([]byte); ok {
-									clear(b)
+						select {
+						case loginResults <- loginReply{c.ID, owner, data, err}:
+						case <-root.Done():
+						}
+					}(work)
+					continue
+				}
+				if c.Op == "getAvatar" && e.session != nil {
+					e.startAvatar(root, c, loginResults)
+					continue
+				}
+				if available && (c.Op == "previewFile" || c.Op == "prepareExport" || c.Op == "deliveryDetail") {
+					if s := e.fileScope.Load(); s != nil {
+						s.workers.Go(func() {
+							data, err := s.command(s.ctx, c.Op, c.Args)
+							c.finishLog(err)
+							if err != nil {
+								write(clientErrorReply(c.ID, err))
+							} else {
+								write(obj{"id": c.ID, "data": data})
+								if result, ok := data.(obj); ok {
+									if b, ok := result["file"].([]byte); ok {
+										clear(b)
+									}
 								}
 							}
-						}
-					})
+						})
+						continue
+					}
+				}
+				owner := e.session
+				if c.Op == "logout" || c.Op == "clearLocalData" || c.Op == "cancelResume" {
+					work = root // Completing local sign-out also cancels the login lifetime.
+				}
+				result, err := e.handle(work, c)
+				c.finishLog(err)
+				if err != nil {
+					write(clientErrorReply(c.ID, err))
+					e.endLogin(root, owner, signedOutReason(err))
+				} else {
+					write(obj{"id": c.ID, "data": result})
+				}
+			case <-roomChanges:
+				// Coalesce revisions from the same exchange. Keep the timer on its
+				// admission so a late hint cannot advance a replacement room.
+				if e.room.progressDue == nil {
+					e.room.progressDue = time.After(40 * time.Millisecond)
+				}
+			case <-roomDue:
+				e.updateRoom(root, work)
+			case <-ticker.C:
+				if p := e.pendingResume; p != nil && time.Now().Unix() >= p.login.Expires {
+					p.attempt.cancel()
+					e.pendingResume = nil
+					_ = e.forgetSavedLogin()
+				}
+				if e.session != nil && time.Now().Unix() >= e.session.Expires {
+					e.endLogin(root, e.session, "CLIENT_LOGIN_EXPIRED")
 					continue
 				}
-			}
-			owner := e.session
-			if c.Op == "logout" || c.Op == "clearLocalData" || c.Op == "cancelResume" {
-				work = root // Completing local sign-out also cancels the login lifetime.
-			}
-			result, err := e.handle(work, c)
-			c.finishLog(err)
-			if err != nil {
-				write(clientErrorReply(c.ID, err))
-				e.endLogin(root, owner, signedOutReason(err))
-			} else {
-				write(obj{"id": c.ID, "data": result})
-			}
-		case <-roomChanges:
-			// Coalesce revisions from the same exchange. Keep the timer on its
-			// admission so a late hint cannot advance a replacement room.
-			if e.room.progressDue == nil {
-				e.room.progressDue = time.After(40 * time.Millisecond)
-			}
-		case <-roomDue:
-			e.updateRoom(root, work)
-		case <-ticker.C:
-			if p := e.pendingResume; p != nil && time.Now().Unix() >= p.login.Expires {
-				p.attempt.cancel()
-				e.pendingResume = nil
-				_ = e.forgetSavedLogin()
-			}
-			if e.session != nil && time.Now().Unix() >= e.session.Expires {
-				e.endLogin(root, e.session, "CLIENT_LOGIN_EXPIRED")
-				continue
-			}
-			if e.session != nil && time.Since(lastAmbient) >= 20*time.Second && (e.auth.updated == 0 || ticks()-e.auth.updated >= 20000) {
-				lastAmbient = time.Now()
-				if err := e.refreshAmbient(work); e.endLogin(root, e.session, signedOutReason(err)) {
-					continue
+				if e.session != nil && time.Since(lastAmbient) >= 20*time.Second && (e.auth.updated == 0 || ticks()-e.auth.updated >= 20000) {
+					lastAmbient = time.Now()
+					if err := e.refreshAmbient(work); e.endLogin(root, e.session, signedOutReason(err)) {
+						continue
+					}
 				}
+				e.updateRoom(root, work)
 			}
-			e.updateRoom(root, work)
 		}
 	}
+	_ = e.pump(joinPause{})
 }

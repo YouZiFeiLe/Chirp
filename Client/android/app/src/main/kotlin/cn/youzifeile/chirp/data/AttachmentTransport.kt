@@ -14,7 +14,32 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-internal fun ChirpException.temporaryAttachmentError() = status == 408 || status == 429 || status in 500..599
+internal fun ChirpException.temporaryAttachmentError() =
+    code != "MAINTENANCE_ACTIVE" && (status == 408 || status == 429 || status in 500..599)
+
+internal data class DeliverySummary(val pending: Int, val received: Int, val skipped: Int) {
+    val total get() = pending + received + skipped
+}
+
+internal enum class ServerCopy { Pending, Removed, Unknown }
+
+internal data class DeliveryReport(val counts: DeliverySummary, val revision: ULong, val expiresAt: Long,
+    val terminal: Boolean, val copyState: ServerCopy? = null)
+
+internal fun readDelivery(value: JsonObject, state: String, revision: ULong, expiresAt: Long): DeliveryReport? {
+    if ("delivery" !in value) return null
+    val d = value.obj("delivery")
+    val counts = DeliverySummary(d.int("pending"), d.int("received"), d.int("skipped"))
+    val terminal = state in setOf("delivered", "cancelled", "expired")
+    verify(listOf(counts.pending, counts.received, counts.skipped).all { it in 0..255 } &&
+        counts.total <= 255 && (!terminal || counts.pending == 0) && expiresAt in 1..MAX_TIMESTAMP)
+    val copy = if (terminal && "server_copy" in value) when (value.text("server_copy")) {
+        "removed" -> ServerCopy.Removed
+        "cleanup_pending" -> ServerCopy.Pending
+        else -> ServerCopy.Unknown
+    } else null
+    return DeliveryReport(counts, revision, expiresAt, terminal, copy)
+}
 
 internal data class RemoteAttachment(
     val id: String,
@@ -26,6 +51,7 @@ internal data class RemoteAttachment(
     val revision: ULong,
     val completedAt: Long,
     val expiresAt: Long,
+    val delivery: DeliveryReport? = null,
 ) {
     fun verifyInfo(info: AttachmentInfo) {
         verify(id == info.id && size == info.cipherSize && digest == info.digest, "ATTACHMENT_INTEGRITY")
@@ -55,6 +81,7 @@ internal data class AttachmentCatalog(val version: AttachmentRevision, val files
 internal class AttachmentTransport(private val session: SessionRepository, private val entry: Admission,
     private val bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
     private val base = session.api("rooms", entry.room.id, "attachments")
+    fun newWorkGuard() = session.newWorkGuard()
     private val http = session.http
 
     fun watch(): Flow<AttachmentRevision> = http.events(request("events").header("Accept", "text/event-stream").build(), operation = LogEvent.attachmentEvents).transform { event ->
@@ -95,8 +122,24 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
             put("ciphertext_sha256", info.digest)
             put("recipients", JsonArray(recipients.map(::JsonPrimitive)))
         }
-        val response = retry(check) { http.json(request().jsonPost(body).build(), setOf(201), operation = LogEvent.attachmentReserve).second }
+        val response = try {
+            retry(check) { http.json(request().jsonPost(body).build(), setOf(201), operation = LogEvent.attachmentReserve).second }
+        } catch (e: ChirpException) {
+            session.refreshAfter(e)
+            throw e
+        }
         return remote(response).also { it.verifyInfo(info) }
+    }
+
+    // Read-only progress. Never use this result to schedule a transfer or
+    // replace a locally verified file. Cleanup can change without a new SSE.
+    suspend fun delivery(info: AttachmentInfo): DeliveryReport? {
+        verify(info.sender == entry.identity, "ATTACHMENT_UNAVAILABLE")
+        val value = http.json(request(info.id).build(), timeout = 5_000, limit = NETWORK_CHUNK.toLong(),
+            operation = LogEvent.attachmentStatus).second
+        val detail = remote(value)
+        detail.verifyInfo(info)
+        return detail.delivery
     }
 
     suspend fun status(info: AttachmentInfo, check: () -> Unit): RemoteAttachment {
@@ -191,7 +234,10 @@ internal class AttachmentTransport(private val session: SessionRepository, priva
             (state != "reserved" || chunks == 0) &&
             (!uploaded || (chunks == ((size + NETWORK_CHUNK - 1) / NETWORK_CHUNK).toInt() && completedAt > 0)) &&
             (completedAt == 0L || uploaded || state == "expired"))
-        return RemoteAttachment(id, size, digest, state, chunks, hashes, revision, completedAt, expiresAt)
+        // Bad optional display data must not interrupt an otherwise verifiable
+        // transfer. All checks on the attachment and its ciphertext still apply.
+        val delivery = try { readDelivery(value, state, revision, expiresAt) } catch (_: ChirpException) { null }
+        return RemoteAttachment(id, size, digest, state, chunks, hashes, revision, completedAt, expiresAt, delivery)
     }
 
     private suspend fun <T> retry(check: () -> Unit, operation: suspend () -> T): T {

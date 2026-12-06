@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
@@ -43,6 +44,7 @@ func testApplicationConfig(t *testing.T) (config.Config, ed25519.PublicKey) {
 	t.Setenv("CHIRP_DATABASE_PATH", filepath.Join(t.TempDir(), "chirp.db"))
 	t.Setenv("CHIRP_PUBLIC_ORIGIN", "https://chirp.youzifeile.cn")
 	t.Setenv("LIVEKIT_API_KEY", "chirp")
+	t.Setenv("LIVEKIT_METRICS_URL", "")
 	t.Setenv("LIVEKIT_API_SECRET", strings.Repeat("test-secret-", 4))
 	cfg, err := config.Load()
 	if err != nil {
@@ -79,6 +81,15 @@ func openTestApplication(t *testing.T, db *store.Store, cfg config.Config) (*App
 func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 	ctx := t.Context()
 	cfg, pub := testApplicationConfig(t)
+	metrics := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, "# TYPE livekit_room_total gauge\nlivekit_room_total{node_id=\"private-node\"} 0\n")
+	}))
+	defer metrics.Close()
+	cfg.LiveKitMetricsURL = metrics.URL + "/metrics"
 	db, err := store.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +146,8 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 		t.Fatal(options.Body.String())
 	}
 	request("GET", "/admin/api/overview", "", "", nil, 401)
+	request("GET", "/admin/api/runtime", "", "", nil, 401)
+	request("GET", "/admin/assets/runtime-quality.js", "", "", nil, 401)
 	request("GET", "/admin/assets/app.js", "", "", nil, 401)
 	cookie := testadmin.Session(t, db)
 	request("GET", "/admin/", "", "", cookie, 200)
@@ -144,6 +157,25 @@ func TestUnifiedRoutesShareStateAndKeepAuthenticationScoped(t *testing.T) {
 		t.Fatal("admin asset collided with login asset")
 	}
 	request("GET", "/admin/api/overview", "", "", cookie, 200)
+	request("GET", "/admin/assets/runtime-quality.js", "", "", cookie, 200)
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		body := request("GET", "/admin/api/runtime", "", "", cookie, 200).Body.String()
+		var report struct {
+			LiveKit struct {
+				Success int64 `json:"success_at"`
+			} `json:"livekit"`
+		}
+		if err := json.Unmarshal([]byte(body), &report); err != nil || strings.Contains(body, "private-node") || strings.Contains(body, metrics.URL) {
+			t.Fatal("invalid or unfiltered media report", err)
+		}
+		if report.LiveKit.Success > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background LiveKit collection never appeared in admin report")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	request("POST", "/api/auth/logout", `{}`, "", cookie, 204)
 	request("GET", "/admin/api/overview", "", "", cookie, 401)
 	member, token, err := testclient.AddMember(ctx, db, "Voice member")

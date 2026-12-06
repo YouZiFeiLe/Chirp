@@ -13,6 +13,7 @@ enum ChirpTheme {
     static let hero = adaptive(0xE2EEE2, 0x213C2D)
     static let chatCanvas = adaptive(0xEDF3ED, 0x14231D)
     static let chatInput = adaptive(0xE2EBE0, 0x223A2E)
+    static let chatOwnBubble = adaptive(0xD8E9DA, 0x234433)
     static let border = adaptive(0xD5DED3, 0x365044)
     static let ink = adaptive(0x1C3028, 0xEDF4EB)
     static let secondary = adaptive(0x5C6D62, 0xAEC2B4)
@@ -85,6 +86,7 @@ struct ChirpWordmark: View {
                 .font(.system(compact ? .title3 : .title, design: .rounded, weight: .bold))
                 .tracking(-0.8)
                 .foregroundStyle(ChirpTheme.ink)
+                .lineLimit(1)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Chirp")
@@ -102,7 +104,12 @@ struct ChirpBadge: View {
             .foregroundStyle(emphasized ? ChirpTheme.accent : ChirpTheme.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(emphasized ? ChirpTheme.accent.opacity(0.10) : ChirpTheme.surface.opacity(0.65), in: .capsule)
+            .background(emphasized ? ChirpTheme.accent.opacity(0.11) : ChirpTheme.surface.opacity(0.75), in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(emphasized ? ChirpTheme.accent.opacity(0.22) : ChirpTheme.border.opacity(0.60), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -119,6 +126,11 @@ struct ChirpSectionHeading: View {
                 MessageText(detail).font(.caption.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
                     .padding(.horizontal, 9).padding(.vertical, 5)
                     .background(ChirpTheme.surfaceSubtle, in: .capsule)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(ChirpTheme.border.opacity(0.55), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
             }
         }
         .accessibilityAddTraits(.isHeader)
@@ -126,24 +138,50 @@ struct ChirpSectionHeading: View {
 }
 
 struct ChirpSurface: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     var padding: CGFloat = ChirpTheme.Space.xl
     var cornerRadius: CGFloat = ChirpTheme.Radius.card
+    var elevated = false
 
     func body(content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        let topStroke = isDark
+            ? Color.white.opacity(elevated ? 0.14 : 0.09)
+            : ChirpTheme.border.opacity(elevated ? 0.90 : 0.72)
+        let bottomStroke = isDark
+            ? ChirpTheme.border.opacity(elevated ? 0.78 : 0.65)
+            : ChirpTheme.border.opacity(elevated ? 1.0 : 0.88)
+
         content
             .padding(padding)
-            .background(ChirpTheme.surface, in: .rect(cornerRadius: cornerRadius))
+            .background(ChirpTheme.surface, in: .rect(cornerRadius: cornerRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(ChirpTheme.border.opacity(0.8), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(colors: [topStroke, bottomStroke],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: elevated ? 1.0 : 0.85
+                    )
+                    .allowsHitTesting(false)
             }
+    }
+}
+
+struct ChirpInteractiveCardStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isPressed)
     }
 }
 
 extension View {
     func chirpSurface(padding: CGFloat = ChirpTheme.Space.xl,
-                      cornerRadius: CGFloat = ChirpTheme.Radius.card) -> some View {
-        modifier(ChirpSurface(padding: padding, cornerRadius: cornerRadius))
+                      cornerRadius: CGFloat = ChirpTheme.Radius.card,
+                      elevated: Bool = false) -> some View {
+        modifier(ChirpSurface(padding: padding, cornerRadius: cornerRadius, elevated: elevated))
     }
 
     func chirpForm() -> some View {
@@ -190,8 +228,8 @@ struct ChirpEyebrow: View {
     }
 }
 
-/// macOS removes the prominent fill when a window becomes inactive.
-/// Keep the label readable against that neutral system surface.
+/// The accent turns light green in Dark Mode. Inactive Mac windows also replace the fill
+/// with a neutral surface, so their labels use the regular text color.
 struct ChirpProminentLabelStyle: ViewModifier {
     #if os(macOS)
     @Environment(\.appearsActive) private var appearsActive
@@ -201,7 +239,7 @@ struct ChirpProminentLabelStyle: ViewModifier {
         #if os(macOS)
         content.foregroundStyle(appearsActive ? ChirpTheme.onAccent : ChirpTheme.ink)
         #else
-        content
+        content.foregroundStyle(ChirpTheme.onAccent)
         #endif
     }
 }

@@ -20,6 +20,9 @@ import cn.youzifeile.chirp.data.LocalDevice
 import cn.youzifeile.chirp.data.clientFailure
 import cn.youzifeile.chirp.data.ChirpException
 import cn.youzifeile.chirp.data.Directory
+import cn.youzifeile.chirp.data.JoinProgress
+import cn.youzifeile.chirp.data.ServerSample
+import cn.youzifeile.chirp.data.ExpiryReminder
 import cn.youzifeile.chirp.data.NativeLogin
 import cn.youzifeile.chirp.data.NetworkClock
 import cn.youzifeile.chirp.data.NtpTime
@@ -51,6 +54,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -59,6 +66,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class JoinFailure(val roomId: String, val reason: ClientFailure)
+
+internal val ClientFailure.isConnectionFailure: Boolean
+    get() = when (code) {
+        "CLIENT_NETWORK_FAILURE", "CLIENT_NETWORK_UNAVAILABLE", "CLIENT_NETWORK_TIMEOUT", "SERVER_UNAVAILABLE" -> true
+        else -> false
+    }
 
 internal data class MainState(
     val readingSavedLogin: Boolean = false,
@@ -85,14 +98,17 @@ internal data class MainState(
     val error: ClientFailure? = null,
     val joinFailure: JoinFailure? = null,
     val preparingRoom: String? = null,
-    val coordinatingJoin: Boolean = false,
+    val joinProgress: JoinProgress? = null,
+    val feedback: ServiceFeedback = ServiceFeedback(),
     val setupStep: SetupStep? = null,
+    val completingLogin: Boolean = false,
     val setupAccount: String = "",
     val setupPairing: DevicePairing? = null,
     val backupVerified: Boolean = false,
     val savedIdentities: List<SavedIdentity> = emptyList(),
     val selectedIdentity: SavedIdentity? = null,
     val identity: AccountView = AccountView(),
+    val dynamicColor: Boolean = false,
 )
 
 internal fun Directory.withKnownProfiles(previous: Directory?, local: Profile?): Directory {
@@ -128,6 +144,9 @@ internal class MainViewModel(
     private var loginJob: Job? = null
     private var unconfirmedAddressEdit = false
     private var joinJob: Job? = null
+    private var fallback: CompletableDeferred<Unit>? = null
+    private val diagnosticsVisible = MutableStateFlow(false)
+    private val diagnosticsRefresh = MutableStateFlow(0L)
     private var syncJob: Job? = null
     private var avatarJob: Job? = null
     private var profileImages: ProfileImages? = null
@@ -137,6 +156,15 @@ internal class MainViewModel(
 
     init {
         checkClock()
+        if (restoreOnStart) {
+            viewModelScope.launch {
+                runCatching {
+                    app.settings.dynamicColorFlow.collect { enabled ->
+                        mutableState.update { it.copy(dynamicColor = enabled) }
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             try {
                 val expires = if (restoreOnStart) app.savedLogin.expiration() else null
@@ -292,7 +320,7 @@ internal class MainViewModel(
     }
 
     fun editAddress(address: String) {
-        if (address.length > 2048 || state.value.checking || state.value.authorizing || session != null || state.value.address == address) return
+        if (address.length > 2048 || state.value.checking || state.value.authorizing || setup != null || session != null || state.value.address == address) return
         if (!unconfirmedAddressEdit) {
             LogEvent.editServer.record()
             unconfirmedAddressEdit = true
@@ -305,7 +333,7 @@ internal class MainViewModel(
     }
 
     fun confirm(address: String) {
-        if (state.value.checking || state.value.authorizing || session != null) return
+        if (state.value.checking || state.value.authorizing || setup != null || session != null) return
         mutableState.update { it.copy(address = address, connection = null, checking = true, error = null) }
         viewModelScope.launch {
             try {
@@ -327,7 +355,7 @@ internal class MainViewModel(
 
     fun authorize(showQr: Boolean) {
         val current = state.value.connection ?: return
-        if (state.value.authorizing || state.value.checking || state.value.lockedUntil != null || session != null || !clockReady()) return
+        if (state.value.authorizing || state.value.checking || state.value.lockedUntil != null || setup != null || session != null || !clockReady()) return
         mutableState.update { it.copy(authorizing = true, error = null) }
         loginJob = viewModelScope.launch {
             try {
@@ -403,7 +431,8 @@ internal class MainViewModel(
         requireClock()
         closeSetupPairing()
         setup = pending
-        mutableState.update { it.copy(setupStep = pending.step, setupAccount = grant.username, backupVerified = false) }
+        mutableState.update { it.copy(setupStep = pending.step, completingLogin = pending.usesActiveDevice,
+            setupAccount = grant.username, backupVerified = false, loginQr = null) }
         if (pending.step == SetupStep.Activate) finishSetup(pending)
     }
 
@@ -455,7 +484,8 @@ internal class MainViewModel(
         closeSetupPairing()
         if (setup != null) app.savedLogin.clear()
         setup = null
-        mutableState.update { it.copy(browser = null, loginQr = null, setupStep = null, checking = false) }
+        mutableState.update { it.copy(browser = null, loginQr = null, setupStep = null, checking = false,
+            completingLogin = false, error = if (it.completingLogin) null else it.error) }
     }
 
     private suspend fun finishSetup(pending: IdentitySetup) {
@@ -474,9 +504,14 @@ internal class MainViewModel(
         activateSession(SessionRepository(pending.connection, activation.login, app.http), local)
         setup = null
     }
+
+    fun retryLogin() {
+        if (state.value.setupStep == SetupStep.Activate) setupAction {}
+    }
+
     fun setupAction(action: suspend (IdentitySetup) -> Unit) {
         val pending = setup ?: return
-        if (setupJob?.isActive == true || !clockReady()) return
+        if (state.value.authorizing || setupJob?.isActive == true || !clockReady()) return
         mutableState.update { it.copy(checking = true, error = null) }
         setupJob = viewModelScope.launch {
             try {
@@ -516,7 +551,7 @@ internal class MainViewModel(
 
     fun openRegistration() {
         val current = state.value.connection ?: return
-        if (current.register == null || state.value.checking || state.value.authorizing) return
+        if (current.register == null || state.value.checking || state.value.authorizing || setup != null) return
         mutableState.update { it.copy(checking = true, openingRegistration = true, error = null) }
         viewModelScope.launch {
             try {
@@ -549,11 +584,14 @@ internal class MainViewModel(
         profileImages?.close()
         profileImages = ProfileImages(viewModelScope, next)
         session = next
+        diagnosticsVisible.value = false
         LogEvent.loginAccepted.record(LogOutcome.succeeded)
         disabledJob?.cancel()
         mutableState.update { it.copy(account = Profile(next.login.memberID, next.login.name, 0), accountDevice = local.device, directory = null, directoryLoadFailed = false,
             connection = next.connection, profileSession = next.login.identity, profileNotice = null, editingProfile = false,
-            lockedUntil = null, unlocking = false, authorizing = false, setupStep = null, identity = AccountView(), error = null, browser = null) }
+            lockedUntil = null, unlocking = false, authorizing = false, setupStep = null, completingLogin = false,
+            identity = AccountView(), error = null, browser = null,
+            feedback = ServiceFeedback(loginExpires = next.login.expiresAt)) }
         disabledJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             val disabled = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 next.http.awaitDisabled(next.login.credential)
@@ -571,13 +609,24 @@ internal class MainViewModel(
         directoryJob?.cancel()
         syncJob?.cancel()
         if (visible) session?.let(::startVisibleSync)
-        else mutableState.update { it.copy(directory = it.directory?.copy(fresh = false)) }
+        else mutableState.update { it.copy(directory = it.directory?.copy(fresh = false),
+            feedback = it.feedback.copy(diagnostics = null)) }
     }
 
     private fun startVisibleSync(next: SessionRepository) {
         syncJob?.cancel()
         directoryJob?.cancel()
         syncJob = viewModelScope.launch {
+            launch { next.maintenanceActive.collect { active ->
+                if (session === next) {
+                    mutableState.update { it.copy(feedback = it.feedback.copy(blocked = active)) }
+                    if (active) fallback?.completeExceptionally(ChirpException("MAINTENANCE_ACTIVE"))
+                }
+            } }
+            launch { app.settings.dismissedReminders.collect { dismissed ->
+                if (session === next) mutableState.update { it.copy(feedback = it.feedback.copy(dismissed = dismissed)) }
+            } }
+            launch { followDiagnostics(next) }
             launch { next.accountIdentity.view.collect { value ->
                 if (session === next) mutableState.update { it.copy(identity = value) }
             } }
@@ -601,6 +650,7 @@ internal class MainViewModel(
                     if (session !== next || !directoryVisible) return@collect
                     val current = state.value
                     val directory = incoming?.withKnownProfiles(current.directory, current.account)
+                    if (directory?.fresh == true && current.directory?.fresh == false) refreshDiagnostics()
                     if (directory != null) {
                         if (directory.fresh) profileImages?.retain(directory.members)
                         calls.updateDirectory(next, directory)
@@ -609,6 +659,9 @@ internal class MainViewModel(
                     mutableState.update {
                         it.copy(
                             directory = directory ?: it.directory?.copy(fresh = false),
+                            feedback = if (directory?.fresh == true) it.feedback.copy(
+                                time = ServerSample(directory.serverTime, android.os.SystemClock.elapsedRealtime())
+                            ) else it.feedback,
                             directoryLoadFailed = directory == null && it.directory == null,
                             account = profile?.takeIf { p -> p.revision >= (it.account?.revision ?: 0) } ?: it.account,
                         )
@@ -620,10 +673,56 @@ internal class MainViewModel(
         }
     }
 
+    fun showDiagnostics(visible: Boolean) {
+        mutableState.update { it.copy(feedback = it.feedback.copy(dialog = visible)) }
+        diagnosticsVisible.value = visible
+    }
+    fun refreshDiagnostics() { diagnosticsRefresh.update { it + 1 } }
+
+    fun dismissReminder(reminder: ExpiryReminder) {
+        val fingerprint = state.value.reminderKey(reminder) ?: return
+        viewModelScope.launch {
+            try { app.settings.dismissReminder(fingerprint) }
+            catch (_: IOException) {
+                if (state.value.reminderKey(reminder) == fingerprint) mutableState.update {
+                    it.copy(feedback = it.feedback.copy(dismissed = it.feedback.dismissed.orEmpty() + fingerprint))
+                }
+            }
+        }
+    }
+
+    private suspend fun followDiagnostics(next: SessionRepository) {
+        val entries = calls.state.map { it.room?.id to it.entryID }.distinctUntilChanged()
+        combine(entries, diagnosticsVisible, diagnosticsRefresh) { entry, visible, _ -> entry to visible }
+            .collectLatest { (entry, visible) ->
+                if (session !== next || !directoryVisible) return@collectLatest
+                mutableState.update { it.copy(feedback = it.feedback.copy(diagnostics = null, unavailable = false)) }
+                while (session === next && directoryVisible) {
+                    val result = try { next.diagnostics() }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: IOException) {
+                        // Only authoritative session errors can end a login. No
+                        // diagnostic result can create or extend a media permit.
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        (e as? ChirpException)?.sessionFailure?.let { clearSession(next, it); return@collectLatest }
+                        null
+                    }
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (session !== next || !directoryVisible || entry != (calls.state.value.room?.id to calls.state.value.entryID)) return@collectLatest
+                    mutableState.update { it.copy(feedback = it.feedback.copy(
+                        time = result?.time ?: it.feedback.time, diagnostics = result, unavailable = result == null)) }
+                    delay(if (visible) 5_000L else 60_000L)
+                }
+            }
+    }
+
+    fun acceptFallback() { fallback?.complete(Unit) }
+
     fun join(room: RoomInfo, password: String) {
         val current = session ?: return
-        if (state.value.directory?.fresh != true || joinJob?.isActive == true || calls.state.value.room?.id == room.id) return
-        mutableState.update { it.copy(preparingRoom = room.id, coordinatingJoin = false, joinFailure = null) }
+        if (state.value.directory?.fresh != true || current.maintenanceActive.value || state.value.maintenanceBlocked ||
+            joinJob?.isCompleted == false || calls.state.value.room?.id == room.id) return
+        mutableState.update { it.copy(preparingRoom = room.id, joinProgress = null, joinFailure = null) }
         val generation = ClientLog.current?.generation ?: 0L
         calls.callStage(CallStage.authorizationStarted, phase = DiagnosticPhase.authorizing, expected = generation)
         joinJob = viewModelScope.launch {
@@ -633,13 +732,24 @@ internal class MainViewModel(
                 calls.prepareRoomSwitch {
                     calls.audio.prepareForCall()
                     val admitted = LogEvent.join.measure(started = true) {
-                        current.join(room, password) { waiting ->
-                            if (session === current) mutableState.update { it.copy(coordinatingJoin = waiting) }
+                        current.join(room, password, progress = { progress ->
+                            if (session === current) mutableState.update { it.copy(joinProgress = progress) }
+                        }) {
+                            val target = state.value.directory?.takeIf { it.fresh }?.rooms?.find { it.id == room.id }
+                            if (calls.state.value.room != null || target?.participants?.isEmpty() != true) {
+                                val decision = CompletableDeferred<Unit>()
+                                fallback = decision
+                                mutableState.update { it.copy(joinProgress = JoinProgress.ConfirmFallback) }
+                                try { decision.await() } finally { fallback = null }
+                                mutableState.update { it.copy(joinProgress = JoinProgress.Preparing) }
+                            }
                         }
                     }
                     entry = admitted
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     if (session !== current) return@prepareRoomSwitch
                     calls.leaveAndWait()
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     if (session === current) handedOff = calls.join(current, admitted)
                 }
             } catch (e: CancellationException) {
@@ -655,7 +765,10 @@ internal class MainViewModel(
             } finally {
                 if (!handedOff) entry?.let { withContext(NonCancellable) { runCatching { current.leave(it) } } }
                 if (!handedOff) calls.audio.resumeSettingsIfIdle()
-                if (session === current) mutableState.update { it.copy(preparingRoom = null, coordinatingJoin = false) }
+                if (session === current) {
+                    mutableState.update { it.copy(preparingRoom = null, joinProgress = null) }
+                    refreshDiagnostics()
+                }
             }
         }
     }
@@ -665,6 +778,11 @@ internal class MainViewModel(
     }
 
     fun cancelJoin() { joinJob?.cancel() }
+
+    fun setDynamicColor(enabled: Boolean) {
+        mutableState.update { it.copy(dynamicColor = enabled) }
+        viewModelScope.launch { runCatching { app.settings.saveDynamicColor(enabled) } }
+    }
 
     fun configureAudio(preset: cn.youzifeile.chirp.media.AudioPreset, activation: Boolean, threshold: Float) {
         val old = calls.audio.state.value
@@ -729,7 +847,7 @@ internal class MainViewModel(
         session = null
         LogEvent.sessionEnded.record(error = failure)
         disabledJob?.cancel()
-        mutableState.update { it.copy(account = null, accountDevice = null, directory = null, directoryLoadFailed = false, profileSession = null, profileNotice = null, editingProfile = false, checking = false, identity = AccountView(), error = failure?.let(::ClientFailure), joinFailure = null, preparingRoom = null, coordinatingJoin = false) }
+        mutableState.update { it.copy(account = null, accountDevice = null, directory = null, directoryLoadFailed = false, profileSession = null, profileNotice = null, editingProfile = false, checking = false, identity = AccountView(), error = failure?.let(::ClientFailure), joinFailure = null, preparingRoom = null, joinProgress = null, feedback = ServiceFeedback()) }
         directoryJob?.cancel()
         syncJob?.cancel()
         joinJob?.cancel()
@@ -951,7 +1069,9 @@ internal class MainViewModel(
     private fun error(e: Exception) {
         if (e is ChirpException && e.code == "NETWORK_TIME_REQUIRED") return
         val failure = e.clientFailure()
+        // A connection failure can be retried on the login form. Identity errors need the recovery options.
         mutableState.update { it.copy(error = failure,
+            completingLogin = it.completingLogin && failure.isConnectionFailure,
             connection = if (failure.code == "SERVER_CONFIGURATION_CHANGED") null else it.connection) }
     }
 }

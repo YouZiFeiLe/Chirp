@@ -97,10 +97,10 @@ if [[ "$CHIRP_RUN_MODE" == --debug ]]; then
   exec lldb -- "$CHIRP_APP_BUNDLE/Contents/MacOS/Chirp"
 fi
 if [[ "$CHIRP_RUN_MODE" == --design-preview || "$CHIRP_RUN_MODE" == --attachment-transfer-preview || "$CHIRP_RUN_MODE" == --identity-setup-preview ]]; then
-  /usr/bin/open -n "$CHIRP_APP_BUNDLE" --args "$CHIRP_RUN_MODE" "${@:2}"
+  /usr/bin/open "$CHIRP_APP_BUNDLE" --args "$CHIRP_RUN_MODE" "${@:2}"
   exit 0
 fi
-/usr/bin/open -n "$CHIRP_APP_BUNDLE"
+/usr/bin/open "$CHIRP_APP_BUNDLE"
 case "$CHIRP_RUN_MODE" in
   --logs) exec /usr/bin/log stream --info --style compact --predicate 'process == "Chirp"' ;;
   --telemetry) exec /usr/bin/log stream --info --style compact --predicate 'subsystem == "cn.youzifeile.chirp"' ;;

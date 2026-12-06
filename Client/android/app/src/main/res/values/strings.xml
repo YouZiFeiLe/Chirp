@@ -94,4 +94,6 @@
     <string name="directory_empty">No rooms yet</string>
     <string name="directory_empty_detail">Rooms will appear here when your server makes them available.</string>
     <string name="clear_search">Clear search</string>
+    <string name="dynamic_color">Dynamic wallpaper color</string>
+    <string name="dynamic_color_detail">Blend wallpaper colors</string>
 </resources>

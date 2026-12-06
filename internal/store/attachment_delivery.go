@@ -10,53 +10,57 @@ import (
 
 // A receipt acknowledges this entry's verified local copy, never somebody
 // else's. Keeping received rows makes a lost receipt response safely retryable.
-func (s *Store) ReceiveAttachment(ctx context.Context, member Member, roomID, entryID, id, digest string) (Attachment, error) {
+// The bool reports whether the receipt changed the catalog.
+func (s *Store) ReceiveAttachment(ctx context.Context, member Member, roomID, entryID, id, digest string) (Attachment, bool, error) {
 	if !ValidRoomID(roomID) || !ValidEntryID(entryID) || !ValidAttachmentID(id) || !ValidCiphertextDigest(digest) {
-		return Attachment{}, ErrAttachmentInvalid
+		return Attachment{}, false, ErrAttachmentInvalid
 	}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	defer tx.Rollback()
 	identity := AdmissionIdentity(member, entryID)
 	allowed, err := admissionInTx(ctx, tx, roomID, identity)
 	if err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	if !allowed {
-		return Attachment{}, ErrAdmissionChanged
+		return Attachment{}, false, ErrAdmissionChanged
 	}
 	a, err := scanAttachment(tx.QueryRowContext(ctx, "SELECT "+attachmentColumns+" FROM room_attachments f WHERE f.id=? AND f.room_id=?", id, roomID))
 	if err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	var state string
 	if err = tx.QueryRowContext(ctx, "SELECT state FROM attachment_recipients WHERE attachment_id=? AND identity=?", id, identity).Scan(&state); errors.Is(err, sql.ErrNoRows) || state == "skipped" {
-		return Attachment{}, ErrNotFound
+		return Attachment{}, false, ErrNotFound
 	} else if err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	if a.Digest != digest {
-		return Attachment{}, ErrAttachmentInvalid
+		return Attachment{}, false, ErrAttachmentInvalid
 	}
 	if state == "received" && a.CompletedAt > 0 {
-		return a.PublicState(time.Now()), tx.Commit()
+		return a.PublicState(time.Now()), false, tx.Commit()
 	}
 	if a.State != AttachmentCompleted || a.ExpiresAt <= time.Now().Unix() {
-		return Attachment{}, ErrAttachmentConflict
+		return Attachment{}, false, ErrAttachmentConflict
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE attachment_recipients SET state='received' WHERE attachment_id=? AND identity=? AND state='pending'", id, identity); err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE room_attachments SET revision=revision+1,updated_at=? WHERE id=?", time.Now().Unix(), id); err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
 	a, err = finishAttachmentDelivery(ctx, tx, id)
 	if err != nil {
-		return Attachment{}, err
+		return Attachment{}, false, err
 	}
-	return a, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return Attachment{}, false, err
+	}
+	return a, true, nil
 }
 
 func finishAttachmentDelivery(ctx context.Context, tx *sql.Tx, id string) (Attachment, error) {
@@ -138,7 +142,10 @@ func (s *Store) skipAttachmentRecipients(ctx context.Context, condition string, 
 		}
 		changed = append(changed, a)
 	}
-	return changed, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 // All attachment connections ended with the old API process. A restart cannot

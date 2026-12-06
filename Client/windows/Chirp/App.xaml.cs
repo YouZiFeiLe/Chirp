@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using Windows.ApplicationModel.Activation;
@@ -6,82 +8,67 @@ namespace Chirp;
 
 public partial class App : Application
 {
-    private static readonly List<MainWindow> windows = new();
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+
+    private static MainWindow? window;
+    internal static MainPage? Page => window?.Page;
     internal static readonly AudioService Audio = new();
     internal static ProtocolClient? Protocol { get; set; }
-    internal static MainWindow Primary => windows[0];
-    internal static MainWindow Shell { get; private set; } = null!;
-    internal static MainPage[] Pages => windows.Select(w => w.Page).ToArray();
     internal static bool Exiting { get; private set; }
     private AppInstance? instance;
+    private readonly Queue<AppActivationArguments> pending = new();
     public App() => InitializeComponent();
 
     protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
-        var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
-        instance = AppInstance.FindOrRegisterForKey("Chirp");
-        if (!instance.IsCurrent)
+        var dispatcher = DispatcherQueue.GetForCurrentThread();
+        instance = AppInstance.GetCurrent();
+        var activation = instance.GetActivatedEventArgs();
+        // Subscribe before publishing the key so a second launch during startup is delivered.
+        instance.Activated += (_, next) => dispatcher.TryEnqueue(() => Activate(next));
+        var target = AppInstance.FindOrRegisterForKey("Chirp");
+        if (!target.IsCurrent)
         {
-            await instance.RedirectActivationToAsync(activation);
-            Exit();
+            AllowSetForegroundWindow(target.ProcessId);
+            try { await target.RedirectActivationToAsync(activation); }
+            finally { Exit(); }
             return;
         }
-        AddWindow();
-        var dispatcher = Primary.DispatcherQueue;
-        instance.Activated += (_, next) => dispatcher.TryEnqueue(() => { if (!Exiting) Activate(next); });
+        window ??= new MainWindow();
         Activate(activation);
+        while (pending.TryDequeue(out var next)) Activate(next);
     }
 
-    private static void Activate(AppActivationArguments args)
+    private void Activate(AppActivationArguments args)
     {
-        var window = Shell.AppWindow.IsVisible ? Shell : windows.LastOrDefault(w => w.AppWindow.IsVisible) ?? Shell;
-        if (args.Data is IProtocolActivatedEventArgs protocol)
+        if (Exiting) return;
+        if (window is null)
         {
-            window = MainPage.LoginWindow ?? Primary;
-            window.Page.HandleCallback(protocol.Uri.AbsoluteUri);
+            pending.Enqueue(args);
+            return;
         }
-        Show(window);
-    }
-
-    private static void Show(MainWindow window)
-    {
-        window.AppWindow.Show();
-        window.Activate();
-    }
-    private static MainWindow AddWindow()
-    {
-        var window = new MainWindow();
-        windows.Add(window);
-        Shell = window;
-        window.Activated += (_, e) => { if (e.WindowActivationState != WindowActivationState.Deactivated) Shell = window; };
-        window.Closed += (_, _) =>
-        {
-            windows.Remove(window);
-            if (windows.Count > 0 && Shell == window) Shell = windows[^1];
-        };
-        return window;
-    }
-    internal static void NewWindow()
-    {
-        if (!Exiting) { MainPage.LogUI("newWindow"); Show(AddWindow()); }
+        window.BringToFront();
+        if (args.Data is IProtocolActivatedEventArgs protocol)
+            window.Page.HandleCallback(protocol.Uri.AbsoluteUri);
     }
 
     internal static async Task Quit()
     {
-        if (Exiting) return;
+        if (Exiting || window is not { } main) return;
         Exiting = true;
         MainPage.InterruptUnlock();
         try
         {
-            foreach (var window in windows) window.Page.Detach();
-            var routesStopped = Task.WhenAll(Pages.Select(page => page.StopAudioRoutesAsync()));
-            Primary.Page.Shutdown();
+            main.Page.Detach();
+            var routesStopped = main.Page.StopAudioRoutesAsync();
+            main.Page.Shutdown();
             if (Protocol is not null) await Protocol.DisposeAsync();
             await routesStopped;
         }
         finally
         {
-            foreach (var window in windows.ToArray()) window.CloseAfterShutdown();
+            main.CloseAfterShutdown();
+            window = null;
             Current.Exit();
         }
     }

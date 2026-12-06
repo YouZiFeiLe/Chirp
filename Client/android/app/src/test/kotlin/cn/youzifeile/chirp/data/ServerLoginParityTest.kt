@@ -34,6 +34,10 @@ class ServerLoginParityTest {
         putJsonObject("capabilities") {
             put("dynamic_rooms", true)
             put("state_events", true)
+            put("diagnostics", true)
+            put("attachment_delivery_summary", true)
+            put("join_queue", true)
+            put("maintenance", true)
             put("registration", true)
             put("attachment_protocol", 3)
             put("android_native_login", true)
@@ -316,9 +320,11 @@ class ServerLoginParityTest {
             fun config(fields: Map<String, kotlinx.serialization.json.JsonElement>) =
                 JsonObject(body + ("capabilities" to JsonObject(fields)))
             assertEquals(qr, repository(config(caps)).discover(discovery).deviceLogin)
-            for (unsupported in listOf(caps - "android_native_login", caps + ("android_native_login" to JsonPrimitive(false)))) {
-                val error = runCatching { repository(config(unsupported)).discover(discovery) }.exceptionOrNull()
-                assertEquals("INVALID_RESPONSE", (error as? ChirpException)?.code)
+            for (name in listOf("android_native_login", "diagnostics", "attachment_delivery_summary", "join_queue", "maintenance")) {
+                for (unsupported in listOf(caps - name, caps + (name to JsonPrimitive(false)))) {
+                    val error = runCatching { repository(config(unsupported)).discover(discovery) }.exceptionOrNull()
+                    assertEquals("INVALID_RESPONSE", (error as? ChirpException)?.code)
+                }
             }
         }
         val endpoints = body.obj("endpoints") + ("token_url" to JsonPrimitive("https://other.example/token"))

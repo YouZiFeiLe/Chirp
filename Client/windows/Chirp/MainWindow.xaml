@@ -4,7 +4,6 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-    xmlns:local="using:Chirp"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     Title="Chirp"
     mc:Ignorable="d">
@@ -18,7 +17,8 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <TitleBar x:Name="AppTitleBar" Title="Chirp">
+        <TitleBar x:Name="AppTitleBar" Title="Chirp" IsPaneToggleButtonVisible="False"
+                  PaneToggleRequested="OnPaneToggleRequested">
             <TitleBar.IconSource>
                 <ImageIconSource ImageSource="Assets/AppIcon.ico" />
             </TitleBar.IconSource>

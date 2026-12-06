@@ -2,6 +2,7 @@ package cn.youzifeile.chirp.media
 
 import cn.youzifeile.chirp.data.CallStage
 import cn.youzifeile.chirp.data.ClientLog
+import cn.youzifeile.chirp.data.DeliveryReport
 import cn.youzifeile.chirp.data.DiagnosticPhase
 import cn.youzifeile.chirp.data.LogEvent
 import android.Manifest
@@ -679,6 +680,10 @@ internal class CallController(
     }
 
     fun sendFile(uri: Uri) {
+        if (request?.session?.maintenanceActive?.value == true) {
+            showError("MAINTENANCE_ACTIVE")
+            return
+        }
         val current = media ?: return
         val transcript = chat ?: return
         val attachments = files ?: return
@@ -709,6 +714,11 @@ internal class CallController(
         if (entryID != null && entryID == state.value.entryID && cacheRevision == state.value.cacheRevision) sendFile(uri)
     }
     fun cancelAttachmentPreparation() { files?.cancelPreparation() }
+    suspend fun delivery(id: String, revision: ULong, cacheRevision: Long): DeliveryReport? {
+        val current = files ?: return null
+        if (state.value.cacheRevision != cacheRevision) return null
+        return current.delivery(id, revision)?.takeIf { files === current && state.value.cacheRevision == cacheRevision }
+    }
     fun cancelAttachment(id: String) { files?.cancelUpload(id) }
     fun pauseAttachment(id: String) { files?.pauseDownload(id) }
 

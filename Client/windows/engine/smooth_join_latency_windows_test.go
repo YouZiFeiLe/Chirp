@@ -404,7 +404,19 @@ func TestSmoothJoinCancelAndMissingTrust(t *testing.T) {
 		t.Fatal("reservation survived user cancellation")
 	}
 	start = time.Now()
-	c.join(t)
+	startFeedbackJoin(t, c, "declined")
+	joinPhase(t, c, start, "declined", "fallback")
+	c.call(t, "cancelJoin", args{Key: "declined"})
+	for _, p := range clients[:2] {
+		s := p.call(t, "room", args{}).state()
+		if !s.Ready || s.Group != old || len(s.Peers) != 2 {
+			t.Fatal("declining ordinary admission interrupted the original call")
+		}
+	}
+	start = time.Now()
+	startFeedbackJoin(t, c, "retry")
+	joinPhase(t, c, start, "retry", "fallback")
+	c.call(t, "continueJoin", args{Key: "retry"})
 	for _, p := range clients {
 		p.room(t, start, "ordinary mutual-trust verification", func(s startupState) bool { return !s.Ready && s.Status == "verify" && len(s.Peers) == 3 })
 	}

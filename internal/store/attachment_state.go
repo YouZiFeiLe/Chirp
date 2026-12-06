@@ -69,10 +69,11 @@ func (s *Store) SetAttachmentState(ctx context.Context, member Member, roomID, e
 
 // A single batched read discovers expired, abandoned and inactive uploads. Only
 // actual transitions acquire a write lock; a healthy idle room writes nothing.
+// Each returned change is committed, even when a later operation fails.
 func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) {
 	changed, err := s.skipInactiveAttachmentRecipients(ctx)
 	if err != nil {
-		return nil, err
+		return changed, err
 	}
 	now := time.Now().Unix()
 	idle := time.Now().Add(-30 * time.Second).Unix()
@@ -81,21 +82,21 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 	args := []any{now, now, now, idle}
 	rows, err := s.db.QueryContext(ctx, "SELECT f.id FROM room_attachments f WHERE "+condition, args...)
 	if err != nil {
-		return nil, err
+		return changed, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return nil, err
+			return changed, err
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, err
+		return changed, err
 	}
 	for _, id := range ids {
 		// Recompute the transition under the write lock: a concurrent complete
@@ -106,7 +107,7 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 		params := []any{now, now, now, now, now, now, now, id, now, now, now, idle}
 		tx, err := s.beginWrite(ctx)
 		if err != nil {
-			return nil, err
+			return changed, err
 		}
 		a, err := scanAttachment(tx.QueryRowContext(ctx, query, params...))
 		if err != nil {
@@ -114,10 +115,10 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
-			return nil, err
+			return changed, err
 		}
 		if err := tx.Commit(); err != nil {
-			return nil, err
+			return changed, err
 		}
 		changed = append(changed, a)
 	}
@@ -125,28 +126,49 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 }
 
 // Terminal tombstones remain briefly for the original recipients to observe.
-// No remaining valid recipient means neither ciphertext nor metadata is kept.
+// Return the affected room for each deleted object so only its catalog wakes.
 func (s *Store) ReapAttachments(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `DELETE FROM room_attachments AS f WHERE
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `DELETE FROM room_attachments AS f WHERE
         (state IN ('cancelled','expired','delivered') AND terminal_at<=?) OR NOT EXISTS(
         SELECT 1 FROM attachment_recipients p JOIN room_admissions a ON p.identity=a.member_id||'.'||a.login_id||'.'||a.entry_id
         JOIN members m ON m.id=a.member_id JOIN room_settings r ON r.room_id=a.room_id
         WHERE p.attachment_id=f.id AND a.room_id=f.room_id AND a.expires_at>? AND m.login_id=a.login_id
-        AND m.enabled=1 AND m.credential_expires_at>? AND r.deleted=0) RETURNING id`, time.Now().Add(-AttachmentTerminalRetention).Unix(), time.Now().Unix(), time.Now().Unix())
+        AND m.enabled=1 AND m.credential_expires_at>? AND r.deleted=0) RETURNING room_id`, time.Now().Add(-AttachmentTerminalRetention).Unix(), time.Now().Unix(), time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []string
+	var rooms []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var room string
+		if err := rows.Scan(&room); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		rooms = append(rooms, room)
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rooms, nil
 }
+
+// A sweep or a delayed terminal notification can outlive the original row.
+// The caller excludes creation of this ID while checking and removing its files.
+func (s *Store) AttachmentActive(ctx context.Context, id string) (bool, error) {
+	var active bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM room_attachments
+    WHERE id=? AND state NOT IN ('cancelled','expired','delivered'))`, id).Scan(&active)
+	return active, err
+}
+
 func (s *Store) AttachmentIDs(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM room_attachments WHERE state NOT IN ('cancelled','expired','delivered')`)
 	if err != nil {

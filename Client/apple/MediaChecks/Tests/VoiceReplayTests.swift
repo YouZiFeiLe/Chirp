@@ -31,6 +31,7 @@ private func opus(_ material: Data, sequence: UInt32, index: UInt8 = 0) throws -
     var damaged = original
     damaged[5] ^= 1
     #expect(voice.open(damaged, from: alice) == .invalid)
+    #expect(keys.chirpLastAuthenticatedVoiceNS(for: alice) == nil)
     #expect(voice.open(original, from: bob) == .invalid)
     // All tracks of a participant share the same decision, even under simultaneous delivery.
     let delivered = await withTaskGroup(of: Bool.self) { group in
@@ -41,7 +42,9 @@ private func opus(_ material: Data, sequence: UInt32, index: UInt8 = 0) throws -
     #expect(voice.open(earlier, from: alice) == plain)
     #expect(voice.open(try opus(next, sequence: 7), from: bob) == plain)
     keys.setKey(keyData: first, participantId: alice, index: 0)
+    let last = try #require(keys.chirpLastAuthenticatedVoiceNS(for: alice))
     #expect(voice.open(original, from: alice) == .duplicate)
+    #expect(keys.chirpLastAuthenticatedVoiceNS(for: alice) == last)
     for size in 0..<31 { #expect(voice.open(Data(repeating: 0, count: size), from: alice) == .invalid) }
 }
 
@@ -79,6 +82,7 @@ private func opus(_ material: Data, sequence: UInt32, index: UInt8 = 0) throws -
     lease.withLock { $0 = false }
     #expect(voice.open(try opus(third, sequence: 2), from: alice) == .inactive)
     keys.chirpRetireKeys()
+    #expect(keys.chirpLastAuthenticatedVoiceNS(for: alice) == nil)
     lease.withLock { $0 = true }
     #expect(!voice.permitsPlayout(for: alice))
     #expect(voice.open(fresh, from: alice) == .inactive)

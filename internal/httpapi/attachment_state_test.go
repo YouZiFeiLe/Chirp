@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testadmin"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testclient"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
@@ -91,10 +92,41 @@ func (f *attachmentAPIFixture) request(t testing.TB, index int, method, path str
 	return w
 }
 func (f *attachmentAPIFixture) create(t *testing.T, id string, data []byte) {
+	f.reserve(t, id, data, 201)
+}
+
+func (f *attachmentAPIFixture) reserve(t *testing.T, id string, data []byte, want int) *httptest.ResponseRecorder {
 	t.Helper()
 	digest := sha256.Sum256(data)
 	body, _ := json.Marshal(map[string]any{"id": id, "entry_id": f.entries[0].EntryID, "ciphertext_size": len(data), "ciphertext_sha256": hex.EncodeToString(digest[:]), "recipients": []string{f.entries[0].Identity(), f.entries[1].Identity()}})
-	f.request(t, 0, "POST", strings.TrimSuffix(f.base(""), "/"), body, 201)
+	return f.request(t, 0, "POST", strings.TrimSuffix(f.base(""), "/"), body, want)
+}
+
+func TestMaintenanceFinishesExistingAttachmentOnly(t *testing.T) {
+	f := newAttachmentAPIFixture(t)
+	id, data := strings.Repeat("a", 32), make([]byte, 64)
+	f.create(t, id, data)
+	if _, err := f.db.SetMaintenance(t.Context(), testadmin.Session(t, f.db).Value, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	f.create(t, id, data)
+	blocked := f.reserve(t, strings.Repeat("b", 32), data, 503)
+	if !strings.Contains(blocked.Body.String(), "MAINTENANCE_ACTIVE") {
+		t.Fatal(blocked.Body.String())
+	}
+	f.request(t, 0, "PUT", f.base(id)+"/chunks/0", data, 204)
+	f.request(t, 0, "POST", f.base(id)+"/complete", nil, 200)
+	stats, err := f.db.RuntimeStats(t.Context())
+	if err != nil || stats.Deliveries != 1 || stats.Uploads != 0 || stats.ReservedBytes != int64(len(data)) {
+		t.Fatal(stats, err)
+	}
+	f.request(t, 1, "GET", f.base(id)+"/chunks/0", nil, 200)
+	sum := sha256.Sum256(data)
+	f.request(t, 1, "POST", f.base(id)+"/received", []byte(`{"ciphertext_sha256":"`+hex.EncodeToString(sum[:])+`"}`), 200)
+	stats, err = f.db.RuntimeStats(t.Context())
+	if err != nil || stats.Deliveries != 0 || stats.ReservedBytes != 0 {
+		t.Fatal(stats, err)
+	}
 }
 
 func TestAttachmentCancellationDuringChunkCannotPublishOrResurrect(t *testing.T) {
@@ -102,7 +134,13 @@ func TestAttachmentCancellationDuringChunkCannotPublishOrResurrect(t *testing.T)
 	id := strings.Repeat("a", 32)
 	data := bytes.Repeat([]byte{7}, 32)
 	f.create(t, id, data)
-	body := &attachmentRevokingReader{data: bytes.NewReader(data), revoke: func() { f.request(t, 0, "POST", f.base(id)+"/cancel", nil, 200) }}
+	body := &attachmentRevokingReader{data: bytes.NewReader(data), revoke: func() {
+		f.request(t, 0, "POST", f.base(id)+"/cancel", nil, 200)
+		f.request(t, 0, "POST", f.base(id)+"/cancel", nil, 200)
+		f.request(t, 0, "POST", f.base(id)+"/complete", nil, 410)
+		f.request(t, 1, "GET", f.base(id)+"/chunks/0", nil, 410)
+		f.request(t, 2, "GET", f.base(id)+"/chunks/0", nil, 404)
+	}}
 	r := httptest.NewRequest("PUT", f.base(id)+"/chunks/0", body)
 	r.ContentLength = 32
 	r.Header.Set("Authorization", "Bearer "+f.tokens[0])
@@ -346,14 +384,14 @@ func TestAttachmentFeedReleasesLastWatcherAndPreservesRevisions(t *testing.T) {
 		t.Fatal("reconnect lost the change made without a subscriber")
 	}
 	unwatched = feed.currentRevision("room-b")
-	feed.notifyAll()
-	if feed.currentRevision("room-b") <= unwatched {
-		t.Fatal("unobserved catalog missed global cleanup")
+	feed.notifyRooms([]string{"room-a", "room-a"})
+	if feed.currentRevision("room-b") != unwatched || feed.currentRevision("room-a") != next+1 {
+		t.Fatal("cleanup should notify each affected room exactly once")
 	}
 	select {
 	case <-wake:
 	default:
-		t.Fatal("global cleanup missed the recreated feed")
+		t.Fatal("cleanup missed the recreated feed")
 	}
 }
 

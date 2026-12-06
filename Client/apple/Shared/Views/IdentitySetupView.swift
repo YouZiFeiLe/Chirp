@@ -262,9 +262,9 @@ struct IdentitySetupView: View {
                 } else {
                     Button { chooseFile(for: .verify) } label: {
                         MessageLabel(setup.backupVerified ? "再次选择文件校验" : "选择已保存的文件校验", systemImage: "doc.badge.checkmark")
-                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .frame(maxWidth: .infinity, minHeight: 32)
                     }
-                    .buttonStyle(.bordered).controlSize(.large)
+                    .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
                     .accessibilityIdentifier("select-backup-to-verify")
                 }
                 if setup.backupVerified {
@@ -399,14 +399,15 @@ struct IdentitySetupView: View {
             HStack(spacing: 10) {
                 if busy { ProgressView().controlSize(.small) }
                 MessageLabel(title, systemImage: systemImage)
+                    .fontWeight(.semibold)
             }
-            .frame(maxWidth: .infinity, minHeight: 28)
-            #if os(iOS)
-            .foregroundStyle(ChirpTheme.onAccent)
-            #endif
+            .frame(maxWidth: .infinity, minHeight: 32)
             .modifier(ChirpProminentLabelStyle())
         }
-        .buttonStyle(.borderedProminent).controlSize(.large)
+        .buttonStyle(.glassProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .tint(ChirpTheme.accent)
         .disabled(busy)
     }
 
@@ -552,14 +553,15 @@ private struct RecoveryUnlockSheet: View {
                         HStack(spacing: 10) {
                             if setup.busy { ProgressView().controlSize(.small) }
                             MessageText(request.purpose == .verify ? "确认并校验" : "确认并解锁")
+                                .fontWeight(.semibold)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                        #if os(iOS)
-                        .foregroundStyle(ChirpTheme.onAccent)
-                        #endif
+                        .frame(maxWidth: .infinity, minHeight: 32)
                         .modifier(ChirpProminentLabelStyle())
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .tint(ChirpTheme.accent)
                     .disabled(password.isEmpty || setup.busy)
                     .accessibilityIdentifier("confirm-recovery-password")
                 }

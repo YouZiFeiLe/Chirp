@@ -24,7 +24,7 @@ func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
 	// files and authorization history each have their own lifecycle.
 	for _, table := range [...]string{
 		"passkey_ceremonies", "passkey_sessions", "client_authorizations",
-		"identity_setups", "identity_signals", "room_admissions",
+		"identity_setups", "identity_signals", "room_admissions", "admin_operations",
 	} {
 		query := "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)"
 		result, err := tx.ExecContext(ctx, query, cutoff, expiryBatchSize)
@@ -42,6 +42,13 @@ func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
 
 type walCheckpoint struct {
 	busy, frames, checkpointed int
+}
+
+// Report only the last scheduled attempt. Dashboard reads must never run a
+// checkpoint or mistake unavailable WAL counters for an empty backlog.
+type CheckpointStats struct {
+	CheckedAt     int64 `json:"checked_at"`
+	PendingFrames *int  `json:"pending_frames"`
 }
 
 func (s *Store) maintainSQLite(ctx context.Context) (walCheckpoint, error) {
@@ -82,6 +89,12 @@ func (s *Store) MonitorMaintenance(ctx context.Context, logger *slog.Logger) {
 			work, cancel := context.WithTimeout(ctx, 3*time.Second)
 			wal, err := s.maintainSQLite(work)
 			cancel()
+			sample := &CheckpointStats{CheckedAt: time.Now().Unix()}
+			if err == nil && wal.busy == 0 && wal.frames >= wal.checkpointed && wal.checkpointed >= 0 {
+				pending := wal.frames - wal.checkpointed
+				sample.PendingFrames = &pending
+			}
+			s.checkpoint.Store(sample)
 			upkeep.Observe(ctx, err)
 			if err == nil && (wal.busy != 0 || wal.frames > wal.checkpointed) {
 				logger.InfoContext(ctx, "SQLite checkpoint deferred remaining frames", "event", "database.checkpoint_pending",

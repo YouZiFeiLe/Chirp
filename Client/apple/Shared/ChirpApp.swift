@@ -3,12 +3,83 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
+import Darwin
+
+enum MacAppInstance {
+    static let windowID = "main"
+    private static let identifier = Bundle.main.bundleIdentifier ?? "cn.youzifeile.chirp"
+    static let reopenNotification = Notification.Name(identifier + ".reopenMainWindow")
+
+    // Keep the descriptor open for the lifetime of the process. Even a crash
+    // releases the lock. Never unlink the file while another launch may open it.
+    @MainActor static let processLock: FileHandle = {
+        do {
+            let directory = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+            )
+            if let lock = try acquire(at: directory.appending(path: identifier + ".lock")) {
+                return lock
+            }
+            reopenExistingInstance()
+            exit(EXIT_SUCCESS)
+        } catch {
+            NSAlert(error: error).runModal()
+            exit(EXIT_FAILURE)
+        }
+    }()
+
+    // Launch Services normally reopens the app. A forced launch or a second
+    // copy also needs to restore the window if the user previously closed it.
+    @MainActor private static func reopenExistingInstance() {
+        let applications = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+        if let running = applications.first(where: { $0 != .current && $0.isFinishedLaunching }) {
+            NSApplication.shared.yieldActivation(to: running)
+            running.activate()
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            reopenNotification, object: nil, userInfo: nil, deliverImmediately: true
+        )
+    }
+
+    static func acquire(at url: URL) throws -> FileHandle? {
+        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if fd >= 0 { return FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+        let code = errno
+        if code == EWOULDBLOCK { return nil }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+}
+
+private struct MacSettingsCommands: Commands {
+    @FocusedBinding(\.macSettingsPresented) private var isPresented
+    @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button {
+                isPresented = true
+            } label: {
+                Text(verbatim: LocalizedMessage("设置").localized(in: language.locale) + "…")
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(isPresented == nil)
+        }
+    }
+}
 
 @MainActor
 final class ChirpAppDelegate: NSObject, NSApplicationDelegate {
     weak var call: CallController?
     weak var login: LoginSession?
+    var openWindow: OpenWindowAction?
     private var terminating = false
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    @objc private func reopenMainWindow(_ note: Notification) {
+        openWindow?(id: MacAppInstance.windowID)
+        NSApp.activate()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
@@ -27,6 +98,9 @@ final class ChirpAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(reopenMainWindow), name: MacAppInstance.reopenNotification, object: nil
+        )
         let windows = NotificationCenter.default
         windows.addObserver(self, selector: #selector(windowLeaving), name: NSWindow.willCloseNotification, object: nil)
         windows.addObserver(self, selector: #selector(windowLeaving), name: NSWindow.didMiniaturizeNotification, object: nil)
@@ -82,9 +156,13 @@ struct ChirpApp: App {
     @Environment(\.scenePhase) private var phase
     #else
     @NSApplicationDelegateAdaptor(ChirpAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     #endif
 
     init() {
+        #if os(macOS)
+        _ = MacAppInstance.processLock
+        #endif
         // SDK messages may contain addresses or identities. Capture only the typed app events.
         LiveKitSDK.disableLogging()
         ClientLog.shared.start()
@@ -93,44 +171,24 @@ struct ChirpApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            Group {
-                #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--room-information-preview") {
-                    RoomInformationPreview()
-                } else if ProcessInfo.processInfo.arguments.contains("--device-verification-preview") {
-                    SASVerificationPreview()
-                } else if ProcessInfo.processInfo.arguments.contains("--identity-setup-preview") {
-                    IdentitySetupPreview(
-                        step: ProcessInfo.processInfo.arguments.contains("--recovery-authorize") ? .authorize :
-                            (ProcessInfo.processInfo.arguments.contains("--recovery-confirmation") ? .confirmation : .password),
-                        saved: ProcessInfo.processInfo.arguments.contains("--recovery-saved"))
-                        .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--recovery-dark") ? .dark : .light)
-                } else if ProcessInfo.processInfo.arguments.contains("--audio-settings-preview") {
-                    AudioPresetSettingsView(call: application.call)
-                } else if ProcessInfo.processInfo.arguments.contains("--attachment-transfer-preview") {
-                    AttachmentTransferReference()
-                } else {
-                    #if os(iOS)
-                    if ProcessInfo.processInfo.arguments.contains("--attachment-picker-preview") {
-                        ChirpAttachmentPickerReference()
-                    } else if ProcessInfo.processInfo.arguments.contains("--design-preview") {
-                        ChirpDesignPreviewRoot()
-                    } else {
-                        ContentView().environment(application.login)
+        #if os(iOS)
+        WindowGroup { rootView }
+            .onChange(of: phase, initial: true) {
+                switch phase {
+                case .active: application.login.enterForeground()
+                case .background: application.login.leaveForeground()
+                default: break
                 }
-                #else
-                if ProcessInfo.processInfo.arguments.contains("--design-preview") {
-                    ChirpDesignPreviewRoot()
-                } else {
-                    ContentView().environment(application.login)
-                }
-                #endif
-                }
-                #else
-                ContentView().environment(application.login)
-                #endif
             }
+        #else
+        Window("Chirp", id: MacAppInstance.windowID) { rootView }
+            .defaultSize(width: initialWindowWidth, height: 780)
+            .commands { MacSettingsCommands() }
+        #endif
+    }
+
+    private var rootView: some View {
+        launchContent
             .modifier(LoginGate())
             .environmentObject(application.call)
             .environment(application)
@@ -139,37 +197,53 @@ struct ChirpApp: App {
             .onAppear { attachDelegate() }
             #endif
             .withAppLanguage()
-        }
-        #if os(iOS)
-        .onChange(of: phase, initial: true) {
-            switch phase {
-            case .active: application.login.enterForeground()
-            case .background: application.login.leaveForeground()
-            default: break
+    }
+
+    @ViewBuilder private var launchContent: some View {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--room-information-preview") {
+            RoomInformationPreview()
+        } else if arguments.contains("--device-verification-preview") {
+            SASVerificationPreview()
+        } else if arguments.contains("--identity-setup-preview") {
+            IdentitySetupPreview(
+                step: arguments.contains("--recovery-authorize") ? .authorize :
+                    (arguments.contains("--recovery-confirmation") ? .confirmation : .password),
+                saved: arguments.contains("--recovery-saved"))
+                .preferredColorScheme(arguments.contains("--recovery-dark") ? .dark : .light)
+        } else if arguments.contains("--audio-settings-preview") {
+            AudioPresetSettingsView(call: application.call)
+        } else if arguments.contains("--attachment-transfer-preview") {
+            AttachmentTransferReference()
+        } else if arguments.contains("--design-preview") {
+            ChirpDesignPreviewRoot()
+        } else {
+            #if os(iOS)
+            if arguments.contains("--attachment-picker-preview") {
+                ChirpAttachmentPickerReference()
+            } else {
+                ContentView()
             }
+            #else
+            ContentView()
+            #endif
         }
         #else
-        .defaultSize(width: ProcessInfo.processInfo.arguments.contains("--identity-setup-preview") ? 640 :
-            (ProcessInfo.processInfo.arguments.contains("--audio-settings-preview") || ProcessInfo.processInfo.arguments.contains("--device-verification-preview") ? 600 : 1120), height: 780)
-        #endif
-        #if os(macOS)
-        Settings {
-            MacSettingsView()
-                #if DEBUG
-                .environment(\.chirpDesignPreview, ProcessInfo.processInfo.arguments.contains("--design-preview"))
-                #endif
-                .modifier(LoginGate())
-                .onAppear { attachDelegate() }
-                .environment(application)
-                .environment(application.login)
-                .environment(\.memberProfiles, application.login.profiles)
-                .withAppLanguage()
-        }
+        ContentView()
         #endif
     }
 
     #if os(macOS)
+    private var initialWindowWidth: CGFloat {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--identity-setup-preview") { return 640 }
+        if arguments.contains("--audio-settings-preview") || arguments.contains("--device-verification-preview") { return 600 }
+        return 1120
+    }
+
     private func attachDelegate() {
+        appDelegate.openWindow = openWindow
         appDelegate.call = application.call
         appDelegate.login = application.login
         appDelegate.windowAvailable()

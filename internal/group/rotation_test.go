@@ -90,6 +90,9 @@ func TestSmoothRotationKeepsAdmissionAndLeasesAndWaitsForEveryInstaller(t *testi
 	if s.KeyEpoch != 1 || s.Rotation != nil || s.Generation != generation || s.Revision != revision {
 		t.Fatal("smooth rotation changed membership", s)
 	}
+	if h.totals.rotationsCompleted.Load() != 1 || h.totals.rotationTimeouts.Load() != 0 {
+		t.Fatal("completed rotation counted before or after its final activation")
+	}
 }
 
 func TestSmoothRotationRevocationDiscardsPreparedKeys(t *testing.T) {
@@ -122,5 +125,8 @@ func TestSmoothRotationDeadlineCannotExtendOldKeysIndefinitely(t *testing.T) {
 	s = apply(t, h, peers[0], roundRequest(s, "snapshot"))
 	if s.Phase != "collecting" || s.Rotation != nil || s.LeaseMS != 0 {
 		t.Fatal("stalled candidate did not fail closed", s)
+	}
+	if h.totals.rotationsCompleted.Load() != 0 || h.totals.rotationTimeouts.Load() != 1 {
+		t.Fatal("incorrect rotation timeout counters")
 	}
 }

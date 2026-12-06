@@ -77,19 +77,37 @@ struct AudioInputLevelMeter: View {
     var isOpen = false
     var thresholdDBFS: Double?
 
+    private var fillStyle: Color {
+        if thresholdDBFS != nil && !isOpen {
+            return ChirpTheme.secondary.opacity(0.48)
+        }
+        return ChirpTheme.accent
+    }
+
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
-                Capsule().fill(.secondary.opacity(0.15))
-                Capsule().fill(isOpen ? Color.green : ChirpTheme.accent)
-                    .frame(width: geometry.size.width * level)
+                Capsule()
+                    .fill(ChirpTheme.surfaceSubtle)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(ChirpTheme.border.opacity(0.65), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(height: 10)
+                Capsule()
+                    .fill(fillStyle)
+                    .frame(width: max(0, geometry.size.width * level), height: 10)
                 if let thresholdDBFS {
-                    Rectangle().fill(.primary).frame(width: 2)
-                        .offset(x: max(0, (geometry.size.width - 2) * (thresholdDBFS + 80) / 80))
+                    Capsule()
+                        .fill(ChirpTheme.ink.opacity(0.78))
+                        .frame(width: 2.5, height: 14)
+                        .offset(x: max(0, (geometry.size.width - 2.5) * (thresholdDBFS + 80) / 80))
                 }
             }
+            .frame(maxHeight: .infinity)
         }
-        .frame(height: 8)
+        .frame(height: 14)
         .animation(.linear(duration: 0.1), value: level)
     }
 }

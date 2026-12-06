@@ -12,7 +12,7 @@ public sealed partial class MainPage
     private static readonly MemberProfiles<BitmapImage> profiles = new(async (id, revision, token) =>
     {
         token.ThrowIfCancellationRequested();
-        var result = await App.Primary.Page.Rpc("getAvatar", new { id, key = revision });
+        var result = await Rpc("getAvatar", new { id, key = revision });
         token.ThrowIfCancellationRequested();
         return await Dialogs.Bitmap(Convert.FromBase64String(result.Str("file")));
     });
@@ -35,10 +35,10 @@ public sealed partial class MainPage
         return picture;
     }
 
-    private static void ApplyOwnProfile(JsonNode? login, JsonNode? profile)
+    private void ApplyOwnProfile(JsonNode? login, JsonNode? profile)
     {
         if (login is null || !ReferenceEquals(login, member) || profile is null || profile.Str("id") != login.Str("id")) return;
         profiles.Apply(profile);
-        foreach (var page in App.Pages) page.UpdateSidebarIdentity();
+        UpdateSidebarIdentity();
     }
 }

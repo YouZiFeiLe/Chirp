@@ -6,23 +6,50 @@ struct RoomDirectoryCard: View {
     let isFresh: Bool
     var isCurrent = false
 
+    private var hasParticipants: Bool {
+        isFresh && room.isAvailable && !(room.participants?.isEmpty ?? true)
+    }
+
+    private var trimmedDescription: String {
+        room.description.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 14) {
-                RoomEmblem(size: 46)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top, spacing: 14) {
+                RoomEmblem(size: 46, prominent: isCurrent || hasParticipants)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(room.localizedDisplayName(in: locale))
-                        .font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    MessageLabel(room.passwordRequired ? "密码房间" : "语音房间",
-                                 systemImage: room.passwordRequired ? "lock" : "waveform")
-                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(room.localizedDisplayName(in: locale))
+                            .font(.system(.headline, design: .rounded))
+                            .foregroundStyle(ChirpTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if room.passwordRequired {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(ChirpTheme.secondary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    if !trimmedDescription.isEmpty {
+                        Text(verbatim: trimmedDescription)
+                            .font(.subheadline)
+                            .foregroundStyle(ChirpTheme.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        MessageLabel(room.passwordRequired ? "密码房间" : "语音房间",
+                                     systemImage: room.passwordRequired ? "lock" : "waveform")
+                            .font(.caption)
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Image(systemName: isCurrent ? "waveform" : "arrow.up.right")
-                    .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.accent)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isCurrent ? ChirpTheme.onAccent : ChirpTheme.accent)
                     .frame(width: 32, height: 32)
-                    .background(ChirpTheme.surfaceSubtle, in: .circle)
+                    .background(isCurrent ? ChirpTheme.accent : ChirpTheme.surfaceSubtle, in: .circle)
                     .accessibilityHidden(true)
             }
             HStack(spacing: 10) {
@@ -34,26 +61,42 @@ struct RoomDirectoryCard: View {
                         }
                     }
                     .accessibilityHidden(true)
+                } else {
+                    Circle()
+                        .fill(isCurrent ? ChirpTheme.accent : ChirpTheme.border)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
                 }
                 MessageText(isCurrent ? "正在通话" : room.presenceDescription(isFresh: isFresh))
-                    .font(.caption.weight(isCurrent ? .semibold : .regular))
+                    .font(.caption.weight(isCurrent || hasParticipants ? .medium : .regular))
                     .foregroundStyle(isCurrent ? ChirpTheme.accent : ChirpTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if isCurrent {
-                    Image(systemName: "phone.fill").font(.caption).foregroundStyle(ChirpTheme.accent)
+                    Image(systemName: "phone.fill")
+                        .font(.caption)
+                        .foregroundStyle(ChirpTheme.accent)
+                        .accessibilityHidden(true)
+                } else if room.passwordRequired {
+                    MessageText("密码房间")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ChirpTheme.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(ChirpTheme.surfaceSubtle, in: .capsule)
                         .accessibilityHidden(true)
                 }
             }
         }
-        .chirpSurface(padding: 20)
+        .chirpSurface(padding: 20, elevated: isCurrent)
         .overlay {
             if isCurrent {
-                RoundedRectangle(cornerRadius: ChirpTheme.Radius.card)
+                RoundedRectangle(cornerRadius: ChirpTheme.Radius.card, style: .continuous)
                     .strokeBorder(ChirpTheme.accent, lineWidth: 1.5)
+                    .allowsHitTesting(false)
             }
         }
-        .contentShape(.rect(cornerRadius: ChirpTheme.Radius.card))
+        .contentShape(.rect(cornerRadius: ChirpTheme.Radius.card, style: .continuous))
         .accessibilityElement(children: .combine)
         .messageAccessibilityValue(room.passwordRequired ? "密码房间" : "无密码房间")
     }
@@ -71,6 +114,7 @@ struct RoomHeader<Accessory: View>: View {
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.roomNeedsVerification) private var needsVerification
+    @Environment(\.colorScheme) private var colorScheme
     let room: RoomOverview
     var status: LocalizedMessage? = nil
     let accessory: Accessory?
@@ -79,6 +123,7 @@ struct RoomHeader<Accessory: View>: View {
     var body: some View {
         let heading = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) :
                                                     AnyLayout(HStackLayout(spacing: 8))
+        let isDark = colorScheme == .dark
         VStack(alignment: .leading, spacing: compact ? 12 : 20) {
             heading {
                 ChirpEyebrow(title: "语音房间")
@@ -102,29 +147,84 @@ struct RoomHeader<Accessory: View>: View {
                     .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let status {
-                    MessageText(status).font(.caption).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(needsVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.accent)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        MessageText(status)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(needsVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { badges }
-                VStack(alignment: .leading, spacing: 8) { badges }
+            ChirpFlowLayout(spacing: 8) {
+                badges
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 24)
         .padding(.vertical, compact ? 16 : 24)
-        .background(LinearGradient(colors: needsVerification ? [ChirpTheme.roomVerificationSurface, ChirpTheme.roomVerificationCanvas] :
-                                      [ChirpTheme.hero, ChirpTheme.surfaceSubtle.opacity(0.55)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: .rect(cornerRadius: ChirpTheme.Radius.hero))
+        .background {
+            RoundedRectangle(cornerRadius: ChirpTheme.Radius.hero, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: needsVerification
+                            ? [ChirpTheme.roomVerificationSurface, ChirpTheme.roomVerificationCanvas]
+                            : [ChirpTheme.hero, ChirpTheme.surfaceSubtle.opacity(isDark ? 0.72 : 0.86)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    if !compact {
+                        RoomHeaderMotif(tint: needsVerification ? ChirpTheme.roomVerificationInk : ChirpTheme.accent)
+                            .offset(x: 56, y: 50)
+                    }
+                }
+                .clipShape(.rect(cornerRadius: ChirpTheme.Radius.hero, style: .continuous))
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: ChirpTheme.Radius.hero, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: needsVerification
+                            ? [ChirpTheme.roomVerificationInk.opacity(0.32), ChirpTheme.roomVerificationInk.opacity(0.16)]
+                            : [
+                                isDark ? Color.white.opacity(0.10) : ChirpTheme.accent.opacity(0.16),
+                                ChirpTheme.border.opacity(0.65)
+                              ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder private var badges: some View {
         ChirpBadge(title: "端到端加密保护", systemImage: "lock.shield", emphasized: !needsVerification)
         ChirpBadge(title: room.passwordRequired ? "密码房间" : "人数不限",
                    systemImage: room.passwordRequired ? "lock" : "person.2")
+    }
+}
+
+private struct RoomHeaderMotif: View {
+    let tint: Color
+
+    var body: some View {
+        ZStack {
+            ForEach([116, 168, 220], id: \.self) { diameter in
+                Circle()
+                    .strokeBorder(tint.opacity(0.075), lineWidth: 1)
+                    .frame(width: CGFloat(diameter), height: CGFloat(diameter))
+            }
+        }
     }
 }
 
@@ -207,8 +307,11 @@ struct RoomMembersSection: View {
         if isCurrent { return "\(call.members.count) 位成员" }
         return isFresh && room.isAvailable ? "\(room.participants?.count ?? 0) 位成员" : "等待同步"
     }
+    private var minColumnWidth: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 240 : 132
+    }
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 240 : 132), spacing: 12)]
+        [GridItem(.adaptive(minimum: minColumnWidth), spacing: 12)]
     }
     private var compactEmptyState: Bool {
         #if os(macOS)
@@ -223,27 +326,24 @@ struct RoomMembersSection: View {
         VStack(alignment: .leading, spacing: 20) {
             ChirpSectionHeading(title: "在这里", detail: count)
             if isCurrent && !call.members.isEmpty {
-                LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(call.members) { member in
-                        if call.canAdjustVolume(for: member.id) {
-                            Button { audioMember = member } label: {
-                                MemberCard(member: member, canAdjustAudio: true, allowsIdentityAction: false,
-                                           requiresVerification: pendingIDs.contains(member.id))
-                            }
-                            .buttonStyle(.plain)
-                            .messageAccessibilityHint("查看成员信息与调整本机音量")
-                            .accessibilityIdentifier("member-information-\(member.id)")
-                            .contextMenu {
-                                Button { audioMember = member } label: { MessageText("成员信息与音量") }
-                            }
-                        } else {
-                            MemberCard(member: member)
-                        }
+                if call.members.count <= 32 {
+                    ChirpAdaptiveGrid(minColumnWidth: minColumnWidth, spacing: 12) {
+                        activeMemberCards(pendingIDs: pendingIDs)
+                    }
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        activeMemberCards(pendingIDs: pendingIDs)
                     }
                 }
             } else if !isCurrent, let members = room.participants, !members.isEmpty {
-                LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(members) { member in DirectoryMemberCard(member: member) }
+                if members.count <= 32 {
+                    ChirpAdaptiveGrid(minColumnWidth: minColumnWidth, spacing: 12) {
+                        ForEach(members) { member in DirectoryMemberCard(member: member) }
+                    }
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(members) { member in DirectoryMemberCard(member: member) }
+                    }
                 }
             } else {
                 RoomEmptyState(
@@ -268,6 +368,26 @@ struct RoomMembersSection: View {
         .onChange(of: call.currentRoomID) {
             pendingVerificationID = nil
             audioMember = nil
+        }
+    }
+
+    @ViewBuilder
+    private func activeMemberCards(pendingIDs: Set<String>) -> some View {
+        ForEach(call.members) { member in
+            if call.canAdjustVolume(for: member.id) {
+                Button { audioMember = member } label: {
+                    MemberCard(member: member, canAdjustAudio: true, allowsIdentityAction: false,
+                               requiresVerification: pendingIDs.contains(member.id))
+                }
+                .buttonStyle(ChirpInteractiveCardStyle())
+                .messageAccessibilityHint("查看成员信息与调整本机音量")
+                .accessibilityIdentifier("member-information-\(member.id)")
+                .contextMenu {
+                    Button { audioMember = member } label: { MessageText("成员信息与音量") }
+                }
+            } else {
+                MemberCard(member: member)
+            }
         }
     }
 
@@ -308,9 +428,108 @@ struct RoomAudioSummary: View {
             .chirpSurface(padding: 16)
             .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ChirpInteractiveCardStyle())
         .disabled(disabled)
         .opacity(disabled ? 0.5 : 1)
         .accessibilityIdentifier("audio-preset-settings")
+    }
+}
+
+private struct ChirpFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(in: proposal.width ?? .infinity, subviews: subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let layout = arrange(in: bounds.width, subviews: subviews)
+        for (subview, frame) in zip(subviews, layout.frames) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func arrange(in maxWidth: CGFloat, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
+        let itemProposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+        var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let natural = subview.sizeThatFits(.unspecified)
+            let size = natural.width <= maxWidth ? natural : subview.sizeThatFits(itemProposal)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+
+        return (CGSize(width: usedWidth, height: y + rowHeight), frames)
+    }
+}
+
+private struct ChirpAdaptiveGrid: Layout {
+    let minColumnWidth: CGFloat
+    var spacing: CGFloat = 12
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return CGSize(width: proposal.width ?? 0, height: 0) }
+        let availableWidth = max(0, proposal.width ?? minColumnWidth)
+        let columns = max(1, Int((availableWidth + spacing) / (minColumnWidth + spacing)))
+        let columnWidth = max(0, (availableWidth - spacing * CGFloat(columns - 1)) / CGFloat(columns))
+        let heights = rowHeights(width: columnWidth, columns: columns, subviews: subviews)
+        let totalHeight = heights.reduce(0, +) + spacing * CGFloat(max(0, heights.count - 1))
+        return CGSize(width: availableWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let availableWidth = max(0, bounds.width)
+        let columns = max(1, Int((availableWidth + spacing) / (minColumnWidth + spacing)))
+        let columnWidth = max(0, (availableWidth - spacing * CGFloat(columns - 1)) / CGFloat(columns))
+        let heights = rowHeights(width: columnWidth, columns: columns, subviews: subviews)
+
+        var y = bounds.minY
+        for (rowIndex, start) in stride(from: 0, to: subviews.count, by: columns).enumerated() {
+            let rowHeight = heights[rowIndex]
+            let end = min(start + columns, subviews.count)
+            for index in start..<end {
+                let col = index - start
+                let x = bounds.minX + CGFloat(col) * (columnWidth + spacing)
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: columnWidth, height: rowHeight)
+                )
+            }
+            y += rowHeight + spacing
+        }
+    }
+
+    private func rowHeights(width: CGFloat, columns: Int, subviews: Subviews) -> [CGFloat] {
+        let itemProposal = ProposedViewSize(width: width, height: nil)
+        var heights: [CGFloat] = []
+        heights.reserveCapacity((subviews.count + columns - 1) / columns)
+        for start in stride(from: 0, to: subviews.count, by: columns) {
+            let end = min(start + columns, subviews.count)
+            var maxHeight: CGFloat = 0
+            for index in start..<end {
+                maxHeight = max(maxHeight, subviews[index].sizeThatFits(itemProposal).height)
+            }
+            heights.append(maxHeight)
+        }
+        return heights
     }
 }

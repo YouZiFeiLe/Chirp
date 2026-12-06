@@ -25,14 +25,15 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -173,7 +174,7 @@ private fun UnlockActions(state: MainState, unlock: () -> Unit, passkey: () -> U
         } else ClockNotice(state.clock, retryClock)
         state.error?.let { ErrorNote(it) }
         Button(unlock, Modifier.fillMaxWidth().heightIn(min = 56.dp).semantics { liveRegion = LiveRegionMode.Polite },
-            enabled = !state.unlocking, shape = MaterialTheme.shapes.large, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            enabled = !state.unlocking, shape = CircleShape, contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
             colors = ButtonDefaults.buttonColors(disabledContainerColor = colors.primaryContainer, disabledContentColor = colors.onPrimaryContainer)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (state.unlocking) CircularProgressIndicator(Modifier.size(20.dp).clearAndSetSemantics {},
@@ -183,7 +184,7 @@ private fun UnlockActions(state: MainState, unlock: () -> Unit, passkey: () -> U
                     style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
             }
         }
-        TextButton(passkey, Modifier.heightIn(min = 48.dp)) {
+        FilledTonalButton(passkey, Modifier.heightIn(min = 48.dp), shape = CircleShape) {
             Text(stringResource(R.string.unlock_with_passkey), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
         }
     }

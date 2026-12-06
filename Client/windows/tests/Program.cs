@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
+using System.Text.Json.Nodes;
 using Chirp;
 using Concentus;
 using Concentus.Enums;
@@ -19,6 +21,7 @@ if (args.Contains("--hello-probe") || args.Contains("--hello-unlock"))
     return;
 }
 LoginResumptionChecks.CheckLock();
+FeedbackChecks.Run();
 LoginResumptionChecks.CheckKeyDeletion();
 await FollowupChecks.Run();
 await NetworkClockChecks.Run();
@@ -37,6 +40,17 @@ backupClock.SetVisible(true, 60000);
 Check(backupClock.Remaining(62499) == 1 && backupClock.Remaining(62500) == 0, "recovery confirmation resumes accumulated foreground time");
 Check(new BackupConfirmationClock().Remaining(62500) == 5, "a new confirmation starts a fresh interval");
 Console.WriteLine("PASS recovery confirmation foreground clock");
+
+var metrics = JsonNode.Parse("""{"jitterMs":2.2364016444039647,"roundTripMs":0.5028,"zero":0}""")!;
+foreach (var language in new[] { "zh-CN", "en-US" })
+{
+    var culture = CultureInfo.GetCultureInfo(language);
+    Check(DesktopText.Milliseconds(metrics["jitterMs"], culture) == "2.24 ms", "round jitter to two decimals");
+    Check(DesktopText.Milliseconds(metrics["roundTripMs"], culture) == "0.50 ms", "keep trailing zero in round-trip time");
+    Check(DesktopText.Milliseconds(metrics["zero"], culture) == "0.00 ms", "show a measured zero");
+    Check(DesktopText.Milliseconds(metrics["missing"], culture) == "—", "keep missing measurements distinct from zero");
+}
+Console.WriteLine("PASS connection diagnostics millisecond precision");
 
 var text = string.Concat(Enumerable.Repeat("😀", 1024));
 Check(DesktopText.CanSend(text) && !DesktopText.FitsDraft(text + "a"), "4096 UTF-8 byte boundary");

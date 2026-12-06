@@ -82,7 +82,7 @@ internal fun RoomInformationSheet(room: RoomInfo, call: CallState?, close: () ->
                 }
             }
             if (call != null) key(room.id, call.entryID) {
-                SettingsGroup {
+                SettingsGroup(containerColor = colors.surfaceContainerLowest) {
                     val waiting = call.trust.pending
                     val countdown = live?.countdown(now)
                     val next = when {

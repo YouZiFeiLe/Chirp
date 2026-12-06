@@ -425,6 +425,15 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
     }
     static let state = Mutex(State())
     static let authorityKey = Data(repeating: 9, count: 32)
+    static func resumeSocialRead() {
+        let held = state.withLock { state in
+            state.holdSocialReads = false
+            defer { state.heldSocialRead = nil }
+            return state.heldSocialRead
+        }
+        held?.startLoading()
+    }
+
     static var authorityConfiguration: AuthorizationConfiguration {
         AuthorizationConfiguration(origin: "https://keys.example.test:443", url: URL(string: "https://keys.example.test/authorization")!,
             publicKey: try! Curve25519.Signing.PrivateKey(rawRepresentation: authorityKey).publicKey.rawRepresentation.base64EncodedString())
@@ -756,6 +765,40 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(social.friends.first?.trustedDevices.contains(friend.device.leafKey) == true)
     }
 
+    @Test func emptyFriendsStayVisibleDuringBackgroundRefresh() async throws {
+        IdentityBusURLProtocol.state.withLock { $0 = .init() }
+        let own = try V5TestIdentity("empty-friends")
+        try IdentityBusURLProtocol.register(own)
+        let identity = try testIdentityStore("empty-friends", fixture: own)
+        let login = try session("member_own", fixture: own, token: "chirp_" + String(repeating: "f", count: 43))
+        IdentityBusURLProtocol.state.withLock {
+            $0.accounts[login.credential] = (login.member.id, own.device)
+            $0.holdSocialReads = true
+        }
+        let social = SocialIdentity(identity: identity, persistence: MemoryIdentityPersistence(),
+                                    configuration: configuration(), authority: IdentityBusURLProtocol.authorityConfiguration)
+        defer {
+            IdentityBusURLProtocol.resumeSocialRead()
+            social.reset(for: nil)
+        }
+
+        social.reset(for: login)
+        try await identityCondition { IdentityBusURLProtocol.state.withLock { $0.heldSocialRead != nil } }
+        #expect(social.isLoadingInitialFriends)
+        IdentityBusURLProtocol.resumeSocialRead()
+        try await identityCondition { social.voiceAllowed && !social.isRefreshing }
+        #expect(social.friends.isEmpty)
+
+        IdentityBusURLProtocol.state.withLock { $0.holdSocialReads = true }
+        let refresh = Task { await social.refresh() }
+        try await identityCondition { IdentityBusURLProtocol.state.withLock { $0.heldSocialRead != nil } }
+        #expect(social.isRefreshing)
+        #expect(!social.isLoadingInitialFriends)
+        #expect(social.friends.isEmpty)
+        IdentityBusURLProtocol.resumeSocialRead()
+        await refresh.value
+    }
+
     @Test func joiningPeerDuringARefreshSchedulesItsOwnSignedSnapshot() async throws {
         IdentityBusURLProtocol.state.withLock { $0 = .init() }
         let own = try V5TestIdentity("overlap-own"), other = try V5TestIdentity("overlap-peer")
@@ -775,12 +818,8 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
             binding: try other.binding(policy: policy, identity: entry, mlsKey: other.device.leafKey))
         social.observe([peer])
         #expect(!social.deviceAuthorized(other.device))
-        let held = IdentityBusURLProtocol.state.withLock { state in
-            state.holdSocialReads = false
-            defer { state.heldSocialRead = nil }
-            return state.heldSocialRead
-        }
-        held?.startLoading(); await refresh.value
+        IdentityBusURLProtocol.resumeSocialRead()
+        await refresh.value
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !social.deviceAuthorized(other.device), .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(social.deviceAuthorized(other.device))
@@ -808,10 +847,8 @@ final class IdentityBusURLProtocol: URLProtocol, @unchecked Sendable {
         await social.change(operation: operation, friendID: "member_friend", device: friend.device, name: "Friend")
         #expect(!social.trusts(accountID: "member_friend", device: friend.device))
         #expect(social.verifiedSocialVersion == 1 && social.socialVersion == 2)
-        let held = IdentityBusURLProtocol.state.withLock { state in
-            let held = state.heldSocialRead; state.heldSocialRead = nil; state.holdSocialReads = false; return held
-        }
-        held?.startLoading(); await refresh.value
+        IdentityBusURLProtocol.resumeSocialRead()
+        await refresh.value
         #expect(!social.trusts(accountID: "member_friend", device: friend.device))
         #expect(IdentityBusURLProtocol.state.withLock { $0.events["member_own"]?.last?.operation } == operation)
         #expect(social.socialVersion == 2)

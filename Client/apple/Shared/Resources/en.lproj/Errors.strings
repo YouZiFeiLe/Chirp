@@ -158,3 +158,6 @@
 "CLIENT_AUTHORIZATION_STALE" = "Authorization is missing or expired. Chat has stopped.";
 
 "DEVICE_PAIRING_INVALID" = "Device pairing expired, was cancelled, or conflicts with another exchange. Generate a new QR code.";
+"MAINTENANCE_ACTIVE" = "Maintenance is in progress. Try joining or sending a new attachment again after maintenance ends.";
+"JOIN_QUEUE_FULL" = "The room queue is full. Try again shortly.";
+"CLIENT_JOIN_WAIT_EXPIRED" = "This join request timed out. Please request to join again.";

@@ -40,6 +40,28 @@ func (m *directoryMedia) Participants(_ context.Context, id string) ([]Participa
 	return m.lists[id], nil
 }
 
+func TestRefreshStatsDistinguishCachedPartialAndFullReads(t *testing.T) {
+	media := &directoryMedia{unavailable: "friends"}
+	d := NewDirectory(media, nil, slog.Default())
+	configs := []store.RoomConfig{{RoomID: "friends"}}
+	d.mediaSnapshot(t.Context(), configs)
+	d.mediaSnapshot(t.Context(), configs)
+	failed := d.RefreshStats()
+	if failed.Failures != 1 || failed.LastFailureAt == 0 || failed.LastFullSuccessAt != 0 || media.discoveries.Load() != 1 {
+		t.Fatal(failed)
+	}
+	media.unavailable = ""
+	d.Invalidate("friends")
+	d.mediaSnapshot(t.Context(), configs)
+	if got := d.RefreshStats(); got != failed {
+		t.Fatal("partial refresh changed full success", got)
+	}
+	d.mediaSnapshot(t.Context(), append(configs, store.RoomConfig{RoomID: "other"}))
+	if got := d.RefreshStats(); got.LastFullSuccessAt == 0 || got.Failures != 1 || got.LastFailureAt != failed.LastFailureAt {
+		t.Fatal(got)
+	}
+}
+
 func TestDirectoryIncludesDevicesStillVerifying(t *testing.T) {
 	ctx := context.Background()
 	dsn := testdb.Path(t)

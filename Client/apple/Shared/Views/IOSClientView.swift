@@ -39,6 +39,7 @@ struct IOSClientView: View {
                 NavigationStack { settingsList }
             }
         }
+        .modifier(RoomJoinPresentation(call: call))
         .onChange(of: selectedTab, initial: true) {
             switch selectedTab {
             case .voice: ClientLog.shared.record(.navigation, "rooms")
@@ -55,22 +56,28 @@ struct IOSClientView: View {
         .tabViewBottomAccessory(isEnabled: (call.hasSession || call.isBusy) && (selectedTab != .voice || voicePath.isEmpty)) {
             Button {
                 selectedTab = .voice
-                voicePath = [.room(call.currentRoomID ?? directory.defaultRoomID)]
+                voicePath = [.room(call.preparingRoomID ?? call.currentRoomID ?? directory.defaultRoomID)]
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "waveform").foregroundStyle(ChirpTheme.accent)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(call.roomDisplayName).font(.subheadline.weight(.semibold))
-                        MessageText(call.status).font(.caption).foregroundStyle(ChirpTheme.secondary)
+                    Image(systemName: "waveform")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(ChirpTheme.accent)
+                        .frame(width: 30, height: 30)
+                        .background(ChirpTheme.accent.opacity(0.14), in: .circle)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(call.preparingRoomID.map { directory.room($0).displayName } ?? call.roomDisplayName)
+                            .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        MessageText(call.preparingRoomID == nil ? call.status : call.preparationStatus)
+                            .font(.caption).foregroundStyle(ChirpTheme.secondary)
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+                    Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)
                 }
                 .padding(.horizontal, 18).padding(.vertical, 10)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .messageAccessibilityLabel("返回\(call.roomDisplayName)，\(call.status)")
+            .messageAccessibilityLabel(call.preparingRoomID == nil ? "返回\(call.roomDisplayName)，\(call.status)" : call.preparationStatus)
             .accessibilityIdentifier("return-to-call")
         }
     }
@@ -87,7 +94,14 @@ struct IOSClientView: View {
                     MessageText("在这里，没有言多必失，只有言无不尽。")
                         .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 16)
+                .background(alignment: .trailing) {
+                    QuietWave(size: 132)
+                        .opacity(0.55)
+                        .offset(x: 28, y: -4)
+                        .allowsHitTesting(false)
+                }
 
                 ChirpSectionHeading(title: "房间", detail: "\(directory.rooms.count) 个房间")
 
@@ -97,7 +111,7 @@ struct IOSClientView: View {
                             RoomDirectoryCard(room: room, isFresh: directory.isFresh,
                                               isCurrent: call.currentRoomID == room.roomID)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ChirpInteractiveCardStyle())
                         .accessibilityIdentifier("voice-room-\(room.roomID)")
                     }
                 }
@@ -121,11 +135,16 @@ struct IOSClientView: View {
             ToolbarItem(placement: .topBarLeading) { ChirpWordmark(compact: true).fixedSize() }
                 .sharedBackgroundVisibility(.hidden)
             ToolbarItem(placement: .topBarTrailing) {
-                Button("我的账号与设置", systemImage: "person.crop.circle") { selectedTab = .settings }
-                .labelStyle(.iconOnly)
+                Button { selectedTab = .settings } label: {
+                    IdentityAvatar(name: memberName, identity: memberID, size: 30)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
                 .messageAccessibilityLabel("我的账号与设置")
                 .accessibilityIdentifier("open-account-settings")
             }
+            .sharedBackgroundVisibility(.hidden)
         }
     }
 

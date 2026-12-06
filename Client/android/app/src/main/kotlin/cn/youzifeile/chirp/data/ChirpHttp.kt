@@ -59,7 +59,8 @@ internal class ChirpHttp(builder: OkHttpClient.Builder = OkHttpClient.Builder(),
         timeout: Long = 10_000,
         operation: LogEvent = LogEvent.request,
         finishReadOnCancellation: Boolean = false,
-    ): Pair<Int, JsonObject> = execute(operation, request, timeout, finishReadOnCancellation = finishReadOnCancellation) { response ->
+        transport: OkHttpClient? = null,
+    ): Pair<Int, JsonObject> = execute(operation, request, timeout, transport, finishReadOnCancellation) { response ->
         response.requireStatus(expected)
         val bytes = response.body.boundedBytes(limit)
         val obj = if (bytes.isEmpty() && response.code == 204) JsonObject(emptyMap()) else parseObject(bytes)

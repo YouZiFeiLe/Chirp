@@ -21,6 +21,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/passkeyhttp"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 type Media interface {
@@ -34,6 +35,7 @@ type Application struct {
 	media         Media
 	group         *group.Server
 	files         *httpapi.AttachmentStorage
+	quality       *telemetry.LiveKit
 	authorization *authorization.Server
 	logger        *slog.Logger
 	cancel        context.CancelFunc
@@ -77,8 +79,13 @@ func newApplication(db *store.Store, media Media, cfg config.Config, logger *slo
 		LiveKitURL: cfg.LiveKitWSURL, PublicOrigin: cfg.PublicOrigin,
 		Directory: directory, Attachments: files, DeviceRevoked: authorizations.DeviceRevoked,
 	}, logger.With("module", "api"))
-	admin := adminhttp.New(db, media, cfg, logger.With("module", "admin"), directory, groups)
-	app := &Application{db: db, media: media, group: groups, files: files, authorization: authorizations, logger: logger}
+	traffic := telemetry.NewHTTP()
+	quality := telemetry.NewLiveKit(cfg.LiveKitMetricsURL)
+	admin := adminhttp.New(db, media, cfg, logger.With("module", "admin"), directory, groups, adminhttp.RuntimeSources{
+		API: api, Authority: authorizations, AuthorityPath: cfg.AuthorizationDatabasePath, AttachmentPath: cfg.AttachmentPath, HTTP: traffic,
+		LiveKit: quality,
+	})
+	app := &Application{db: db, media: media, group: groups, files: files, quality: quality, authorization: authorizations, logger: logger}
 	mux := http.NewServeMux()
 	health := logging.FailureTracker{Logger: logger.With("module", "database"), Event: "database.health"}
 	mux.HandleFunc("GET /healthz", httpresponse.Health(app, &health))
@@ -89,13 +96,13 @@ func newApplication(db *store.Store, media Media, cfg config.Config, logger *slo
 		http.Redirect(w, r, "/admin/", http.StatusPermanentRedirect)
 	})
 	mux.Handle("/admin/", admin)
-	mux.HandleFunc("POST /internal/livekit/webhook", httpapi.LiveKitWebhook(db, media, directory, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, logger))
+	mux.HandleFunc("POST /internal/livekit/webhook", httpapi.LiveKitWebhook(db, media, directory, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, logger, quality))
 	mux.Handle("/internal/", http.NotFoundHandler())
 	mux.Handle("/authorization/", http.StripPrefix("/authorization", authorizations.Handler()))
 	mux.Handle("/v1/group/", groups)
 	mux.Handle("/v1/", api)
 	mux.Handle("/", passkey)
-	app.Handler = mux
+	app.Handler = logging.HTTP(mux, logger.With("module", "http"), traffic)
 	return app, nil
 }
 
@@ -108,6 +115,8 @@ func (a *Application) Start(parent context.Context) {
 	a.cancel = cancel
 	monitors := []func(context.Context){
 		a.group.Monitor,
+		func(ctx context.Context) { a.quality.Monitor(ctx, a.logger) },
+		func(ctx context.Context) { adminhttp.MonitorOperations(ctx, a.db, a.media, a.group, a.logger) },
 		func(ctx context.Context) { httpapi.MonitorSessions(ctx, a.db, a.media, a.logger) },
 		func(ctx context.Context) { a.files.Monitor(ctx, a.logger) },
 		func(ctx context.Context) { a.db.MonitorMaintenance(ctx, a.logger) },

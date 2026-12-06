@@ -9,19 +9,25 @@
         <VisualState x:Name="Pulsing">
           <Storyboard RepeatBehavior="Forever">
             <DoubleAnimation Storyboard.TargetName="WaveScale" Storyboard.TargetProperty="ScaleX"
-                             From="0.73" To="1" Duration="0:0:1.1"/>
+                             From="0.78" To="1.04" Duration="0:0:1.25">
+              <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
             <DoubleAnimation Storyboard.TargetName="WaveScale" Storyboard.TargetProperty="ScaleY"
-                             From="0.73" To="1" Duration="0:0:1.1"/>
+                             From="0.78" To="1.04" Duration="0:0:1.25">
+              <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
             <DoubleAnimation Storyboard.TargetName="Wave" Storyboard.TargetProperty="Opacity"
-                             From="0.9" To="0" Duration="0:0:1.1"/>
+                             From="0.72" To="0" Duration="0:0:1.25">
+              <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
           </Storyboard>
         </VisualState>
       </VisualStateGroup>
     </VisualStateManager.VisualStateGroups>
-    <Ellipse x:Name="Wave" Stroke="{ThemeResource SpeakingInkBrush}" StrokeThickness="3"
+    <Ellipse x:Name="Wave" Stroke="{ThemeResource SpeakingInkBrush}" StrokeThickness="2"
              Opacity="0" RenderTransformOrigin="0.5,0.5">
       <Ellipse.RenderTransform><ScaleTransform x:Name="WaveScale"/></Ellipse.RenderTransform>
     </Ellipse>
-    <Ellipse Margin="10" Stroke="{ThemeResource SpeakingInkBrush}" StrokeThickness="3"/>
+    <Ellipse Margin="9" Stroke="{ThemeResource SpeakingInkBrush}" StrokeThickness="2"/>
   </Grid>
 </UserControl>

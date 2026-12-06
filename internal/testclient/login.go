@@ -49,6 +49,12 @@ func Login(ctx context.Context, db *store.Store, account store.PasskeyAccount, d
 
 // AddMember registers, approves and activates an isolated test member.
 func AddMember(ctx context.Context, db *store.Store, name string) (store.Member, string, error) {
+	member, token, _, err := AddMemberWithDevice(ctx, db, name)
+	return member, token, err
+}
+
+// AddMemberWithDevice also returns the signing identity for group protocol tests.
+func AddMemberWithDevice(ctx context.Context, db *store.Store, name string) (store.Member, string, testidentity.Client, error) {
 	id := store.NewPasskeyID()
 	// Registration names must contain only ASCII letters. Display names need not.
 	digest := sha256.Sum256([]byte(id))
@@ -59,15 +65,16 @@ func AddMember(ctx context.Context, db *store.Store, name string) (store.Member,
 	account := store.PasskeyAccount{ID: id, Nickname: string(nickname[:]), CredentialID: []byte(id), CredentialJSON: []byte("{}")}
 	request, err := db.RegisterPasskey(ctx, account)
 	if err != nil {
-		return store.Member{}, "", err
+		return store.Member{}, "", testidentity.Client{}, err
 	}
 	member, err := db.ApproveRegistration(ctx, request.RequestID)
 	if err != nil {
-		return store.Member{}, "", err
+		return store.Member{}, "", testidentity.Client{}, err
 	}
 	if _, err = db.UpdateMember(ctx, member.ID, name, true); err != nil {
-		return store.Member{}, "", err
+		return store.Member{}, "", testidentity.Client{}, err
 	}
-	login, err := Login(ctx, db, account, testidentity.New(id))
-	return login.Member, login.Credential, err
+	device := testidentity.New(id)
+	login, err := Login(ctx, db, account, device)
+	return login.Member, login.Credential, device, err
 }

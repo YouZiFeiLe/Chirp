@@ -179,6 +179,24 @@ func TestAttachmentLargeFilesBetweenWindowsClients(t *testing.T) {
 		} else {
 			waitDownload()
 		}
+		sender.wait(t, start, "sender delivery receipt", func(frame startupFrame) bool {
+			if frame.Event != "deliveries" {
+				return false
+			}
+			var v struct {
+				Entry, Revision string
+				Reports         map[string]*deliveryReport
+			}
+			ok(t, json.Unmarshal(frame.Data, &v))
+			r := v.Reports[selected.ID]
+			return v.Entry == host.Identity && v.Revision == host.CacheRevision && r != nil &&
+				r.State == "delivered" && r.Pending == 0 && r.Received == 1 && r.Skipped == 0 && r.Copy == ""
+		})
+		var detail struct{ Report deliveryReport }
+		ok(t, json.Unmarshal(sender.call(t, "deliveryDetail", args{ID: selected.ID, Entry: host.Identity, Revision: host.CacheRevision}).Data, &detail))
+		if detail.Report.State != "delivered" || detail.Report.Copy == "" {
+			t.Fatal("missing terminal staging observation")
+		}
 		dest := filepath.Join(dir, "received-"+name)
 		export := args{ID: selected.ID, Entry: guest.Identity, Revision: guest.CacheRevision, Path: dest}
 		receiver.call(t, "prepareExport", export)

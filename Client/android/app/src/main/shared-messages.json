@@ -403,6 +403,7 @@
   "secure_status": "正在建立安全群组",
   "security_updating": "安全连接更新中",
   "send": "发送",
+  "server": "服务器",
   "server_address": "服务器地址",
   "server_checking": "检测中…",
   "server_verified": "地址保存成功",

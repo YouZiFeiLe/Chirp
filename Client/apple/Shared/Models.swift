@@ -142,7 +142,7 @@ struct RoomOverview: Decodable, Identifiable, Sendable {
     }
 }
 
-struct RoomAdmission: Sendable {
+struct RoomAdmission: Equatable, Sendable {
     let roomID: String
     let entryID: String
     let identity: String

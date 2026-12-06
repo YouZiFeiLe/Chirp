@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Chirp/DesktopState.cs" Link="DesktopState.cs" />
+    <Compile Include="../Chirp/FeedbackState.cs" Link="FeedbackState.cs" />
     <Compile Include="../Chirp/BackupConfirmationClock.cs" Link="BackupConfirmationClock.cs" />
     <Compile Include="../Chirp/LoginLock.cs" Link="LoginLock.cs" />
     <Compile Include="../Chirp/WindowsHelloLoginKey.cs" Link="WindowsHelloLoginKey.cs" />

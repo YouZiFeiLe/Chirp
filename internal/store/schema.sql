@@ -5,6 +5,15 @@ CREATE TABLE registration_settings (
 ) STRICT;
 INSERT INTO registration_settings(id, closed) VALUES (1, 0);
 
+CREATE TABLE maintenance_window (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    started_at INTEGER NOT NULL,
+    deadline_at INTEGER NOT NULL,
+    CHECK ((started_at = 0 AND deadline_at = 0) OR (started_at > 0 AND deadline_at > started_at))
+) STRICT;
+INSERT INTO maintenance_window VALUES (1, 0, 0, 0);
+
 CREATE TABLE members (
     id TEXT PRIMARY KEY NOT NULL,
     display_name TEXT NOT NULL,
@@ -131,10 +140,10 @@ CREATE TABLE client_version_policies (
 INSERT INTO client_version_policies(platform, latest_version, latest_build, minimum_version, minimum_build, updated_at)
 SELECT column1, column2, column3, column2, column3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
 FROM (VALUES
-    ('ios', '2026.12.2', 5),
-    ('macos', '2026.12.2', 5),
-    ('windows', '2026.12.2', 5),
-    ('android', '2026.12.2', 5)
+    ('ios', '2026.12.6', 1),
+    ('macos', '2026.12.6', 1),
+    ('windows', '2026.12.6', 1),
+    ('android', '2026.12.6', 1)
 );
 
 CREATE TABLE room_attachments (
@@ -220,6 +229,8 @@ CREATE TABLE identity_signals (
     expires_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX identity_signals_expiry ON identity_signals(expires_at);
+CREATE INDEX identity_signals_sender ON identity_signals(sender);
+CREATE INDEX identity_signals_recipient ON identity_signals(recipient);
 
 CREATE TABLE retired_passkeys (
     credential_id BLOB PRIMARY KEY NOT NULL,
@@ -227,4 +238,34 @@ CREATE TABLE retired_passkeys (
     nickname TEXT NOT NULL,
     credential_json BLOB NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('rejected', 'blacklisted'))
+) STRICT;
+
+-- A row exists only once the corresponding revocation commits. Keep the
+-- display record separate from the exact identities needed by the worker.
+CREATE TABLE admin_operations (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('remove_participant','revoke_login','end_room')),
+    room_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','completed','needs_attention')),
+    target_count INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_failure_at INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX admin_operations_due ON admin_operations(status, next_retry_at, created_at);
+CREATE INDEX admin_operations_expiry ON admin_operations(expires_at);
+
+-- Remove each row as soon as both stages succeed. Targets intentionally
+-- survive account deletion, room changes, and application restarts.
+CREATE TABLE admin_operation_entries (
+    operation_id TEXT NOT NULL REFERENCES admin_operations(id) ON DELETE CASCADE,
+    identity TEXT NOT NULL,
+    group_done INTEGER NOT NULL DEFAULT 0 CHECK(group_done IN (0,1)),
+    media_done INTEGER NOT NULL DEFAULT 0 CHECK(media_done IN (0,1)),
+    PRIMARY KEY(operation_id, identity)
 ) STRICT;

@@ -206,7 +206,13 @@ private fun PrepareRoomVerification(name: String, trusted: Boolean, dismiss: () 
     }
 }
 
-@Composable internal fun RoomPeerActions(peer: GroupMember, view: RoomTrustView, controller: CallController, close: () -> Unit) {
+@Composable internal fun RoomPeerActions(
+    peer: GroupMember,
+    view: RoomTrustView,
+    controller: CallController,
+    close: () -> Unit,
+    containerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.surfaceContainerLow,
+) {
     val trusted = peer.identity in view.trusted
     val friend = peer.identity in view.friends
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -222,8 +228,8 @@ private fun PrepareRoomVerification(name: String, trusted: Boolean, dismiss: () 
                 }
             }
         }
-        PeerFingerprints(peer)
-        SettingsGroup {
+        PeerFingerprints(peer, containerColor = containerColor)
+        SettingsGroup(containerColor = containerColor) {
             SettingsDisclosure(R.drawable.ic_person_add, stringResource(R.string.member_friendship),
                 stringResource(if (friend) R.string.member_is_friend else R.string.members)) {
                 if (friend) SettingsDescription(stringResource(R.string.identity_friend_added))
@@ -236,11 +242,14 @@ private fun PrepareRoomVerification(name: String, trusted: Boolean, dismiss: () 
     }
 }
 
-@Composable private fun PeerFingerprints(peer: GroupMember) {
+@Composable private fun PeerFingerprints(
+    peer: GroupMember,
+    containerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.surfaceContainerLow,
+) {
     val device = peer.binding?.device ?: return
     val fingerprint = remember(device.leaf) { sha256(device.leaf.base64Bytes(32)).toHexString() }
     key(peer.identity, device.leaf) {
-        SettingsGroup {
+        SettingsGroup(containerColor = containerColor) {
             SettingsDisclosure(R.drawable.ic_key, stringResource(R.string.verification_fingerprints),
                 fingerprint.take(8) + "…" + fingerprint.takeLast(8)) {
                 Text(stringResource(R.string.peer_account_id), style = MaterialTheme.typography.labelLarge)

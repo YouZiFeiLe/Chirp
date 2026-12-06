@@ -22,7 +22,7 @@ public sealed partial class MainPage
         chooser.IsPrimaryButtonEnabled = false;
         entry.TextChanged += (_, _) => chooser.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(entry.Text);
         chooser.SecondaryButtonText = T("导入二维码图片", "Open QR image");
-        panel.Children.Insert(1, ActionButton(T("用摄像头扫描", "Scan with camera"), () => { camera = true; chooser.Hide(); return Task.CompletedTask; }));
+        panel.Children.Insert(1, ActionButton(T("用摄像头扫描", "Scan with camera"), () => { camera = true; chooser.Hide(); return Task.CompletedTask; }, glyph: "\uE722"));
         var action = await chooser.ShowAsync();
         if (camera)
         {
@@ -37,7 +37,14 @@ public sealed partial class MainPage
             using var video = MediaSource.CreateFromMediaFrameSource(source);
             using var player = new MediaPlayer { Source = video, AutoPlay = true };
             var preview = new MediaPlayerElement { AreTransportControlsEnabled = false, Height = 240 }; preview.SetMediaPlayer(player);
-            var reader = Dialogs.Box(XamlRoot, title, Stack(preview, Secondary(L("请扫描您本人新设备当前显示的 Chirp 设备授权二维码。扫描后仍需核对安全码并确认批准。"))), T("取消", "Cancel"), T("手动读取", "Read manually"));
+            var previewFrame = new Microsoft.UI.Xaml.Controls.Border
+            {
+                CornerRadius = new Microsoft.UI.Xaml.CornerRadius(8),
+                BorderBrush = ThemeBrush("EdgeBrush"),
+                BorderThickness = new Microsoft.UI.Xaml.Thickness(1),
+                Child = preview
+            };
+            var reader = Dialogs.Box(XamlRoot, title, Stack(previewFrame, Secondary(L("请扫描您本人新设备当前显示的 Chirp 设备授权二维码。扫描后仍需核对安全码并确认批准。"))), T("取消", "Cancel"), T("手动读取", "Read manually"));
             using var stop = new CancellationTokenSource();
             string? scanned = null;
             reader.Closing += (_, _) => stop.Cancel();

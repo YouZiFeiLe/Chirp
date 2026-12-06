@@ -19,6 +19,7 @@ import cn.youzifeile.chirp.data.MAX_ATTACHMENT
 import cn.youzifeile.chirp.data.MAX_PREVIEW_IMAGE_BYTES
 import cn.youzifeile.chirp.data.NETWORK_CHUNK
 import cn.youzifeile.chirp.data.RemoteAttachment
+import cn.youzifeile.chirp.data.DeliveryReport
 import cn.youzifeile.chirp.data.SessionRepository
 import cn.youzifeile.chirp.data.base64
 import cn.youzifeile.chirp.data.randomBytes
@@ -55,7 +56,7 @@ import kotlinx.coroutines.sync.withLock
 
 internal enum class TransferPhase { Waiting, AwaitingUpload, Sending, Receiving, Verifying, Paused, Retryable, Available, Cancelling, Cancelled, Expired, Failed }
 internal data class TransferState(val phase: TransferPhase, val progress: Int = 0, val outgoing: Boolean = false,
-    val remote: String? = null) {
+    val remote: String? = null, val delivery: DeliveryReport? = null) {
     val busy get() = phase in setOf(TransferPhase.AwaitingUpload, TransferPhase.Sending, TransferPhase.Receiving, TransferPhase.Verifying)
 }
 
@@ -127,6 +128,10 @@ internal class RoomAttachments private constructor(
                     }
                 } catch (e: IOException) {
                     if (closed) return@launch
+                    // A disconnected catalog cannot confirm that a previous
+                    // audience summary is still visible to this entry.
+                    for (item in items.values) item.state = item.state.copy(delivery = null)
+                    refresh()
                     if (e is ChirpException && (e.status in setOf(401, 403) || e.code == "ADMISSION_EXPIRED" ||
                         (e.status == 404 && e.code == "ATTACHMENT_UNAVAILABLE"))) {
                         authorizationEnded = true
@@ -150,6 +155,11 @@ internal class RoomAttachments private constructor(
         try {
             for (item in items.values) {
                 val remote = snapshot.files[item.info.id]
+                if (item.info.sender == entry.identity) {
+                    val report = remote?.takeIf { it.supersedes(item.lastRemote) &&
+                        it.digest == item.info.digest && it.size == item.info.cipherSize }?.delivery
+                    item.state = item.state.copy(delivery = report)
+                }
                 if (remote != null) {
                     item.seenInCatalog = true
                     applyRemote(item, remote, fromCatalog = true)
@@ -174,6 +184,9 @@ internal class RoomAttachments private constructor(
         if (closed || item.discarded || !remote.supersedes(item.lastRemote)) return
         remote.verifyInfo(item.info)
         item.lastRemote = remote
+        if (item.state.delivery?.let { it.revision < remote.revision } == true) {
+            item.state = item.state.copy(delivery = null)
+        }
         if (fromCatalog || item.state.remote != "removed" || remote.state in setOf("cancelled", "expired", "delivered")) {
             item.state = item.state.copy(remote = remote.state)
         }
@@ -193,6 +206,24 @@ internal class RoomAttachments private constructor(
         if (closed || media === current) return
         media = current
         if (current != null) scheduleReceive()
+    }
+
+    suspend fun delivery(id: String, revision: ULong): DeliveryReport? {
+        val item = items[id] ?: return null
+        fun current() = !closed && items[id] === item && item.info.sender == entry.identity &&
+            item.state.delivery?.revision == revision
+        if (!current()) return null
+        val report = try { transport.delivery(item.info) } catch (e: ChirpException) {
+            if (e.status !in setOf(401, 403, 404, 410) && e.code !in setOf(
+                    "ADMISSION_EXPIRED", "ADMISSION_CHANGED", "ATTACHMENT_EXPIRED", "ATTACHMENT_UNAVAILABLE")) throw e
+            null
+        }
+        if (!current()) return null
+        if (report == null) {
+            item.state = item.state.copy(delivery = null)
+            refresh()
+        }
+        return report?.takeIf { it.revision >= revision }
     }
 
     fun accept(descriptor: AttachmentDescriptor): Boolean {
@@ -215,6 +246,7 @@ internal class RoomAttachments private constructor(
 
     suspend fun send(uri: Uri, current: AttachmentAccess, announce: suspend (AttachmentDescriptor) -> Unit) {
         checkAvailable()
+        val checkWindow = transport.newWorkGuard()
         verify(preparation?.isActive != true && items.values.none { it.uploadJob?.isActive == true } &&
             items.values.count { it.info.sender == entry.identity && !it.discarded && it.state.phase != TransferPhase.Available } < 16,
             "ATTACHMENT_BUSY")
@@ -262,6 +294,7 @@ internal class RoomAttachments private constructor(
                         fresh.info = fresh.info.copy(hasThumbnail = true)
                     } finally { bytes.fill(0) }
                 }
+                checkWindow()
                 // Cancellation or an uncertain POST may still leave a reservation. Always attempt cancel.
                 reserved = true
                 reserveAndAnnounce(fresh, current, permit)

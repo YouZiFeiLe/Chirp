@@ -11,7 +11,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
 var memberPattern = regexp.MustCompile("^member_[A-Za-z0-9_-]{1,57}$")
@@ -40,6 +42,62 @@ func validRoomPresence(r room.Overview) bool {
 		seen[participant.ID] = true
 	}
 	return true
+}
+
+type directoryState struct {
+	ServerTime  int64            `json:"server_time"`
+	Maintenance *directoryWindow `json:"maintenance"`
+	Server      string           `json:"server_id"`
+	Revision    uint64           `json:"revision"`
+	Rooms       []room.Overview  `json:"rooms"`
+	Members     []wireProfile    `json:"members"`
+}
+
+func (s *directoryState) knownEmpty(id string) bool {
+	if s == nil {
+		return false
+	}
+	for _, target := range s.Rooms {
+		if target.RoomID == id {
+			return target.MediaStatus == "available" && target.Participants != nil && len(target.Participants) == 0
+		}
+	}
+	return false
+}
+
+func (e *engine) readDirectory(ctx context.Context) (*directoryState, error) {
+	var s directoryState
+	if err := e.api(ctx, "GET", "v1/state", nil, &s); err != nil {
+		return nil, err
+	}
+	if !e.acceptWindow(s.Maintenance, s.Server, s.ServerTime) {
+		return nil, invalid
+	}
+	if s.Server == "" || len(s.Server) > 128 || s.Revision == 0 || s.Server == e.directoryServer && s.Revision < e.directoryRev || len(s.Rooms) == 0 || s.Rooms[0].RoomID != e.conn.defaultRoom || s.Members == nil {
+		return nil, invalid
+	}
+	seen := map[string]bool{}
+	for i, r := range s.Rooms {
+		if !store.ValidRoomID(r.RoomID) || !validName(r.DisplayName) || strings.TrimSpace(r.Description) == "" ||
+			seen[r.RoomID] || r.KeyProtocol != identity.Protocol || r.IsDefault != (i == 0) || r.MaxParticipants != 0 || !validRoomPresence(r) {
+			return nil, invalid
+		}
+		seen[r.RoomID] = true
+	}
+	seen = map[string]bool{}
+	for _, p := range s.Members {
+		if seen[p.ID] {
+			return nil, invalid
+		}
+		seen[p.ID] = true
+	}
+	e.directoryRev = s.Revision
+	e.directoryServer = s.Server
+	e.maintenance = s.Maintenance.MaintenanceWindow
+	if scope := e.fileScope.Load(); e.maintenance.Active && scope != nil {
+		scope.blockUnreserved()
+	}
+	return &s, nil
 }
 
 func trustedFriendName(friends []friend, id, root string) string {

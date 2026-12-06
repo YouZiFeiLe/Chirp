@@ -33,7 +33,8 @@ class AttachmentPreviewTest {
         compose.onNodeWithText(context.getString(R.string.attachment_preview_failed)).assertIsDisplayed()
         compose.runOnIdle { state.value = ready.copy(attachments = mapOf(image.id to TransferState(TransferPhase.Expired))) }
         compose.onNodeWithText(export).assertDoesNotExist()
-        compose.onNodeWithText(context.getString(R.string.file_expired)).assertIsDisplayed()
+        val size = android.text.format.Formatter.formatFileSize(context, image.size)
+        compose.onNodeWithText("$size · ${context.getString(R.string.file_expired)}").assertIsDisplayed()
         compose.onNodeWithContentDescription(attach).assertIsEnabled()
 
         compose.runOnIdle { state.value = ready }

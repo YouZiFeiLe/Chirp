@@ -2,6 +2,33 @@ package config
 
 import "testing"
 
+func TestLiveKitMetricsConfiguration(t *testing.T) {
+	setDatabaseEnv(t)
+	t.Setenv("LIVEKIT_API_KEY", "test")
+	t.Setenv("LIVEKIT_API_SECRET", "test-only-credential-of-sufficient-length")
+	for _, tc := range []struct {
+		name, url string
+		valid     bool
+	}{
+		{"disabled", "", true}, {"compose", "http://livekit:6789/metrics", true},
+		{"local", "http://127.0.0.1:6789/metrics", true},
+		{"public plaintext", "http://example.org/metrics", false},
+		{"credentials", "https://user:secret@example.org/metrics", false},
+		{"query", "https://example.org/metrics?token=x", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LIVEKIT_METRICS_URL", tc.url)
+			cfg, err := Load()
+			if err != nil || cfg.LiveKitMetricsURL != tc.url {
+				t.Fatal("load metrics URL", err)
+			}
+			if err := cfg.ValidateServer(); (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPublicPasskeyOrigin(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
 		{"https://keys.example.test", "https://keys.example.test"},

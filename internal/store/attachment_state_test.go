@@ -156,7 +156,7 @@ func TestAttachmentReconciliationAndTerminalRetention(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	owner, _ := addTestMember(t, s, "owner")
-	peer, _ := addTestMember(t, s, "peer")
+	peer, token := addTestMember(t, s, "peer")
 	a, _ := s.JoinRoom(ctx, owner, "friends", 1, 0)
 	b, _ := s.JoinRoom(ctx, peer, "friends", 1, 0)
 	create := func(digit string) Attachment {
@@ -211,18 +211,18 @@ func TestAttachmentReconciliationAndTerminalRetention(t *testing.T) {
 			t.Fatal("recipient cannot observe terminal state", got, expected, err)
 		}
 	}
-	ids, err := s.ReapAttachments(ctx)
-	if err != nil || len(ids) != 0 {
-		t.Fatal("tombstones removed too early", ids, err)
+	rooms, err := s.ReapAttachments(ctx)
+	if err != nil || len(rooms) != 0 {
+		t.Fatal("tombstones removed too early", rooms, err)
 	}
 	if _, err = s.db.ExecContext(ctx, "UPDATE room_attachments SET terminal_at=? WHERE state IN ('cancelled','expired')", time.Now().Add(-6*time.Minute).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	ids, err = s.ReapAttachments(ctx)
-	if err != nil || len(ids) != 3 {
-		t.Fatal(ids, err)
+	rooms, err = s.ReapAttachments(ctx)
+	if err != nil || len(rooms) != 3 {
+		t.Fatal(rooms, err)
 	}
-	remaining, err := s.Attachments(ctx, peer, "friends", b.EntryID)
+	remaining, err := s.AttachmentCatalog(ctx, token, peer, "friends", b.EntryID, "")
 	if err != nil || len(remaining) != 1 || remaining[0].ID != complete.ID {
 		t.Fatal(remaining, err)
 	}

@@ -11,12 +11,16 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import androidx.lifecycle.viewmodel.compose.viewModel
+import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.ClientFailure
 import cn.youzifeile.chirp.data.ClockReading
 import cn.youzifeile.chirp.data.ClockStatus
 import cn.youzifeile.chirp.data.ServerConnection
+import cn.youzifeile.chirp.data.SetupStep
 import cn.youzifeile.chirp.data.path
+import cn.youzifeile.chirp.media.CallState
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -65,7 +69,7 @@ class LoginScreenTest {
                     onConfirm = { address ->
                         assertEquals(entered, address)
                         state = state.copy(connection = connection)
-                    }, onLogin = {}, onCancel = {}, onRegister = {}, onLocalPermission = {}, onSettings = {}, onRetryClock = {})
+                    }, onLogin = {}, onCancel = {}, onRegister = {}, onLocalPermission = {}, onSettings = {}, onRetryClock = {}, onRetryLogin = {})
             }
         }
 
@@ -78,6 +82,58 @@ class LoginScreenTest {
         field.performImeAction()
         field.assertTextContains(entered)
         compose.onNodeWithText(compose.activity.getString(R.string.server_verified)).assertExists()
+    }
+
+    @Test fun knownDeviceStaysOnLoginRouteWhileVerifyingAndAfterConnectionLoss() {
+        val activity = compose.activity
+        val origin = "https://example.test/".toHttpUrl()
+        val connection = ServerConnection(origin, origin, origin, null, origin, origin, origin, origin, "main", null)
+        var state by mutableStateOf(MainState(address = origin.toString(), connection = connection,
+            checking = false, clock = ClockReading(ClockStatus.Ready), authorizing = true))
+        compose.setContent {
+            val model = viewModel { MainViewModel(activity.application as ChirpApplication, restoreOnStart = false) }
+            ChirpTheme { ChirpApp(activity, state, CallState(), model) }
+        }
+        fun node(id: Int) = compose.onNodeWithText(activity.getString(id))
+        node(R.string.passkey_waiting).assertExists()
+        compose.runOnIdle { state = state.copy(setupStep = SetupStep.Activate, completingLogin = true) }
+        node(R.string.finishing_login).assertExists()
+        node(R.string.identity_setup).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(authorizing = false, error = ClientFailure("CLIENT_NETWORK_FAILURE")) }
+        node(R.string.pairing_retry_login).performScrollTo().assertIsDisplayed()
+        node(R.string.identity_setup).assertDoesNotExist()
+    }
+
+    @Test fun returningDeviceFinishesInlineAndOnlyOffersRetryAfterFailure() {
+        val origin = "https://example.test/".toHttpUrl()
+        val connection = ServerConnection(origin, origin, origin, origin.path("register"),
+            origin, origin, origin, origin, "main", null)
+        var state by mutableStateOf(MainState(address = origin.toString(), connection = connection,
+            checking = false, clock = ClockReading(ClockStatus.Ready), authorizing = true,
+            setupStep = SetupStep.Activate, completingLogin = true))
+        var retries = 0
+        var cancels = 0
+        compose.setContent {
+            ChirpTheme {
+                LoginScreen(state, onAddressChange = {}, onConfirm = {}, onLogin = { error("Unexpected new login") },
+                    onCancel = { cancels++ }, onRegister = {}, onLocalPermission = {}, onSettings = {}, onRetryClock = {},
+                    onRetryLogin = { retries++; state = state.copy(checking = true, error = null) })
+            }
+        }
+        fun node(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
+        node(R.string.finishing_login).performScrollTo().assertIsDisplayed()
+        node(R.string.passkey_waiting).assertDoesNotExist()
+        node(R.string.pairing_retry_login).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(authorizing = false, error = ClientFailure("CLIENT_NETWORK_FAILURE")) }
+        node(R.string.register).assertDoesNotExist()
+        node(R.string.passkey).assertDoesNotExist()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.server_address)).assertIsNotEnabled()
+        node(R.string.pairing_retry_login).performScrollTo().performClick()
+        node(R.string.finishing_login).assertExists()
+        node(R.string.pairing_retry_login).assertDoesNotExist()
+        node(R.string.server_checking).assertDoesNotExist()
+        node(R.string.cancel).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(1, retries); assertEquals(1, cancels) }
     }
 
     @Test fun registrationButtonFollowsTheConfirmedServerWithoutBrowserInstructions() {
@@ -93,7 +149,7 @@ class LoginScreenTest {
                 LoginScreen(MainState(address = origin.toString(), connection = connection,
                     checking = openingRegistration, openingRegistration = openingRegistration, clock = clock),
                     onAddressChange = {}, onConfirm = {}, onLogin = { logins.add(it) }, onCancel = {},
-                    onRegister = { registerClicks++ }, onLocalPermission = {}, onSettings = {}, onRetryClock = {})
+                    onRegister = { registerClicks++ }, onLocalPermission = {}, onSettings = {}, onRetryClock = {}, onRetryLogin = {})
             }
         }
         fun node(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
@@ -121,9 +177,12 @@ class LoginScreenTest {
         val scanBounds = scan.getUnclippedBoundsInRoot()
         val registerBounds = register.getUnclippedBoundsInRoot()
         assertTrue(loginBounds.bottom <= scanBounds.top)
-        assertEquals(scanBounds.top, registerBounds.top)
-        assertTrue(scanBounds.right < registerBounds.left)
-        assertTrue(loginBounds.width > scanBounds.width && loginBounds.width > registerBounds.width)
+        assertEquals(loginBounds.left.value, scanBounds.left.value, 1f)
+        assertEquals(loginBounds.width.value, scanBounds.width.value, 1f)
+        assertTrue(scanBounds.bottom <= registerBounds.top)
+        assertTrue(loginBounds.width > registerBounds.width)
+        assertEquals((loginBounds.left.value + loginBounds.right.value) / 2f,
+            (registerBounds.left.value + registerBounds.right.value) / 2f, 1f)
         assertTrue(scanBounds.height >= 48.dp && registerBounds.height >= 48.dp)
         val directory = File(compose.activity.getExternalFilesDir(null), "ui-checks").apply { mkdirs() }
         File(directory, "login-actions.png").outputStream().use { output ->

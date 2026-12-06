@@ -49,6 +49,7 @@ func (h *roomHub) smoothRotationLocked(now time.Time) {
 	}
 	r := h.rotation
 	if !now.Before(r.deadline) {
+		h.totals.rotationTimeouts.Add(1)
 		h.restartLocked(now, "rotation_timeout")
 		return
 	}
@@ -64,7 +65,7 @@ func (h *roomHub) rotationSnapshotLocked(identity string) *RotationSnapshot {
 	if r == nil {
 		return nil
 	}
-	s := &RotationSnapshot{Epoch: r.epoch, Phase: r.phase, Confirmation: r.confirmation, Members: []Member{}}
+	s := &RotationSnapshot{Epoch: r.epoch, Phase: r.phase, Confirmation: r.confirmation, Members: make([]Member, 0, len(h.members))}
 	// Reuse the canonical admission ordering of the ordinary snapshot.
 	for _, p := range h.members {
 		m := p.Member
@@ -139,6 +140,7 @@ func (h *roomHub) applyRotationLocked(identity string, request Request, now time
 			h.readyAt = now
 			h.lastRotationAt = now
 			h.updateReason = "scheduled_rotation"
+			h.totals.rotationsCompleted.Add(1)
 			h.logState("rotation_completed")
 		}
 	default:

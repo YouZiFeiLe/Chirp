@@ -11,6 +11,18 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
+// SetAndroidTestPolicy admits the Android interoperability test build even
+// when new production databases require a later release.
+func SetAndroidTestPolicy(ctx context.Context, db *store.Store) error {
+	const version, build = "2026.12.4", 5
+	_, err := db.UpdateClientVersionPolicy(ctx, store.ClientVersionPolicy{
+		Platform:       store.AndroidClientPlatform,
+		MinimumVersion: version, MinimumBuild: build,
+		LatestVersion: version, LatestBuild: build,
+	})
+	return err
+}
+
 func Latest(ctx context.Context, db *store.Store, platform string) (store.ClientIdentity, error) {
 	policies, err := db.ClientVersionPolicies(ctx)
 	if err != nil {

@@ -11,6 +11,10 @@ port: 7880
 bind_addresses:
   - "0.0.0.0"
 
+# 仅供 Compose 网络内的 app 采集通话质量。不要发布此端口或配置公网反向代理。
+prometheus:
+  port: 6789
+
 rtc:
   # 语音统一使用 UDP 7882，可直接保留；在服务器防火墙/云安全组放行 UDP 7882。
   # 客户端直接连接自有 LiveKit 的该端口；不经 Nginx 的 HTTP 反代。
@@ -52,7 +56,7 @@ turn:
 # 容器内回调。deploy/compose.yaml 通过 LIVEKIT_WEBHOOK_API_KEY 选择签名密钥。
 webhook:
   filter_params:
-    include_events: [room_started, room_finished, participant_joined, participant_left]
+    include_events: [room_started, room_finished, participant_joined, participant_left, participant_connection_aborted]
   urls:
     - http://app:18115/internal/livekit/webhook
 

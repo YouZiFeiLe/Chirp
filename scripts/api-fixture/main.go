@@ -146,6 +146,34 @@ func publishAndWait(ctx context.Context, result map[string]any) {
 	<-ctx.Done()
 }
 
+// Only the opt-in loopback fixture exposes this random control URL. Keep the
+// administrator session inside the fixture and exercise the real write checks.
+func maintenanceControl(ctx context.Context, db *store.Store) (string, http.HandlerFunc) {
+	account := store.PasskeyAccount{ID: store.NewPasskeyID(), Nickname: "FixtureAdmin", CredentialID: []byte(rand.Text()), CredentialJSON: []byte("{}")}
+	registration := must(db.RegisterPasskey(ctx, account))
+	must(db.BootstrapAdministrator(ctx, registration.RequestID))
+	var token [32]byte
+	must(rand.Read(token[:]))
+	session := base64.RawURLEncoding.EncodeToString(token[:])
+	must(db.FinishPasskeyLogin(ctx, account, account.CredentialJSON, session, time.Now().Add(time.Hour)))
+	return "test/maintenance/" + rand.Text(), func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Revision int64 `json:"revision"`
+			Minutes  int   `json:"minutes"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&request) != nil {
+			http.Error(w, "invalid maintenance request", http.StatusBadRequest)
+			return
+		}
+		window, err := db.SetMaintenance(r.Context(), session, request.Revision, request.Minutes)
+		if err != nil {
+			http.Error(w, "maintenance update failed", http.StatusConflict)
+			return
+		}
+		httpresponse.JSON(w, http.StatusOK, window)
+	}
+}
+
 // Password admission needs a single macOS login with no other active participants.
 func serveAdmission(ctx context.Context, db *store.Store, issuer room.Issuer, logger *slog.Logger) {
 	account := registeredAccount(ctx, db, "Admission")
@@ -180,6 +208,9 @@ func main() {
 		panic(err)
 	}
 	defer db.Close()
+	if err := testclient.SetAndroidTestPolicy(ctx, db); err != nil {
+		panic(err)
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	issuer := room.Issuer{APIKey: "fixture", APISecret: strings.Repeat("s", 32), TTL: 5 * time.Minute}
 	if os.Getenv("CHIRP_FIXTURE_ADMISSION") == "1" {
@@ -305,7 +336,16 @@ func main() {
 	go groups.Monitor(ctx)
 	account := registeredAccount(ctx, db, "identityprobe")
 	health := httpresponse.Health(db, &logging.FailureTracker{Logger: logger, Event: "database.health"})
+	var maintenancePath string
+	var maintenance http.HandlerFunc
+	if os.Getenv("CHIRP_FIXTURE_FEEDBACK") == "1" {
+		maintenancePath, maintenance = maintenanceControl(ctx, db)
+	}
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if maintenance != nil && r.URL.Path == "/"+maintenancePath {
+			maintenance(w, r)
+			return
+		}
 		if guest != nil && strings.HasPrefix(r.URL.Path, "/test/microphone/") {
 			microphoneSteps.ServeHTTP(w, r)
 			return
@@ -356,6 +396,9 @@ func main() {
 	recovery, _ := approvedDeviceRequest(ctx, db, account)
 	result := map[string]any{"url": origin, "clients": clients, "departure_clients": departureClients, "authorization_key": base64.StdEncoding.EncodeToString(public),
 		"setup_request": probe.RequestID, "pairing_request": paired.RequestID, "recovery_request": recovery.RequestID, "setup_verifier": verifier}
+	if maintenance != nil {
+		result["maintenance_path"] = maintenancePath
+	}
 	if flow != nil {
 		result["production_flow"] = flow
 		result["production_peer"] = peer
@@ -501,6 +544,10 @@ func (f *faultTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(captured.Code)
 		_, _ = w.Write(captured.Body.Bytes())
+		return
+	case "queue_full":
+		w.Header().Set("Retry-After", "1")
+		httpresponse.Error(w, http.StatusTooManyRequests, "JOIN_QUEUE_FULL", "fixture queue full")
 		return
 	case "busy":
 		w.Header().Set("Retry-After", "1")

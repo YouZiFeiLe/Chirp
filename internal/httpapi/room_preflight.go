@@ -137,6 +137,15 @@ func (s *Server) preflight(w http.ResponseWriter, r *http.Request, m store.Membe
 		s.roomError(w, r, store.ErrAdmissionChanged)
 		return
 	}
+	window, err := s.store.Maintenance(r.Context())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if window.Active {
+		maintenanceError(w)
+		return
+	}
 	logging.Annotate(r.Context(), "room_id", roomID, "join_sequence", request.Sequence)
 	key := m.ID + "/" + roomID
 	if delay := s.passwordAttempts.begin(key, time.Now()); delay > 0 {

@@ -22,6 +22,7 @@ final class ChirpVoiceKeys: @unchecked Sendable {
     private final class Epoch {
         let key: SymmetricKey
         var seen: Set<Nonce> = []
+        var lastAuthenticatedNS: UInt64?
         init(_ key: SymmetricKey) { self.key = key }
     }
 
@@ -87,6 +88,15 @@ final class ChirpVoiceKeys: @unchecked Sendable {
         return slots[identity]?.values.contains(where: { $0.active && ($0.withinGrace?() ?? true) }) == true
     }
 
+    func lastAuthenticatedNS(for identity: String) -> UInt64? {
+        lock.withLock {
+            slots[identity]?.values.compactMap { slot -> UInt64? in
+                guard slot.active, slot.withinGrace?() ?? true else { return nil }
+                return slot.epoch.lastAuthenticatedNS
+            }.max()
+        }
+    }
+
     // Called under lock so slot reuse cannot be mistaken for the original key.
     private func activeEpoch(_ identity: String, _ index: Int32) -> Epoch? {
         guard let slot = slots[identity]?[index], slot.active, slot.withinGrace?() ?? true else { return nil }
@@ -121,6 +131,7 @@ final class ChirpVoiceKeys: @unchecked Sendable {
         // Enough for 120 s of 2.5 ms Opus frames. Never evict a nonce while its key is accepted.
         guard epoch.seen.count < 65_536 else { return .inactive }
         epoch.seen.insert(nonce)
+        epoch.lastAuthenticatedNS = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         if let elapsed, generation == timingGeneration {
             timing.frames &+= 1
             timing.totalNS &+= elapsed
@@ -131,6 +142,10 @@ final class ChirpVoiceKeys: @unchecked Sendable {
 }
 
 extension BaseKeyProvider {
+    @nonobjc public func chirpLastAuthenticatedVoiceNS(for identity: String) -> UInt64? {
+        chirpVoice?.lastAuthenticatedNS(for: identity)
+    }
+
     @nonobjc public func chirpTakeVoiceDecryptionTiming(generation: UInt64) -> (frames: UInt64, totalNS: UInt64, maxNS: UInt64)? {
         chirpVoice?.takeTiming(generation: generation)
     }

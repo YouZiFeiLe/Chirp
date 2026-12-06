@@ -19,6 +19,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
 
@@ -43,7 +44,8 @@ func TestLiveKitWebhookAuthenticatesBodyAndRechecksCurrentEntry(t *testing.T) {
 	}
 	const key, secret = "webhook-test", "isolated-signing-credential-for-webhook-test"
 	media := &sessionTestMedia{}
-	handler := LiveKitWebhook(db, media, room.NewDirectory(media, nil, slog.Default()), key, secret, slog.Default())
+	quality := telemetry.NewLiveKit("enabled")
+	handler := LiveKitWebhook(db, media, room.NewDirectory(media, nil, slog.Default()), key, secret, slog.Default(), quality)
 	payload := func(kind, roomID, id string) []byte {
 		t.Helper()
 		body, err := json.Marshal(map[string]any{"event": kind, "room": map[string]string{"name": roomID}, "participant": map[string]string{"identity": id}})
@@ -75,6 +77,19 @@ func TestLiveKitWebhookAuthenticatesBodyAndRechecksCurrentEntry(t *testing.T) {
 	stale := payload(webhook.EventParticipantJoined, old.RoomID, old.Identity())
 	valid := payload(webhook.EventParticipantJoined, current.RoomID, current.Identity())
 	watch := db.Changes().State()
+	aborted := []byte(`{"event":"participant_connection_aborted","id":"attempt-1","room":{"name":"` + current.RoomID + `"}}`)
+	other := []byte(`{"event":"participant_connection_aborted","id":"attempt-2","room":{"name":"another-application"}}`)
+	post(aborted, "", webhook.ContentType, 401)
+	post(other, sign(other, key, secret), webhook.ContentType, 204)
+	if quality.Stats(time.Now()).LastEvent != 0 {
+		t.Fatal("unverified or foreign webhook affected metrics")
+	}
+	for range 2 {
+		post(aborted, sign(aborted, key, secret), webhook.ContentType, 204)
+	}
+	if events := quality.Stats(time.Now()).Short.Events; events == nil || events.Aborted != 1 {
+		t.Fatal(events)
+	}
 	post(stale, "", webhook.ContentType, 401)
 	post(stale, sign(stale, key, "another-test-secret"), webhook.ContentType, 401)
 	post(stale, sign(stale, "unknown-key", secret), webhook.ContentType, 401)
@@ -105,6 +120,27 @@ func TestLiveKitWebhookAuthenticatesBodyAndRechecksCurrentEntry(t *testing.T) {
 	}
 	if ok, err := db.AdmissionAllowed(ctx, current.RoomID, current.Identity()); err != nil || !ok {
 		t.Fatal("webhook changed SQLite authority", err)
+	}
+	now := time.Now().Unix()
+	for _, item := range []struct {
+		kind, identity, sid, reason string
+		at                          int64
+	}{
+		{webhook.EventParticipantLeft, old.Identity(), "PA_old", "CONNECTION_TIMEOUT", now - 12},
+		{webhook.EventParticipantJoined, current.Identity(), "PA_new", "UNKNOWN_REASON", now},
+	} {
+		body, err := json.Marshal(map[string]any{
+			"event": item.kind, "id": item.sid, "createdAt": item.at,
+			"room":        map[string]string{"name": current.RoomID},
+			"participant": map[string]string{"identity": item.identity, "sid": item.sid, "disconnectReason": item.reason},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		post(body, sign(body, key, secret), webhook.ContentType, 204)
+	}
+	if events := quality.Stats(time.Now()).Short.Events; events.Rejoined != 1 || events.LastGap != 12 {
+		t.Fatal("rejoin across fresh admission was lost", events)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

@@ -5,6 +5,7 @@ import SwiftUI
 struct IOSRoomView: View {
     @Environment(\.locale) private var locale
     @Environment(\.roomIdentity) private var roomIdentity
+    @Environment(\.roomNeedsVerification) private var needsVerification
     @ObservedObject var call: CallController
     @ObservedObject var directory: RoomDirectory
     let roomID: String
@@ -30,7 +31,8 @@ struct IOSRoomView: View {
                 .accessibilityIdentifier("room-content-picker")
             }
             if chatAvailable && section == .chat {
-                identityStatus.padding(.horizontal, 24).padding(.bottom, 12)
+                identityStatus.padding(.horizontal, 24).padding(.bottom, 10)
+                Divider().overlay(ChirpTheme.border.opacity(0.65))
                 RoomChatPanel(call: call)
             } else {
                 roomContent
@@ -41,6 +43,7 @@ struct IOSRoomView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { DiagnosticsButton(call: call).labelStyle(.iconOnly) }
             ToolbarItem(placement: .topBarTrailing) {
                 Button(action: showAudioSettings) { MessageLabel("声音设置", systemImage: "slider.horizontal.3") }
                     .labelStyle(.iconOnly)
@@ -63,7 +66,33 @@ struct IOSRoomView: View {
     @ViewBuilder
     private var identityStatus: some View {
         if isCurrent, call.audioInterruption == nil, let roomIdentity, roomIdentity.trust != .pending {
-            RoomIdentityStatusCard(trust: roomIdentity.trust)
+            if roomIdentity.trust == .trusted || roomIdentity.trust == .solo {
+                HStack(spacing: 8) {
+                    Image(systemName: roomIdentity.trust == .trusted ? "checkmark.shield.fill" : "person.wave.2")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChirpTheme.accent)
+                        .accessibilityHidden(true)
+                    MessageText(roomIdentity.trust == .trusted ? "可信加密语音" : "等朋友加入")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChirpTheme.ink)
+                    Spacer(minLength: 4)
+                    MessageText("端到端加密已就绪")
+                        .font(.caption2)
+                        .foregroundStyle(ChirpTheme.secondary)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(ChirpTheme.surfaceSubtle.opacity(0.85), in: .capsule)
+                .overlay {
+                    Capsule()
+                        .strokeBorder(ChirpTheme.border.opacity(0.6), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("room-identity-state")
+            } else {
+                RoomIdentityStatusCard(trust: roomIdentity.trust)
+            }
         }
     }
 
@@ -91,7 +120,21 @@ struct IOSRoomView: View {
                 CallControlsView(call: call, room: room)
             }
             .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 16)
-            .background(.bar)
+            .background {
+                let baseCanvas = needsVerification ? ChirpTheme.roomVerificationCanvas : ChirpTheme.canvas
+                ZStack(alignment: .top) {
+                    Rectangle().fill(.ultraThinMaterial)
+                    LinearGradient(
+                        colors: [baseCanvas.opacity(0.74), baseCanvas.opacity(0.94)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    Rectangle()
+                        .fill(ChirpTheme.border.opacity(0.55))
+                        .frame(height: 0.5)
+                }
+                .ignoresSafeArea(edges: .bottom)
+            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("room-call-controls")
         }

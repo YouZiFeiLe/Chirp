@@ -8,11 +8,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpstream"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
@@ -21,9 +21,11 @@ import (
 
 type attachmentResponse struct {
 	store.Attachment
-	Protocol   int      `json:"protocol_version"`
-	ChunkBytes int64    `json:"chunk_bytes"`
-	Digests    []string `json:"chunk_sha256,omitempty"`
+	Protocol   int                    `json:"protocol_version"`
+	ChunkBytes int64                  `json:"chunk_bytes"`
+	Digests    []string               `json:"chunk_sha256,omitempty"`
+	Delivery   *store.DeliverySummary `json:"delivery,omitempty"`
+	ServerCopy string                 `json:"server_copy,omitempty"`
 }
 type attachmentRevision struct {
 	revision uint64
@@ -108,14 +110,13 @@ func (f *attachmentFeed) notify(room string) {
 	close(r.changed)
 	r.changed = make(chan struct{})
 }
-func (f *attachmentFeed) notifyAll() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.floor++
-	for _, r := range f.rooms {
-		r.revision++
-		close(r.changed)
-		r.changed = make(chan struct{})
+func (f *attachmentFeed) notifyRooms(rooms []string) {
+	seen := make(map[string]bool, len(rooms))
+	for _, room := range rooms {
+		if !seen[room] {
+			f.notify(room)
+			seen[room] = true
+		}
 	}
 }
 func (f *attachmentFeed) registerLocked(identity string) (<-chan struct{}, func()) {
@@ -163,26 +164,29 @@ func (f *AttachmentStorage) connect(ctx context.Context, identity string) (<-cha
 	}
 	stop, unregister := f.feed.registerLocked(identity)
 	f.feed.mu.Unlock()
-	if err := f.applyDeliveryChanges(changed); err != nil {
+	if err := f.applyDeliveryChanges(ctx, changed); err != nil {
 		unregister()
 		return nil, nil, err
 	}
 	return stop, unregister, nil
 }
 
-func (f *AttachmentStorage) applyDeliveryChanges(changed []store.Attachment) error {
+func (f *AttachmentStorage) applyDeliveryChanges(ctx context.Context, changed []store.Attachment) error {
+	rooms := make([]string, 0, len(changed))
 	for _, a := range changed {
-		f.feed.notify(a.RoomID)
+		rooms = append(rooms, a.RoomID)
+	}
+	// Publish every committed transition before attempting fallible disk cleanup.
+	f.feed.notifyRooms(rooms)
+	var failures []error
+	for _, a := range changed {
 		if a.State.Terminal() {
-			f.mu.RLock()
-			err := f.root.RemoveAll(a.ID)
-			f.mu.RUnlock()
-			if err != nil {
-				return err
+			if err := f.discard(ctx, a.ID); err != nil {
+				failures = append(failures, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 func (f *AttachmentStorage) reconcile(ctx context.Context) error {
 	f.feed.mu.Lock()
@@ -202,14 +206,8 @@ func (f *AttachmentStorage) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err = f.applyDeliveryChanges(dropped); err != nil {
-		return err
-	}
 	changed, err := f.db.ReconcileAttachments(ctx)
-	if err != nil {
-		return err
-	}
-	return f.applyDeliveryChanges(changed)
+	return errors.Join(err, f.applyDeliveryChanges(ctx, append(dropped, changed...)))
 }
 func (s *Server) attachmentList(w http.ResponseWriter, r *http.Request, m store.Member) {
 	if r.URL.RawQuery != "" {
@@ -221,14 +219,14 @@ func (s *Server) attachmentList(w http.ResponseWriter, r *http.Request, m store.
 	// Capture the hint BEFORE reading metadata: a concurrent mutation must
 	// remain a newer notification, rather than being hidden behind this reply.
 	revision := f.feed.currentRevision(roomID)
-	list, err := s.store.Attachments(r.Context(), m, roomID, r.Header.Get("X-Chirp-Entry"))
+	list, err := s.store.AttachmentCatalog(r.Context(), httprequest.Bearer(r), m, roomID, r.Header.Get("X-Chirp-Entry"), "")
 	if err != nil {
 		s.attachmentError(w, r, err)
 		return
 	}
 	result := make([]attachmentResponse, 0, len(list))
 	for _, a := range list {
-		result = append(result, attachmentResponse{Attachment: a, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes})
+		result = append(result, attachmentResponse{Attachment: a.Attachment, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes, Delivery: a.Delivery})
 	}
 	httpresponse.JSON(w, 200, struct {
 		ServerID    string               `json:"server_id"`
@@ -293,79 +291,98 @@ func (s *Server) changeAttachment(w http.ResponseWriter, r *http.Request, m stor
 		httpresponse.Error(w, 400, "BAD_REQUEST", "附件操作不接受正文或查询参数")
 		return
 	}
+	result, ok := s.updateAttachment(w, r, m)
+	if !ok {
+		return
+	}
 	f := s.attachments
-	if !f.mu.TryRLock() {
-		s.attachmentBusy(w)
-		return
-	}
-	defer f.mu.RUnlock()
-	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), r.PathValue("attachment"))
-	if err != nil {
-		s.attachmentError(w, r, err)
-		return
-	}
-	if a.Owner != store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry")) {
-		s.attachmentError(w, r, store.ErrNotFound)
-		return
-	}
-	target := store.AttachmentCancelled
-	if strings.HasSuffix(r.URL.Path, "/pause") {
-		target = store.AttachmentPaused
-	}
-	if strings.HasSuffix(r.URL.Path, "/complete") {
-		target = store.AttachmentCompleted
-		if a.State.Terminal() && a.State != store.AttachmentDelivered {
-			s.attachmentTerminal(w, a.State)
-			return
-		}
-		if a.CompletedAt == 0 {
-			select {
-			case f.transfers <- struct{}{}:
-				defer func() { <-f.transfers }()
-			default:
-				s.attachmentBusy(w)
-				return
-			}
-			stripe, _ := strconv.ParseUint(a.ID[:2], 16, 8)
-			writer := &f.writers[stripe%uint64(len(f.writers))]
-			if !writer.TryLock() {
-				s.attachmentBusy(w)
-				return
-			}
-			defer writer.Unlock()
-			if a.Uploaded != a.ChunkCount() {
-				s.attachmentError(w, r, store.ErrAttachmentConflict)
-				return
-			}
-			if err := f.verify(r.Context(), a); err != nil {
-				if r.Context().Err() != nil {
-					return
-				}
-				logging.Request(r, s.logger).Warn("Attachment integrity verification failed", "event", "attachment.integrity_failed", "room_id", a.RoomID, "attachment_id", a.ID, "error", err)
-				if current, lookupErr := s.store.Attachment(r.Context(), m, a.RoomID, r.Header.Get("X-Chirp-Entry"), a.ID); lookupErr == nil && current.State.Terminal() {
-					s.attachmentTerminal(w, current.State)
-					return
-				}
-				httpresponse.Error(w, 409, "ATTACHMENT_INTEGRITY", "附件密文校验失败，请重新选择文件")
-				return
-			}
-		}
-	}
-	result, err := s.store.SetAttachmentState(r.Context(), m, a.RoomID, r.Header.Get("X-Chirp-Entry"), a.ID, target)
-	if err != nil {
-		s.attachmentError(w, r, err)
-		return
-	}
-	logging.Request(r, s.logger).Info("Attachment state changed", "event", "attachment.state_changed", "room_id", a.RoomID, "attachment_id", a.ID, "previous_state", a.State, "state", result.State)
-	f.feed.notify(a.RoomID)
+	f.feed.notify(result.RoomID)
 	if result.State.Terminal() {
-		if err := f.root.RemoveAll(a.ID); err != nil {
+		if err := f.discard(r.Context(), result.ID); err != nil {
 			s.internalError(w, r, err)
 			return
 		}
 	}
 	httpresponse.JSON(w, 200, attachmentResponse{Attachment: result, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes})
 }
+
+// Completion reads the durable file under the same writer reservation as PUT.
+// Cancellation must still be able to commit while a slow PUT is in flight.
+func (s *Server) updateAttachment(w http.ResponseWriter, r *http.Request, m store.Member) (store.Attachment, bool) {
+	f := s.attachments
+	id := r.PathValue("attachment")
+	target := store.AttachmentCancelled
+	access := readFile
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/pause"):
+		target = store.AttachmentPaused
+	case strings.HasSuffix(r.URL.Path, "/complete"):
+		target = store.AttachmentCompleted
+		access = writeFile
+	}
+	held := f.acquire(id, access)
+	if held {
+		defer f.release(id, access)
+	}
+	a, err := s.store.Attachment(r.Context(), m, r.PathValue("room"), r.Header.Get("X-Chirp-Entry"), id)
+	if err != nil {
+		s.attachmentError(w, r, err)
+		return store.Attachment{}, false
+	}
+	if a.Owner != store.AdmissionIdentity(m, r.Header.Get("X-Chirp-Entry")) {
+		s.attachmentError(w, r, store.ErrNotFound)
+		return store.Attachment{}, false
+	}
+	// A retry can observe a terminal result even while an older transfer
+	// drains. It must never reopen the file or change the catalog.
+	if a.State.Terminal() {
+		if target == store.AttachmentCompleted && a.State != store.AttachmentDelivered {
+			s.attachmentTerminal(w, a.State)
+		} else {
+			httpresponse.JSON(w, 200, attachmentResponse{Attachment: a, Protocol: store.AttachmentProtocol, ChunkBytes: store.AttachmentChunkBytes})
+		}
+		return store.Attachment{}, false
+	}
+	if !held {
+		s.attachmentBusy(w)
+		return store.Attachment{}, false
+	}
+	if target == store.AttachmentCompleted {
+		if a.CompletedAt == 0 {
+			select {
+			case f.transfers <- struct{}{}:
+				defer func() { <-f.transfers }()
+			default:
+				s.attachmentBusy(w)
+				return store.Attachment{}, false
+			}
+			if a.Uploaded != a.ChunkCount() {
+				s.attachmentError(w, r, store.ErrAttachmentConflict)
+				return store.Attachment{}, false
+			}
+			if err := f.verify(r.Context(), a); err != nil {
+				if r.Context().Err() != nil {
+					return store.Attachment{}, false
+				}
+				logging.Request(r, s.logger).Warn("Attachment integrity verification failed", "event", "attachment.integrity_failed", "room_id", a.RoomID, "attachment_id", a.ID, "error", err)
+				if current, lookupErr := s.store.Attachment(r.Context(), m, a.RoomID, r.Header.Get("X-Chirp-Entry"), a.ID); lookupErr == nil && current.State.Terminal() {
+					s.attachmentTerminal(w, current.State)
+					return store.Attachment{}, false
+				}
+				httpresponse.Error(w, 409, "ATTACHMENT_INTEGRITY", "附件密文校验失败，请重新选择文件")
+				return store.Attachment{}, false
+			}
+		}
+	}
+	result, err := s.store.SetAttachmentState(r.Context(), m, a.RoomID, r.Header.Get("X-Chirp-Entry"), a.ID, target)
+	if err != nil {
+		s.attachmentError(w, r, err)
+		return store.Attachment{}, false
+	}
+	logging.Request(r, s.logger).Info("Attachment state changed", "event", "attachment.state_changed", "room_id", a.RoomID, "attachment_id", a.ID, "previous_state", a.State, "state", result.State)
+	return result, true
+}
+
 func (f *AttachmentStorage) verify(ctx context.Context, a store.Attachment) error {
 	if err := ctx.Err(); err != nil {
 		return err

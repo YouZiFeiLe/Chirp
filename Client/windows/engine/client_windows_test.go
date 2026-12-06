@@ -71,13 +71,21 @@ func requireNative(t *testing.T) {
 const testRoster = "fixture-roster"
 
 func (e *engine) joinRoom(ctx context.Context, id, password string) error {
-	return e.prepareRoom(ctx, ctx, id, password, "")
+	return e.prepareRoom(ctx, ctx, args{ID: id, Password: password})
 }
 
 func (m *mediaSession) grant(group string, index byte, until int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.grantLocked(group, testRoster, index, until)
+}
+
+// Match the receive loop's locking while expiry and retirement timers run.
+func (m *mediaSession) decryptTestVoice(from string, packet []byte) ([]byte, int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	plain, until, _ := m.decryptVoice(from, packet, nil)
+	return plain, until
 }
 
 // Matches Apple MediaChecks/Tests/VoiceReplayTests.swift, including its HKDF
@@ -99,7 +107,7 @@ func TestAppleVoiceFramesAndLease(t *testing.T) {
 	m.stage("first", testRoster, 0, map[string]*senderKey{"alice": alice, "bob": bob})
 	check := func(from string, packet []byte, audible bool) {
 		t.Helper()
-		p, until, _ := m.decryptVoice(from, packet, nil)
+		p, until := m.decryptTestVoice(from, packet)
 		if audible != bytes.Equal(p, []byte{0xf8, 0xff, 0xfe}) || audible != (until > ticks()) {
 			t.Fatal("unexpected playout decision", from, audible)
 		}
@@ -241,6 +249,13 @@ func serviceWithHTTP(t *testing.T, rtc string, sign ed25519.PrivateKey, wrap fun
 	origin := strings.Replace(web.URL, "127.0.0.1", "localhost", 1)
 	dir := t.TempDir()
 	db, err := store.Open(ctx, filepath.Join(dir, "test.db"))
+	ok(t, err)
+	// Exercise this client even when the default policy targets a newer release.
+	_, err = db.UpdateClientVersionPolicy(ctx, store.ClientVersionPolicy{
+		Platform:       store.WindowsClientPlatform,
+		MinimumVersion: version, MinimumBuild: build,
+		LatestVersion: version, LatestBuild: build,
+	})
 	ok(t, err)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	pk := sign.Public().(ed25519.PublicKey)

@@ -5,9 +5,10 @@ namespace Chirp;
 internal sealed class ChatTimeline
 {
     internal enum Delivery { Received, Sending, Sent, Failed }
-    internal sealed class Message(string sender, string text, JsonNode? file, string entry, Delivery delivery, bool mine, string fileId = "")
+    internal sealed class Message(string sender, string text, JsonNode? file, string entry, Delivery delivery, bool mine, string fileId = "", string senderId = "")
     {
         internal string Sender { get; } = sender;
+        internal string SenderId { get; } = senderId;
         internal string Text { get; } = text;
         internal JsonNode? File { get; set; } = file;
         internal string FileId { get; } = file?.Str("id") ?? fileId;
@@ -29,14 +30,14 @@ internal sealed class ChatTimeline
     internal int UnreadAfter(long sequence) => sequence == LatestSequence ? 0 : messages.Count(row => row.Sequence > sequence);
     internal string Draft { get; set; } = "";
     internal bool CanSend => Pending is null && DesktopText.CanSend(Draft);
-    internal void Receive(string sender, string text, JsonNode? file, bool mine = false)
+    internal void Receive(string sender, string text, JsonNode? file, bool mine = false, string senderId = "")
     {
         if (file is not null && files.TryGetValue(file.Str("id"), out var existing))
         {
             if (existing is not null) existing.File ??= file;
             return;
         }
-        Append(new(sender, text, file, "", Delivery.Received, mine));
+        Append(new(sender, text, file, "", Delivery.Received, mine, senderId: senderId));
     }
     internal bool BeginUpload(string id)
     {

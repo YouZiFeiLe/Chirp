@@ -86,6 +86,14 @@ struct APIClient: Sendable {
         guard data.count <= 2 * 1_024 * 1_024 else { throw ClientFailure(.invalidResponse) }
         return try JSONDecoder().decode(ClientStateSnapshot.self, from: data)
     }
+    func diagnostics() async throws -> DiagnosticReport {
+        let started = ContinuousClock.now
+        let (data, response) = try await send("v1/diagnostics", maxBytes: 16 * 1024)
+        let value = try JSONDecoder().decode(PersonalDiagnostics.self, from: data)
+        let requestID = response.value(forHTTPHeaderField: "X-Request-ID").flatMap { VoiceRooms.validID($0) ? $0 : nil }
+        return DiagnosticReport(diagnostics: value, clock: ServerTimeSample(seconds: value.serverTime, sampledAt: started),
+                                requestID: requestID)
+    }
     func close() { session.close(); uploadSession.close() }
     func joinSequence(for login: ClientSession) async throws -> Int64 {
         struct State: Decodable { let member: MemberInfo; let participant_identity: String; let join_sequence: Int64 }
@@ -119,7 +127,15 @@ struct APIClient: Sendable {
     func completeJoin(_ check: RoomPreflight, roomID: String, sequence: Int64, login: ClientSession) async throws -> JoinResponse {
         try Task.checkCancellation()
         try check.validate(roomID: roomID, sequence: sequence, login: login)
-        let response = try await join(roomID: roomID, sequence: sequence, proof: check.proof)
+        // Once dispatched, resolve this exact proof even if the UI cancels.
+        // A successful but late ordinary join also needs an entry-scoped leave.
+        let response = try await Task {
+            do { return try await join(roomID: roomID, sequence: sequence, proof: check.proof) }
+            catch let error as URLError {
+                guard try await joinSequence(for: login) == sequence else { throw error }
+                return try await join(roomID: roomID, sequence: sequence, proof: check.proof)
+            }
+        }.value
         do {
             try response.validate(roomID: roomID, sequence: sequence, login: login)
             _ = try ServerAddress.validate(response.livekitURL, websocket: true)
@@ -167,7 +183,8 @@ struct APIClient: Sendable {
     }
 
     private func send(_ path: String, method: String? = nil, body: Data? = nil,
-                      contentType: String = "application/json", accept: String = "application/json", status: Int = 200, operation: StaticString = #function) async throws -> (Data, HTTPURLResponse) {
+                      contentType: String = "application/json", accept: String = "application/json", status: Int = 200,
+                      maxBytes: Int = 2 * 1_024 * 1_024, operation: StaticString = #function) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
@@ -176,7 +193,7 @@ struct APIClient: Sendable {
         let isUpload = path == "v1/me/avatar" && method == "PUT"
         if isUpload { request.timeoutInterval = 60 }
         request.httpBody = body
-        let limit = accept == "image/png" ? AvatarImage.maxBytes - 1 : 2 * 1_024 * 1_024
+        let limit = accept == "image/png" ? AvatarImage.maxBytes - 1 : maxBytes
         let (data, response) = try await (isUpload ? uploadSession : session).data(for: request, maxBytes: limit, operation: operation)
         guard let response = response as? HTTPURLResponse else { throw ClientFailure(.invalidResponse) }
         if response.statusCode == 401 { throw APIError.unauthorized }

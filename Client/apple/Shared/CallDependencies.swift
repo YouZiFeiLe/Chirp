@@ -4,7 +4,7 @@ import ChirpMLS
 protocol CallRoomAPI: Sendable {
     func joinSequence(for login: ClientSession) async throws -> Int64
     @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?)
+                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?)
     func freshMediaToken(_ admission: RoomAdmission) async throws -> String
     func leave(_ admission: RoomAdmission) async throws
     func close()
@@ -12,7 +12,7 @@ protocol CallRoomAPI: Sendable {
 
 extension APIClient: CallRoomAPI {
     @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: (String) -> Void) async throws -> (JoinResponse, SmoothJoinRound?) {
+                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
         guard let identity else { throw V5IdentityError.notEnrolled }
         return try await identity.coordinateAdmission(api: self, login: login, roomID: roomID, sequence: sequence,
                                                        password: password, progress: progress)

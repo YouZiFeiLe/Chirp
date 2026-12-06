@@ -16,6 +16,7 @@ struct ClientSettingsView: View {
     let showAudioSettings: () -> Void
     @ScaledMetric(relativeTo: .body) private var avatarSize = 60
     @ScaledMetric(relativeTo: .body) private var repositoryMarkSize = 20
+    @State private var showsDiagnostics = false
 
     var body: some View {
         Form {
@@ -47,6 +48,8 @@ struct ClientSettingsView: View {
             Section {
                 action("声音设置", subtitle: "麦克风、扬声器与音频处理", icon: "slider.horizontal.3", action: showAudioSettings)
                     .accessibilityIdentifier("settings-audio-preset")
+                action("通话与登录诊断", subtitle: "查看到期时间、附件连接和本机声音", icon: "waveform.path.ecg") { showsDiagnostics = true }
+                    .accessibilityIdentifier("settings-diagnostics")
                 action("存储与缓存", subtitle: "管理附件与本机存储空间", icon: "externaldrive", action: showCacheSettings)
                     .accessibilityIdentifier("attachment-cache-settings")
                 action("日志管理", subtitle: "记录、导出或清除本机日志", icon: "doc.text", action: showLogSettings)
@@ -112,18 +115,17 @@ struct ClientSettingsView: View {
             .listRowBackground(ChirpTheme.surface)
 
             Section {
-                MessageText("Chirp守护您的每一次通话")
+                MessageText("Chirp 守护你的每一次通话")
                     .font(.caption).foregroundStyle(ChirpTheme.secondary)
                     .frame(maxWidth: .infinity).padding(.vertical, 8)
             }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
         }
         .formStyle(.grouped).chirpForm()
+        .sheet(isPresented: $showsDiagnostics) { ServiceDiagnosticsView(call: call) }
         #if os(iOS)
         .messageNavigationTitle("我的")
         .listSectionSpacing(24).navigationBarTitleDisplayMode(.large)
-        #else
-        .messageNavigationTitle("设置")
         #endif
     }
 
@@ -141,11 +143,62 @@ struct ClientSettingsView: View {
 }
 
 #if os(macOS)
-struct MacSettingsView: View {
+extension FocusedValues {
+    @Entry var macSettingsPresented: Binding<Bool>?
+}
+
+private let settingsAnimation = Animation.easeInOut(duration: 0.18)
+
+extension View {
+    // Blur each column separately. Blurring NavigationSplitView itself removes
+    // the title bar inset and shifts the content when settings open.
+    func blurredForSettings(_ isPresented: Bool) -> some View {
+        animation(settingsAnimation) { view in
+            view.blur(radius: isPresented ? 8 : 0)
+        }
+    }
+}
+
+struct MacSettingsOverlay: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(isPresented)
+            .scrollDisabled(isPresented)
+            .accessibilityHidden(isPresented)
+            .toolbar(removing: isPresented ? .title : nil)
+            .toolbarBackgroundVisibility(isPresented ? .hidden : .automatic, for: .windowToolbar)
+            .overlay {
+                ZStack {
+                    if isPresented {
+                        Color.black.opacity(colorScheme == .dark ? 0.14 : 0.06)
+                            .background { if reduceTransparency { ChirpTheme.canvas } }
+                            .contentShape(.rect)
+                            .onTapGesture { isPresented = false }
+                            .accessibilityHidden(true)
+                            .transition(.opacity)
+
+                        MacSettingsView(close: { isPresented = false })
+                            .padding(44)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
+                    }
+                }
+                .ignoresSafeArea()
+                .animation(settingsAnimation, value: isPresented)
+            }
+            .focusedSceneValue(\.macSettingsPresented, $isPresented)
+    }
+}
+
+private struct MacSettingsView: View {
     @Environment(ApplicationSession.self) private var application
     @Environment(LoginSession.self) private var login
-    @Environment(\.dismissWindow) private var dismissWindow
-    @Environment(\.scenePhase) private var scenePhase
+    let close: () -> Void
+    @State private var page: IdentitySettingsPage?
     @State private var activeSheet: Detail?
     #if DEBUG
     @Environment(\.chirpDesignPreview) private var isPreview
@@ -156,23 +209,33 @@ struct MacSettingsView: View {
         var id: String { rawValue }
     }
 
+    private var pages: [IdentitySettingsPage] {
+        let canShowAuthorization = login.session != nil || previewMemberName != nil || !application.identity.savedScopes.isEmpty
+        return canShowAuthorization ? [.devices, .blacklist, .authorizeDevice, .local] : [.devices, .blacklist, .local]
+    }
+
     var body: some View {
-        TabView {
-            overview.tabItem { MessageLabel("通用", systemImage: "gearshape") }
-            IdentitySettingsContent(page: .devices).tabItem { MessageLabel("个人设备", systemImage: "laptopcomputer.and.iphone") }
-            IdentitySettingsContent(page: .blacklist).tabItem { MessageLabel("黑名单", systemImage: "hand.raised") }
-            if login.session != nil || previewMemberName != nil || !application.identity.savedScopes.isEmpty {
-                IdentitySettingsContent(page: .authorizeDevice).tabItem { MessageLabel("授权新设备", systemImage: "qrcode.viewfinder") }
+        let shape = RoundedRectangle(cornerRadius: ChirpTheme.Radius.card, style: .continuous)
+        VStack(spacing: 0) {
+            header
+            if login.session != nil { ServiceNotices(call: application.call) }
+            if let page {
+                IdentitySettingsContent(page: page, onReset: close).id(page)
+            } else {
+                overview
             }
-            IdentitySettingsContent(page: .local).tabItem { MessageLabel("本机身份与数据", systemImage: "key.horizontal") }
         }
-        .logScreen("settings")
-        .task(id: scenePhase) {
-            // Settings can be the only open macOS window.
-            if scenePhase == .active { await application.networkClock.monitor() }
-        }
-        .frame(width: 660, height: 720)
+        .frame(maxWidth: 660, maxHeight: 720)
+        .background(ChirpTheme.canvas)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(ChirpTheme.border.opacity(0.75), lineWidth: 1).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(0.22), radius: 24, y: 10)
         .tint(ChirpTheme.accent)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .messageAccessibilityLabel("设置")
+        .accessibilityIdentifier("mac-settings-overlay")
+        .logScreen("settings")
         .sheet(item: $activeSheet) { detail in
             switch detail {
             case .profile:
@@ -186,6 +249,57 @@ struct MacSettingsView: View {
             }
         }
         .onChange(of: login.session?.credential) { if activeSheet != .logs { activeSheet = nil } }
+        .onChange(of: pages) { if let page, !pages.contains(page) { self.page = nil } }
+    }
+
+    private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                tab(nil)
+                ForEach(pages) { tab($0) }
+            }
+            .padding(3)
+            .background(.quaternary, in: .capsule)
+            .fixedSize()
+
+            Picker(selection: $page) {
+                MessageText("通用").tag(nil as IdentitySettingsPage?)
+                ForEach(pages) { page in MessageText(page.title).tag(page) }
+            } label: { MessageText("设置") }
+            .labelsHidden()
+            .pickerStyle(.menu)
+        }
+        .padding(.horizontal, 40)
+        .frame(maxWidth: .infinity, minHeight: 32)
+        .overlay(alignment: .trailing) {
+            Button(action: close) {
+                MessageLabel("关闭", systemImage: "xmark")
+                    .labelStyle(.iconOnly)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonBorderShape(.circle)
+            .keyboardShortcut(.cancelAction)
+            .messageHelp("关闭")
+            .accessibilityIdentifier("close-mac-settings")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 8)
+    }
+
+    private func tab(_ destination: IdentitySettingsPage?) -> some View {
+        let selected = page == destination
+        return Button { page = destination } label: {
+            MessageText(destination?.title ?? "通用")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(selected ? ChirpTheme.onAccent : ChirpTheme.ink)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
+                .background(selected ? ChirpTheme.accent : .clear, in: .capsule)
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var previewMemberName: String? {
@@ -201,7 +315,7 @@ struct MacSettingsView: View {
             logout: {
                 application.call.leave()
                 Task { [login] in await login.logout() }
-                dismissWindow()
+                close()
             },
             showProfileSettings: { activeSheet = .profile }, showCacheSettings: { activeSheet = .cache },
             showLogSettings: { activeSheet = .logs }, showIdentitySettings: nil, showAudioSettings: { activeSheet = .audio })

@@ -10,7 +10,12 @@ struct SettingsIcon: View {
             .font(.system(size: 18, weight: .medium))
             .foregroundStyle(color)
             .frame(width: 38, height: 38)
-            .background(color.opacity(0.09), in: .rect(cornerRadius: 12))
+            .background(color.opacity(0.09), in: .rect(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(color.opacity(0.16), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
             .accessibilityHidden(true)
     }
 }
@@ -73,7 +78,7 @@ struct SettingsEmptyState: View {
                 .frame(width: 72, height: 72).background(ChirpTheme.surfaceSubtle, in: .circle)
                 .accessibilityHidden(true)
             VStack(spacing: 8) {
-                MessageText(title).font(.headline).foregroundStyle(ChirpTheme.ink)
+                MessageText(title).font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
                 MessageText(subtitle).font(.callout).foregroundStyle(ChirpTheme.secondary)
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }

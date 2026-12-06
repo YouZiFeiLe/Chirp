@@ -77,7 +77,7 @@ func TestProfileRoutesAndAvatarSession(t *testing.T) {
 		t.Fatal("avatar changed")
 	}
 	oldSession := e.session
-	replies := make(chan avatarReply, 1)
+	replies := make(chan loginReply, 1)
 	e.startAvatar(ctx, command{ID: 47, Args: args{ID: id, Key: strings.Repeat("b", 64)}}, replies)
 	select {
 	case <-started:

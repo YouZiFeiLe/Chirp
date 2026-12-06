@@ -38,14 +38,13 @@ var commandLogOps = map[string]logOp{
 var uiLogOps = func() map[string]logOp {
 	ops := map[string]logOp{}
 	for table, names := range map[string]string{
-		"navigation":  "login room roomChat friends settings logSettings roomInfo memberInfo friendInfo profile audioSettings cacheSettings devices blacklist backup devicePairing pairingCamera joinPrompt attachmentPreview",
-		"application": "newWindow",
-		"settings":    "changeLanguage changeTheme editServer exportLogs",
-		"identity":    "selectBackup saveBackup selectPairingImage savePairingImage",
-		"account":     "openBrowser openRegistration selectAvatar",
-		"audio":       "selectInput preferOutput changePreset changeInputGain changeOutputVolume changeActivationThreshold changeVoiceActivation changeSoundEffects memberVolume microphoneTestStarted microphoneTestStopped playMicrophoneTest captureInitialized captureFailed routeChanged",
-		"chat":        "compose clearDraft restoreDraft",
-		"attachment":  "selectFile exportAttachment",
+		"navigation": "login room roomChat friends settings logSettings roomInfo memberInfo friendInfo profile audioSettings cacheSettings devices blacklist backup devicePairing pairingCamera joinPrompt attachmentPreview",
+		"settings":   "changeLanguage changeTheme editServer exportLogs",
+		"identity":   "selectBackup saveBackup selectPairingImage savePairingImage",
+		"account":    "openBrowser openRegistration selectAvatar",
+		"audio":      "selectInput preferOutput changePreset changeInputGain changeOutputVolume changeActivationThreshold changeVoiceActivation changeSoundEffects memberVolume microphoneTestStarted microphoneTestStopped playMicrophoneTest captureInitialized captureFailed routeChanged",
+		"chat":       "compose clearDraft restoreDraft",
+		"attachment": "selectFile exportAttachment",
 	} {
 		for _, name := range strings.Fields(names) {
 			ops[name] = logOp{table, name}
@@ -344,6 +343,7 @@ MEMBER_DISABLED ROOM_NOT_FOUND ADMISSION_CHANGED ROOM_PASSWORD_REQUIRED ROOM_PAS
 ROOM_PASSWORD_CHANGED ROOM_PREFLIGHT_EXPIRED ROOM_PASSWORD_RATE_LIMITED ROOM_PASSWORD_BUSY BAD_REQUEST
 INTERNAL_ERROR MEDIA_SERVICE_UNAVAILABLE DEVICE_AUTHORIZATION_EXPIRED INVALID_AUTHORIZATION LOGIN_NOT_ALLOWED
 RETRY_LOGIN TRY_LATER UNAVAILABLE INVALID_PROOF ADMISSION_EXPIRED
+MAINTENANCE_ACTIVE JOIN_QUEUE_FULL JOIN_TIMED_OUT JOIN_ABORTED
 `) {
 		known[code] = true
 	}

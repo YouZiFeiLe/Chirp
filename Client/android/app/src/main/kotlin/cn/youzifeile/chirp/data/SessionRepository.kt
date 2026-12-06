@@ -10,6 +10,10 @@ import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.produceIn
@@ -64,6 +68,8 @@ internal data class Directory(
     val rooms: List<RoomInfo>,
     val members: List<Profile>,
     val fresh: Boolean = true,
+    @Required @SerialName("server_time") val serverTime: Long = 0,
+    @Required val maintenance: Maintenance = Maintenance.Off,
 ) {
     companion object {
         fun loading(defaultRoom: String) = Directory("", 0UL,
@@ -104,14 +110,63 @@ internal class SessionRepository(
 
     fun HttpUrl.authorized(): Request.Builder = request(login.credential)
 
+    private val refreshes = Channel<Unit>(Channel.CONFLATED)
+    private val blocked = MutableStateFlow(false)
+    val maintenanceActive = blocked.asStateFlow()
+    private var windowGeneration = 0L
+    private var lastWindow: Maintenance? = null
+
+    // A new request may spend time preparing a file or asking for consent.
+    // Do not send it across a maintenance window. Exact retries of an already
+    // submitted request are adjudicated by the server instead.
+    @Synchronized fun newWorkGuard(): () -> Unit {
+        verify(!blocked.value, "MAINTENANCE_ACTIVE")
+        val started = windowGeneration
+        return {
+            synchronized(this) {
+                verify(!blocked.value, "MAINTENANCE_ACTIVE")
+                verify(started == windowGeneration, "MAINTENANCE_CHANGED")
+            }
+        }
+    }
+
+    // A snapshot started before a refusal cannot reopen the UI. Ask for another
+    // full read even if the SSE revision has not advanced.
+    @Synchronized fun refreshAfter(error: ChirpException) {
+        when (error.code) {
+            "MAINTENANCE_ACTIVE" -> { windowGeneration++; blocked.value = true }
+            "ADMISSION_EXPIRED", "ADMISSION_CHANGED" -> Unit
+            else -> return
+        }
+        refreshes.trySend(Unit)
+    }
+
+    suspend fun diagnostics(): PersonalDiagnostics {
+        val device = login.device ?: throw ChirpException("DEVICE_IDENTITY_REQUIRED")
+        val value = http.json(api("diagnostics").authorized().build(), timeout = 5_000, limit = 16_384,
+            operation = LogEvent.personalDiagnostics).second
+        return parseDiagnostics(value, android.os.SystemClock.elapsedRealtime(), login.expiresAt, device.deadline)
+    }
+
     fun followDirectory(): Flow<Directory?> = channelFlow {
         var previous: Directory? = null
         var backoff = 500L
         suspend fun snapshot(server: String? = null, revision: ULong = 0UL) {
+            val started = synchronized(this@SessionRepository) { windowGeneration }
             val next = readDirectory()
             val current = previous
             verify((server == null || next.serverID == server) && next.revision >= revision &&
                 (current == null || next.serverID != current.serverID || next.revision >= current.revision))
+            if (current?.serverID == next.serverID) {
+                verify(next.maintenance.revision > current.maintenance.revision || next.maintenance == current.maintenance)
+            }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            synchronized(this@SessionRepository) {
+                if (started != windowGeneration) return
+                if (lastWindow != null && lastWindow != next.maintenance) windowGeneration++
+                lastWindow = next.maintenance
+                blocked.value = next.maintenance.active
+            }
             previous = next
             send(next)
         }
@@ -123,7 +178,12 @@ internal class SessionRepository(
                     try {
                         // Buffer hints during the full read, including on reconnect.
                         snapshot()
-                        for (event in events) {
+                        while (true) {
+                            val event = select<ChirpEvent?> {
+                                refreshes.onReceive { null }
+                                events.onReceiveCatching { it.getOrNull() ?: throw (it.exceptionOrNull() ?: IOException("Directory stream closed")) }
+                            }
+                            if (event == null) { snapshot(); continue }
                             when (event.name) {
                                 "revoked" -> throw ChirpException("SESSION_EXPIRED", 401)
                                 "state" -> {
@@ -162,7 +222,8 @@ internal class SessionRepository(
         } catch (_: IllegalArgumentException) {
             throw ChirpException("INVALID_RESPONSE")
         }
-        verify(directory.serverID.matches(Regex("[a-f0-9]{48}")) && directory.revision > 0UL &&
+        directory.maintenance.validate()
+        verify(directory.serverTime in 1..MAX_TIMESTAMP && directory.serverID.matches(Regex("[a-f0-9]{48}")) && directory.revision > 0UL &&
             directory.rooms.firstOrNull()?.id == connection.defaultRoom && directory.rooms.first().isDefault &&
             directory.rooms.map { it.id }.toSet().size == directory.rooms.size &&
             directory.members.map { it.id }.toSet().size == directory.members.size)
@@ -204,7 +265,17 @@ internal class SessionRepository(
         return sequence
     }
 
-    suspend fun join(room: RoomInfo, password: String, coordinating: (Boolean) -> Unit = {}): Admission {
+    suspend fun join(room: RoomInfo, password: String, progress: (JoinProgress) -> Unit = {},
+        confirmFallback: suspend () -> Unit = {}): Admission = try {
+        joinRoom(room, password, progress, confirmFallback)
+    } catch (e: ChirpException) {
+        refreshAfter(e)
+        throw e
+    }
+
+    private suspend fun joinRoom(room: RoomInfo, password: String, progress: (JoinProgress) -> Unit,
+        confirmFallback: suspend () -> Unit): Admission {
+        val checkWindow = newWorkGuard()
         verify(roomIDPattern.matches(room.id) && password.encodeToByteArray().size <= 512, "ROOM_PASSWORD_INVALID")
         val account = accountIdentity
         account.local.validate()
@@ -236,10 +307,17 @@ internal class SessionRepository(
         val body = buildJsonObject { put("join_sequence", sequence); put("preflight_proof", proof) }
         val request = api("rooms", room.id, "join").authorized().jsonPost(body).build()
         checkDevice()
-        coordinating(true)
-        val smooth = try { prepareJoin(room, sequence, expires, body, policy) } finally { coordinating(false) }
+        progress(JoinProgress.Preparing)
+        checkWindow()
+        val smooth = prepareJoin(room, sequence, expires, body, policy, progress)
         if (smooth != null) return smooth
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        checkWindow()
+        val confirmed = kotlinx.coroutines.withTimeoutOrNull((expires - nowSeconds()) * 1000L) { confirmFallback(); true }
+        verify(confirmed == true, "ROOM_PREFLIGHT_EXPIRED")
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        checkWindow()
+        verify(nowSeconds() < expires, "ROOM_PREFLIGHT_EXPIRED")
         checkDevice()
         val admission = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             commitJoin(room, sequence, expires, request)
@@ -253,7 +331,8 @@ internal class SessionRepository(
         }
     }
 
-    private suspend fun prepareJoin(room: RoomInfo, sequence: Long, expires: Long, body: JsonObject, policy: JsonObject): Admission? {
+    private suspend fun prepareJoin(room: RoomInfo, sequence: Long, expires: Long, body: JsonObject, policy: JsonObject,
+        progress: (JoinProgress) -> Unit): Admission? {
         val request = api("rooms", room.id, "reserve").authorized().jsonPost(body).build()
         // Resolve an uncertain reserve response with the same proof so cancellation can release the exact entry.
         val reserved = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
@@ -267,7 +346,7 @@ internal class SessionRepository(
             val client = MlsNative(reserved.identity).also { native = it }
             val transport = GroupTransport(this, reserved, client)
             val position = transport.configure(policy)
-            val prepared = transport.admissions.prepareEntry(position) ?: return null
+            val prepared = transport.admissions.prepareEntry(position, reserved.deadline, progress) ?: return null
             val join = CommittedJoin(client, prepared).also { committed = it }
             val entry = reserved.copy(access = refreshMedia(reserved), binding = transport.localBinding)
             entry.attach(join)
@@ -286,7 +365,8 @@ internal class SessionRepository(
             val joined = try {
                 http.json(request, timeout = 7_000, operation = LogEvent.admit).second
             } catch (e: IOException) {
-                if (e is ChirpException && (e.status in 400..499 && e.status != 408 || e.code == "MEDIA_SERVICE_UNAVAILABLE")) throw e
+                if (e is ChirpException && (e.status in 400..499 && e.status != 408 ||
+                        e.code in setOf("MEDIA_SERVICE_UNAVAILABLE", "MAINTENANCE_ACTIVE"))) throw e
                 if (attempt == 1 || nowSeconds() >= expires) throw ChirpException("ROOM_JOIN_OUTCOME_UNKNOWN")
                 continue
             }

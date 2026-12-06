@@ -11,18 +11,23 @@ namespace Chirp;
 internal static class Dialogs
 {
     private static readonly Dictionary<XamlRoot, (ContentDialog Box, InfoBar Notice)> dialogs = new();
-    public static ContentDialog Box(XamlRoot root, string title, FrameworkElement content, string close, string primary = "")
+    public static ContentDialog Box(XamlRoot root, string title, FrameworkElement content, string close, string primary = "", bool defaultPrimary = true, double minWidth = 360)
     {
         var notice = new InfoBar { IsOpen = false, IsClosable = true };
-        var layout = new Grid();
+        var layout = new Grid { RowSpacing = 10, MinWidth = minWidth };
         layout.RowDefinitions.Add(new RowDefinition());
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.Children.Add(content);
         Grid.SetRow(notice, 1);
         layout.Children.Add(notice);
-        var box = new ContentDialog { XamlRoot = root, Title = title, Content = layout, CloseButtonText = close, PrimaryButtonText = primary, DefaultButton = ContentDialogButton.None };
+        var defaultBtn = primary.Length > 0 && defaultPrimary ? ContentDialogButton.Primary : ContentDialogButton.None;
+        var box = new ContentDialog
+        {
+            XamlRoot = root, Title = title, Content = layout,
+            CloseButtonText = close, PrimaryButtonText = primary, DefaultButton = defaultBtn
+        };
         if (root.Content is FrameworkElement owner) box.RequestedTheme = owner.RequestedTheme;
-        if (App.Pages.FirstOrDefault(page => page.XamlRoot == root) is { } page) box.Language = page.Language;
+        if (App.Page is { } page && page.XamlRoot == root) box.Language = page.Language;
         box.Opened += (_, _) => dialogs[root] = (box, notice);
         box.Closed += (_, _) => { if (dialogs.GetValueOrDefault(root).Box == box) dialogs.Remove(root); };
         return box;

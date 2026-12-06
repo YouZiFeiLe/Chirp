@@ -3,12 +3,15 @@ import Foundation
 struct ClientStateSnapshot: Decodable, Sendable {
     let serverID: String
     let revision: UInt64
+    let serverTime: Int64
+    let maintenance: MaintenanceWindow
     let rooms: [RoomOverview]
     let members: [MemberProfile]
-    enum CodingKeys: String, CodingKey { case serverID = "server_id", revision, rooms, members }
+    enum CodingKeys: String, CodingKey { case serverID = "server_id", revision, serverTime = "server_time", maintenance, rooms, members }
 
     func validated(defaultRoomID: String) throws -> ClientStateSnapshot {
-        guard !serverID.isEmpty, serverID.utf8.count <= 128, revision > 0 else { throw ClientFailure(.invalidResponse) }
+        guard !serverID.isEmpty, serverID.utf8.count <= 128, revision > 0,
+              ServerTimeSample.valid(serverTime), maintenance.isValid else { throw ClientFailure(.invalidResponse) }
         try RoomOverview.validateDirectory(rooms, defaultRoomID: defaultRoomID)
         try MemberProfile.validateDirectory(members)
         return self
@@ -57,6 +60,9 @@ final class ClientStateSync {
     private var connection: ClientStateStream?
     private var source: ClientStateSource?
     private var epoch = UUID()
+    private var previous: (serverID: String, revision: UInt64, maintenance: MaintenanceWindow)?
+    var onSnapshot: ((MaintenanceWindow, ServerTimeSample) -> Void)?
+    var onReconnect: (() -> Void)?
 
     init(directory: RoomDirectory, profiles: MemberProfiles,
          makeSource: @escaping @Sendable (ClientSession) -> ClientStateSource = ClientStateSource.live,
@@ -68,7 +74,13 @@ final class ClientStateSync {
     func reset(for login: ClientSession?) {
         stop()
         self.login = login
+        previous = nil
         directory.reset(for: login)
+        startIfNeeded()
+    }
+
+    func refresh() {
+        stop()
         startIfNeeded()
     }
 
@@ -99,15 +111,14 @@ final class ClientStateSync {
 
     private func run(_ login: ClientSession, source: ClientStateSource, operation: UUID) async {
         var failures = 0
-        var previous: ClientStateSnapshot?
         while !Task.isCancelled, epoch == operation {
             let stream = source.connect()
             connection = stream
             do {
                 // A new connection always obtains a complete snapshot. The
                 // stream buffers its latest hint while this request is running.
-                var state = try await fetch(login, source: source, operation: operation, previous: previous)
-                previous = state
+                var state = try await fetch(login, source: source, operation: operation)
+                if failures > 0 { onReconnect?() }
                 for try await event in stream.events {
                     try check(operation)
                     if event.name == "revoked" { throw APIError.unauthorized }
@@ -118,8 +129,7 @@ final class ClientStateSync {
                     }
                     failures = 0
                     if hint.serverID != state.serverID || hint.revision > state.revision {
-                        state = try await fetch(login, source: source, operation: operation, previous: state)
-                        previous = state
+                        state = try await fetch(login, source: source, operation: operation)
                     }
                 }
                 throw URLError(.networkConnectionLost)
@@ -137,13 +147,18 @@ final class ClientStateSync {
         }
     }
 
-    private func fetch(_ login: ClientSession, source: ClientStateSource, operation: UUID,
-                       previous: ClientStateSnapshot? = nil) async throws -> ClientStateSnapshot {
+    private func fetch(_ login: ClientSession, source: ClientStateSource, operation: UUID) async throws -> ClientStateSnapshot {
+        let started = ContinuousClock.now
         let state = try await source.snapshot().validated(defaultRoomID: login.connection.defaultRoomID)
         try check(operation)
-        if let previous, state.serverID == previous.serverID, state.revision < previous.revision {
-            throw ClientFailure(.invalidResponse)
+        if let previous, state.serverID == previous.serverID {
+            guard state.revision >= previous.revision, state.maintenance.revision >= previous.maintenance.revision,
+                  state.maintenance == previous.maintenance ||
+                    (state.revision > previous.revision && state.maintenance.revision > previous.maintenance.revision)
+            else { throw ClientFailure(.invalidResponse) }
         }
+        previous = (state.serverID, state.revision, state.maintenance)
+        onSnapshot?(state.maintenance, ServerTimeSample(seconds: state.serverTime, sampledAt: started))
         directory.apply(state.rooms, credential: login.credential)
         profiles.applySnapshot(state.members, credential: login.credential)
         return state

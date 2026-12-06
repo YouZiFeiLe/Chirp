@@ -216,6 +216,86 @@ class RoomParityUiTest {
         synced.assertExists()
     }
 
+    @Test fun maintenanceRequiresReopeningAndQueueAndFallbackRemainCancellable() {
+        val room = RoomInfo("garden", "Garden", false, false, GROUP_PROTOCOL, 6, "available", emptyList())
+        val directory = Directory("example", 1UL, listOf(room), emptyList(), serverTime = 500,
+            maintenance = Maintenance(1, true, 100, 200))
+        var state by mutableStateOf(MainState(directory = directory,
+            feedback = ServiceFeedback(time = ServerSample(500, SystemClock.elapsedRealtime()))))
+        val activity = compose.activity
+        val application = app
+        compose.setContent {
+            val model = viewModel { MainViewModel(application, restoreOnStart = false) }
+            ChirpTheme {
+                androidx.compose.foundation.layout.Column {
+                    FeedbackNotices(state, model, showWaiting = false)
+                    RoomScreen(activity, room, state, CallState(), model, {}, {})
+                }
+                FeedbackDialogs(state, CallState(), model)
+            }
+        }
+        compose.onNodeWithText(text(R.string.feedback_overdue), substring = true).assertExists()
+        compose.onNodeWithText(text(R.string.join_room)).assertIsNotEnabled()
+        compose.runOnIdle { state = state.copy(directory = directory.copy(maintenance = Maintenance(2, false, 0, 0))) }
+        compose.onNodeWithText(text(R.string.join_room)).assertIsEnabled()
+        compose.runOnIdle { state = state.copy(preparingRoom = room.id, joinProgress = JoinProgress.Waiting(3, 515)) }
+        compose.onNodeWithText(text(R.string.feedback_waiting, 3), substring = true).assertExists()
+        compose.onNodeWithText(text(R.string.cancel)).assertIsEnabled()
+        compose.runOnIdle { state = state.copy(joinProgress = JoinProgress.ConfirmFallback) }
+        inDialog(text(R.string.feedback_continue)).assertIsEnabled()
+        inDialog(text(R.string.cancel)).assertIsEnabled()
+        compose.runOnIdle { state = state.copy(feedback = state.feedback.copy(blocked = true)) }
+        inDialog(text(R.string.feedback_continue)).assertIsNotEnabled()
+    }
+
+    @Test fun maintenanceLeavesChatAvailableAndHidesNewFilePicker() {
+        val controller = app.calls
+        var maintenance by mutableStateOf(true)
+        compose.setContent {
+            ChirpTheme {
+                RoomChatPanel(CallState(phase = CallPhase.Connected, chatVisible = true), controller, maintenance = maintenance)
+            }
+        }
+        compose.onNodeWithContentDescription(text(R.string.attach)).assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).assertIsEnabled()
+        compose.runOnIdle { maintenance = false }
+        compose.onNodeWithContentDescription(text(R.string.attach)).assertIsEnabled()
+    }
+
+    @Test fun diagnosticDialogDoesNotCarryStreamOrCountsAcrossReentry() {
+        val application = app
+        val room = RoomInfo("garden", "Garden", false, false, GROUP_PROTOCOL, 6, "available", emptyList())
+        val time = ServerSample(500, SystemClock.elapsedRealtime())
+        val report = PersonalDiagnostics(time, 1000, 2000, EntryDiagnostics("garden", "first", 900,
+            AttachmentConnection.Grace, 1, 2, 3))
+        val state = MainState(feedback = ServiceFeedback(time = time, diagnostics = report, dialog = true))
+        var call by mutableStateOf(CallState(room = room, entryID = "first"))
+        compose.setContent {
+            val model = viewModel { MainViewModel(application, restoreOnStart = false) }
+            ChirpTheme { FeedbackDialogs(state, call, model) }
+        }
+        inDialog(text(R.string.feedback_grace)).assertExists()
+        inDialog(text(R.string.feedback_counts, 1, 2, 3)).assertExists()
+        compose.runOnIdle { call = call.copy(entryID = "second") }
+        inDialog(text(R.string.feedback_grace)).assertDoesNotExist()
+        inDialog(text(R.string.feedback_counts, 1, 2, 3)).assertDoesNotExist()
+    }
+
+    @Test fun deliveryDetailsDisappearWithTheirCatalogSummary() {
+        val controller = app.calls
+        var visible by mutableStateOf(true)
+        compose.setContent {
+            ChirpTheme {
+                if (visible) DeliveryStatus("file", 0, DeliveryReport(DeliverySummary(0, 2, 1), 1UL, 1234, true), controller)
+            }
+        }
+        compose.onNodeWithText(text(R.string.delivery_counts, 2, 3, 0, 1)).performClick()
+        inDialog(text(R.string.delivery_copy)).assertExists()
+        inDialog(text(R.string.feedback_unknown)).assertExists()
+        compose.runOnIdle { visible = false }
+        compose.onNode(isDialog()).assertDoesNotExist()
+    }
+
     @Test fun publicRoomReportsOnlyItsOwnFailureAndReopensPasswordEntry() {
         val room = RoomInfo("garden", "Garden", false, false, GROUP_PROTOCOL, 6, "available", emptyList())
         val directory = Directory("example", 1UL, listOf(room), emptyList())
@@ -268,11 +348,23 @@ class RoomParityUiTest {
             compose.runOnIdle { tag = lang; failure = ClientFailure("ATTACHMENT_QUOTA", 37) }
             val catalog = localized(lang).resources.getStringArray(R.array.client_error_messages)
             val codes = catalog.map { it.substringBefore('=') }.toSet()
-            assertEquals(150, codes.size)
+            // The shared catalog retired six obsolete errors. Android also
+            // renders its own queue and maintenance messages below.
+            assertEquals(144, codes.size)
             assertEquals(catalog.size, codes.size)
+            assertTrue(catalog.all { it.substringAfter('=', "").isNotBlank() })
             assertTrue("CLIENT_AUDIO_TAKEN_OVER" in codes)
             val quota = catalog.single { it.startsWith("ATTACHMENT_QUOTA=") }.substringAfter('=')
             compose.onNodeWithText(quota + localized(lang).getString(R.string.retry_after, 37)).assertExists()
+            for ((code, label) in mapOf(
+                "MAINTENANCE_ACTIVE" to R.string.feedback_maintenance,
+                "MAINTENANCE_CHANGED" to R.string.feedback_window_changed,
+                "JOIN_QUEUE_FULL" to R.string.feedback_queue_full_error,
+                "JOIN_WAIT_TIMEOUT" to R.string.feedback_wait_timeout,
+            )) {
+                compose.runOnIdle { failure = ClientFailure(code) }
+                compose.onNodeWithText(localized(lang).getString(label)).assertExists()
+            }
             val tooLarge = catalog.single { it.startsWith("ATTACHMENT_TOO_LARGE=") }.substringAfter('=')
             assertTrue(tooLarge.contains("100 MiB"))
             compose.runOnIdle { failure = ClientFailure("ATTACHMENT_TOO_LARGE") }

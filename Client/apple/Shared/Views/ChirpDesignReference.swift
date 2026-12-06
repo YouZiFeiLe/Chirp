@@ -159,6 +159,9 @@ struct ChirpDesignPreviewRoot: View {
     @State private var activeSheet: PreviewSheet?
     @State private var appearance = PreviewAppearance.system
     @State private var profile = ProfileEditorSample()
+    #if os(macOS)
+    @State private var settingsPresented = false
+    #endif
 
     private enum PreviewAppearance: String, CaseIterable {
         case system, light, dark
@@ -180,12 +183,15 @@ struct ChirpDesignPreviewRoot: View {
             #if os(macOS)
             client
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    MessageText("离线设计预览 · 示例数据")
-                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                if !settingsPresented {
+                    ToolbarItem(placement: .principal) {
+                        MessageText("离线设计预览 · 示例数据")
+                            .font(.caption).foregroundStyle(ChirpTheme.secondary)
+                    }
+                    ToolbarItem { previewOptions }
                 }
-                ToolbarItem { previewOptions }
             }
+            .modifier(MacSettingsOverlay(isPresented: $settingsPresented))
             #else
             VStack(spacing: 0) {
                 HStack {
@@ -252,7 +258,7 @@ struct ChirpDesignPreviewRoot: View {
 
     private var client: some View {
         #if os(macOS)
-        MacClientView(call: call, directory: directory, memberID: "design", memberName: profile.name, logout: {},
+        MacClientView(call: call, directory: directory, settingsPresented: $settingsPresented, memberID: "design", memberName: profile.name, logout: {},
                       showProfileSettings: { activeSheet = .profile },
                       showAudioSettings: { activeSheet = .audio })
         #else

@@ -77,14 +77,26 @@
           <GradientStop Color="#5C8D6B" Offset="1"/>
         </LinearGradientBrush>
         <SolidColorBrush x:Key="PageBrush" Color="#F4F6F2"/>
+        <SolidColorBrush x:Key="WorkspaceLayerBrush" Color="#F2F4F6F2"/>
         <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF"/>
         <SolidColorBrush x:Key="SubtleBrush" Color="#E8F0E7"/>
+        <SolidColorBrush x:Key="ChatCanvasBrush" Color="#EDF3ED"/>
+        <SolidColorBrush x:Key="ChatInputBrush" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="IncomingMessageBrush" Color="#FFFFFF"/>
         <SolidColorBrush x:Key="EdgeBrush" Color="#D5DED3"/>
+        <LinearGradientBrush x:Key="CardStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Color="#CCD5DED3" Offset="0"/>
+          <GradientStop Color="#FFD2DCD0" Offset="1"/>
+        </LinearGradientBrush>
         <SolidColorBrush x:Key="InkBrush" Color="#1C3028"/>
         <SolidColorBrush x:Key="QuietBrush" Color="#5C6D62"/>
         <SolidColorBrush x:Key="OwnMessageBrush" Color="#DAEADA"/>
         <SolidColorBrush x:Key="SpeakingInkBrush" Color="#246448"/>
         <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#E2EEE2"/>
+        <SolidColorBrush x:Key="WarningBrush" Color="#805820"/>
+        <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#FCF4E4"/>
+        <SolidColorBrush x:Key="DangerSurfaceBrush" Color="#FDF2F1"/>
+        <SolidColorBrush x:Key="DangerEdgeBrush" Color="#E3B6B3"/>
         <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#FBEDEA"/>
         <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#FBE1DD"/>
         <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#AA5852"/>
@@ -182,14 +194,26 @@
           <GradientStop Color="#88B894" Offset="0.75"/><GradientStop Color="#BDD0B2" Offset="1"/>
         </LinearGradientBrush>
         <SolidColorBrush x:Key="PageBrush" Color="#101B17"/>
+        <SolidColorBrush x:Key="WorkspaceLayerBrush" Color="#EE101B17"/>
         <SolidColorBrush x:Key="PanelBrush" Color="#192A23"/>
         <SolidColorBrush x:Key="SubtleBrush" Color="#223A2E"/>
+        <SolidColorBrush x:Key="ChatCanvasBrush" Color="#14231D"/>
+        <SolidColorBrush x:Key="ChatInputBrush" Color="#1D3128"/>
+        <SolidColorBrush x:Key="IncomingMessageBrush" Color="#1D3128"/>
         <SolidColorBrush x:Key="EdgeBrush" Color="#365044"/>
+        <LinearGradientBrush x:Key="CardStrokeBrush" StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Color="#22FFFFFF" Offset="0"/>
+          <GradientStop Color="#AA365044" Offset="1"/>
+        </LinearGradientBrush>
         <SolidColorBrush x:Key="InkBrush" Color="#EDF4EB"/>
         <SolidColorBrush x:Key="QuietBrush" Color="#AEC2B4"/>
         <SolidColorBrush x:Key="OwnMessageBrush" Color="#2A4B3A"/>
         <SolidColorBrush x:Key="SpeakingInkBrush" Color="#A9DAB5"/>
         <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#213C2D"/>
+        <SolidColorBrush x:Key="WarningBrush" Color="#E3C08C"/>
+        <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#332818"/>
+        <SolidColorBrush x:Key="DangerSurfaceBrush" Color="#362020"/>
+        <SolidColorBrush x:Key="DangerEdgeBrush" Color="#753E3B"/>
         <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#291F20"/>
         <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#42282B"/>
         <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#E29B92"/>
@@ -217,13 +241,22 @@
       </ResourceDictionary>
       <ResourceDictionary x:Key="HighContrast">
         <StaticResource x:Key="PageBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="WorkspaceLayerBrush" ResourceKey="SystemColorWindowBrush"/>
         <StaticResource x:Key="PanelBrush" ResourceKey="SystemColorWindowBrush"/>
         <StaticResource x:Key="SubtleBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="ChatCanvasBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="ChatInputBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="IncomingMessageBrush" ResourceKey="SystemColorWindowBrush"/>
         <StaticResource x:Key="EdgeBrush" ResourceKey="SystemColorWindowTextBrush"/>
+        <StaticResource x:Key="CardStrokeBrush" ResourceKey="SystemColorWindowTextBrush"/>
         <StaticResource x:Key="InkBrush" ResourceKey="SystemColorWindowTextBrush"/>
         <StaticResource x:Key="QuietBrush" ResourceKey="SystemColorWindowTextBrush"/>
         <StaticResource x:Key="BrandBrush" ResourceKey="SystemColorHotlightBrush"/>
         <StaticResource x:Key="DangerBrush" ResourceKey="SystemColorButtonTextBrush"/>
+        <StaticResource x:Key="WarningBrush" ResourceKey="SystemColorHotlightBrush"/>
+        <StaticResource x:Key="WarningSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="DangerSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
+        <StaticResource x:Key="DangerEdgeBrush" ResourceKey="SystemColorButtonTextBrush"/>
         <StaticResource x:Key="SignInBackdropBrush" ResourceKey="SystemColorWindowBrush"/>
         <StaticResource x:Key="OwnMessageBrush" ResourceKey="SystemColorWindowBrush"/>
         <StaticResource x:Key="SpeakingInkBrush" ResourceKey="SystemColorHotlightBrush"/>
@@ -249,30 +282,20 @@
     </ResourceDictionary.ThemeDictionaries>
 
     <ControlTemplate x:Key="VoiceRibbon" TargetType="ContentControl">
-      <Viewbox Stretch="Fill">
+      <Viewbox Stretch="Uniform">
         <Canvas Width="480" Height="200">
           <Path Fill="{TemplateBinding Foreground}" Opacity="0.09" Data="M0,130 C54,132 78,98 111,98 158,98 179,170 221,151 269,129 274,48 330,44 378,41 420,139 480,119 C404,74 357,149 302,147 259,146 251,62 208,49 160,36 165,113 117,130 81,141 60,133 0,130 Z"/>
-          <Path Stroke="{TemplateBinding Foreground}" StrokeThickness="1.05"
+          <Path Stroke="{TemplateBinding Foreground}" StrokeThickness="1.05" Opacity="0.88"
                 Data="M0,130 C54,132 78,98 111,98 158,98 179,170 221,151 269,129 274,48 330,44 378,41 420,139 480,119
-                  M0,130 C54,132 78,100 111,100 158,99 178,163 220,146 268,126 273,53 329,49 377,46 419,136 480,119
                   M0,130 C55,132 78,102 112,101 159,100 177,157 220,141 267,122 273,58 327,54 376,52 418,133 480,119
-                  M0,130 C55,132 78,104 112,103 159,100 176,150 219,136 266,119 272,63 326,59 375,57 418,129 480,119
                   M0,130 C55,132 79,107 112,104 159,101 175,143 218,131 265,116 271,68 324,65 374,63 417,126 480,119
-                  M0,130 C56,132 79,109 113,106 160,102 174,137 218,126 265,112 270,73 323,70 373,68 416,123 480,119
                   M0,130 C56,132 79,111 113,108 160,103 173,130 217,120 264,109 270,77 322,75 372,73 415,120 480,119
-                  M0,130 C56,132 79,113 113,109 160,103 172,123 216,115 263,106 269,82 320,80 371,79 414,116 480,119
                   M0,130 C56,132 79,115 113,111 161,104 171,116 216,110 262,102 268,87 319,85 370,84 414,113 480,119
-                  M0,130 C57,132 79,117 114,112 161,105 170,110 215,105 261,99 267,92 317,90 369,90 413,110 480,119
                   M0,130 C57,133 80,120 114,114 162,106 170,103 215,100 260,96 267,97 316,96 368,95 412,107 480,119
-                  M0,130 C57,133 80,122 114,116 162,106 169,96 214,95 259,92 266,102 315,101 366,100 411,103 480,119
                   M0,130 C58,133 80,124 115,117 162,107 168,90 213,90 258,89 265,107 313,106 365,106 410,100 480,119
-                  M0,130 C58,133 80,126 115,119 163,108 167,83 213,85 257,85 264,112 312,111 364,111 410,97 480,119
                   M0,130 C58,133 80,128 115,120 163,109 166,76 212,80 256,82 264,117 310,116 363,117 409,94 480,119
-                  M0,130 C59,133 80,130 116,122 163,109 165,70 211,75 256,79 263,122 309,121 362,122 408,90 480,119
                   M0,130 C59,133 80,132 116,124 164,110 164,63 211,69 255,75 262,126 308,126 361,127 407,87 480,119
-                  M0,130 C59,133 81,135 116,125 164,111 163,56 210,64 254,72 261,131 306,132 360,133 406,84 480,119
                   M0,130 C59,133 81,137 116,127 164,112 162,49 209,59 253,69 261,136 305,137 359,138 406,81 480,119
-                  M0,130 C60,133 81,139 117,128 165,112 161,43 209,54 252,65 260,141 303,142 358,144 405,77 480,119
                   M0,130 C60,133 81,141 117,130 165,113 160,36 208,49 251,62 259,146 302,147 357,149 404,74 480,119"/>
         </Canvas>
       </Viewbox>
@@ -284,6 +307,7 @@
       <Setter Property="AutomationProperties.AccessibilityView" Value="Raw"/>
     </Style>
     <Style x:Key="ChirpBody" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"/>
       <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
       <Setter Property="TextWrapping" Value="Wrap"/>
     </Style>
@@ -291,42 +315,81 @@
       <Setter Property="Foreground" Value="{ThemeResource QuietBrush}"/>
     </Style>
     <Style x:Key="ChirpHeading" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+      <Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="FontSize" Value="20"/>
     </Style>
     <Style x:Key="ChirpCard" TargetType="Border">
       <Setter Property="Background" Value="{ThemeResource PanelBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource EdgeBrush}"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Padding" Value="16"/>
       <Setter Property="CornerRadius" Value="8"/>
     </Style>
+    <Style x:Key="ChirpSettingsCard" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+      <Setter Property="Padding" Value="12,11,14,11"/>
+      <Setter Property="MinHeight" Value="62"/>
+    </Style>
     <Style x:Key="ChirpInset" TargetType="Border">
       <Setter Property="Background" Value="{ThemeResource SubtleBrush}"/>
-      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="CornerRadius" Value="8"/>
+    </Style>
+    <Style x:Key="ChirpActiveInset" TargetType="Border" BasedOn="{StaticResource ChirpInset}">
+      <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
+    </Style>
+    <Style x:Key="DiagnosticsSummary" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+      <Setter Property="Background" Value="{ThemeResource RoomCoverBrush}"/>
+      <Setter Property="Padding" Value="16,12"/>
+    </Style>
+    <Style x:Key="DiagnosticsRibbon" TargetType="ContentControl" BasedOn="{StaticResource ChirpRibbon}">
+      <Setter Property="Foreground" Value="{ThemeResource RoomRibbonBrush}"/>
+    </Style>
+    <Style x:Key="DiagnosticsActive" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+      <Setter Property="Foreground" Value="{ThemeResource SpeakingInkBrush}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="DiagnosticsWarning" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+      <Setter Property="Foreground" Value="{ThemeResource WarningBrush}"/>
+    </Style>
+    <Style x:Key="DiagnosticsWarningSurface" TargetType="Border" BasedOn="{StaticResource ChirpInset}">
+      <Setter Property="Background" Value="{ThemeResource WarningSurfaceBrush}"/>
     </Style>
     <Style x:Key="ChirpDivider" TargetType="Border">
       <Setter Property="Background" Value="{ThemeResource EdgeBrush}"/>
+      <Setter Property="Opacity" Value="0.65"/>
       <Setter Property="Height" Value="1"/>
     </Style>
     <Style x:Key="ChirpMessage" TargetType="Border">
       <Setter Property="Padding" Value="12,8"/>
-      <Setter Property="Background" Value="{ThemeResource SubtleBrush}"/>
-      <Setter Property="CornerRadius" Value="3,8,8,8"/>
+      <Setter Property="Background" Value="{ThemeResource IncomingMessageBrush}"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="2,8,8,8"/>
       <Setter Property="HorizontalAlignment" Value="Left"/>
     </Style>
-    <Style x:Key="ChirpOwnMessage" TargetType="Border" BasedOn="{StaticResource ChirpMessage}">
+    <Style x:Key="ChirpOwnMessage" TargetType="Border">
+      <Setter Property="Padding" Value="12,8"/>
       <Setter Property="Background" Value="{ThemeResource OwnMessageBrush}"/>
-      <Setter Property="CornerRadius" Value="8,3,8,8"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource EdgeBrush}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8,2,8,8"/>
       <Setter Property="HorizontalAlignment" Value="Right"/>
     </Style>
     <Style x:Key="ChirpButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
-      <Setter Property="MinHeight" Value="40"/>
+      <Setter Property="MinHeight" Value="38"/>
       <Setter Property="Padding" Value="12,6"/>
+      <Setter Property="CornerRadius" Value="6"/>
     </Style>
     <Style x:Key="ChirpPrimary" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
-      <Setter Property="MinHeight" Value="40"/>
+      <Setter Property="MinHeight" Value="38"/>
       <Setter Property="Padding" Value="14,6"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="ChirpActiveButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
+      <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource SpeakingInkBrush}"/>
+      <Setter Property="Foreground" Value="{ThemeResource SpeakingInkBrush}"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
     <Style x:Key="ChirpToolbarButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
@@ -335,11 +398,15 @@
       <Setter Property="Padding" Value="8,6"/>
     </Style>
     <Style x:Key="ChirpLeaveButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
+      <Setter Property="Background" Value="{ThemeResource DangerSurfaceBrush}"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource DangerEdgeBrush}"/>
       <Setter Property="Foreground" Value="{ThemeResource DangerBrush}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
     <Style x:Key="ChirpRowButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="CornerRadius" Value="6"/>
       <Setter Property="HorizontalAlignment" Value="Stretch"/>
       <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
       <Setter Property="Padding" Value="12,9"/>
@@ -350,19 +417,28 @@
       <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
       <Setter Property="VerticalAlignment" Value="Stretch"/>
       <Setter Property="Background" Value="{ThemeResource PanelBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource EdgeBrush}"/>
+      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
       <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="12"/>
+      <Setter Property="Padding" Value="14"/>
+    </Style>
+    <Style x:Key="ChirpSettingsButton" TargetType="Button" BasedOn="{StaticResource ChirpSurfaceButton}">
+      <Setter Property="Padding" Value="12,11,14,11"/>
+      <Setter Property="MinHeight" Value="62"/>
     </Style>
     <Style x:Key="ChirpSpeakingTile" TargetType="Button" BasedOn="{StaticResource ChirpSurfaceButton}">
       <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
       <Setter Property="BorderBrush" Value="{ThemeResource SpeakingInkBrush}"/>
       <Setter Property="BorderThickness" Value="2"/>
-      <Setter Property="Padding" Value="11"/>
+      <Setter Property="Padding" Value="13"/>
     </Style>
     <Style x:Key="ChirpBrandIcon" TargetType="FontIcon">
       <Setter Property="Foreground" Value="{ThemeResource BrandBrush}"/>
     </Style>
+    <DataTemplate x:Key="CallWaveIcon">
+      <PathIcon Width="18" Height="18" Foreground="{ThemeResource BrandBrush}"
+                AutomationProperties.AccessibilityView="Raw"
+                Data="M0,7 H2 V11 H0 Z M4,4 H6 V14 H4 Z M8,1 H10 V17 H8 Z M12,5 H14 V13 H12 Z M16,7 H18 V11 H16 Z"/>
+    </DataTemplate>
     <!-- GitHub Invertocat, shared artwork with the Apple and Android clients. -->
     <!-- Each settings render needs its own Path and Geometry. -->
     <DataTemplate x:Key="GitHubMark">

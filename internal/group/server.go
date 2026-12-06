@@ -14,6 +14,7 @@ import (
 	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 // Store provides live admissions, device identities and atomic reservations.
@@ -30,13 +31,15 @@ type Store interface {
 }
 
 type Server struct {
-	db      Store
-	hubs    map[string]*roomHub
-	logger  *slog.Logger
-	handler http.Handler
-	mu      sync.Mutex
-	policy  Policy
-	origin  string
+	db                          Store
+	hubs                        map[string]*roomHub
+	logger                      *slog.Logger
+	handler                     http.Handler
+	mu                          sync.Mutex
+	policy                      Policy
+	origin                      string
+	totals                      runtimeTotals
+	leaseLatency, commitLatency telemetry.Latency
 }
 
 // New serves mutual-trust groups bound to the normalized public login origin.
@@ -269,6 +272,7 @@ func (s *Server) publicHub(w http.ResponseWriter, r *http.Request) (*roomHub, fu
 
 func (s *Server) newHub(id string) *roomHub {
 	hub := newHub(id, s.policy, s.origin, s.logger)
+	hub.totals = &s.totals
 	hub.presenceChanged = s.db.Changes().StateChanged
 	return hub
 }

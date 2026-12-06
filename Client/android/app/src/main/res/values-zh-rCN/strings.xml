@@ -91,4 +91,6 @@
     <string name="directory_empty">暂无房间</string>
     <string name="directory_empty_detail">服务器开放房间后，会显示在这里。</string>
     <string name="clear_search">清除搜索</string>
+    <string name="dynamic_color">壁纸动态混色</string>
+    <string name="dynamic_color_detail">壁纸色彩调和</string>
 </resources>

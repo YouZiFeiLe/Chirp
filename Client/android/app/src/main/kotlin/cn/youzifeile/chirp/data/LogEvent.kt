@@ -35,6 +35,7 @@ internal enum class LogEvent(val table: LogTable) {
     resumeChallenge(LogTable.network), resumeComplete(LogTable.network),
     deviceLoginStart(LogTable.network), deviceLoginPoll(LogTable.network), deviceLoginCancel(LogTable.network),
     directoryEvents(LogTable.network), directorySnapshot(LogTable.network), validateSession(LogTable.network),
+    personalDiagnostics(LogTable.network),
     preflight(LogTable.network), admit(LogTable.network), refreshMedia(LogTable.network), leaveRoom(LogTable.network),
     endSession(LogTable.network), getProfile(LogTable.network), updateProfile(LogTable.network), getAvatar(LogTable.network), updateAvatar(LogTable.network),
     identityChallenge(LogTable.network), identityComplete(LogTable.network), identitySnapshot(LogTable.network), identityAppend(LogTable.network),

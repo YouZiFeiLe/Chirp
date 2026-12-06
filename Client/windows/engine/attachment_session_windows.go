@@ -27,6 +27,7 @@ type attachmentSession struct {
 
 	mu           sync.Mutex
 	files        map[string]*transfer
+	sent         map[string]sentFile
 	registered   map[string]bool // Includes terminal descriptors for this cache revision.
 	reserved     int64
 	closed       bool
@@ -63,6 +64,18 @@ func (s *attachmentSession) report(name string, data obj) {
 
 func (s *attachmentSession) wakeCatalog()   { signalWorker(s.catalogWake) }
 func (s *attachmentSession) wakeDownloads() { signalWorker(s.scheduleWake) }
+
+// Do not send a file selected before maintenance if local encryption only
+// finishes after reopening. An in-flight reservation can still be reconciled.
+func (s *attachmentSession) blockUnreserved() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.files {
+		if t.source != "" && !t.reservationAttempted {
+			t.blockedBeforeReservation = true
+		}
+	}
+}
 
 func signalWorker(ch chan struct{}) {
 	select {
@@ -266,8 +279,9 @@ func (s *attachmentSession) start(t *transfer, dest string, auto bool) error {
 		}
 		// Preparation consumes the attachment key once. A failed preparation
 		// has no resumable ciphertext and must be reselected as a new object.
+		blocked := outgoing && err != nil && err.Error() == "MAINTENANCE_ACTIVE" && !t.announced
 		broken := outgoing && err != nil && t.preparationStarted && !t.prepared
-		if broken {
+		if broken || blocked {
 			t.terminal = true
 		}
 		abandon := outgoing && err != nil && !t.completed && !t.terminal && !t.paused && !t.cancelling && !s.closed && (t.publicationAttempted && !t.announced || !retryableAttachment(err))
@@ -304,7 +318,7 @@ func (s *attachmentSession) start(t *transfer, dest string, auto bool) error {
 				s.report("attachmentError", obj{"id": t.d.Info.ID, "error": err.Error()})
 			}
 		}
-		if broken {
+		if broken || blocked {
 			s.discard(t)
 		}
 		if abandon {
@@ -363,6 +377,9 @@ func (s *attachmentSession) discard(t *transfer) {
 func (s *attachmentSession) command(ctx context.Context, op string, a args) (any, error) {
 	if s.ctx.Err() != nil || a.Entry != s.entry || a.Revision != s.revision {
 		return nil, errors.New("ATTACHMENT_UNAVAILABLE")
+	}
+	if op == "deliveryDetail" {
+		return s.deliveryDetail(ctx, a.ID)
 	}
 	t := s.file(a.ID)
 	if t == nil {
