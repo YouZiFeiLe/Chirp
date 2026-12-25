@@ -46,7 +46,7 @@
 
 <picture>
   <source media="(max-width: 600px)" srcset="Client/Branding/chirp-cover-mobile.webp">
-  <img src="Client/Branding/chirp-cover.webp" alt="Chirp V6 海盐主题封面，海鸥掠过浪尖，旁边是 macOS 语音房间和 iOS 通话界面" width="1500">
+  <img src="Client/Branding/chirp-cover.webp" alt="Chirp V6 海盐主题封面，海鸥掠过浪尖，macOS 端展示六人语音通话与聊天，iOS 端展示房间列表" width="1500">
 </picture>
 
 <sub>Chirp V6「海盐 Salt v1.0.1 / Coast」macOS 与 iOS 客户端界面实景</sub>
