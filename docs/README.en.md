@@ -49,7 +49,7 @@
   <img src="../Client/Branding/chirp-cover.webp" alt="Chirp V6 Salt cover with a gull above the waves, a macOS voice room and an iOS call" width="1500">
 </picture>
 
-<sub>Chirp V6 "Salt v1.0.1" native macOS & iOS interfaces</sub>
+<sub>Chirp V6 "Salt v1.0.1 / Coast" native macOS & iOS interfaces</sub>
 
 </div>
 
@@ -65,7 +65,7 @@
 >
 > Not because TeamSpeak wasn't good—its audio quality and noise suppression really are great—but its biggest pain points were **no end-to-end encryption (E2EE)** and **closed source**. That's how **Chirp** was born: I tried my best to keep the same crisp audio quality and noise suppression while making self-hosting approachable and day-to-day calls effortless.
 >
-> With the breaking overhaul to **V6**, the entire transport and E2EE stack has moved onto **NIST-standardized post-quantum primitives (ML-KEM-1024 + ML-DSA-87 + OpenMLS `0x0022`)**, adding **60-second automatic group rebuilds × a per-frame binary-tree voice ratchet**, deliberate **message-source cryptographic deniability**, and the fresh **Salt (`v1.0.1`)** visual design. It doesn't try to copy Element's sprawling feature surface, yet it gives close friends a room where you never have to wonder whether your conversation is private.
+> With the breaking overhaul to **V6**, the entire transport and E2EE stack has moved onto **NIST-standardized post-quantum primitives (ML-KEM-1024 + ML-DSA-87 + OpenMLS `0x0022`)**, adding **`chirp-room-security-v1` (eligibility auto-join & room security levels)**, **seamless 60-second same-roster rotation (`chirp-voice-tree-v2`) × a per-frame binary-tree voice ratchet**, deliberate **message-source cryptographic deniability**, and the fresh **Salt v1.0.1 / Coast** visual design. It doesn't try to copy Element's sprawling feature surface, yet it gives close friends a room where you never have to wonder whether your conversation is private.
 >
 > Voice media routing is handled by a self-hosted **LiveKit** SFU, paired with **RNNoise** across every client (plus **Sonora AEC3 + AGC2** software echo cancellation and adaptive gain on Windows).
 >
@@ -74,6 +74,8 @@
 > Solo-maintaining a Go server, a Rust cryptographic core, and multiple native platforms is still a heavy lift—suggestions, ideas, and pull requests are all warmly welcome!
 
 For local development, testing, and pull requests, see the [contributing guide](CONTRIBUTING.en.md).
+
+[Apple Client Privacy Policy & Contact](../PRIVACY.md#english) · [Official Apple Client Distribution](../APP_STORE_DISTRIBUTION.md#english) · [Developer’s Note](https://chirp.youzifeile.com/en/developer-note)
 
 ---
 
@@ -92,18 +94,20 @@ When Alice and Bob join the same room, their devices use OpenMLS `0x0022` to der
 
 | Pillar | V6 Architecture | Deep Dive |
 | :--- | :--- | :--- |
-| **Full-Stack Post-Quantum Crypto** | Inner self-built **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM TLS 1.3** tunnel + HTTP/2 + deterministic CBOR over WSS `/v6/tunnel`; offline site root, COSE_Sign1 device chains (`≤ 8`), 4-packet PQ-SAS, pairwise `pqKK`, and **OpenMLS `0x0022`** with zero classical fallback | [PQ Tunnel](https://chirp.youzifeile.com/en/reference/architecture) · [Site PKI](https://chirp.youzifeile.com/en/reference/identity-and-pki) |
-| **60s Rekey × Per-Frame Voice Tree** | Fresh OpenMLS group every **60 seconds** even on static rosters (`120s` hard cutoff, `0ms` cutoff on leave/revoke); per-speaker **65,536-slot binary tree** consumes and zeroizes a unique AES-256-GCM leaf key per Opus frame with a 32-slot / 500ms OOO window and 37B `audio_boxes` silent pruning | [V6 Post-Quantum E2EE](https://chirp.youzifeile.com/en/reference/e2ee-v6) |
-| **Message-Source Deniability** | Long-term ML-DSA-87 never signs chats, voice, logins, or admin confirmations; per-round ephemeral OpenMLS leaf keys carry no long-term cert; chat uses pairwise symmetric HMAC-SHA384 verified by 3-member & **10-member offline deniability suites** (`TestRoomDeniabilitySimulation`) | [Cryptographic Deniability](https://chirp.youzifeile.com/en/reference/deniability) |
-| **Minimal Surface & Native Admin** | Removes Passkeys, separate `authorization.db`, and public web admin (`/rtc` and `/admin` return `404`); single SQLite **`schema 101`**, shell-less `scratch` container (`65532:65532`, `read_only`), `logging: { driver: none }` + 7-day daily JSONL, and in-app **428 two-step Space Management** | [Space Management](https://chirp.youzifeile.com/en/hosting/admin-console) · [Security Audit](https://chirp.youzifeile.com/en/reference/security-audit) |
-| **Native Clients + Salt v1.0.1** | Apple (iOS / iPadOS / macOS `27+`), Android (`15+` Jetpack Compose M3), and Windows (Win10 `1809+` / Win11 `x64`, `.NET 11` WinUI 3 + Go IPC) share one Rust `1.100.1` core (`CHIRP_FRAME_ABI = 2`) and the Salt visual system | [Salt Design & Shared Core](https://chirp.youzifeile.com/en/clients/shared-and-design) |
+| **Full-Stack PQC & Room Security v1** | Inner self-built **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM TLS 1.3** tunnel pinned via mandatory `POST /session/profile` (`chirp-room-security-v1`) + deterministic CBOR over WSS `/v6/tunnel`; bounded CBOR-seq target directory (`/status/targets`), Trust Store v1 (48B `root_hash`, ~1,506 single-device accounts), eligibility auto-join with TOFU on first build, and `room_context`-bound in-room PQ-SAS with room security levels | [PQ Tunnel](https://chirp.youzifeile.com/en/reference/architecture) · [Site PKI](https://chirp.youzifeile.com/en/reference/identity-and-pki) |
+| **Seamless 60s Rotation × Voice Tree** | **`chirp-voice-tree-v2`** 4-step atomic same-roster 60-second rotation (ABI Ops `74–76`, recovery rounds forced to `grant: null`, zero-interruption audio & badge handover), `120s` hard cutoff, and `0ms` cutoff on leave/revoke; per-speaker **65,536-slot binary tree** consumes and zeroizes a unique AES-256-GCM leaf key per Opus frame with a 32-slot / 500ms OOO window, `37B audio_boxes` silent pruning, and exact **`chirp_voice_valid_source`** verification | [V6 Post-Quantum E2EE](https://chirp.youzifeile.com/en/reference/e2ee-v6) |
+| **Message-Source Deniability** | Long-term ML-DSA-87 never signs chats, voice, logins, account deletions, or admin confirmations; per-round ephemeral OpenMLS leaf keys carry no long-term cert; chat uses pairwise symmetric HMAC-SHA384 and `chirp-room-security-v1` **`26B / 42B / 35B` encrypted verification & rotation reports** are likewise symmetrically encrypted with no long-term signature, covered by 3-member & **10-member offline deniability suites** (`TestRoomDeniabilitySimulation`) | [Cryptographic Deniability](https://chirp.youzifeile.com/en/reference/deniability) |
+| **Minimal Surface, Admin & Demo Site** | Removes Passkeys, separate `authorization.db`, and public web admin (`/rtc` and `/admin` return `404`); single SQLite **`schema 102`**, shell-less `scratch` container (`65532:65532`, `read_only`), `logging: { driver: none }` + 7-day daily JSONL, in-app **428 two-step Space Management**, **macOS self-service account deletion** (`POST /account/delete/*`, `409 LAST_ADMIN`, `erase_member`), and **independent demo/review site mode** (`chirp init-demo` / `chirp serve --demo`) | [Space Management](https://chirp.youzifeile.com/en/hosting/admin-console) · [Demo / Review Site](https://chirp.youzifeile.com/en/hosting/app-review) · [Security Audit](https://chirp.youzifeile.com/en/reference/security-audit) |
+| **Native Clients + Salt / Coast Design** | Go **`1.27.5`** server and Apple (iOS / iPadOS / macOS `27+`), Android (`15+` Jetpack Compose M3), and Windows (Win10 `1809+` / Win11 `x64`, `.NET 11` WinUI 3 + Go IPC) share one Rust **`1.100.1`** core (`CHIRP_FRAME_ABI = 2`, Ops `1–76`) and the **Salt v1.0.1 / Coast** visual system | [Salt Design & Shared Core](https://chirp.youzifeile.com/en/clients/shared-and-design) |
 
 ---
 
 ## 🚀 Quick V6 Deployment & Compatibility
 
 > [!CAUTION]
-> **No In-Place Upgrade from V5 or Schema 100**: V6 introduces single-DB SQLite `schema 101` and Format v2 backups (`.chirpkey` / `.chirproot`). Keep existing V5 deployments archived separately, deploy V6 in a fresh directory and origin, and re-register/re-verify with V6 clients.
+> **No In-Place Upgrade (SQLite `schema 102` + `chirp-room-security-v1` + `chirp-voice-tree-v2`)**: This release does **not** support in-place upgrades from `schema 101` or V5 / Schema 100—upgraded servers reject legacy clients with `409 PROFILE_MISMATCH` on the first request. Keep existing deployments archived separately, deploy in a fresh directory and origin, and re-register with matching V6 clients.
+>
+> **Source Preview Notice**: `2026.12.24.B1-alpha` is published as a Source Preview without pre-built client binaries yet. Existing production servers should wait for the next full release with client installers, or build from source in an isolated test environment.
 
 ### Server Deployment (Linux x86_64 · Docker Compose)
 
@@ -115,31 +119,33 @@ Only **`443/TCP`** (HTTPS / WSS `/v6/tunnel` / 1 MiB attachment chunks, plus `80
   ```
 - **Source Build**: Use [`deploy/compose.yaml`](../deploy/compose.yaml) and run `sh start.sh` inside `deploy/` (or run manual `chirp init` directly against offline removable media).
 - **Mandatory First-Run Handoff**: After empty-site auto-initialization, **immediately download, SHA-256 verify, and store separately offline** `root-backup/server-root.chirproot` and `root-backup/root-password.txt`, then **delete `root-backup/` from the server**.
-- **Bootstrap First Admin**: Run `docker compose exec app chirp invite` → register & read-back verify `.chirpkey` on client → approve once on the host via `docker compose exec app chirp admin bootstrap --request <64-hex>` after checking the 96-hex SHA-384 fingerprint → activate on the original device to enter **Space Management**. See [`deploy/README.md`](../deploy/README.md) and the [Self-Hosting Guide](https://chirp.youzifeile.com/en/hosting/).
+- **Bootstrap First Admin**: Run `docker compose exec app chirp invite` → register and separately save `.chirpkey` plus the auto-generated **20-char recovery password** (with read-back check and 5s countdown) → approve once on the host via `docker compose exec app chirp admin bootstrap --request <64-hex>` after checking the 96-hex SHA-384 fingerprint → activate on the original device to enter **Space Management**. See [`deploy/README.md`](../deploy/README.md) and the [Self-Hosting Guide](https://chirp.youzifeile.com/en/hosting/).
+- **Independent Demo / App Review Site (`--demo`)**: Use [`deploy/init-demo.sh`](../deploy/init-demo.sh) and [`deploy/compose.demo.yaml`](../deploy/compose.demo.yaml) on an isolated blank host to run `chirp serve --demo` (pre-generates `Robin` / `Wren` / `Finch` recovery kits; never enable on production sites). See [Independent Demo / Review Site](https://chirp.youzifeile.com/en/hosting/app-review).
 
 ### V6 Client Matrix
 
 | Platform | Requirements | Implementation | Status |
 | :--- | :--- | :--- | :--- |
-| **Apple** ([`Client/apple/`](../Client/apple/)) | iOS / iPadOS / macOS `27.0+` (Apple Silicon on Mac) | Swift 6 + 5 LiveKit `2.21.0` patches + `ChirpVoiceReceiver.mm` + RNNoise `0.2` | Reference V6 implementation; host & cross-device suites passing |
-| **Android** ([`Client/android/`](../Client/android/)) | Android `15+` (API `35–37`, `arm64-v8a` / `x86_64`) | Jetpack Compose M3 + `libchirp_mls.so` + LiveKit `2.31.0` patch + Core-Telecom | V6 integrated; verified on API 35/37 emulators, physical audio/BT QA ongoing |
-| **Windows** ([`Client/windows/`](../Client/windows/)) | Windows 10 `1809 (17763)+` (incl. LTSC 2019) / Win11 `x64` | `.NET 11` WinUI 3 + `Chirp.Protocol.exe` + `chirp_mls_native.dll` + Sonora AEC3/AGC2 + Inno Setup 7 | V6 integrated; Win11 automated checks passing, LTSC & hardware QA ongoing |
+| **Apple** ([`Client/apple/`](../Client/apple/)) | iOS / iPadOS / macOS `27.0+` (Apple Silicon on Mac) | Swift 6 + 5 LiveKit `2.21.0` patches + `ChirpVoiceReceiver.mm` + RNNoise `0.2` + Coast artwork & menu bar panel | Reference V6 implementation (`2026.12.23/24`); self-service account deletion, Mac App Store packaging & offline notices; 3-platform room tests passing |
+| **Android** ([`Client/android/`](../Client/android/)) | Android `15+` (API `35–37`; `arm64-v8a`-only Release APK, `x86_64` Debug) | Jetpack Compose M3 (Coast theme) + `libchirp_mls.so` + LiveKit `2.31.0` patch + Core-Telecom + isolated `LocalStorage` | Room Security v1 & seamless rotation integrated (`2026.12.22`, vc `51`); scan-first & single-unlock auto-login ready; physical audio/BT QA ongoing |
+| **Windows** ([`Client/windows/`](../Client/windows/)) | Windows 10 `1809 (17763)+` (incl. LTSC 2019) / Win11 `x64` | `.NET 11` WinUI 3 + `Chirp.Protocol.exe` + `chirp_mls_native.dll` + default software Sonora AEC3/AGC2/RNNoise + `RoomSecurityV1` isolated storage | Room Security v1 & seamless rotation integrated (`2026.12.21.2`); taskbar hover privacy preview & slimmed installer; LTSC 2019 & hardware QA ongoing |
 
 ---
 
-## 📚 Official Knowledge Base (80 Bilingual Pages · 17 Interactive Widgets)
+## 📚 Official Knowledge Base (88 Bilingual Pages · 20 Interactive Widgets)
 
-Complete member onboarding, Docker self-hosting, offline online-cert rotation, V6 post-quantum formulas, deniability verification suites, `.chirpkey` / `.chirplog` specs, 83 searchable client error codes, and native build guides live on the documentation site:
+Complete member onboarding, Docker self-hosting, offline online-cert rotation, Room Security v1 & seamless rotation specs, independent demo/review site setup, V6 post-quantum formulas, deniability verification suites, `.chirpkey` / `.chirplog` specs, 103 searchable client error codes, and native build guides live on the documentation site:
 
 - 📖 **English Docs**: **[https://chirp.youzifeile.com/en/](https://chirp.youzifeile.com/en/)**
 - 📖 **中文文档**: **[https://chirp.youzifeile.com](https://chirp.youzifeile.com)**
 
 | Looking to… | Recommended Starting Points |
 | :--- | :--- |
-| 🎙️ **Join a friend's V6 server** | [First Call](https://chirp.youzifeile.com/en/guide/first-call) · [Clients & Platforms](https://chirp.youzifeile.com/en/guide/clients) · [Devices, Pairing & Recovery](https://chirp.youzifeile.com/en/guide/devices) |
-| 🖥️ **Self-host & operate V6** | [Getting Started](https://chirp.youzifeile.com/en/hosting/) · [In-App Space Management](https://chirp.youzifeile.com/en/hosting/admin-console) · [Upgrades, Rotation & Recovery](https://chirp.youzifeile.com/en/hosting/maintenance) · [Troubleshooting](https://chirp.youzifeile.com/en/hosting/troubleshooting) |
+| 🎙️ **Join a friend's V6 server** | [First Call](https://chirp.youzifeile.com/en/guide/first-call) · [Clients & Platforms](https://chirp.youzifeile.com/en/guide/clients) · [Devices, Recovery & Deletion](https://chirp.youzifeile.com/en/guide/devices) |
+| 🖥️ **Self-host & operate V6** | [Getting Started](https://chirp.youzifeile.com/en/hosting/) · [In-App Space Management](https://chirp.youzifeile.com/en/hosting/admin-console) · [Independent Demo / Review Site](https://chirp.youzifeile.com/en/hosting/app-review) · [Upgrades, Rotation & Recovery](https://chirp.youzifeile.com/en/hosting/maintenance) · [Troubleshooting](https://chirp.youzifeile.com/en/hosting/troubleshooting) |
 | 🔐 **Audit PQC E2EE & deniability** | [V6 Post-Quantum E2EE](https://chirp.youzifeile.com/en/reference/e2ee-v6) · [Cryptographic Deniability](https://chirp.youzifeile.com/en/reference/deniability) · [Architecture & PQ Tunnel](https://chirp.youzifeile.com/en/reference/architecture) · [Security Audit](https://chirp.youzifeile.com/en/reference/security-audit) |
-| 🛠️ **Build from source & test** | [Server Build & Protocol Tests](https://chirp.youzifeile.com/en/development/building) · [Native Client Builds](https://chirp.youzifeile.com/en/development/clients) · [V6 API & Native ABI](https://chirp.youzifeile.com/en/reference/api) · [V6 Release Notes](https://chirp.youzifeile.com/en/changelog/2026-12-13-v6) |
+| 🛠️ **Build from source & releases** | [Server Build & Protocol Tests](https://chirp.youzifeile.com/en/development/building) · [Native Client Builds](https://chirp.youzifeile.com/en/development/clients) · [V6 API & Native ABI](https://chirp.youzifeile.com/en/reference/api) · [Client Error Codes (103)](https://chirp.youzifeile.com/en/reference/error-codes) · [2026.12.24.B1-alpha Release Notes](https://chirp.youzifeile.com/en/changelog/2026-12-24-v6-room-security) |
+| 📜 **Policies, privacy & notes** | [Developer’s Note](https://chirp.youzifeile.com/en/developer-note) · [Privacy & Store Distribution](https://chirp.youzifeile.com/en/privacy) · [Compliance & Legal Notice](https://chirp.youzifeile.com/en/compliance) |
 
 ---
 
