@@ -34,18 +34,19 @@ enum ChirpTheme {
     static let separator = adaptive(0xD7E1EC, 0x35475A)
     static let focusRing = adaptive(0x206ACA, 0x91C8FF)
 
-    static let accent = adaptive(0x1559AC, 0x96CBFF)
+    static let accent = adaptive(0x0D5FB9, 0x96CBFF)
     static let onAccent = adaptive(0xFFFFFF, 0x082443)
     static let accentHover = adaptive(0x104A92, 0xB7DDFF)
     static let accentActive = adaptive(0x103D78, 0x75B6FA)
     static let accentSubtle = adaptive(0xEAF3FF, 0x1D3855)
     static let hover = adaptive(0xE4EFFD, 0x28415B)
+    static let pressedBackground = adaptive(0xC4DEFF, 0x305071)
     static let selectedBackground = adaptive(0xD9EAFE, 0x2A4463)
     static let selectedForeground = adaptive(0x124A8C, 0xD3E9FF)
-    static let disabledBackground = adaptive(0xE9EDF2, 0x2C3744)
+    static let disabledBackground = adaptive(0xE9EDF2, 0x1C2632)
     static let disabledForeground = adaptive(0x5A687A, 0xACBACA)
-    static let controlBorder = adaptive(0xC5D1DF, 0x496078)
-    static let controlFill = adaptive(0xF2F6FA, 0x2B3949)
+    static let controlBorder = adaptive(0xBCCBDB, 0x516780)
+    static let controlFill = adaptive(0xFFFFFF, 0x2B3949)
     static let destructiveHover = adaptive(0x952435, 0xFFC3C8)
     static let destructiveActive = adaptive(0x78192C, 0xFF939D)
 
@@ -71,6 +72,7 @@ enum ChirpTheme {
     static let memberCanvas = adaptive(0xFDFEFF, 0x131A22)
     static let memberTile = adaptive(0xF3F7FC, 0x1E2B39)
     static let chatCanvas = adaptive(0xEFF5FC, 0x192433)
+    static let chatReceivedBubble = adaptive(0xFFFFFF, 0x293A4E)
     static let roomDetailCanvas = adaptive(0xF0F5F9, 0x18212D)
     #else
     static let canvas = adaptive(0xF3F6FA, 0x0E151F)
@@ -122,6 +124,7 @@ enum ChirpTheme {
     static let hero = adaptive(0xE1EFFC, 0x233853)
     static let sea = adaptive(0x0B3050, 0x06182D)
     static let chatCanvas = adaptive(0xF1F5FA, 0x111C2A)
+    static let chatReceivedBubble = adaptive(0xFFFFFF, 0x243347)
     static let roomDetailCanvas = chatCanvas
     #endif
 
@@ -327,9 +330,14 @@ struct ChirpFailureNotice: View {
 
     #if os(macOS)
     private var refresh: (() -> Void)?
+    private var headline: LocalizedStringKey?
+    private var detail: LocalizedStringKey?
 
-    init(_ failure: ClientFailure, refresh: @escaping () -> Void, dismiss: @escaping () -> Void) {
+    init(_ failure: ClientFailure, headline: LocalizedStringKey? = nil, detail: LocalizedStringKey? = nil,
+         refresh: @escaping () -> Void, dismiss: (() -> Void)? = nil) {
         self.init(failure, dismiss: dismiss)
+        self.headline = headline
+        self.detail = detail
         self.refresh = refresh
     }
     #endif
@@ -342,18 +350,33 @@ struct ChirpFailureNotice: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
+            #if os(iOS)
             Image(systemName: "exclamationmark.circle.fill")
                 .accessibilityHidden(true)
             Text(verbatim: message)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            #if os(macOS)
+            #else
+            VStack(alignment: .leading, spacing: 5) {
+                if let headline {
+                    Label(headline, systemImage: "checkmark.circle.fill")
+                        .font(.headline).foregroundStyle(ChirpTheme.success.foreground)
+                }
+                if let detail { Text(detail).foregroundStyle(ChirpTheme.ink) }
+                Label {
+                    Text(verbatim: message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.circle.fill")
+                }
+                .foregroundStyle(ChirpTheme.danger.foreground)
+            }
+            .labelStyle(.titleAndIcon)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let refresh {
-                Button("刷新", action: refresh)
-                    .buttonStyle(.plain).fontWeight(.semibold)
-                    .padding(.horizontal, 6).frame(minHeight: 30)
-                    .chirpPlainHover()
+                Button("刷新", systemImage: "arrow.clockwise", action: refresh)
+                    .macAction(.primary).fixedSize()
+                    .accessibilityIdentifier("retry-admin-load")
             }
             #endif
             if let dismiss {
@@ -364,6 +387,7 @@ struct ChirpFailureNotice: View {
                         .frame(width: 44, height: 44)
                         #else
                         .frame(width: 30, height: 30)
+                        .foregroundStyle(ChirpTheme.secondary)
                         #endif
                         .contentShape(.rect)
                 }
@@ -378,7 +402,11 @@ struct ChirpFailureNotice: View {
         .padding(.leading, 14)
         .padding(.trailing, dismiss == nil ? 14 : 4)
         .padding(.vertical, dismiss == nil ? 12 : 6)
+        #if os(macOS)
+        .chirpNotice(headline == nil ? ChirpTheme.danger : ChirpTheme.info, radius: 12)
+        #else
         .chirpNotice(ChirpTheme.danger, radius: 12)
+        #endif
         .onChange(of: message, initial: true) { AccessibilityNotification.Announcement(message).post() }
     }
 
@@ -442,12 +470,27 @@ struct ChirpInitial: View {
 
     var body: some View {
         let colors = ChirpTheme.avatarColors(for: key)
+        #if os(macOS)
+        Group {
+            if name.isEmpty || name == "?" {
+                Image(systemName: "person.fill")
+            } else {
+                Text(verbatim: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased())
+            }
+        }
+        .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
+        .lineLimit(1).minimumScaleFactor(0.6)
+        .foregroundStyle(colors.ink)
+        .frame(width: size, height: size).background(colors.fill, in: .circle)
+        .accessibilityHidden(true)
+        #else
         Text(verbatim: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased())
             .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
             .lineLimit(1).minimumScaleFactor(0.6)
             .foregroundStyle(colors.ink)
             .frame(width: size, height: size).background(colors.fill, in: .circle)
             .accessibilityHidden(true)
+        #endif
     }
 }
 

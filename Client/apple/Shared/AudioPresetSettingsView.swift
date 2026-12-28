@@ -28,36 +28,50 @@ struct AudioPresetSettingsView: View {
 
     #if os(macOS)
     private var macSettings: some View {
-        MacSoundSettings(subtitle: call.audioInterruption?.status ?? call.microphoneDescription,
+        MacSoundSettings(subtitle: call.microphoneDescription,
                          applying: call.isChangingAudioPreset, inCall: true) { page in
             if let failure = deviceError ?? audio.error { ChirpFailureNotice(failure) }
             if let failure = call.error { ChirpFailureNotice(failure, dismiss: call.dismissError) }
             if let errorMessage { ChirpFailureNotice(errorMessage) }
-            if call.canResumeAudio {
-                Button("恢复音频", action: call.resumeAudio)
-                    .accessibilityIdentifier("resume-call-audio").chirpPrimaryAction()
+            if let interruption = call.audioInterruption {
+                HStack(spacing: 12) {
+                    MessageLabel(call.canResumeAudio ? "音频已中断，请手动恢复。" : interruption.status,
+                                 systemImage: "pause.circle.fill")
+                    Spacer(minLength: 0)
+                    if call.canResumeAudio {
+                        Button("恢复音频", action: call.resumeAudio)
+                            .macAction(.primary, compact: true)
+                            .accessibilityIdentifier("resume-call-audio")
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .chirpNotice(ChirpTheme.warning)
             }
             switch page {
             case .devices:
                 MacSoundDevices(audio: audio,
                                 disabled: call.isBusy || call.isChangingAudioPreset || call.isChangingMicrophone,
-                                error: $deviceError) {
+                                error: $deviceError, microphoneMuted: call.isMuted) {
                     VoiceInputMeter(activation: audio.voiceActivation,
                                     capturing: call.isConnected && call.isMicrophoneEnabled,
-                                    identifier: "voice-activation-level")
+                                    identifier: "voice-activation-level", muted: call.isMuted)
                 } listening: {
                     if call.hasSession {
                         Toggle(isOn: Binding(get: { call.listening }, set: {
                             if $0 != call.listening { call.toggleListening() }
                         })) {
-                            HStack(spacing: 10) {
-                                Text("收听房间音频").font(.callout)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("收听房间音频").font(.body.weight(.medium))
                                 if !call.listening && !call.isMuted {
-                                    Text("已暂停收听，麦克风仍开启。")
-                                        .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+                                    Label("已暂停收听，麦克风仍开启。", systemImage: "mic.fill")
+                                        .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.warning.foreground)
+                                } else {
+                                    Text("暂停收听只会关闭本机播放，不会让麦克风静音。")
+                                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Spacer(minLength: 0)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .accessibilityIdentifier("listen-to-call")
                         .help("收听开关只影响本机播放，麦克风静音状态保持不变。")
@@ -65,20 +79,31 @@ struct AudioPresetSettingsView: View {
                 }
             case .processing:
                 MacSoundPresets(selection: $selection, current: call.audioPreset,
-                                disabled: call.isChangingAudioPreset, status: call.audioProcessingStatus)
+                                disabled: call.isChangingAudioPreset, status: call.macAudioProcessingStatus,
+                                needsRetry: call.audioPresetNeedsRetry)
                 VoiceActivationSettingsSection(activation: audio.voiceActivation,
                                                capturing: call.isConnected && call.isMicrophoneEnabled,
                                                muted: call.isMuted)
             }
         } footer: {
-            if canApplySelection || call.isChangingAudioPreset {
+            if call.isChangingAudioPreset {
                 HStack(spacing: 12) {
-                    Text("切换预设时声音可能短暂中断。")
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    ProgressView().controlSize(.small)
+                    MessageText("正在应用「\(selection.macTitle)」…").fontWeight(.medium)
                     Spacer(minLength: 0)
-                    Button("不应用预设并关闭") { dismiss() }.disabled(call.isChangingAudioPreset)
-                        .macAction(.neutral, compact: true)
+                }
+                .frame(minHeight: 36)
+                .macSheetFooter()
+            } else if canApplySelection {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        MessageText(selection.macTitle).font(.body.weight(.semibold))
+                        Text("切换时声音可能短暂中断。麦克风的静音状态不会改变。")
+                            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("不应用预设并关闭") { dismiss() }.macAction(.neutral, compact: true)
                     applyButton
                 }
                 .macSheetFooter()
@@ -177,11 +202,7 @@ struct AudioPresetSettingsView: View {
 
     private var applyButton: some View {
         Button(action: apply) {
-            #if os(macOS)
-            Text(call.isChangingAudioPreset ? "正在切换音频预设" : "应用此预设")
-            #else
             Text(call.audioPresetNeedsRetry && selection == call.audioPreset ? "重新应用" : "应用此预设")
-            #endif
         }
             .chirpPrimaryAction().controlSize(.large)
             .disabled(!call.canChangeAudioPreset)

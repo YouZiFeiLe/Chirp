@@ -18,17 +18,17 @@ struct MacSoundSettings<Content: View, Footer: View>: View {
         VStack(spacing: 0) {
             header
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     content(page)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.vertical, 16)
+                .padding(.horizontal, 20).padding(.vertical, 12)
             }
             .id(page)
             .scrollBounceBehavior(.basedOnSize)
             footer()
         }
-        .frame(width: 560, height: 536)
+        .frame(width: 620, height: 552)
         .foregroundStyle(ChirpTheme.ink)
         .background(ChirpTheme.canvas)
         .toggleStyle(.switch)
@@ -46,7 +46,7 @@ struct MacSoundSettings<Content: View, Footer: View>: View {
                 .frame(maxWidth: 345, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                 .help(inCall ? "关闭主窗口会自动静音，通话仍会继续。" : "仅在本机试听")
             HStack(spacing: 22) {
-                tab(.devices, title: "设备与音量", symbol: "speaker.wave.2")
+                tab(.devices, title: inCall ? "设备与音量" : "设备与试音", symbol: "speaker.wave.2")
                 tab(.processing, title: "声音处理", symbol: "waveform")
             }
             .accessibilityElement(children: .contain)
@@ -98,21 +98,26 @@ struct MacSoundDevices<Input: View, Listening: View>: View {
     @ObservedObject var audio: CallAudioController
     let disabled: Bool
     @Binding var error: ClientFailure?
+    var forTesting = false
+    var microphoneMuted = false
     @ViewBuilder var input: () -> Input
     @ViewBuilder var listening: () -> Listening
 
     var body: some View {
         if audio.devices.fellBackToDefault {
-            MessageLabel("原设备已断开，已回退到系统默认设备", systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+            MessageLabel("音频设备已断开，已改用系统默认设备。请确认下方的麦克风和扬声器。", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .chirpNotice(ChirpTheme.warning)
         }
         if audio.isChangingDevice { ProgressView("正在切换音频设备").controlSize(.small) }
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             device(.microphone)
             input()
         }
         .soundPanel()
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             device(.speaker)
             listening()
         }
@@ -139,14 +144,20 @@ struct MacSoundDevices<Input: View, Listening: View>: View {
         let mic = kind == .microphone
         let devices = audio.devices
         let name = mic ? devices.inputName : devices.outputName
+        let percent = mic ? audio.inputPercent : audio.playbackPercent
+        let slider = MacVolumeSlider(channel: mic ? .microphone : .playback, percent: percent,
+                                    set: mic ? audio.setInputVolume : audio.setPlaybackVolume)
         HStack(spacing: 12) {
             SettingsArt(pose: mic ? .microphone : .speaker,
                            tint: mic ? ChirpTheme.teal.fill : ChirpTheme.violet.fill, size: 48)
             VStack(alignment: .leading, spacing: 4) {
-                Text(mic ? "麦克风" : "扬声器与耳机").font(.title3.weight(.semibold))
+                HStack(spacing: 9) {
+                    Text(mic ? "麦克风" : "扬声器与耳机").font(.title3.weight(.semibold))
+                    slider.valueLabel
+                }
                 if !name.isEmpty {
                     Text(verbatim: name).font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        .lineLimit(1).truncationMode(.middle).help(Text(verbatim: name))
+                        .lineLimit(2).truncationMode(.middle).help(Text(verbatim: name))
                         .accessibilityIdentifier(mic ? "audio-current-input" : "audio-current-output")
                 }
             }
@@ -163,24 +174,39 @@ struct MacSoundDevices<Input: View, Listening: View>: View {
             .disabled(disabled || audio.hasPendingWork || !audio.isAvailable)
             .accessibilityIdentifier(mic ? "audio-input-device" : "audio-output-device")
         }
-        let percent = mic ? audio.inputPercent : audio.playbackPercent
-        let slider = MacVolumeSlider(channel: mic ? .microphone : .playback, percent: percent,
-                                    set: mic ? audio.setInputVolume : audio.setPlaybackVolume)
         HStack(spacing: 10) {
             Text(slider.label).font(.callout).frame(width: 86, alignment: .leading)
             slider
         }
         .disabled(!mic && (audio.testPhase == .stopping || audio.testPhase == .playing))
-        if percent == 0 || percent > 100 {
+        if percent == 0 {
+            HStack(spacing: 12) {
+                Text(mic ? zeroInputNotice : "Chirp 的通话、试音和提示音已静音，Mac 系统音量不变。")
+                    .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("恢复 100%") { slider.set(100) }
+                    .macAction(forTesting && (mic || audio.inputPercent > 0) ? .primary : .secondary, compact: true)
+                    .help(slider.reset)
+                    .accessibilityLabel(slider.reset)
+                    .disabled(!mic && (audio.testPhase == .stopping || audio.testPhase == .playing))
+            }
+        } else if percent > 100 {
             Group {
                 if mic {
-                    Text(percent == 0 ? "别人听不到你的声音。要停止采集，请将麦克风静音。" : "如果听到破音或底噪，请调低麦克风音量。")
+                    Text("如果听到破音或底噪，请调低麦克风音量。")
                 } else {
-                    Text(percent == 0 ? "你将听不到通话、麦克风试听和提示音。" : "只放大通话和麦克风试听，提示音保持原音量。")
+                    Text("只放大通话和麦克风试听，提示音与 Mac 系统音量保持不变。")
                 }
             }
-            .font(.callout).foregroundStyle(percent == 0 ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
+            .font(.callout).foregroundStyle(ChirpTheme.secondary)
         }
+    }
+
+    private var zeroInputNotice: LocalizedStringKey {
+        if forTesting { return "音量为零仍可能采集声音。通话时请用「静音」关麦。" }
+        if microphoneMuted { return "麦克风已静音。下次开麦前，请调高麦克风音量。" }
+        return "音量为零仍可能采集声音。要关麦，请点通话窗口左下方的「静音」。"
     }
 
     private func select(_ id: String, kind: Device) {
@@ -211,11 +237,11 @@ struct MacVolumeSlider: View {
         }
     }
 
-    private var reset: LocalizedStringKey {
+    fileprivate var reset: LocalizedStringKey {
         switch channel {
         case .microphone: "恢复麦克风音量至 100%"
         case .playback: "恢复播放音量至 100%"
-        case .member: "恢复 100%"
+        case .member: "重置为 100%"
         }
     }
 
@@ -227,12 +253,28 @@ struct MacVolumeSlider: View {
         }
     }
 
+    private var value: Text { Text(Double(percent) / 100, format: .percent) }
+
+    var valueLabel: some View {
+        value.monospacedDigit().font(.body.weight(.semibold))
+            .foregroundStyle(ChirpTheme.accent).fixedSize()
+            .accessibilityIdentifier(channel == .member ? "member-volume-value" : identifier + "-value")
+    }
+
     var body: some View {
-        let value = Text(Double(percent) / 100, format: .percent)
         HStack(spacing: 10) {
+            Text(0.0, format: .percent)
+                .font(.caption.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                .fixedSize().accessibilityHidden(true)
             // The controller rounds to the same 5% increments without 41 tick marks on screen.
             Slider(value: Binding(get: { Double(percent) }, set: set), in: MemberVolume.range) { Text(label) }
                 .labelsHidden()
+                .tint(ChirpTheme.accent)
+                .overlay(alignment: .bottom) {
+                    // The midpoint is normal gain, not the upper limit.
+                    Capsule().fill(ChirpTheme.secondary).frame(width: 2, height: 4)
+                        .offset(y: 4).allowsHitTesting(false).accessibilityHidden(true)
+                }
                 .accessibilityValue(value)
                 .onKeyPress(.leftArrow) { set(Double(percent) - MemberVolume.step); return .handled }
                 .onKeyPress(.rightArrow) { set(Double(percent) + MemberVolume.step); return .handled }
@@ -240,15 +282,24 @@ struct MacVolumeSlider: View {
                     set(Double(percent) + (direction == .increment ? MemberVolume.step : -MemberVolume.step))
                 }
                 .accessibilityIdentifier(identifier)
-            value.monospacedDigit().font(.callout.weight(.semibold))
-                .foregroundStyle(ChirpTheme.accent).frame(width: 43, alignment: .trailing)
-                .accessibilityIdentifier(channel == .member ? "member-volume-value" : identifier + "-value")
+            Text(2.0, format: .percent)
+                .font(.caption.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                .fixedSize().accessibilityHidden(true)
             Button { set(100) } label: {
-                Image(systemName: "arrow.counterclockwise").font(.callout.weight(.semibold))
-                    .frame(width: 24, height: 24).contentShape(.circle)
-                    .background { MacHoverHighlight(shape: Circle()) }
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.counterclockwise")
+                    if channel == .member { Text(reset) }
+                }
+                .font(.callout.weight(.semibold)).fixedSize()
+                .padding(.horizontal, 6)
+                .frame(minWidth: 24, minHeight: 24)
+                .contentShape(.rect)
+                .background { MacHoverHighlight(shape: RoundedRectangle(cornerRadius: 7)) }
             }
-            .buttonStyle(.plain).disabled(percent == 100)
+            .buttonStyle(.plain).foregroundStyle(ChirpTheme.link)
+            .disabled(percent == 100 || (channel != .member && percent == 0))
+            .opacity(channel != .member && percent == 0 ? 0 : 1)
+            .accessibilityHidden(channel != .member && percent == 0)
             .accessibilityLabel(reset).help(reset)
             .accessibilityIdentifier(channel == .member ? "member-volume-reset" : identifier + "-reset")
         }
@@ -260,6 +311,7 @@ struct MacSoundPresets: View {
     let current: AudioPreset?
     let disabled: Bool
     let status: LocalizedMessage
+    var needsRetry = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -279,11 +331,22 @@ struct MacSoundPresets: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("处理方式")
             .accessibilityIdentifier("audio-preset-picker")
-            MessageLabel(status, systemImage: current == nil ? "clock" : "waveform")
-                .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.accent)
-                .accessibilityIdentifier("audio-preset-status")
+            if current == nil || !disabled {
+                MessageLabel(status, systemImage: needsRetry ? "exclamationmark.triangle.fill" : current == nil ? "clock" : "waveform")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(needsRetry ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
+                    .accessibilityIdentifier("audio-preset-status")
+            }
         }
         .soundPanel()
+    }
+
+    private struct PresetStyle: ButtonStyle {
+        @Environment(\.isEnabled) private var enabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(!enabled || configuration.isPressed ? 0.78 : 1)
+        }
     }
 
     private func option(_ preset: AudioPreset) -> some View {
@@ -295,22 +358,29 @@ struct MacSoundPresets: View {
                     .font(.system(size: 15)).foregroundStyle(selected ? ChirpTheme.accent : ChirpTheme.border)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    MessageText(preset.title).font(.body.weight(.semibold))
-                    MessageText(preset.summary).font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    HStack(spacing: 8) {
+                        MessageText(preset.macTitle).font(.body.weight(.semibold))
+                        if preset == .defaultPreset {
+                            Text("默认").font(.caption).foregroundStyle(ChirpTheme.secondary)
+                        }
+                        if current == preset && !selected {
+                            ChirpStatusPill("当前预设", tone: ChirpTheme.info)
+                        } else if current != nil && current != preset && selected && !disabled {
+                            ChirpStatusPill("待应用", tone: ChirpTheme.warning)
+                        }
+                    }
+                    MessageText(preset.macSummary).font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if current == preset && !selected {
-                    Text("当前预设").font(.caption.weight(.medium)).foregroundStyle(ChirpTheme.secondary)
-                }
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
             .foregroundStyle(selected ? ChirpTheme.selectedForeground : ChirpTheme.ink)
             .background(selected ? ChirpTheme.accentSubtle : .clear, in: shape)
-            .background { MacHoverHighlight(shape: shape) }
+            .background { if !disabled { MacHoverHighlight(shape: shape) } }
             .contentShape([.interaction, .focusEffect], shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PresetStyle())
         .messageHelp(preset.explanation)
         .messageAccessibilityHint(preset.explanation)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -321,7 +391,7 @@ struct MacSoundPresets: View {
 extension View {
     func soundPanel() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16).padding(.vertical, 13)
+            .padding(.horizontal, 16).padding(.vertical, 11)
             .macPanel(radius: 16)
     }
 }

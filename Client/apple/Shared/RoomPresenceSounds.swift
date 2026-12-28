@@ -93,9 +93,13 @@ extension AVAudioPlayer: RoomSoundPlaying {
 final class RoomPresenceSounds {
     private struct Pending {
         let sound: RoomPresenceSound
-        let deadline: ContinuousClock.Instant
+        var deadline: ContinuousClock.Instant?
         var invitation: Data?
         var acknowledge: (() -> Void)?
+
+        func expired(at instant: ContinuousClock.Instant) -> Bool {
+            deadline.map { $0 <= instant } ?? false
+        }
     }
     private let makePlayer: (RoomPresenceSound) throws -> any RoomSoundPlaying
     private let now: () -> ContinuousClock.Instant
@@ -106,10 +110,15 @@ final class RoomPresenceSounds {
     private var seen = Set<Data>()
     private var volume: Float = 1
 
-    // Keep the original deadlines and cancellation rules while the Mac switches
-    // to duplex audio. Security alerts and verification invitations stay eligible.
+    // Only membership cues wait for the transition to duplex audio.
     var waitingForEntryMicrophone = false {
-        didSet { if oldValue && !waitingForEntryMicrophone { schedule() } }
+        didSet {
+            guard oldValue && !waitingForEntryMicrophone else { return }
+            for index in pending.indices where pending[index].deadline == nil {
+                pending[index].deadline = now() + .seconds(3)
+            }
+            schedule()
+        }
     }
 
     init(makePlayer: @escaping (RoomPresenceSound) throws -> any RoomSoundPlaying = { sound in
@@ -155,14 +164,25 @@ final class RoomPresenceSounds {
 
     func silenceMembership() { cancel { $0.sound.ordinary } }
 
+    private func defaultDeadline(for sound: RoomPresenceSound, at instant: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        #if os(iOS)
+        // Only our own entry lacks a roster deadline. Start its lifetime after
+        // the permission prompt and audio setup, keeping it cancellable throughout.
+        if sound == .joined && waitingForEntryMicrophone { return nil }
+        #endif
+        return instant + .seconds(3)
+    }
+
     func enqueue(_ sound: RoomPresenceSound, expiresAt deadline: ContinuousClock.Instant? = nil) {
         if sound == .limited || sound == .restored { security(sound); return }
         guard volume > 0 else { return }
         let instant = now()
         cancelExpired(at: instant)
-        let next = Pending(sound: sound, deadline: deadline ?? instant + .seconds(3))
-        guard next.deadline > instant else { return }
+        let next = Pending(sound: sound, deadline: deadline ?? defaultDeadline(for: sound, at: instant))
+        guard !next.expired(at: instant) else { return }
         if pending.last?.sound == sound {
+            // A peer arriving during setup must not shorten our own entry cue's lifetime.
+            guard pending.last?.deadline != nil else { return }
             pending[pending.count - 1] = next
         } else {
             if pending.count(where: { $0.sound.ordinary }) >= 4,
@@ -210,8 +230,8 @@ final class RoomPresenceSounds {
     }
 
     private func cancelExpired(at instant: ContinuousClock.Instant) {
-        let expired = pending.filter { $0.deadline <= instant }
-        pending.removeAll { $0.deadline <= instant }
+        let expired = pending.filter { $0.expired(at: instant) }
+        pending.removeAll { $0.expired(at: instant) }
         expired.forEach { $0.acknowledge?() }
     }
 

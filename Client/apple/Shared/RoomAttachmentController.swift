@@ -80,10 +80,8 @@ final class RoomAttachmentController: ObservableObject {
     private var hiddenSince: [String: ContinuousClock.Instant] = [:]
     private var receipts: [String: (job: UUID, task: Task<Void, Never>)] = [:]
 
-    #if os(iOS)
     /// Once a descriptor exists its staging card or chat row owns Cancel.
     var preparingAttachment: Bool { isSending && sendingID == nil }
-    #endif
 
     var unpublished: [AttachmentInfo] {
         outgoing.values.filter(\.unpublished).map(\.info).sorted { $0.id < $1.id }

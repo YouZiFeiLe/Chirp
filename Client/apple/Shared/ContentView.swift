@@ -56,12 +56,13 @@ struct ContentView: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 720, minHeight: 500)
+        .frame(minWidth: MacWorkspace.minimum.width, minHeight: MacWorkspace.minimum.height)
         .macWindowSurface()
         #endif
         .accountDeletionFeedback(app)
         .environment(app)
         .background(ChirpTheme.canvas)
+        #if os(iOS)
         .alert("核验邀请", isPresented: Binding(get: { app.busyInvitation != nil }, set: {
             if !$0 { app.busyInvitation = nil }
         }), presenting: app.busyInvitation) { conflict in
@@ -81,6 +82,7 @@ struct ContentView: View {
                 Text("有多份匹配的邀请。请返回核对邀请编号，或稍后重试。")
             }
         }
+        #endif
         .sheet(isPresented: Binding(get: { app.showingPairing }, set: {
             if !$0 && !app.pairingCollapsed { app.stopPairing() }
         })) {
@@ -247,7 +249,13 @@ struct MacSessionNotices: View {
         if deadline != nil || failure != nil {
             let messages = VStack(spacing: 8) {
                 if let deadline { MaintenanceNotice(deadline: deadline) }
-                if let failure { ChirpFailureNotice(failure) { app.failure = nil } }
+                if let failure {
+                    let denied = !app.signedIn && !app.reconnecting && app.api == nil &&
+                        failure.code == ClientErrorCode.denied.rawValue
+                    ChirpFailureNotice(failure, explanation: denied ? "请求被拒绝，请联系管理员确认访问权限。" : nil) {
+                        app.failure = nil
+                    }
+                }
             }
             if app.signedIn {
                 MacInlineNotice { messages }
@@ -322,19 +330,58 @@ struct MaintenanceNotice: View {
 }
 
 #if os(macOS)
+extension RoomSwitchRequest: Identifiable {
+    var id: String { target.id }
+}
+
 private struct RoomSwitchConfirmation: ViewModifier {
-    @Environment(\.locale) private var locale
+    @Environment(ApplicationSession.self) private var app
     @Binding var request: RoomSwitchRequest?
     let confirm: (RoomSwitchRequest) -> Void
 
     func body(content: Content) -> some View {
-        content.alert("切换房间？", isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } }),
-                      presenting: request) { choice in
-            Button("离开并申请加入", role: .destructive) { confirm(choice) }
-            Button("取消", role: .cancel) {}
-        } message: { choice in
-            Text(verbatim: choice.confirmationMessage.localized(in: locale))
+        content.sheet(item: $request) { choice in
+            let source = app.rooms.first { $0.id == choice.source.roomID }
+            let disambiguate = source?.name == choice.target.name
+            MacDecisionSheet(title: "切换房间？", symbol: "arrow.left.arrow.right", tone: ChirpTheme.info) {
+                VStack(spacing: 12) {
+                    row("即将离开", id: choice.source.roomID, name: source?.name, showID: disambiguate)
+                    Divider().padding(.leading, 50)
+                    row("申请加入", id: choice.target.id, name: choice.target.name, showID: disambiguate)
+                }
+                .padding(14).macPanel()
+                Label("加入后默认开启麦克风", systemImage: "mic.fill")
+                    .font(.body.weight(.semibold)).foregroundStyle(ChirpTheme.teal.ink)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("离开会清空本房聊天和草稿，并停止附件传输。即使取消申请，返回原房也需重新加入。")
+                    Text("目标房间满员、密码更改或服务器维护时，可能无法加入。")
+                        .foregroundStyle(ChirpTheme.secondary)
+                }.lineSpacing(3)
+            } action: {
+                Button("离开并申请加入", role: .destructive) {
+                    guard let current = request,
+                          current.source == choice.source, current.target == choice.target else { return }
+                    request = nil
+                    confirm(current)
+                }
+                .macAction(.danger)
+                .accessibilityIdentifier("confirm-room-switch")
+            }
         }
+    }
+
+    private func row(_ title: LocalizedStringKey, id: String, name: String?, showID: Bool) -> some View {
+        HStack(spacing: 12) {
+            RoomArtwork(roomID: id, thumbnail: true).frame(width: 38, height: 38)
+                .clipShape(.rect(cornerRadius: 11))
+            Text(title).foregroundStyle(ChirpTheme.secondary).fixedSize()
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(verbatim: name ?? id).font(.headline)
+                if showID { Text(verbatim: id).font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary) }
+            }.multilineTextAlignment(.trailing)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 #endif
@@ -351,7 +398,9 @@ private struct SignedInView: View {
     #if os(iOS)
     @Binding var search: String
     @State private var searchingRooms = false
+    #endif
     @State private var openRoomCreation = false
+    #if os(iOS)
     @Binding var selection: PhoneDestination
     @Binding var roomPath: [String]
     private var matches: [LobbyRoom] { LobbyRoom.matching(search, in: app.rooms) }
@@ -482,8 +531,9 @@ private struct SignedInView: View {
             #if os(macOS)
             RoomOverview(room: room, progress: progress(for: id), inAnotherRoom: elsewhere, canSwitch: elsewhere && callID != nil,
                          maintenance: app.maintenance?.active == true, busy: app.busy,
-                         join: { requestJoin(room) })
-                .id(id).navigationTitle("语音房间")
+                         activeTitle: activeTitle, outsideResults: LobbyRoom.matching(roomQuery, in: [room]).isEmpty,
+                         returnToCall: returnToCall, join: { requestJoin(room) })
+                .id(id).messageNavigationTitle("语音房间")
             #else
             PhoneRoomPreview(room: room, progress: progress(for: id), inAnotherRoom: elsewhere, canSwitch: elsewhere && callID != nil,
                              pendingElsewhere: elsewhere && app.roomJoin != nil && app.call == nil,
@@ -500,7 +550,7 @@ private struct SignedInView: View {
             #if os(iOS)
             NativeAdminView(api: api, app: app, showsNotices: selection == .admin, openRoomCreation: $openRoomCreation)
             #else
-            NativeAdminView(api: api, app: app)
+            NativeAdminView(api: api, app: app, openRoomCreation: $openRoomCreation)
             #endif
         }
     }
@@ -586,6 +636,9 @@ private struct SignedInView: View {
     private typealias Destination = MacDestination
     @State private var selection: Destination?
     @State private var columns: NavigationSplitViewVisibility = .automatic
+    @State private var roomQuery = ""
+    @State private var showRoomSearch = false
+    @FocusState private var roomSearchFocused: Bool
 
     private var shortcutPlacement: MacCallShortcutPlacement {
         .init(roomID: returnRoomID, selection: selection, columns: columns)
@@ -604,53 +657,140 @@ private struct SignedInView: View {
         selection = preferred.map(Destination.room)
     }
 
-    private var sidebar: some View {
-        VStack(spacing: 0) {
+    private var searchFocus: Binding<Bool>? {
+        guard !app.rooms.isEmpty else { return nil }
+        return Binding(get: { roomSearchFocused }, set: { focused in
+            if focused { openRoomSearch() }
+            else { roomSearchFocused = false }
+        })
+    }
+
+    private func openRoomSearch() {
+        if columns == .detailOnly { columns = .all }
+        showRoomSearch = true
+        roomSearchFocused = true
+    }
+
+    private func closeRoomSearch() {
+        roomQuery = ""
+        roomSearchFocused = false
+        showRoomSearch = false
+    }
+
+    private var sidebarHeader: some View {
+        HStack(spacing: 6) {
             ChirpWordmark(server: app.api?.site.authority)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
-            List(selection: $selection) {
-                Section {
-                    Label("好友", systemImage: "person.2")
-                        .font(.body.weight(.medium)).padding(.vertical, 6)
-                        .help("好友")
-                        .macSidebarItem(.friends, selection: selection)
-                        .accessibilityIdentifier("main-friends")
-                    if app.isAdmin {
-                        Label("空间管理", systemImage: "slider.horizontal.3")
+            if !app.rooms.isEmpty && !showRoomSearch {
+                Button(action: openRoomSearch) {
+                    Image(systemName: "magnifyingglass").font(.body.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(ChirpTheme.secondary)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain).chirpPlainHover()
+                .accessibilityIdentifier("sidebar-find-rooms")
+                .accessibilityLabel("查找房间")
+                .help("搜索房间、说明或成员")
+            }
+        }
+        .padding(.leading, 20).padding(.trailing, 14).padding(.top, 12).padding(.bottom, 8)
+    }
+
+    // A filter can hide the highlighted row. The room on the right should stay open.
+    private var sidebarSelection: Binding<Destination?> {
+        Binding(get: { selection }, set: { value in
+            if value != nil || roomQuery.isEmpty { selection = value }
+        })
+    }
+
+    private var sidebar: some View {
+        let duplicates = MacRoomDirectory.duplicateNames(in: app.rooms.map(\.configuration))
+        let query = roomQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayed = LobbyRoom.matching(query, in: app.rooms)
+        let heading: LocalizedMessage = query.isEmpty || displayed.isEmpty ? "语音房间" : "匹配 \(displayed.count) 个房间"
+        return VStack(spacing: 0) {
+            sidebarHeader
+            ScrollViewReader { proxy in
+                List(selection: sidebarSelection) {
+                    Section {
+                        Label("好友", systemImage: "person.2")
                             .font(.body.weight(.medium)).padding(.vertical, 6)
-                            .badge(app.certificateReminder == nil ? 0 : 1)
-                            .macSidebarItem(.admin, selection: selection)
+                            .help("好友")
+                            .macSidebarItem(.friends, selection: selection)
+                            .accessibilityIdentifier("main-friends")
+                        if app.isAdmin {
+                            Label("空间管理", systemImage: "slider.horizontal.3")
+                                .font(.body.weight(.medium)).padding(.vertical, 6)
+                                .badge(app.certificateReminder == nil ? 0 : 1)
+                                .macSidebarItem(.admin, selection: selection)
+                        }
+                        if showRoomSearch {
+                            HStack(spacing: 8) {
+                                MacSearchField(prompt: "房间或成员", text: $roomQuery, focused: $roomSearchFocused,
+                                               identifier: "sidebar-room-query", shortcut: nil)
+                                    .help("搜索房间、说明或成员")
+                                    .onAppear { roomSearchFocused = true }
+                                    .onExitCommand { closeRoomSearch() }
+                                Button(action: closeRoomSearch) {
+                                    Text("取消").font(.callout.weight(.semibold))
+                                        .foregroundStyle(ChirpTheme.link)
+                                        .frame(minHeight: 34).fixedSize().contentShape(.rect)
+                                }
+                                .buttonStyle(.plain).chirpPlainHover(padding: 3)
+                                .help("结束搜索").accessibilityLabel("结束搜索")
+                                .accessibilityIdentifier("sidebar-end-search")
+                            }
+                            .id("room-query")
+                            .selectionDisabled()
+                            .padding(.top, 6)
+                        }
+                    }
+                    Section(header: MessageText(heading).font(.callout.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)) {
+                        ForEach(displayed) { room in
+                            let match = MacRoomDirectory.match(in: room, query: query)
+                            Group {
+                                if callID == room.id, let call = app.call {
+                                    ActiveRoomSidebarRow(room: room, call: call, distinguishByID: duplicates.contains(room.name), match: match)
+                                } else {
+                                    RoomSidebarRow(room: room, active: false,
+                                                   admitted: activeID == room.id && app.call?.entry.screen == .connecting,
+                                                   distinguishByID: duplicates.contains(room.name), match: match)
+                                }
+                            }
+                            .macSidebarItem(.room(room.id), selection: selection)
+                            .simultaneousGesture(TapGesture(count: 2).onEnded { quickJoin(room) })
+                            .contextMenu {
+                                if room.id == returnRoomID {
+                                    Button("返回房间", systemImage: "arrow.uturn.backward", action: returnToCall)
+                                } else if app.maintenance?.active == true {
+                                    Button("维护中，暂停加入", systemImage: "wrench.and.screwdriver") {}.disabled(true)
+                                } else if !room.canRequestPlace {
+                                    Button("房间已满", systemImage: "person.2.fill") {}.disabled(true)
+                                } else {
+                                    Button("加入房间", systemImage: "arrow.right.circle") { quickJoin(room) }
+                                        .disabled(app.busy || (app.call != nil && app.call?.canSwitchRooms != true))
+                                }
+                            }
+                        }
+                        if app.rooms.isEmpty {
+                            Text("暂无房间").foregroundStyle(ChirpTheme.secondary)
+                        } else if displayed.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("未找到房间").fontWeight(.medium)
+                                Text("试试其他房间名或成员名。").font(.callout).foregroundStyle(ChirpTheme.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 8)
+                        }
                     }
                 }
-                Section(header: Text("语音房间").font(.callout.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)) {
-                    ForEach(app.rooms) { room in
-                        Group {
-                            if callID == room.id, let call = app.call {
-                                ActiveRoomSidebarRow(room: room, call: call)
-                            } else {
-                                RoomSidebarRow(room: room, active: false)
-                            }
-                        }
-                        .macSidebarItem(.room(room.id), selection: selection)
-                        .simultaneousGesture(TapGesture(count: 2).onEnded { quickJoin(room) })
-                        .contextMenu {
-                            if room.id == returnRoomID {
-                                Button("返回房间", action: returnToCall)
-                            } else {
-                                Button("加入房间") { quickJoin(room) }
-                                    .disabled(app.busy || !room.canRequestPlace || app.maintenance?.active == true ||
-                                              (app.call != nil && app.call?.canSwitchRooms != true))
-                            }
-                        }
-                    }
-                    if app.rooms.isEmpty {
-                        Text("暂无房间").foregroundStyle(ChirpTheme.secondary)
-                    }
+                .listStyle(.sidebar)
+                .labelStyle(MacSidebarLabel())
+                .onChange(of: showRoomSearch) { _, showing in
+                    if showing { proxy.scrollTo("room-query", anchor: .center) }
                 }
             }
-            .listStyle(.sidebar)
-            .labelStyle(MacSidebarLabel())
             Divider().padding(.horizontal, 18)
             VStack(spacing: 10) {
                 if shortcutPlacement == .sidebar { callShortcut }
@@ -659,7 +799,8 @@ private struct SignedInView: View {
             .padding(10)
         }
         // Cap restored divider positions too. macOS prefers the saved width over the ideal.
-        .navigationSplitViewColumnWidth(min: 194, ideal: 226, max: 226)
+        .navigationSplitViewColumnWidth(min: MacWorkspace.sidebar.lowerBound, ideal: MacWorkspace.sidebarIdeal,
+                                        max: MacWorkspace.sidebar.upperBound)
     }
 
     private var workspace: some View {
@@ -682,8 +823,12 @@ private struct SignedInView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .focusedSceneValue(\.chirpDestination, $selection)
+        .focusedSceneValue(\.chirpFindRooms, searchFocus)
         .focusedSceneValue(\.chirpReturnRoomID, shortcutPlacement == .hidden ? nil : returnRoomID)
-        .onChange(of: app.rooms.map(\.id), initial: true) { selectAvailableRoom() }
+        .onChange(of: app.rooms.map(\.id), initial: true) { _, rooms in
+            if rooms.isEmpty { closeRoomSearch() }
+            selectAvailableRoom()
+        }
         .onChange(of: app.isAdmin) { _, allowed in
             if !allowed && selection == .admin { selection = nil; selectAvailableRoom() }
         }
@@ -703,11 +848,7 @@ private struct SignedInView: View {
                 ProfileAvatar(name: app.name, account: app.device?.bundle.account)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: app.name).font(.headline)
-                    ViewThatFits(in: .horizontal) {
-                        Text("账号与设置")
-                        Text("设置")
-                    }
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    Text("账号设置").font(.callout).foregroundStyle(ChirpTheme.secondary)
                 }
                 .lineLimit(1)
                 Spacer(minLength: 0)
@@ -717,8 +858,8 @@ private struct SignedInView: View {
             .foregroundStyle(selection == .account ? ChirpTheme.selectedForeground : ChirpTheme.ink)
         }
         .buttonStyle(MacCardButtonStyle(surface: .navigation(selected: selection == .account)))
-        .help("账号与设置")
-        .accessibilityLabel("账号与设置")
+        .help("账号设置")
+        .accessibilityLabel("账号设置")
         .accessibilityValue(Text(verbatim: app.name))
         .accessibilityAddTraits(selection == .account ? .isSelected : [])
         .accessibilityIdentifier("client-settings")
@@ -824,15 +965,29 @@ private struct SignedInView: View {
     #if os(macOS)
     @ViewBuilder private var emptyDirectory: some View {
         if app.rooms.isEmpty {
-            ContentUnavailableView {
-                VStack { GullArtwork(pose: .friends); Text("暂无房间").font(.title3.bold()) }
-            } description: {
+            VStack(spacing: 12) {
+                GullArtwork(pose: .friends, size: 136)
+                Text("暂无房间").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 if app.isAdmin {
-                    Text("在「空间管理」中创建第一个房间，邀请朋友加入通话。")
-                } else { Text("管理员创建房间后，房间会自动显示在这里。") }
-            } actions: {
-                if app.isAdmin { Button("空间管理") { selection = .admin }.chirpPrimaryAction() }
+                    Text("创建第一个房间，邀请朋友加入通话。")
+                        .foregroundStyle(ChirpTheme.secondary)
+                    Button {
+                        openRoomCreation = true
+                        selection = .admin
+                    } label: {
+                        Label("创建房间", systemImage: "plus")
+                    }
+                    .macAction(.primary).padding(.top, 6)
+                    .disabled(app.busy)
+                    .accessibilityIdentifier("create-first-room")
+                } else {
+                    Text("管理员创建房间后，房间会自动显示在这里。")
+                        .foregroundStyle(ChirpTheme.secondary)
+                }
             }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 420)
+            .foregroundStyle(ChirpTheme.ink)
         } else {
             ContentUnavailableView("选择房间", systemImage: "waveform")
         }

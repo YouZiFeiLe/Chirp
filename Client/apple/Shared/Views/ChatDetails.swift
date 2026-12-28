@@ -24,6 +24,10 @@ struct ReviewDraftSheet: View {
     let review: DraftReview
     @Environment(\.dismiss) private var dismiss
 
+    #if os(macOS)
+    @State private var showFullDraft = false
+    #endif
+
     private var current: Bool { review.matches(call.chat.draft, audience: call.chatAudience) }
     private var send: some View {
         Button("发送") {
@@ -35,13 +39,85 @@ struct ReviewDraftSheet: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        MacDetailSheet(title: current ? "核对房间成员" : "这次核对已失效，消息未发送。",
+                       symbol: current ? "person.2" : "arrow.triangle.2.circlepath") {
+            Section {
+                Label(current ? "写草稿后房间成员有变动，请核对后再发送。" : "草稿或接收人已变化，请返回重新核对。",
+                      systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(ChirpTheme.warning.foreground)
+                    .font(.body.weight(.medium))
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ChirpTheme.warning.background, in: .rect(cornerRadius: 12))
+                    .containerValue(\.macFormRole, .plain)
+            }
+            if current {
+                Section {
+                    if call.recipients.isEmpty { Text("消息仅自己可见") }
+                    ForEach(call.recipients) { member in
+                        MacChatDeviceRow(identity: member.identity, fingerprint: member.identity.fingerprint) {
+                            PlatformBadge(platform: member.platform)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("消息接收人")
+                        Spacer()
+                        if !call.recipients.isEmpty {
+                            MessageText("\(call.recipients.count) 台设备").monospacedDigit()
+                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        }
+                    }
+                }
+            }
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    let long = review.text.count > 72 || review.text.lazy.filter(\.isNewline).prefix(4).count == 4
+                    Text(verbatim: review.text).font(.system(size: 14)).lineSpacing(3)
+                        .lineLimit(long && !showFullDraft ? 4 : nil)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if long {
+                        Button(showFullDraft ? "收起全文" : "查看草稿全文",
+                               systemImage: showFullDraft ? "chevron.up" : "chevron.down") {
+                            showFullDraft.toggle()
+                        }
+                        .macAction(.link, compact: true)
+                        .accessibilityIdentifier("chat-review-expand")
+                    }
+                }
+            } header: {
+                Text(current ? "即将发送的消息" : "核对时的草稿")
+            }
+        } actions: {
+            if current {
+                if showFullDraft || call.recipients.count > 1 {
+                    HStack(spacing: 6) {
+                        if call.recipients.isEmpty {
+                            Text("消息仅自己可见")
+                        } else if call.recipients.count == 1, let recipient = call.recipients.first,
+                                  case let .friend(label, _, _) = recipient.identity {
+                            Text("发送给")
+                            Text(verbatim: label).fontWeight(.semibold).lineLimit(1)
+                        } else {
+                            MessageText("发送至 \(call.recipients.count) 台设备")
+                        }
+                    }
+                    .foregroundStyle(ChirpTheme.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                send
+            } else {
+                Button("返回聊天") { dismiss() }
+                    .macAction(.primary).keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("room-chat-return-to-draft")
+            }
+        }
+        .privacySensitive()
+        #else
         NavigationStack {
             List {
-                #if os(macOS)
-                MacPageHeading(title: "核对房间成员", symbol: "person.2").listRowSeparator(.hidden)
-                #endif
                 Section {
-                    #if os(iOS)
                     let notice: LocalizedStringKey = current
                         ? "写草稿后房间成员有变动，请核对后再发送。"
                         : "这次核对已失效，消息未发送。"
@@ -49,11 +125,6 @@ struct ReviewDraftSheet: View {
                         .foregroundStyle(ChirpTheme.warning.foreground)
                         .font(.subheadline.weight(.medium))
                         .listRowBackground(ChirpTheme.warning.background)
-                    #else
-                    Label("写草稿后房间成员有变动，请核对后再发送。", systemImage: "person.2.badge.gearshape")
-                        .foregroundStyle(ChirpTheme.warning.foreground)
-                    #endif
-                    #if os(iOS)
                     VStack(alignment: .leading, spacing: 6) {
                         if !current {
                             Text("核对时的草稿")
@@ -63,9 +134,6 @@ struct ReviewDraftSheet: View {
                             .font(.body).foregroundStyle(ChirpTheme.ink)
                     }
                     .padding(.vertical, 6)
-                    #else
-                    Text(verbatim: review.text).textSelection(.enabled)
-                    #endif
                 }
                 Section {
                     if !current {
@@ -74,42 +142,20 @@ struct ReviewDraftSheet: View {
                         Text("消息仅自己可见")
                     } else {
                         ForEach(call.recipients) { member in
-                            #if os(iOS)
                             PhoneRecipientRow(member: member)
-                            #else
-                            HStack {
-                                PlatformBadge(platform: member.platform, compact: true)
-                                RoomIdentityLabel(identity: member.identity)
-                            }
-                            #endif
                         }
                     }
                 } header: {
                     HStack {
-                        #if os(iOS)
                         if current { Text("消息接收人") }
                         if current && !call.recipients.isEmpty {
                             Spacer()
                             MessageText("\(call.recipients.count) 台设备").monospacedDigit()
                         }
-                        #else
-                        Text("消息接收人")
-                        #endif
                     }
                 }
             }
             .chirpForm().privacySensitive()
-            #if os(macOS)
-            .listStyle(.inset)
-            .safeAreaInset(edge: .bottom) {
-                HStack {
-                    Spacer()
-                    Button("取消", role: .cancel) { dismiss() }
-                    send
-                }.macSheetFooter()
-            }
-            .frame(minWidth: 460, idealWidth: 500, minHeight: 360, idealHeight: 460)
-            #else
             .navigationTitle("核对房间成员")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -125,9 +171,7 @@ struct ReviewDraftSheet: View {
                         .phoneFooter()
                 }
             }
-            #endif
         }
-        #if os(iOS)
         .presentationDetents(review.text.count < 100 && call.recipients.count <= 2
                              ? [.height(current ? 492 : 408), .large] : [.large])
         .presentationDragIndicator(.visible)
@@ -142,39 +186,63 @@ struct ChatDetails: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        #if os(macOS)
+        MacDetailSheet(title: "消息详情", symbol: "info.circle", width: 548) {
+            Section {
+                person(scope.author)
+            } header: {
+                HStack {
+                    Text("发送设备")
+                    Spacer()
+                    Label {
+                        Text(message.time, format: .dateTime.year().month().day().hour().minute().second())
+                            .monospacedDigit()
+                    } icon: { Image(systemName: "clock") }
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+            Section {
+                if scope.recipients.isEmpty { Text("消息仅自己可见") }
+                ForEach(scope.recipients) { person($0) }
+            } header: {
+                Text("当时的接收设备")
+            } footer: {
+                Text("这里保留消息收发时的成员和核验状态。接收名单不代表对方已读。")
+            }
+            if scope.author.identity.isPeer {
+                Section {
+                    playback
+                } header: {
+                    HStack(spacing: 8) {
+                        Text("当前通话")
+                        Text(verbatim: scope.author.identity.label ?? scope.author.fingerprint.prefix(6).hexString)
+                            .lineLimit(1).truncationMode(.middle).foregroundStyle(ChirpTheme.secondary)
+                    }
+                }
+            }
+        } actions: {
+            Button("完成") { dismiss() }.macAction(.primary).keyboardShortcut(.defaultAction)
+        }
+        .privacySensitive()
+        #else
         NavigationStack {
             List {
-                #if os(macOS)
-                MacPageHeading(title: "消息详情", symbol: "info.circle").listRowSeparator(.hidden)
-                #endif
                 Section {
-                    #if os(iOS)
                     person(scope.author)
                     Label {
                         Text(message.time, format: .dateTime.year().month().day().hour().minute().second())
                             .monospacedDigit()
                     } icon: { Image(systemName: "clock") }
                     .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-                    #else
-                    Text(message.time, format: .dateTime.year().month().day().hour().minute().second())
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                    person(scope.author)
-                    #endif
                     DeviceReference(title: "完整指纹", value: scope.author.fingerprint.hexString)
-                    #if os(macOS)
-                    if scope.author.identity.isPeer { playback }
-                    #endif
                 } header: { Text("发送设备") }
                 Section {
                     if scope.recipients.isEmpty { Text("消息仅自己可见") }
                     ForEach(scope.recipients) { person($0) }
                 } header: { Text("当时的接收设备") } footer: {
                     Text("这里保留消息收发时的成员和核验状态。接收名单不代表对方已读。")
-                        #if os(iOS)
                         .foregroundStyle(ChirpTheme.secondary)
-                        #endif
                 }
-                #if os(iOS)
                 if scope.author.identity.isPeer {
                     Section {
                         playback
@@ -187,27 +255,14 @@ struct ChatDetails: View {
                         .textCase(nil).foregroundStyle(ChirpTheme.secondary)
                     }
                 }
-                #endif
             }
             .chirpForm().privacySensitive()
-            #if os(macOS)
-            .listStyle(.inset)
-            .safeAreaInset(edge: .bottom) {
-                HStack {
-                    Spacer()
-                    Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
-                }.macSheetFooter()
-            }
-            .frame(minWidth: 470, idealWidth: 520, minHeight: 390, idealHeight: 540)
-            #else
             .navigationTitle("消息详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
-            #endif
         }
-        #if os(iOS)
         .presentationDetents(scope.author.identity == .own && scope.recipients.count <= 1 ? [.height(690), .large] : [.large])
         .presentationDragIndicator(.visible)
         #endif
@@ -246,13 +301,12 @@ struct ChatDetails: View {
                 }
             }
             .padding(.vertical, 6)
-            #else
-            badges(person)
-            RoomIdentityLabel(identity: person.identity)
-            #endif
             if person.identity == .own && person.entry != scope.author.entry {
                 DeviceReference(title: "完整指纹", value: person.fingerprint.hexString)
             }
+            #else
+            MacChatDeviceRow(identity: person.identity, fingerprint: person.fingerprint) { badges(person) }
+            #endif
         }
     }
 }

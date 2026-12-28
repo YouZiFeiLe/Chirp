@@ -1,8 +1,29 @@
 import SwiftUI
 
+#if os(macOS)
+struct MacMemberAudioStatus: View {
+    let audio: RoomAudioStatus?
+    var detailed = false
+
+    var body: some View {
+        if let audio {
+            MemberAudioIndicators(audio: audio)
+        } else {
+            MessageLabel(detailed ? "对方的麦克风与收听状态未知" : "音频状态未知", systemImage: "waveform")
+                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+#endif
+
 struct MemberAudioIndicators: View {
     let audio: RoomAudioStatus?
+    #if os(iOS)
     @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 26
+    #else
+    private let iconWidth: CGFloat = 26
+    #endif
 
     var body: some View {
         HStack(spacing: 8) {
@@ -103,6 +124,7 @@ struct MemberVolumeControls: View {
                 Label(slider.label, systemImage: "headphones")
                     .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
                     .font(.headline)
+                slider.valueLabel
                 Spacer(minLength: 0)
                 actions
             }
@@ -158,7 +180,7 @@ struct MemberVolumeControls: View {
         }
         #else
         Button { setVolume(volume.muteTogglePercent) } label: {
-            MessageLabel(volume.isMuted ? "恢复声音（\(percent)）" : "本机静音",
+            MessageLabel(volume.isMuted ? "恢复声音（\(percent)）" : "静音此成员",
                          systemImage: volume.isMuted ? "speaker.wave.2.fill" : "speaker.slash")
         }
         .macAction(.violet, compact: true)
@@ -199,7 +221,11 @@ struct MemberPlaybackPanel: View {
                             }
                             ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
                                 if tracks.count > 1 { Text("音轨 \(index + 1)").bold() }
+                                #if os(macOS)
+                                MemberTrackDetails(track: track, nowNS: nowNS, showsQuality: tracks.count > 1)
+                                #else
                                 MemberTrackDetails(track: track, nowNS: nowNS)
+                                #endif
                             }
                         }
                         .font(.callout).padding(.top, 8)
@@ -207,8 +233,17 @@ struct MemberPlaybackPanel: View {
                     }
                 } label: {
                     #if os(macOS)
-                    Label("本机语音接收", systemImage: "waveform")
-                        .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
+                    HStack(spacing: 8) {
+                        Label("本机语音接收", systemImage: "waveform")
+                            .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
+                        Spacer(minLength: 0)
+                        let tracks = call.receivedTracks(for: entryID)
+                        if tracks.isEmpty {
+                            Text("暂无语音接收记录").font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        } else if tracks.count == 1, let track = tracks.first {
+                            MessageText(track.quality.title).font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+                        }
+                    }
                     #else
                     HStack(spacing: 8) {
                         Label("本机语音接收", systemImage: "waveform")
@@ -243,19 +278,43 @@ struct MemberPlaybackPanel: View {
 private struct MemberTrackDetails: View {
     let track: CallTrackDiagnostic
     let nowNS: UInt64
+    #if os(macOS)
+    let showsQuality: Bool
+    #endif
     @Environment(\.locale) private var locale
 
     var body: some View {
+        #if os(iOS)
         LabeledContent("网络质量") { MessageText(track.quality.title) }
+        #else
+        if showsQuality {
+            LabeledContent("网络质量") { MessageText(track.quality.title).fontWeight(.medium) }
+        }
+        #endif
+        #if os(macOS)
+        LabeledContent("语音订阅") {
+            MessageText(!track.subscribed ? "未订阅" : track.playable || track.muted ? "已订阅" : "已订阅，等待播放")
+        }
+        #else
         LabeledContent("订阅状态") {
             MessageText(!track.subscribed ? "未订阅" : track.playable || track.muted ? "已订阅" : "已订阅，等待播放")
         }
+        #endif
+        #if os(macOS)
+        LabeledContent("上次收到并验证语音") {
+            if let age = track.voiceAge(nowNS: nowNS) {
+                let seconds = age.components.seconds.formatted(.number.locale(locale))
+                MessageText("\(seconds) 秒前")
+            } else { Text("暂无观测") }
+        }
+        #else
         LabeledContent("最近通过验证的语音帧") {
             if let age = track.voiceAge(nowNS: nowNS) {
                 let seconds = age.components.seconds.formatted(.number.locale(locale))
                 MessageText("\(seconds) 秒前")
             } else { Text("暂无观测") }
         }
+        #endif
         LabeledContent("累计收包") {
             if let count = track.packetsReceived { Text(count, format: .number) }
             else { Text("暂无观测") }
@@ -292,6 +351,7 @@ private extension RoomIdentity {
     }
 }
 
+#if os(iOS)
 struct RoomIdentityLabel: View {
     let identity: RoomIdentity
     var alignment: HorizontalAlignment = .leading
@@ -304,55 +364,24 @@ struct RoomIdentityLabel: View {
         case let .pending(account):
             VStack(alignment: alignment, spacing: 4) {
                 Text("正在确认房间身份")
-                #if os(iOS)
                 PhoneAccountPrefix(value: account.prefix(6).hexString, alignment: alignment).font(.caption.monospaced())
-                #else
-                MessageText("账号 \(account.prefix(6).hexString)").font(.caption.monospaced())
-                #endif
             }
             .foregroundStyle(ChirpTheme.secondary)
         case .friend, .guest:
             let fingerprint = identity.fingerprint ?? Data()
             Button { showFingerprint = true } label: {
                 VStack(alignment: alignment, spacing: 4) { identityDetails(fingerprint) }
-                #if os(macOS)
-                .frame(minHeight: 30)
-                #else
                 .frame(minHeight: 44)
-                #endif
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .chirpPlainHover(padding: 4)
             .accessibilityHint("完整指纹")
             .help("查看完整指纹")
-            #if os(iOS)
             .phoneFingerprint(isPresented: $showFingerprint, identity: identity, fingerprint: fingerprint)
-            #else
-            .popover(isPresented: $showFingerprint) {
-                fingerprintDetails(fingerprint)
-                    .frame(width: 360, height: 232)
-                    .background(ChirpTheme.raised)
-                    .presentationCompactAdaptation(.popover)
-            }
-            #endif
         }
     }
 
-    #if os(macOS)
-    private func fingerprintDetails(_ fingerprint: Data) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                identity.peerTitle().font(.headline)
-                MacReferenceValue(title: "完整指纹", value: fingerprint.hexString)
-            }
-            .multilineTextAlignment(.leading)
-            .padding()
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .privacySensitive()
-    }
-    #endif
 
     @ViewBuilder private func identityDetails(_ fingerprint: Data) -> some View {
         identity.peerTitle(alignment: alignment)
@@ -361,25 +390,70 @@ struct RoomIdentityLabel: View {
                 Image(systemName: "exclamationmark.shield").accessibilityLabel("未核验")
                     .foregroundStyle(ChirpTheme.warning.foreground)
             }
-            #if os(iOS)
             PhoneIdentifierPrefix(value: fingerprint.prefix(6).hexString)
-            #else
-            Text(verbatim: fingerprint.prefix(6).hexString)
-                .fixedSize(horizontal: false, vertical: true)
-            #endif
             Image(systemName: "info.circle")
-                #if os(iOS)
                 .foregroundStyle(ChirpTheme.link)
-                #endif
         }
-        #if os(iOS)
         .font(.footnote.monospaced())
-        #else
-        .font(.callout.monospaced())
-        #endif
         .foregroundStyle(ChirpTheme.secondary)
     }
 }
+#else
+/// Keep the device and its public identifier together, even when the
+/// user expands several recipients from the same account.
+struct MacChatDeviceRow<Badges: View>: View {
+    let identity: RoomIdentity
+    let fingerprint: Data?
+    @ViewBuilder let badges: Badges
+    @State private var showFingerprint = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                IdentityAvatar(identity: identity, size: 42, showVerifiedBadge: true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Group {
+                        switch identity {
+                        case .own: Text("你")
+                        case .pending: Text("正在确认房间身份")
+                        case .friend, .guest: identity.peerTitle()
+                        }
+                    }
+                    .font(.headline)
+                    if let fingerprint {
+                        Button { showFingerprint.toggle() } label: {
+                            HStack(spacing: 6) {
+                                Text(verbatim: fingerprint.prefix(6).hexString)
+                                    .font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                                Text(showFingerprint ? "收起指纹" : "查看指纹").font(.callout.weight(.medium))
+                                Image(systemName: showFingerprint ? "chevron.up" : "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(ChirpTheme.link)
+                            .padding(.horizontal, 7).frame(minHeight: 26)
+                            .background { MacHoverHighlight(shape: RoundedRectangle(cornerRadius: 7)) }
+                            .background(ChirpTheme.accentSubtle, in: .rect(cornerRadius: 7))
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看完整指纹")
+                        .accessibilityValue(showFingerprint ? Text("已展开") : Text("已收起"))
+                        .accessibilityIdentifier("chat-toggle-fingerprint")
+                    } else if case .pending(let account) = identity {
+                        MessageText("账号 \(account.prefix(6).hexString)").font(.callout.monospaced())
+                    }
+                }
+                Spacer(minLength: 0)
+                badges.fixedSize()
+            }
+            if showFingerprint, let fingerprint {
+                MacReferenceValue(title: "完整指纹", value: fingerprint.hexString, compact: true)
+            }
+        }
+        .privacySensitive()
+    }
+}
+#endif
 
 struct IdentityAvatar: View {
     @Environment(ApplicationSession.self) private var app: ApplicationSession?
@@ -402,7 +476,13 @@ struct IdentityAvatar: View {
                         Text(verbatim: String(name.prefix(1)).uppercased())
                     } else { Image(systemName: "person.fill") }
                 case .pending: Image(systemName: "person")
+                #if os(macOS)
+                case .guest(let name, _, _, _):
+                    if let name, !name.isEmpty { Text(verbatim: String(name.prefix(1)).uppercased()) }
+                    else { Image(systemName: "person.fill") }
+                #else
                 case .guest(let name, _, _, _): Text(verbatim: String(name?.prefix(1) ?? "?").uppercased())
+                #endif
                 case .friend(let label, _, _): Text(verbatim: String(label.prefix(1)).uppercased())
                 }
             }

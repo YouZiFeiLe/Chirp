@@ -126,6 +126,30 @@ private func soundEventually(timeout: Duration = .seconds(3), _ predicate: () ->
     #expect(requested == [.invitation, .limited, .joined])
 }
 
+#if os(iOS)
+@Test @MainActor func onlyLocalEntryWaitsToStartItsDeadline() async throws {
+    var instant = ContinuousClock.now
+    var requested = [RoomPresenceSound]()
+    let sounds = RoomPresenceSounds(makePlayer: { sound in
+        requested.append(sound)
+        let player = TestRoomSoundPlayer()
+        player.finishesImmediately = true
+        return player
+    }, now: { instant })
+    defer { sounds.stop() }
+    sounds.waitingForEntryMicrophone = true
+    sounds.enqueue(.joined)
+    sounds.enqueue(.joined, expiresAt: instant + .seconds(3)) // Coalesced peer arrival.
+    sounds.enqueue(.left)
+    sounds.enqueue(.joined, expiresAt: instant + .seconds(3))
+    instant += .seconds(4)
+    sounds.waitingForEntryMicrophone = false
+    sounds.invitations([Data([1])], audible: true)
+    try await soundEventually { requested.contains(.invitation) }
+    #expect(requested == [.joined, .invitation])
+}
+#endif
+
 @Test @MainActor func roomSoundsPlaySeriallyAndCoalescePendingDuplicates() async throws {
     var requested: [RoomPresenceSound] = [], players: [TestRoomSoundPlayer] = []
     let audio = RoomPresenceSounds(makePlayer: { sound in

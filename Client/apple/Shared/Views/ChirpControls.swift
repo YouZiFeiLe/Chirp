@@ -82,9 +82,11 @@ extension View {
                     .padding(-1).allowsHitTesting(false)
             }
             shape.strokeBorder(outline, lineWidth: focused ? 2 : 1).allowsHitTesting(false)
+            #if os(iOS)
             if focused && invalid {
                 shape.stroke(ChirpTheme.focusRing, lineWidth: 2).padding(-3).allowsHitTesting(false)
             }
+            #endif
         }
     }
 }
@@ -105,7 +107,12 @@ private struct ChirpInputStyle: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content.textFieldStyle(.plain)
             .font(.body)
+            #if os(macOS)
+            // AppKit already dims the field editor when it is disabled.
+            .foregroundStyle(ChirpTheme.ink)
+            #else
             .foregroundStyle(enabled ? ChirpTheme.ink : ChirpTheme.disabledForeground)
+            #endif
             .tint(ChirpTheme.accent)
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -115,9 +122,16 @@ private struct ChirpInputStyle: ViewModifier {
             .frame(minHeight: 38)
             #endif
             .background {
+                #if os(macOS)
+                // Match the AppKit field editor, including its dark selection background.
+                shape.fill(enabled ? Color(nsColor: .textBackgroundColor) : ChirpTheme.surfaceSubtle)
+                    .onTapGesture { if enabled { focus() } }
+                    .accessibilityHidden(true)
+                #else
                 shape.fill(enabled ? ChirpTheme.surface : ChirpTheme.disabledBackground)
                     .onTapGesture { if enabled { focus() } }
                     .accessibilityHidden(true)
+                #endif
             }
             .chirpInputOutline(radius: radius, focused: focused && enabled, invalid: invalid && enabled, hovered: hovered && enabled)
             .onHover { hovered = $0 }
@@ -186,7 +200,7 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
             return (swatch.ink, fill, outline)
         #if os(macOS)
         case .link:
-            let fill = pressed ? ChirpTheme.selectedBackground : hovered ? ChirpTheme.hover : .clear
+            let fill = pressed ? ChirpTheme.pressedBackground : hovered ? ChirpTheme.hover : .clear
             return (ChirpTheme.accent, fill, hovered && contrast == .increased ? ChirpTheme.focusRing : .clear)
         #endif
         case .primary:
@@ -203,10 +217,11 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
         case .secondary, .neutral:
             let accented = tone == .secondary
             let idle = accented ? ChirpTheme.accentSubtle : ChirpTheme.controlFill
-            let fill = pressed ? ChirpTheme.selectedBackground : hovered ? ChirpTheme.hover : idle
             #if os(macOS)
+            let fill = pressed ? ChirpTheme.pressedBackground : hovered ? ChirpTheme.hover : idle
             let outline = accented ? ChirpTheme.accent.opacity(0.26) : ChirpTheme.controlBorder
             #else
+            let fill = pressed ? ChirpTheme.selectedBackground : hovered ? ChirpTheme.hover : idle
             let outline = outlined ? (accented ? ChirpTheme.accent.opacity(0.26) : ChirpTheme.border.opacity(0.33)) : .clear
             #endif
             let border = pressed || hovered ? ChirpTheme.focusRing : contrast == .increased ? ChirpTheme.border : outline
@@ -219,9 +234,23 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
         label(configuration.label)
             .foregroundStyle(colors.ink)
             .tint(colors.ink)
+            #if os(macOS)
+            .background {
+                let raised = fullSize && !compact && enabled && !configuration.isPressed
+                let depth: Double = tone == .primary ? 0.85 : tone == .neutral ? 0.38 : 0
+                shape.fill(colors.fill)
+                    .shadow(color: ChirpTheme.shadow.opacity(raised ? depth : 0), radius: 3, y: 1)
+            }
+            #else
             .background(colors.fill, in: shape)
+            #endif
             .overlay {
+                #if os(macOS)
+                shape.strokeBorder(colors.border, lineWidth: hovered || contrast == .increased ? 1 : 0.75)
+                    .allowsHitTesting(false)
+                #else
                 shape.strokeBorder(colors.border).allowsHitTesting(false)
+                #endif
                 #if os(iOS)
                 if focused && enabled {
                     shape.stroke(ChirpTheme.focusRing, lineWidth: 2).padding(-3).allowsHitTesting(false)
@@ -276,7 +305,7 @@ struct MacNavigationRowStyle: ButtonStyle {
         .padding(.horizontal, 11).padding(.vertical, 3)
         .frame(minHeight: 40)
         .opacity(enabled ? 1 : 0.6)
-        .background(configuration.isPressed ? ChirpTheme.selectedBackground :
+        .background(configuration.isPressed ? ChirpTheme.pressedBackground :
                     hovered && enabled ? ChirpTheme.hover : .clear, in: shape)
         .contentShape([.interaction, .focusEffect], shape)
         .onHover { hovered = $0 }
@@ -295,7 +324,7 @@ struct MacHoverHighlight<S: InsettableShape>: View {
     var body: some View {
         let highlighted = enabled && hovered && !selected
         shape
-            .fill(highlighted ? fill : .clear)
+            .fill(highlighted ? fill : selected ? ChirpTheme.selectedBackground : .clear)
             .strokeBorder(highlighted && contrast == .increased ? ChirpTheme.focusRing : .clear)
             .allowsHitTesting(false)
             .onHover { hovered = $0 }
@@ -337,14 +366,14 @@ struct MacCardButtonStyle: ButtonStyle {
         case .notice(let tone):
             return (tone.background, pressed || hover ? tone.border : tone.border.opacity(0.34), pressed ? 2 : 1)
         case .signIn:
-            let fill = pressed ? ChirpTheme.selectedBackground : hover ? ChirpTheme.hover : ChirpTheme.surface
+            let fill = pressed ? ChirpTheme.pressedBackground : hover ? ChirpTheme.hover : ChirpTheme.surface
             return (fill, hover || pressed ? border : ChirpTheme.separator, 1)
         case .navigation(let selected):
-            if pressed { return (ChirpTheme.selectedBackground, ChirpTheme.accent.opacity(0.5), 1) }
-            if selected { return (ChirpTheme.selectedBackground, ChirpTheme.accent.opacity(0.24), 1) }
+            if pressed { return (ChirpTheme.pressedBackground, ChirpTheme.accent.opacity(0.65), 1) }
+            if selected { return (ChirpTheme.selectedBackground, ChirpTheme.accent.opacity(hover ? 0.52 : 0.24), 1) }
             return hover ? (ChirpTheme.hover, border.opacity(0.18), 1) : (.clear, .clear, 0)
         case .callShortcut:
-            return (pressed ? ChirpTheme.selectedBackground : ChirpTheme.accentSubtle,
+            return (pressed ? ChirpTheme.pressedBackground : hover ? ChirpTheme.hover : ChirpTheme.surface,
                     pressed || hover ? border : ChirpTheme.accent.opacity(0.22), pressed ? 2 : 1)
         case .thumbnail:
             return (.clear, pressed || hover ? border : ChirpTheme.separator, pressed ? 2 : hover ? 1 : 0.5)
@@ -502,10 +531,14 @@ struct ChirpCategoryPicker<Selection: Hashable>: View {
     }
 
     private var horizontalButtons: some View {
+        #if os(macOS)
+        buttons.labelStyle(.titleAndIcon)
+        #else
         ViewThatFits(in: .horizontal) {
             buttons.labelStyle(.titleAndIcon)
             buttons.labelStyle(.titleOnly)
         }
+        #endif
     }
 
     private var buttons: some View {
@@ -563,6 +596,9 @@ struct ChirpCategoryPicker<Selection: Hashable>: View {
 
     private struct TabStyle: ButtonStyle {
         let selected: Bool
+        #if os(macOS)
+        @Environment(\.colorScheme) private var scheme
+        #endif
         @Environment(\.isEnabled) private var enabled
         @State private var hovered = false
 
@@ -576,6 +612,12 @@ struct ChirpCategoryPicker<Selection: Hashable>: View {
                         .shadow(color: selected ? ChirpTheme.shadow : .clear, radius: 3, y: 1)
                 }
                 #if os(macOS)
+                .overlay {
+                    if selected && scheme == .dark {
+                        Capsule().strokeBorder(ChirpTheme.accent.opacity(0.52), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .contentShape([.interaction, .focusEffect], Capsule())
                 #else
                 .contentShape(.capsule)

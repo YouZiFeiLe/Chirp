@@ -23,7 +23,7 @@ struct MacMenuBarPanel: View {
                     .padding(.horizontal, 16).padding(.top, 14)
             }
             Button { perform(primary) } label: {
-                MessageLabel(primary.title, systemImage: primary.symbol)
+                MessageLabel(primary.title, systemImage: primary == .progress ? MacMenuAction.open.symbol : primary.symbol)
                     .labelStyle(.titleAndIcon)
                     .frame(maxWidth: .infinity)
             }
@@ -35,7 +35,8 @@ struct MacMenuBarPanel: View {
                 separator
                 shortcut(.about, title: "关于")
                 separator
-                shortcut(.quit, title: "退出")
+                shortcut(.quit, title: MacMenuAction.quit.title)
+                    .frame(width: 104)
             }
             .padding(8)
         }
@@ -51,15 +52,19 @@ struct MacMenuBarPanel: View {
                 .font(.system(size: 27, weight: .bold, design: .rounded))
                 .tracking(-0.8)
             HStack(spacing: 6) {
-                Circle().fill(app.signedIn ? Color.mint : Color.white.opacity(0.76))
-                    .frame(width: 6, height: 6)
+                if MacMenuAction.primary(in: app) == .progress || app.reconnecting || app.resumingLaunch {
+                    Image(systemName: "hourglass").font(.callout.weight(.semibold)).accessibilityHidden(true)
+                } else {
+                    Circle().fill(app.signedIn ? Color.mint : Color.white.opacity(0.76))
+                        .frame(width: 6, height: 6)
+                }
                 MessageText(status).font(.callout.weight(.medium))
             }
         }
         .foregroundStyle(.white)
         .frame(width: 125, alignment: .leading)
         .padding(.leading, 20)
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 90, alignment: .leading)
         .accessibilityElement(children: .combine)
         .background {
             TidePanorama(placement: .menuBar)
@@ -76,9 +81,9 @@ struct MacMenuBarPanel: View {
         Button {
             perform(action)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Image(systemName: action.symbol)
-                MessageText(title)
+                MessageText(title).fixedSize()
             }
             .font(.callout.weight(.medium))
             .foregroundStyle(ChirpTheme.secondary)

@@ -56,6 +56,27 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
     #expect(cache.singleRoomReservation == nil)
 }
 
+#if os(macOS)
+@Test func emptyDiskCacheKeepsClearActionAvailableForOpenRooms() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cache = AttachmentCache(directory: root)
+    #expect(!cache.needsClearAction)
+    let first = try cache.begin()
+    #expect(cache.needsClearAction)
+    let second = try cache.begin()
+    #expect(cache.size() == 0)
+    #expect(cache.singleRoomReservation == nil)
+    #expect(cache.needsClearAction)
+    cache.end(first)
+    cache.end(second)
+    #expect(!cache.needsClearAction)
+    _ = try cache.begin()
+    try cache.clearAll()
+    #expect(!cache.needsClearAction)
+}
+#endif
+
 @Test func attachmentCacheReportsQuotaWhenValidFilesFillTheRoomCache() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }

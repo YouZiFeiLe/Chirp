@@ -5,14 +5,10 @@ struct VoiceActivationSettingsSection: View {
     let capturing: Bool
     let muted: Bool
     var testing = false
-    #if os(iOS)
     var startTest: (() -> Void)?
-    #endif
 
     private var status: LocalizedMessage {
-        #if os(iOS)
         if testing && !capturing { return "未在录音" }
-        #endif
         if muted { return "麦克风已静音" }
         if !capturing || !activation.reading.isProcessing { return "等待麦克风输入" }
         if !activation.settings.enabled { return "语音激活已关闭" }
@@ -21,21 +17,24 @@ struct VoiceActivationSettingsSection: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             Toggle(isOn: Binding(get: { activation.settings.enabled }, set: activation.setEnabled)) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 9) {
                         Text("语音激活").font(.title3.weight(.semibold))
-                        if activation.settings.enabled {
-                            let open = capturing && !muted && activation.reading.isProcessing && activation.reading.isOpen
-                            MessageText(status).font(.callout.weight(.medium))
-                                .foregroundStyle(open ? ChirpTheme.success.foreground : ChirpTheme.secondary)
-                                .accessibilityIdentifier("voice-activation-status")
+                        if activation.settings.enabled && capturing && activation.reading.isProcessing && !testing && !muted {
+                            MacActivationPill(open: activation.reading.isOpen)
                         }
                     }
-                    Text("声音超过阈值时才会激活。等待时麦克风仍在采集。")
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Group {
+                        if testing {
+                            Text("试音时，声音够响才会激活。等待激活时仍在录音。")
+                        } else {
+                            Text("开麦后，声音够响才会激活。等待时麦克风仍在采集。")
+                        }
+                    }
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -45,7 +44,7 @@ struct VoiceActivationSettingsSection: View {
             if activation.settings.enabled {
                 let value = Text(verbatim: "\(Int(activation.settings.thresholdDBFS)) dBFS")
                 HStack(spacing: 10) {
-                    Text("阈值").font(.callout).frame(width: 86, alignment: .leading)
+                    Text("触发音量").font(.callout).frame(width: 86, alignment: .leading)
                     // Match the meter's -80…0 dBFS scale while retaining the -10 dBFS upper limit.
                     Slider(value: Binding(get: { activation.settings.thresholdDBFS }, set: activation.setThreshold),
                            in: -80.0...0, enabledBounds: VoiceActivationSettings.thresholdRange) {
@@ -56,15 +55,32 @@ struct VoiceActivationSettingsSection: View {
                     .labelsHidden().accessibilityValue(value)
                     .accessibilityIdentifier("voice-activation-threshold")
                     value.font(.callout.monospacedDigit()).foregroundStyle(ChirpTheme.accent)
-                        .frame(width: 77, alignment: .trailing)
+                        .frame(width: 95, alignment: .trailing)
                 }
+                HStack {
+                    Text("更灵敏")
+                    Spacer()
+                    Text("更不易触发")
+                }
+                .padding(.leading, 96).padding(.trailing, 105)
+                .font(.caption).foregroundStyle(ChirpTheme.secondary)
             }
             if !testing && (capturing || activation.settings.enabled) {
-                VoiceInputMeter(activation: activation, capturing: capturing, identifier: "voice-activation-level")
+                VoiceInputMeter(activation: activation, capturing: capturing, identifier: "voice-activation-level", muted: muted, comparingLevel: true)
             }
             if activation.settings.enabled {
-                Text("声音较小时向左调，环境声容易触发时向右调。")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                HStack(spacing: 14) {
+                    Text("轻声说话断续时向左调，环境声易触发时向右调。")
+                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let startTest {
+                        Spacer(minLength: 0)
+                        Text("未在录音").font(.callout).foregroundStyle(ChirpTheme.secondary).fixedSize()
+                        Button("开始试音", systemImage: "waveform", action: startTest)
+                            .macAction(.primary, compact: true)
+                            .accessibilityIdentifier("start-microphone-test")
+                    }
+                }
             }
         }
         .soundPanel()
@@ -152,6 +168,8 @@ struct VoiceInputMeter: View {
     let identifier: String
     #if os(macOS)
     var compact = false
+    var muted = false
+    var comparingLevel = false
     #else
     var belowThresholdSlider = false
     #endif
@@ -163,11 +181,26 @@ struct VoiceInputMeter: View {
         Group {
             #if os(macOS)
             HStack(spacing: 10) {
-                if !compact { Text("输入电平").frame(width: 86, alignment: .leading) }
+                Text("输入音量")
+                    .frame(width: compact ? nil : 86, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
                 AudioInputLevelMeter(level: hasInput ? reading.level : 0,
                                      isOpen: hasInput && activation.settings.enabled && reading.isOpen,
                                      thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
-                Text(verbatim: value).monospacedDigit().frame(width: compact ? 62 : 77, alignment: .trailing)
+                    .accessibilityHidden(true)
+                    .help(Text(verbatim: value))
+                Group {
+                    if muted {
+                        Label("已静音", systemImage: "mic.slash.fill")
+                    } else if !hasInput {
+                        Text("等待输入")
+                    } else if activation.settings.enabled && !comparingLevel {
+                        MacActivationPill(open: reading.isOpen, compact: compact)
+                    } else {
+                        Text(verbatim: value).monospacedDigit()
+                    }
+                }
+                .frame(width: compact ? 82 : 95, alignment: .trailing)
             }
             .font(.callout).foregroundStyle(ChirpTheme.secondary)
             #else
@@ -193,13 +226,7 @@ struct VoiceInputMeter: View {
             .padding(.vertical, 3)
             #endif
         }
-        #if os(iOS)
         .accessibilityElement(children: .combine)
-        #else
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("输入音量")
-        .accessibilityValue(Text(verbatim: value))
-        #endif
         .accessibilityIdentifier(identifier)
     }
 }
@@ -271,3 +298,18 @@ struct AudioInputLevelMeter: View {
         .animation(reduceMotion ? nil : .linear(duration: 0.1), value: level)
     }
 }
+
+#if os(macOS)
+private struct MacActivationPill: View {
+    let open: Bool
+    var compact = false
+
+    var body: some View {
+        let title: LocalizedStringKey = open ? "已激活" : compact ? "未触发" : "低于触发音量"
+        ChirpStatusPill(title, tone: open ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary,
+                                                                     background: ChirpTheme.surfaceSubtle,
+                                                                     border: ChirpTheme.separator))
+            .fixedSize().accessibilityIdentifier("voice-activation-status")
+    }
+}
+#endif

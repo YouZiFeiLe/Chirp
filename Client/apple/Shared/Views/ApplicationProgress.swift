@@ -13,13 +13,14 @@ struct ApplicationStatusHeader: View {
 
     private var instructions: LocalizedStringKey {
         switch state {
+        #if os(macOS)
+        case .pending: "点按账号右侧的 ⓘ，与管理员核对申请编号和设备指纹。"
+        case .approved: "请在这台 Mac 上解锁账号，完成设备验证。"
+        #else
         case .pending:
-            #if os(iOS)
             "点按账号右侧的 ⓘ，与管理员核对申请编号和完整指纹。"
-            #else
-            "点按下方的 ⓘ，与管理员核对申请编号和完整指纹。"
-            #endif
         case .approved: "请在本机解锁并登录，完成设备验证。"
+        #endif
         case .rejected: "请删除本机的申请记录，再重新申请。"
         }
     }
@@ -54,30 +55,17 @@ struct PendingIdentityRow<Info: View>: View {
 
     private var status: ChirpStatusPill {
         switch state {
-        #if os(iOS)
         case .pending:
             ChirpStatusPill(identity.registering ? "注册审批中" : "恢复审批中", symbol: "clock", tone: ChirpTheme.warning)
         case .approved:
             ChirpStatusPill(identity.registering ? "注册已通过" : "恢复已通过", symbol: "checkmark.circle.fill", tone: ChirpTheme.success)
         case .rejected:
             ChirpStatusPill(identity.registering ? "注册已拒绝" : "恢复已拒绝", symbol: "xmark.circle.fill", tone: ChirpTheme.danger)
-        #else
-        case .pending:
-            ChirpStatusPill("申请正在审批中", symbol: "clock", tone: ChirpTheme.warning)
-        case .approved:
-            ChirpStatusPill("申请已通过", symbol: "checkmark.circle.fill", tone: ChirpTheme.success)
-        case .rejected:
-            ChirpStatusPill("已拒绝", symbol: "xmark.circle.fill", tone: ChirpTheme.danger)
-        #endif
         case nil:
             if identity.pairing {
                 ChirpStatusPill("含待登录的暂存身份", tone: ChirpTheme.warning)
             } else {
-                #if os(iOS)
                 ChirpStatusPill(identity.registering ? "注册待查询" : "恢复待查询", symbol: "clock", tone: ChirpTheme.warning)
-                #else
-                ChirpStatusPill(identity.registering ? "注册申请" : "恢复申请", tone: ChirpTheme.warning)
-                #endif
             }
         }
     }
@@ -163,7 +151,7 @@ private struct ApplicationProgressView: View {
     var body: some View {
         Group {
             #if os(macOS)
-            phaseContent.frame(width: 368, height: 280)
+            phaseContent.frame(width: 414, height: 304)
             #else
             ScrollView { phaseContent }
                 .defaultScrollAnchor(.center, for: .alignment)
@@ -186,32 +174,20 @@ private struct ApplicationProgressView: View {
                     ProgressView().controlSize(.regular)
                 }
             case .pending:
-                #if os(iOS)
                 let hint = Text("审批通过后即可登录。\n你可以先关闭，稍后再查看进度。")
-                #else
-                let hint = Text("请耐心等待管理员审批。\n你可以先关闭此窗口，稍后再查看进度。")
-                #endif
                 notice("申请正在审批中", tone: ChirpTheme.warning,
                        message: hint) {
                     Image(systemName: "clock")
                 }
             case .rejected:
-                #if os(iOS)
                 let reason = Text("关闭后，删除本机申请记录，\n即可重新申请。")
-                #else
-                let reason = Text("请删除本机的申请记录，再重新申请。")
-                #endif
                 notice("申请已被拒绝", tone: ChirpTheme.danger, message: reason, preferClose: true) {
                     Image(systemName: "xmark")
                 }
             case .failed(let error):
-                #if os(iOS)
                 let detail = error.code == ClientErrorCode.denied.rawValue
                     ? Text("服务器拒绝了这次查询，请联系管理员核对访问权限。")
                     : Text(verbatim: error.localized(in: locale))
-                #else
-                let detail = Text(verbatim: error.localized(in: locale))
-                #endif
                 notice("未能查询申请进度", tone: ChirpTheme.danger,
                        message: detail, retry: true,
                        preferClose: error.code == ClientErrorCode.denied.rawValue) {
@@ -221,7 +197,6 @@ private struct ApplicationProgressView: View {
         }
     }
 
-    #if os(iOS)
     @ViewBuilder private var requestSummary: some View {
         let identity = receiptIdentity ?? requested
         if let id = identity?.request ?? app.draft?.device.pendingRequest {
@@ -243,7 +218,6 @@ private struct ApplicationProgressView: View {
             .privacySensitive()
         }
     }
-    #endif
 
     private func notice(_ title: LocalizedMessage, tone: ChirpTheme.Status, message: Text? = nil,
                         retry: Bool = false, preferClose: Bool = false, @ViewBuilder symbol: () -> some View) -> some View {
@@ -267,9 +241,7 @@ private struct ApplicationProgressView: View {
                     .foregroundStyle(ChirpTheme.ink)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("application-progress-title")
-                #if os(iOS)
                 requestSummary
-                #endif
                 if let message {
                     Group {
                         #if os(macOS)
@@ -289,21 +261,17 @@ private struct ApplicationProgressView: View {
             if message != nil {
                 LoginActions(centered: true) {
                     Button("关闭", role: .cancel) { dismiss() }
-                        #if os(iOS)
                         .loginAction(preferClose ? .primary : .neutral)
-                        #else
-                        .loginAction(.neutral)
-                        #endif
                         .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("close-application-progress")
                     if retry {
                         Button("重试", systemImage: "arrow.clockwise", action: refresh)
-                            #if os(iOS)
                             .loginAction(preferClose ? .neutral : .primary)
+                            #if os(macOS)
+                            .keyboardShortcut(preferClose ? nil : .defaultAction)
                             #else
-                            .loginAction(.secondary)
-                            #endif
                             .keyboardShortcut(.defaultAction)
+                            #endif
                     }
                 }
                 .padding(.top, 4)

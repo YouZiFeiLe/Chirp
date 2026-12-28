@@ -3,7 +3,9 @@ import SwiftUI
 private struct LoginReviewHeader: View {
     let title: LocalizedStringKey
     var approved = false
+    #if os(iOS)
     @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
 
     var body: some View {
         Group {
@@ -23,7 +25,9 @@ private struct LoginReviewHeader: View {
         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
         .background {
             CoastalCover(daylight: .sail, textWidth: 224)
+                #if os(iOS)
                 .opacity(typeSize.isAccessibilitySize ? 0.25 : 1)
+                #endif
         }
     }
 }
@@ -62,7 +66,11 @@ private struct LoginReviewScroll<Details: View, Actions: View>: View {
                 if scrollEverything { header }
                 details()
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    #if os(macOS)
+                    .padding(.horizontal, 22).padding(.vertical, 16)
+                    #else
                     .padding(22)
+                    #endif
                     .privacySensitive()
                 if scrollEverything { footer }
             }
@@ -90,14 +98,12 @@ struct LoginIdentitySummary: View {
     var previous: LoginIdentity? = nil
 
     private var name: String? {
-        #if os(iOS)
         // Recovery carries no nickname. Reuse the previous local name only
         // for the same account in this server's list of sign-in choices.
         if identity.pending, !identity.registering, !identity.pairing,
            let previous, !previous.pending, previous.pin.account == identity.pin.account {
             return previous.name
         }
-        #endif
         return identity.name ?? saved?.name
     }
 
@@ -125,7 +131,11 @@ struct LoginIdentitySummary: View {
             } else if let name {
                 ChirpInitial(name: name, key: identity.pin.account.hexString, size: size)
             } else {
+                #if os(iOS)
                 GullArtwork(pose: identity.pending ? .mail : .key, size: size)
+                #else
+                GullArtwork(pose: identity.pairing ? .laptop : identity.pending ? .mail : .identity, size: size)
+                #endif
             }
             VStack(alignment: .leading, spacing: 5) {
                 label.font(.headline).foregroundStyle(ChirpTheme.ink)
@@ -138,6 +148,8 @@ struct LoginIdentitySummary: View {
                     PhoneAccountPrefix(value: String(identity.pin.account.hexString.prefix(12)) + "…")
                         .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
                 }
+                #else
+                if name == nil && saved == nil { MacAccountCode(account: identity.pin.account) }
                 #endif
             }
         }
@@ -178,11 +190,7 @@ struct LoginConfirmation: View {
     }
 
     private var reviewsReplacement: Bool {
-        #if os(iOS)
         target.replacing != nil
-        #else
-        false
-        #endif
     }
 
     @ViewBuilder private var identitySummary: some View {
@@ -203,7 +211,11 @@ struct LoginConfirmation: View {
                         } else if let name = target.identity.name {
                             ChirpInitial(name: name, key: target.id.account.hexString, size: 72)
                         } else {
+                            #if os(iOS)
                             GullArtwork(pose: target.identity.pending ? .mail : .key, size: 72)
+                            #else
+                            GullArtwork(pose: target.identity.pairing ? .laptop : target.identity.pending ? .mail : .identity, size: 72)
+                            #endif
                         }
                     }
                     .padding(4)
@@ -227,6 +239,8 @@ struct LoginConfirmation: View {
                     PhoneAccountPrefix(value: String(target.id.account.hexString.prefix(12)) + "…", alignment: .center)
                         .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
                 }
+                #else
+                if target.identity.name == nil && savedMatch == nil { MacAccountCode(account: target.id.account) }
                 #endif
                 HStack(spacing: 5) {
                     Image(systemName: "lock.fill").font(.caption2).accessibilityHidden(true)
@@ -251,7 +265,11 @@ struct LoginConfirmation: View {
                 DeviceReference(title: "账号编号", value: target.id.account.hexString)
                 DeviceReference(title: "设备编号", value: target.id.device.hexString)
                 if !reviewsReplacement {
+                    #if os(macOS)
+                    DeviceReference(title: "设备指纹", value: target.id.fingerprint.hexString)
+                    #else
                     DeviceReference(title: "完整指纹", value: target.id.fingerprint.hexString)
+                    #endif
                 }
             }.padding(.top, 10)
         } label: {
@@ -308,12 +326,14 @@ struct LoginConfirmation: View {
                         .background(ChirpTheme.warning.background, in: .rect(cornerRadius: 14))
                         if reviewsReplacement { identityDetails }
                     }
+                    #if os(iOS)
                     if !target.identity.registering {
                         Text("主动登录会结束该账号在其他设备上的登录和通话。")
                             .font(.callout).foregroundStyle(ChirpTheme.secondary)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
                     }
+                    #endif
                     Toggle(isOn: $automatic) {
                         Text("下次自动登录")
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -326,6 +346,14 @@ struct LoginConfirmation: View {
                     if !reviewsReplacement { identityDetails }
                 }
             } actions: {
+                #if os(macOS)
+                if !target.identity.registering {
+                    Label("登录会让其他设备退出此账号并结束通话。", systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 274, alignment: .leading)
+                }
+                #endif
                 Button(approved ? "稍后登录" : "取消", role: .cancel) { dismiss() }
                     .accessibilityIdentifier("defer-login")
                     .loginAction(.neutral)
@@ -338,7 +366,7 @@ struct LoginConfirmation: View {
             }
         }
         #if os(macOS)
-        .frame(width: 440, height: 472)
+        .frame(width: 524, height: reviewsReplacement ? 552 : (target.identity.registering ? 450 : 484))
         .withPresentationPreferences()
         #endif
         .chirpSheet()
@@ -351,33 +379,20 @@ struct PendingRemovalConfirmation: View {
     @Environment(\.dismiss) private var dismiss
 
     private var title: LocalizedStringKey {
-        #if os(iOS)
         if review.registration == .rejected { return "删除本机申请记录？" }
         if review.target.identity.registering { return "放弃本机注册申请？" }
         return review.target.identity.pairing ? "放弃暂存身份？" : "删除本机暂存身份？"
-        #else
-        if review.target.identity.registering { return "取消注册申请？" }
-        return review.target.identity.pairing ? "放弃暂存身份？" : "取消恢复申请？"
-        #endif
     }
 
     private var consequence: LocalizedStringKey {
         if !review.target.identity.registering {
-            #if os(iOS)
             return review.target.identity.pairing
                 ? "本机将删除配对密钥，无法再用这次配对登录。服务器保留设备登记，已登录的设备不受影响。"
                 : "删除本机密钥后，无法再用这次申请恢复账号。服务器保留申请和设备记录，已登录的设备不受影响。"
-            #else
-            return "这会删除本机暂存的设备密钥。服务器上的申请和设备登记会保留，已登录设备不受影响。"
-            #endif
         }
         switch review.registration {
         case .pending:
-            #if os(iOS)
             return "服务器上的申请无法撤回。删除本机密钥后，即使申请获批，账号也无法激活，两份备份都将失效。"
-            #else
-            return "服务器上的申请无法撤回。删除本机密钥后，即使管理员批准，也无法激活这个账号，备份文件也将无法使用。"
-            #endif
         case .rejected:
             return "管理员已拒绝这份申请。删除本机记录后，请自行清理这次注册生成的两份备份文件，它们无法用于恢复账号。"
         case nil:
@@ -396,7 +411,7 @@ struct PendingRemovalConfirmation: View {
             Label(review.registration == .rejected ? "删除本机申请记录" : "删除本机暂存身份", systemImage: "trash")
                 .frame(maxWidth: .infinity)
             #else
-            Label("删除本机暂存身份", systemImage: "trash")
+            Label(review.registration == .rejected ? "删除本机申请记录" : "删除本机暂存身份", systemImage: "trash")
             #endif
         }
         .controlSize(.large)
@@ -412,9 +427,7 @@ struct PendingRemovalConfirmation: View {
                     Label {
                         Text(verbatim: review.target.site.authority).textSelection(.enabled)
                     } icon: { Image(systemName: "lock.shield.fill") }
-                    #if os(iOS)
                     .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-                    #endif
                     Label(consequence, systemImage: "exclamationmark.triangle.fill")
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(ChirpTheme.danger.foreground)
@@ -428,16 +441,16 @@ struct PendingRemovalConfirmation: View {
                     if let request = review.target.identity.request {
                         DeviceReference(title: "申请编号", value: request)
                     }
-                    DeviceReference(title: "完整指纹", value: review.id.fingerprint.hexString)
+                    DeviceReference(title: "设备指纹", value: review.id.fingerprint.hexString)
                     #endif
                 }
             } actions: {
-                #if os(iOS)
+                #if os(macOS)
+                let title: LocalizedStringKey = review.registration == .rejected ? "保留记录" : "保留暂存身份"
+                #else
                 let title: LocalizedStringKey = if review.registration == .rejected { "保留记录" }
                     else if review.target.identity.registering { "保留申请" }
                     else { "保留暂存身份" }
-                #else
-                let title: LocalizedStringKey = review.target.identity.pairing ? "保留暂存身份" : "保留申请"
                 #endif
                 Button(title, role: .cancel) { dismiss() }
                     .loginAction(.neutral)
@@ -446,7 +459,8 @@ struct PendingRemovalConfirmation: View {
             }
         }
         #if os(macOS)
-        .frame(width: 492, height: 568)
+        .frame(width: 540, height: review.target.identity.request == nil ? 452 : 560)
+        .withPresentationPreferences()
         #endif
         .chirpSheet()
     }

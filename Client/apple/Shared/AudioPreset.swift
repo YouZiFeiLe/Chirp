@@ -42,6 +42,26 @@ enum AudioPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     func save(to defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.preferenceKey) }
 }
 
+#if os(macOS)
+extension AudioPreset {
+    var macTitle: LocalizedMessage {
+        switch self {
+        case .apple: "加强降噪"
+        case .appleOnly: "Mac 标准处理"
+        case .webRTC: "备用回声消除"
+        }
+    }
+
+    var macSummary: LocalizedMessage {
+        switch self {
+        case .apple: "周围较吵时，多过滤一层背景声。"
+        case .appleOnly: "安静时用 Mac 自带的降噪、回声消除和音量调节。"
+        case .webRTC: "如果对方仍听到回声，试试另一种回声消除方式。"
+        }
+    }
+}
+#endif
+
 enum AudioProcessingProvider: Sendable {
     case unknown, disabled, apple, webRTC, both
 }

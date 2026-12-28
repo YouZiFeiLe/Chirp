@@ -8,10 +8,8 @@ typealias DeviceReference = PhoneReferenceValue
 
 struct DeviceReferences: View {
     let peer: TrustedDevice
-    #if os(iOS)
     enum Layout { case full, friend, blocked }
     var layout: Layout = .full
-    #endif
 
     @ViewBuilder private var identifiers: some View {
         DeviceReference(title: "账号编号", value: peer.account.hexString)
@@ -39,8 +37,14 @@ struct DeviceReferences: View {
                     .frame(minHeight: 44)
             }
             #else
-            identifiers
-            fingerprint
+            if layout == .full {
+                identifiers
+                fingerprint
+            } else {
+                fingerprint
+                DisclosureGroup("账号与设备编号") { identifiers }
+                    .disclosureGroupStyle(MacInnerDisclosureStyle())
+            }
             #endif
         }
         .privacySensitive()
@@ -73,8 +77,9 @@ struct FriendsView: View {
                 .messageNavigationTitle("好友")
                 .toolbar {
                     if !blacklist {
-                        MacToolbarIconItem {
+                        ToolbarItem(placement: .primaryAction) {
                             Button("管理未核验设备", systemImage: "externaldrive", action: manageDevices)
+                                .labelStyle(.titleAndIcon)
                                 .help("管理未核验设备")
                                 .accessibilityIdentifier("manage-unverified-devices")
                         }
@@ -84,12 +89,20 @@ struct FriendsView: View {
                 .navigationTitle("好友")
                 .toolbar(.hidden, for: .navigationBar)
                 #endif
+                #if os(macOS)
+                .alert("没有需要清理的设备", isPresented: $showingStorage) {
+                    Button("好", role: .cancel) {}
+                } message: {
+                    Text("只会列出未在使用且从未核验过的设备。已核验的好友不受影响。")
+                }
+                #else
                 .alert("个人信任库", isPresented: $showingStorage) {
                     Button("好", role: .cancel) {}
                 } message: {
                     let used = app.book.encoded.count
                     Text("已用 \(used) 字节，共 \(TrustBook.limit) 字节。\n当前没有可清理的数据。")
                 }
+                #endif
                 .navigationDestination(isPresented: $managingSeen) {
                     ManageSeenDevices(app: app)
                 }
@@ -147,15 +160,16 @@ struct FriendsView: View {
             }
         } header: {
             #if os(macOS)
-            MessageText("\(groups.count) 位好友 · \(app.trust.devices.count) 台设备")
+            VStack(alignment: .leading, spacing: 5) {
+                MessageText("\(groups.count) 位好友 · \(app.trust.devices.count) 台设备")
+                Text("好友换用新设备时，需要单独核验。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            }
             #else
             PhonePageSummary(title: "\(groups.count) 位好友 · \(app.trust.devices.count) 台设备",
                              detail: "备注按账号保存。新设备需单独核验。", pose: .friends)
             #endif
         } footer: {
-            #if os(macOS)
-            Text("同一账号共用私人备注，每台新设备需要单独核验。平台由设备上报，以最近一次核验的记录为准。")
-            #endif
         }
     }
 
@@ -177,18 +191,18 @@ struct FriendsView: View {
         Section {
             ForEach(denied) { device in
                 DisclosureGroup {
-                    #if os(iOS)
                     DeviceReferences(peer: device, layout: .blocked).padding(.vertical, 8)
-                    #else
-                    DeviceReferences(peer: device).padding(.vertical, 8)
-                    #endif
                 } label: {
                     HStack(spacing: 12) {
-                        #if os(iOS)
                         ProfileAvatar(name: app.profileName(device.account) ?? String(device.account.hexString.prefix(2)),
                                       account: device.account, size: 44)
-                        #endif
                         VStack(alignment: .leading, spacing: 6) {
+                            #if os(macOS)
+                            HStack(spacing: 8) {
+                                blockedName(device).lineLimit(2)
+                                blockedReasons(device).fixedSize()
+                            }
+                            #else
                             ViewThatFits(in: .horizontal) {
                                 HStack(spacing: 8) {
                                     blockedName(device).fixedSize()
@@ -203,6 +217,7 @@ struct FriendsView: View {
                                     }
                                 }
                             }
+                            #endif
                             MessageText("设备编号 \(String(device.id.hexString.prefix(16)))")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(ChirpTheme.secondary)
@@ -215,11 +230,14 @@ struct FriendsView: View {
             #if os(iOS)
             PhonePageSummary(title: "\(app.blacklisted.count) 台设备",
                                 detail: "由服务器提供，仅供查看。移除信任或核验失败不会将设备加入黑名单。", pose: .privacy)
+            #else
+            VStack(alignment: .leading, spacing: 5) {
+                MessageText("\(app.blacklisted.count) 台设备")
+                Text("由服务器提供，仅供查看。移除信任或核验失败不会将设备加入黑名单。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            }
             #endif
         } footer: {
-            #if os(macOS)
-            Text("由服务器提供，仅供查看。移除信任或核验失败不会将设备加入黑名单。")
-            #endif
         }
     }
 }
@@ -372,15 +390,18 @@ private struct FriendAccountCard: View {
                 ForEach(devices) { device in
                     Divider()
                     NavigationLink(value: device.device.fingerprint) {
-                        HStack {
+                        HStack(spacing: 12) {
                             DeviceSummary(app: app, friend: device)
                             Spacer(minLength: 0)
-                            Image(systemName: "info.circle").accessibilityLabel("查看设备和指纹")
+                            Text("查看设备和指纹").font(.callout)
+                                .foregroundStyle(ChirpTheme.accent)
                         }
                         .contentShape(.rect)
                     }
                     .chirpNavigationRow()
                 }
+                Text("平台由设备上报，以最近一次核验的记录为准。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
             }
             .padding(.vertical, 8)
             #endif
@@ -391,32 +412,25 @@ private struct FriendAccountCard: View {
                     Text(verbatim: peer.label).font(.headline).lineLimit(2)
                     if let siteName = app.profileName(peer.device.account), siteName != peer.label {
                         Group {
-                            #if os(iOS)
                             MessageText("服务器昵称 \(siteName)")
-                            #else
-                            Text(verbatim: siteName)
-                            #endif
                         }
                         .font(.footnote)
                         .foregroundStyle(ChirpTheme.secondary)
                         .lineLimit(1)
                     }
-                    #if os(macOS)
-                    MessageText("账号 \(String(peer.device.account.hexString.prefix(12)))")
-                        .font(.caption.monospaced()).foregroundStyle(ChirpTheme.secondary)
-                    #endif
                 }
+                #if os(macOS)
+                if editing == peer {
+                    MacAccountCode(account: peer.device.account).fixedSize()
+                }
+                #endif
                 Spacer(minLength: 0)
-                #if os(iOS)
                 let count = devices.count { !app.authorizationCurrent || app.revoked.contains($0.id) }
                 if count > 0 {
                     ChirpStatusPill(message: "\(count) 台授权不可用", tone: ChirpTheme.warning).fixedSize()
                 } else {
                     ChirpStatusPill(message: "\(devices.count) 台设备", tone: ChirpTheme.success).fixedSize()
                 }
-                #else
-                ChirpStatusPill(message: "\(devices.count) 台设备", tone: ChirpTheme.success).fixedSize()
-                #endif
             }
             .padding(.vertical, 4)
         }
@@ -424,10 +438,17 @@ private struct FriendAccountCard: View {
     }
 
     private var editButton: some View {
+        #if os(macOS)
+        Button("编辑私人备注", systemImage: "pencil") {
+            draft = peer.label
+            editing = peer
+        }
+        #else
         Button {
             draft = peer.label
             editing = peer
         } label: { Label("编辑备注", systemImage: "pencil") }
+        #endif
     }
 
     private func save(_ original: FriendDevice) {
@@ -450,19 +471,26 @@ private struct FriendAccountCard: View {
         }
         #else
         if editing == peer {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 FriendLabelField(text: $draft, focusOnAppear: true)
+                    .onSubmit { save(peer) }
                 let label = FriendDevice.normalizedLabel(draft)
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Spacer()
                     Button("取消", role: .cancel) { editing = nil }
-                    Button("保存备注") { save(peer) }
-                        .chirpPrimaryAction()
+                        .macAction(.neutral).keyboardShortcut(.cancelAction)
+                    Button("保存私人备注") { save(peer) }
+                        .macAction(.primary)
                         .disabled(label == nil || label == peer.label)
                 }
-                .disabled(app.busy)
             }
+            .disabled(app.busy)
         } else {
-            editButton.chirpBorderedButtons()
+            HStack {
+                MacAccountCode(account: peer.device.account)
+                Spacer()
+                editButton.labelStyle(.titleAndIcon).macAction(.secondary, compact: true)
+            }
         }
         #endif
     }
@@ -576,7 +604,6 @@ private struct FriendDeviceDetails: View {
         ChirpForm {
             if let peer {
                 Section {
-                    #if os(iOS)
                     HStack(spacing: 14) {
                         ProfileAvatar(name: peer.label, account: peer.device.account, size: 60)
                         VStack(alignment: .leading, spacing: 7) {
@@ -591,20 +618,39 @@ private struct FriendDeviceDetails: View {
                         }
                     }
                     .padding(.vertical, 6)
-                    #else
-                    Text(verbatim: peer.label).font(.headline)
-                    DeviceSummary(app: app, friend: peer)
-                    FriendProfileHint(app: app, account: peer.device.account).foregroundStyle(ChirpTheme.secondary)
-                    #endif
                 }
                 Section {
-                    #if os(iOS)
                     DeviceReferences(peer: peer.device, layout: .friend)
-                    #else
-                    DeviceReferences(peer: peer.device)
-                    #endif
                 }
                 Section {
+                    #if os(macOS)
+                    HStack(spacing: 20) {
+                        Text("只移除这台设备的信任，不影响通话或好友的其他设备。")
+                            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        Spacer()
+                        ChirpDestructiveButton("移除信任") { confirmingRemoval = true }
+                    }
+                    .sheet(isPresented: $confirmingRemoval) {
+                        MacDecisionSheet(title: "移除此设备的信任？", symbol: "laptopcomputer.and.iphone", tone: ChirpTheme.warning) {
+                            HStack(spacing: 12) {
+                                ProfileAvatar(name: peer.label, account: peer.device.account, size: 48)
+                                VStack(alignment: .leading, spacing: 7) {
+                                    Text(verbatim: peer.label).font(.headline)
+                                    DeviceSummary(app: app, friend: peer)
+                                }
+                            }
+                            Text("这台 Mac 将取消对该设备的核验并隐藏备注，其他设备不受影响。你们仍可通话，也可以在房间里重新核验。")
+                                .lineSpacing(3)
+                        } action: {
+                            Button("移除信任", role: .destructive) {
+                                confirmingRemoval = false
+                                app.run { try await app.forget(peer.device) }
+                            }
+                            .macAction(.danger)
+                        }
+                        .privacySensitive()
+                    }
+                    #else
                     ChirpDestructiveButton("移除信任") { confirmingRemoval = true }
                         .chirpConfirmation("移除此设备的信任？", isPresented: $confirmingRemoval) {
                             Button("移除信任", role: .destructive) { app.run { try await app.forget(peer.device) } }
@@ -612,10 +658,15 @@ private struct FriendDeviceDetails: View {
                         } message: {
                             Text("只在本机取消对「\(peer.label)」（指纹 \(peer.device.shortFingerprint)）的核验并隐藏该设备的备注。其他设备不受影响。你们仍可通话，随时在房内重新核验。")
                         }
+                    #endif
                 }
             }
         }
+        #if os(macOS)
+        .messageNavigationTitle("好友设备")
+        #else
         .navigationTitle("好友设备")
+        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(app.call == nil && app.roomJoin == nil ? .hidden : .automatic, for: .tabBar)
@@ -657,8 +708,9 @@ private struct ManageSeenDevices: View {
     @State private var preview: TrustBook.Cleanup?
     @State private var version: UInt64?
     @State private var stale = false
-    #if os(iOS)
     @State private var estimatedRelease: Int?
+    #if os(macOS)
+    @Environment(\.locale) private var locale
     #endif
 
     var body: some View {
@@ -667,8 +719,8 @@ private struct ManageSeenDevices: View {
         ChirpForm {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
-                    #if os(iOS)
                     let released = preview?.released ?? (stale ? nil : estimatedRelease)
+                    #if os(iOS)
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         metricCard(title: "已用空间", value: used.formatted(.byteCount(style: .memory)),
                                    accent: used >= TrustBook.limit ? ChirpTheme.warning.foreground : ChirpTheme.ink)
@@ -677,22 +729,20 @@ private struct ManageSeenDevices: View {
                                    accent: released != nil ? ChirpTheme.success.foreground : ChirpTheme.secondary)
                     }
                     #else
-                    HStack(spacing: 12) {
-                        metricCard(title: "已用空间", value: "\(used) B", accent: used >= TrustBook.limit ? ChirpTheme.warning.foreground : ChirpTheme.ink)
-                        metricCard(title: preview == nil ? "空间上限" : "预计释放",
-                                   value: preview.map { "-\($0.released) B" } ?? "\(TrustBook.limit) B",
-                                   accent: preview != nil ? ChirpTheme.success.foreground : ChirpTheme.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        metricCard(title: "信任记录已用空间", value: used.formatted(.byteCount(style: .memory).locale(locale)),
+                                   accent: used >= TrustBook.limit ? ChirpTheme.warning.foreground : ChirpTheme.ink)
+                        metricCard(title: "空间上限", value: TrustBook.limit.formatted(.byteCount(style: .memory).locale(locale)),
+                                   accent: ChirpTheme.secondary)
+                        if let released {
+                            metricCard(title: "预计释放空间", value: released.formatted(.byteCount(style: .memory).locale(locale)),
+                                       accent: ChirpTheme.success.foreground)
+                        }
                     }
                     #endif
                     ProgressView(value: Double(used), total: Double(TrustBook.limit))
                         .tint(used >= TrustBook.limit ? ChirpTheme.warning.foreground : ChirpTheme.accent)
-                        #if os(iOS)
                         .messageAccessibilityLabel("信任记录已用 \(used) 字节，上限 \(TrustBook.limit) 字节。")
-                        #endif
-                    #if os(macOS)
-                    MessageText("信任记录已用 \(used) 字节，上限 \(TrustBook.limit) 字节。")
-                        .font(.footnote).foregroundStyle(ChirpTheme.secondary)
-                    #endif
                 }
                 .padding(.vertical, 4)
                 if stale {
@@ -704,17 +754,17 @@ private struct ManageSeenDevices: View {
                 if let preview { review(preview) } else { choices(available) }
             }
         }
-        #if os(iOS)
         .onChange(of: selected) { _, ids in
             // This is an estimate only. Review and commit still revalidate every device.
             let peers = available.filter { ids.contains($0.id) }
             estimatedRelease = ids.isEmpty || ids.count != peers.count ? nil : app.previewCleanup(peers)?.released
         }
+        #if os(iOS)
         .navigationTitle(preview == nil ? "管理未核验设备" : "核对所选设备")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(app.call == nil && app.roomJoin == nil ? .hidden : .automatic, for: .tabBar)
         #else
-        .navigationTitle("管理未核验设备")
+        .messageNavigationTitle(preview == nil ? "管理未核验设备" : "核对所选设备")
         #endif
         .safeAreaInset(edge: .bottom) {
             if !stale && !available.isEmpty {
@@ -722,18 +772,31 @@ private struct ManageSeenDevices: View {
                     HStack(spacing: 10) {
                         if let preview {
                             Button("返回选择") { self.preview = nil }
+                                #if os(iOS)
                                 .buttonStyle(ChirpGlassCapsuleStyle())
-                            #if os(iOS)
-                            let title: LocalizedStringKey = "确认遗忘（\(preview.peers.count)）"
+                                #else
+                                .macAction(.neutral)
+                                #endif
+                            #if os(macOS)
+                            Button(role: .destructive) {
+                                app.run {
+                                    try await app.forgetSeen(preview)
+                                    dismiss()
+                                }
+                            } label: {
+                                if preview.peers.count == 1 { Text("遗忘这台设备") }
+                                else { MessageText("遗忘 \(preview.peers.count) 台设备") }
+                            }
+                            .macAction(.danger)
                             #else
-                            let title: LocalizedStringKey = "确认遗忘"
-                            #endif
+                            let title: LocalizedStringKey = "确认遗忘（\(preview.peers.count)）"
                             ChirpDestructiveButton(title) {
                                 app.run {
                                     try await app.forgetSeen(preview)
                                     dismiss()
                                 }
                             }
+                            #endif
                         } else {
                             Button {
                                 let peers = available.filter { selected.contains($0.id) }
@@ -748,9 +811,7 @@ private struct ManageSeenDevices: View {
                 #if os(iOS)
                 .phoneFooter()
                 #else
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
-                .background(ChirpTheme.canvas.opacity(0.92))
+                .macSheetFooter()
                 #endif
             }
         }
@@ -788,7 +849,6 @@ private struct ManageSeenDevices: View {
                         if enabled { selected.insert(peer.id) } else { selected.remove(peer.id) }
                     })) {
                         VStack(alignment: .leading, spacing: 4) {
-                            #if os(iOS)
                             if let name = app.profileName(peer.account) {
                                 Text(verbatim: name).font(.headline)
                             }
@@ -797,58 +857,62 @@ private struct ManageSeenDevices: View {
                             MessageText("设备指纹 \(String(peer.fingerprint.hexString.prefix(24)))")
                                 .font(.caption.monospaced()).foregroundStyle(ChirpTheme.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            #else
-                            FriendProfileHint(app: app, account: peer.account)
-                            MessageText("设备指纹 \(String(peer.fingerprint.hexString.prefix(24)))")
-                                .font(.caption.monospaced())
-                            #endif
                         }
                     }
                     #if os(macOS)
-                    .toggleStyle(.checkbox)
+                    .toggleStyle(MacAcknowledgementStyle(inList: true))
                     #else
                     .toggleStyle(PhoneDeviceSelection())
                     #endif
                 }
             }
         } header: {
-            #if os(iOS)
             Text("只列出空闲、身份一致且从未核验的设备。昵称仅供参考。")
                 .font(.footnote).textCase(nil).foregroundStyle(ChirpTheme.secondary)
-            #else
-            Text("只列出空闲、身份一致且从未核验的设备。")
-            #endif
         }
     }
 
     @ViewBuilder private func review(_ preview: TrustBook.Cleanup) -> some View {
         Section {
-            #if os(iOS)
             Label("遗忘会同步到你的其他设备。下次相遇时，将重新记录该设备的身份。", systemImage: "arrow.triangle.2.circlepath")
                 .font(.subheadline).lineSpacing(3)
-            #else
-            MessageText("预计释放 \(preview.released) 字节").font(.headline)
-            Text("遗忘会同步到你的其他设备。下次相遇时，将重新记录该设备的身份。")
-            #endif
             if !preview.lostRoots.isEmpty {
+                #if os(macOS)
+                let warning: LocalizedMessage = preview.lostRoots.count == 1
+                    ? "将删除一个账号的最后一条记录。下次相遇时，Chirp 无法再用它检查这个账号的身份是否改变。"
+                    : "将删除 \(preview.lostRoots.count) 个账号的最后一条记录。下次相遇时，Chirp 无法再用这些记录检查账号身份是否改变。"
+                MessageText(warning)
+                    .foregroundStyle(ChirpTheme.warning.foreground)
+                    .font(.body.weight(.medium)).lineSpacing(3)
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .chirpNotice(ChirpTheme.warning)
+                #else
                 MessageText("有 \(preview.lostRoots.count) 个账号将失去最后一条记录，之后无法据此检查账号根密钥是否变化。")
                     .foregroundStyle(ChirpTheme.warning.foreground)
-                    #if os(iOS)
                     .font(.subheadline.weight(.medium)).lineSpacing(3)
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .chirpNotice(ChirpTheme.warning)
                     .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
-                    #endif
+                #endif
             }
         }
         ForEach(preview.peers) { peer in
             Section {
                 FriendProfileHint(app: app, account: peer.account)
                 if preview.lostRoots.contains(peer.account) {
+                    #if os(macOS)
+                    Label("清理后，该账号将没有核对记录", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(ChirpTheme.warning.foreground)
+                    #else
                     Label("将删除该账号的根密钥记录", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(ChirpTheme.warning.foreground)
+                    #endif
                 }
+                #if os(macOS)
+                DeviceReferences(peer: peer, layout: .friend)
+                #else
                 DeviceReferences(peer: peer)
+                #endif
             }
         }
     }
@@ -871,7 +935,12 @@ struct FriendProfileHint: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let name = app.profileName(account) {
+                #if os(macOS)
+                MessageText("\(name) · 昵称仅供参考").lineLimit(2)
+                    .help(Text(verbatim: name))
+                #else
                 MessageText("服务器昵称 \(name)（仅供参考）").lineLimit(2)
+                #endif
             }
             MessageText("账号 \(String(account.hexString.prefix(12)))").font(.caption.monospaced())
         }

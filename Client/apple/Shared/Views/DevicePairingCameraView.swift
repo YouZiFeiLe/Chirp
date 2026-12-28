@@ -36,8 +36,11 @@ struct DevicePairingCameraView: View {
                         photoButton.phoneAction(.neutral, expand: true)
                     }
                     #else
+                    if !camera.failed {
+                        MessageText(serverInvite ? "请将服务器二维码放入取景框" : "请扫描你本人新设备上的配对码")
+                            .font(.headline).foregroundStyle(ChirpTheme.ink)
+                    }
                     if let session = camera.session {
-                        MessageText("请将一个 Chirp 二维码放入取景框")
                         PairingCameraPreview(session: session)
                             .aspectRatio(1, contentMode: .fit)
                             .frame(maxWidth: 380)
@@ -68,7 +71,18 @@ struct DevicePairingCameraView: View {
                         Button("重试", systemImage: "arrow.clockwise") { retry += 1 }
                             .macAction(denied ? .neutral : .secondary)
                     } else {
-                        ProgressView("正在准备摄像头…")
+                        VStack(spacing: 20) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 54, weight: .light))
+                                .foregroundStyle(ChirpTheme.accent)
+                                .accessibilityHidden(true)
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在准备摄像头…").foregroundStyle(ChirpTheme.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 260)
+                        .background(ChirpTheme.accentSubtle, in: .rect(cornerRadius: 18))
                     }
                     #endif
                 }
@@ -85,11 +99,7 @@ struct DevicePairingCameraView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            #if os(iOS)
             .messageNavigationTitle(serverInvite ? "扫描服务器二维码" : "扫描新设备二维码")
-            #else
-            .messageNavigationTitle("扫描二维码")
-            #endif
             #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 LoginActions {
@@ -98,7 +108,7 @@ struct DevicePairingCameraView: View {
                     Button(action: importPhoto) {
                         Label("导入二维码图片", systemImage: "photo")
                     }
-                    .macAction(.teal)
+                    .macAction(.primary)
                     .accessibilityIdentifier("camera-import-code")
                 }.macSheetFooter()
             }
@@ -111,7 +121,7 @@ struct DevicePairingCameraView: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 420, idealWidth: 480, minHeight: 400, idealHeight: 540)
+        .frame(width: 480, height: camera.failed ? 410 : camera.session == nil ? 466 : 564)
         #endif
         // The system camera permission prompt can temporarily make the scene inactive.
         .task(id: scenePhase == .background ? nil : retry) {

@@ -78,17 +78,25 @@ struct ChirpThemeTests {
 
         #if os(macOS)
         let roomSurfaces = [T.memberCanvas, T.memberTile, T.chatCanvas, T.roomDetailCanvas]
+        let pressed = try resolve(T.pressedBackground, dark: dark)
+        let hover = try resolve(T.hover, dark: dark)
+        #expect(dark ? pressed.luminance > hover.luminance : pressed.luminance < hover.luminance)
+        for text in [T.ink, T.secondary, T.muted, T.link, T.selectedForeground] {
+            try check(text, T.pressedBackground)
+        }
+        try check(T.focusRing, T.pressedBackground, minimum: 3)
         let members = try resolve(T.memberCanvas, dark: dark)
         let chat = try resolve(T.chatCanvas, dark: dark)
         let tile = try resolve(T.memberTile, dark: dark)
-        let bubble = try resolve(T.surface, dark: dark)
+        let bubble = try resolve(T.chatReceivedBubble, dark: dark)
         #expect(dark ? members.luminance < chat.luminance : members.luminance > chat.luminance)
         #expect(dark ? members.luminance < tile.luminance : members.luminance > tile.luminance)
         #expect(chat.luminance < bubble.luminance)
         #else
         let roomSurfaces = [T.chatCanvas]
-        try check(T.onAccent, T.chatOwnBubble)
         #endif
+        try check(T.onAccent, T.chatOwnBubble)
+        try check(T.ink, T.chatReceivedBubble)
         let surfaces = [T.canvas, T.surface, T.raised, T.surfaceSubtle, T.hero,
                         T.accentSubtle, T.hover, T.selectedBackground, T.controlFill] + roomSurfaces
         for bg in surfaces {
@@ -162,16 +170,16 @@ struct ChirpThemeTests {
     #if os(macOS)
     @Test func loginPaintingBalancesWaterOnBothSidesOfTheGull() {
         let windows = [
-            CGSize(width: 820, height: 900),
-            CGSize(width: 1000, height: 780),
-            CGSize(width: 1120, height: 700),
+            MacWorkspace.minimum,
+            CGSize(width: MacWorkspace.minimum.width, height: 960),
+            MacWorkspace.initial,
             CGSize(width: 1440, height: 650),
-            CGSize(width: 1920, height: 552),
+            CGSize(width: 1920, height: MacWorkspace.minimum.height),
         ]
         for window in windows {
             let width = WelcomePainting.panelWidth(in: window)
-            #expect(window.width - width >= 460)
-            if window.width == 1120 { #expect(width == 560) }
+            #expect(window.width - width >= MacWorkspace.minimum.width / 2)
+            if window == MacWorkspace.initial { #expect(width == window.width / 2) }
             let frame = WelcomePainting.imageFrame(in: CGSize(width: width, height: window.height))
             #expect(frame.width == frame.height)
             #expect(frame.minX <= 0.01 && frame.maxX >= width)

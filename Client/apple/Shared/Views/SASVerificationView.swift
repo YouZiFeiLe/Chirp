@@ -81,6 +81,8 @@ struct SASVerificationView: View {
             .withPresentationPreferences()
         } else {
             standardVerification
+                .macVerificationSheet()
+                .withPresentationPreferences()
         }
         #else
         standardVerification
@@ -94,7 +96,7 @@ struct SASVerificationView: View {
                 let spacing: CGFloat = pairing.phase == .comparing
                     && (pairing.candidateID == nil || app.replacingFingerprint != nil) ? 12 : 18
                 #else
-                let spacing: CGFloat = 18
+                let spacing: CGFloat = 12
                 #endif
                 VStack(alignment: .leading, spacing: spacing) {
                     if pairing.isDevicePairing { NetworkClockNotice(clock: app.networkClock) }
@@ -108,19 +110,21 @@ struct SASVerificationView: View {
                     } else {
                         if let qr = pairing.qr, pairing.phase == .waiting {
                             Text("请用已登录的设备扫描此二维码").font(.title2.bold())
-                                #if os(iOS)
                                 .foregroundStyle(ChirpTheme.ink).accessibilityAddTraits(.isHeader)
                                 .multilineTextAlignment(.center).frame(maxWidth: .infinity)
-                                #endif
                             #if os(macOS)
-                            Text("在已登录的设备上选择「授权新设备」，然后扫描下方的二维码。")
+                            Text("在已登录设备的账号设置中选择「授权新设备」。")
                                 .foregroundStyle(ChirpTheme.secondary)
+                                .multilineTextAlignment(.center).frame(maxWidth: .infinity)
                             #else
                             Text("在那台设备上打开「我的」，选择「授权新设备」。")
                                 .font(.callout).foregroundStyle(ChirpTheme.secondary)
                                 .multilineTextAlignment(.center).frame(maxWidth: .infinity)
                             #endif
                             VerificationQR(value: qr).frame(maxWidth: .infinity)
+                                #if os(macOS)
+                                .frame(height: 270)
+                                #endif
                             Button {
                                 guard pairing.phase == .waiting, .now < pairing.deadline else { return }
                                 exportResult = nil
@@ -136,14 +140,9 @@ struct SASVerificationView: View {
                                                          fullSize: true, compact: app.signedIn, outlined: !app.signedIn))
                             #endif
                             .accessibilityIdentifier("export-device-pairing-png")
-                            #if os(iOS)
                             Label("图片仅供你自己的已登录设备使用，配对结束后失效。两台设备仍需核对三组数字。", systemImage: "lock.shield")
                                 .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            #else
-                            Text("请只将图片交给你自己的已登录设备。图片随本次配对失效，两台设备仍须核对三组数字。")
-                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                            #endif
                             if let exportResult {
                                 if exportResult {
                                     Label("配对码图片已保存", systemImage: "checkmark.circle")
@@ -170,13 +169,20 @@ struct SASVerificationView: View {
                             .frame(maxWidth: .infinity)
                         }
                         #else
-                        ProgressView("等待对方设备").controlSize(.small).frame(maxWidth: .infinity)
+                        if pairing.qr == nil {
+                            waitingForDevice
+                        } else {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("等待扫码…")
+                            }
+                            .foregroundStyle(ChirpTheme.secondary)
+                            .frame(maxWidth: .infinity)
+                        }
                         #endif
                     }
                 }
-                #if os(iOS)
                 .foregroundStyle(ChirpTheme.ink)
-                #endif
                 .frame(maxWidth: 500, alignment: .leading)
                 .padding(20)
                 .frame(maxWidth: .infinity)
@@ -255,20 +261,15 @@ struct SASVerificationView: View {
                 }
             }
             #else
-            .navigationTitle("设备核验")
+            .navigationTitle(verificationTitle)
             .safeAreaInset(edge: .top, spacing: 0) { macFailure }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        DeadlineLabel(deadline: pairing.deadline, purpose: .verification).fixedSize()
-                        Spacer(minLength: 0)
-                        cancelDevicePairing.fixedSize()
-                    }
-                    VStack(alignment: .trailing, spacing: 10) {
-                        DeadlineLabel(deadline: pairing.deadline, purpose: .verification)
-                        cancelDevicePairing
-                    }
-                }.macSheetFooter()
+                HStack(spacing: 10) {
+                    DeadlineLabel(deadline: pairing.deadline, purpose: .verification)
+                    Spacer(minLength: 0)
+                    cancelDevicePairing
+                }
+                .macSheetFooter()
             }
             #endif
         }
@@ -283,7 +284,7 @@ struct SASVerificationView: View {
         }
         .onChange(of: pairing.phase) { exporting = false; exportResult = nil }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 540, minHeight: 400, idealHeight: 580)
+        .frame(width: 556, height: deviceSheetHeight)
         #else
         .presentationDetents(verificationHeights)
         .presentationDragIndicator(.visible)
@@ -291,6 +292,13 @@ struct SASVerificationView: View {
     }
 
     #if os(macOS)
+    private var deviceSheetHeight: CGFloat {
+        if pairing.code == nil { return pairing.qr == nil ? 376 : 598 }
+        if pairing.phase != .comparing { return 406 }
+        if app.replacingFingerprint != nil { return 600 }
+        return pairing.candidateID == nil ? 532 : 442
+    }
+
     @ViewBuilder private var macFailure: some View {
         if let failure = app.bannerFailure {
             MacInlineNotice { ChirpFailureNotice(failure) { app.failure = nil } }
@@ -301,13 +309,15 @@ struct SASVerificationView: View {
         Button("取消核验", role: .cancel) { app.stopPairing(pairing) }
             .accessibilityIdentifier("cancel-verification")
     }
-    #else
+    #endif
+
     private var verificationTitle: LocalizedStringKey {
         if pairing.request != nil { return "好友核验" }
         if app.replacingFingerprint != nil { return "替换暂存身份" }
         return pairing.candidateID == nil ? "授权新设备" : "配对这台设备"
     }
 
+    #if os(iOS)
     private var verificationHeights: Set<PresentationDetent> {
         if pairing.request != nil {
             if pairing.phase == .waiting { return [.height(634), .large] }
@@ -320,6 +330,8 @@ struct SASVerificationView: View {
         }
         return pairing.qr == nil ? [.height(416), .large] : [.height(742), .large]
     }
+
+    #endif
 
     private var waitingForDevice: some View {
         VStack(spacing: 16) {
@@ -337,6 +349,7 @@ struct SASVerificationView: View {
         .frame(maxWidth: .infinity)
     }
 
+    #if os(iOS)
     private func roomHeading(_ request: VerificationOptions.Request) -> some View {
         let comparing = pairing.phase == .comparing
         let title: LocalizedMessage = pairing.phase == .confirming
@@ -418,8 +431,26 @@ struct SASVerificationView: View {
                 }
             }
             #else
-            Text("核对三组安全码").font(.system(.title2, design: .rounded, weight: .bold))
-                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Text(pairing.phase == .comparing ? "核对三组安全码" : "等待另一台设备确认")
+                        .font(.system(.title2, design: .rounded, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
+                    if pairing.phase != .comparing {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    }
+                }
+                HStack(spacing: 12) {
+                    Label {
+                        Text(verbatim: pairing.api.site.authority).lineLimit(1).truncationMode(.middle)
+                    } icon: { Image(systemName: "lock.fill") }
+                    if let account = pairing.pairingAccount {
+                        MessageText("账号 \(account.prefix(6).hexString)").monospaced()
+                    }
+                }
+                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                .privacySensitive()
+            }
             #endif
         }
         if pairing.friend != nil {
@@ -427,7 +458,6 @@ struct SASVerificationView: View {
                 .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            #if os(iOS)
             if pairing.phase == .comparing {
                 Text(app.replacingFingerprint == nil
                      ? "逐组核对两台设备上的数字，包括开头的零。如有差异，选「数字不一致」。"
@@ -435,17 +465,18 @@ struct SASVerificationView: View {
                     .font(.callout).foregroundStyle(ChirpTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
+                #if os(macOS)
+                Label("本机已确认数字一致", systemImage: "checkmark.circle.fill")
+                    .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.success.foreground)
+                #else
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("已确认数字一致，请等待另一台设备确认。")
                         .font(.callout.weight(.medium))
                 }
                 .foregroundStyle(ChirpTheme.accent)
+                #endif
             }
-            #else
-            Text("请对照两台设备的屏幕，逐组核对数字。")
-                .font(.callout).foregroundStyle(ChirpTheme.secondary)
-            #endif
         }
         SASDecimalGroups(decimals: code.split(separator: "-").map(String.init), roomStyle: pairing.request != nil)
             .privacySensitive()
@@ -457,7 +488,6 @@ struct SASVerificationView: View {
                 codesVisible = visible
             }
             #endif
-        #if os(iOS)
         if pairing.isDevicePairing && pairing.candidateID == nil && pairing.phase == .comparing {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
@@ -470,23 +500,20 @@ struct SASVerificationView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12).chirpNotice(ChirpTheme.warning)
         }
-        #endif
         if pairing.friend == nil {
             Group {
-                #if os(iOS)
-                Text("新设备保存成功前，请保持两台设备在线。取消或超时后，到「个人设备」核对登记结果。")
+                #if os(macOS)
+                if pairing.phase == .comparing {
+                    Text("新设备保存成功前，请保持两台设备在线。取消或超时后，到「个人设备」核对登记结果。")
+                }
                 #else
-                Text("确认后请保持两台设备在线，直到新设备保存成功。如果取消或超时，请在「个人设备」中核对登记结果。")
+                Text("新设备保存成功前，请保持两台设备在线。取消或超时后，到「个人设备」核对登记结果。")
                 #endif
             }
             .font(.callout).foregroundStyle(ChirpTheme.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
-        #if os(iOS)
         let mentionReplacement = pairing.candidateID != nil && app.replacingFingerprint == nil
-        #else
-        let mentionReplacement = pairing.candidateID != nil
-        #endif
         if mentionReplacement {
             Text("如果本机已有同账号身份，新身份登录并通过授权核验后会替换它。")
                 .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
@@ -498,12 +525,10 @@ struct SASVerificationView: View {
                 .id(ObjectIdentifier(pairing))
         } else if pairing.request == nil {
             #if os(macOS)
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("等待对方确认").font(.callout).foregroundStyle(ChirpTheme.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+            Label("新设备保存成功前，请保持两台设备在线。取消或超时后，到「个人设备」核对登记结果。",
+                  systemImage: "info.circle")
+                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             #endif
         }
     }
@@ -601,9 +626,7 @@ private struct VerificationConfirmation: View {
     let app: ApplicationSession
     let pairing: DevicePairingSession
     @State var label: String
-    #if os(iOS)
     @State private var numbersChecked = false
-    #endif
 
     var body: some View {
         let friend = pairing.friend
@@ -627,11 +650,13 @@ private struct VerificationConfirmation: View {
         #endif
         let replacing = app.replacingFingerprint
         if let replacing { PendingIdentityWarning(fingerprint: replacing) }
-        #if os(iOS)
         let grantsAccess = pairing.isDevicePairing && pairing.candidateID == nil
         let needsCheck = grantsAccess || replacing != nil
         if needsCheck {
             Toggle("两台设备的三组数字完全一致", isOn: $numbersChecked)
+                #if os(macOS)
+                .toggleStyle(MacAcknowledgementStyle())
+                #endif
                 .font(.callout.weight(.semibold))
                 .tint(ChirpTheme.accent)
                 .frame(minHeight: 44)
@@ -644,10 +669,6 @@ private struct VerificationConfirmation: View {
         let title: LocalizedStringKey = if replacing != nil { "替换暂存身份" }
             else if grantsAccess { "授权新设备登录" }
             else { "三组数字一致，接收身份" }
-        #else
-        let awaitingCheck = false
-        let title: LocalizedStringKey = replacing == nil ? "三组数字一致，确认" : "三组数字一致，替换暂存身份"
-        #endif
         let confirm = Button {
             app.confirmVerification(pairing, label: name, replacing: replacing)
         } label: {
@@ -678,8 +699,8 @@ private struct VerificationConfirmation: View {
         .accessibilityIdentifier("reject-verification")
         #if os(macOS)
         LoginActions(centered: true) {
-            reject.macDestructiveAction()
-            confirm.macAction(replacing == nil ? .teal : .danger)
+            reject.macStandardAction()
+            confirm.macAction(replacing == nil ? .primary : .danger)
         }
         #else
         if friend != nil || replacing != nil {

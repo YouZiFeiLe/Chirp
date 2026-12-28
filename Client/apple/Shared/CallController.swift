@@ -112,6 +112,15 @@ import UIKit
         case .unconfirmed: return "尚未确认预设生效，可以重新应用。"
         }
     }
+    #if os(macOS)
+    var macAudioProcessingStatus: LocalizedMessage {
+        if audioPresetNeedsRetry { return "尚未确认预设生效，可以重新应用。" }
+        if !isMuted && !changingMicrophone && !isChangingAudioPreset && presetState == .confirmed {
+            return "「\(audioPreset.macTitle)」已生效"
+        }
+        return audioProcessingStatus
+    }
+    #endif
     var hasSession: Bool { group != nil }
     // Absorb the same short permit gap as the voice recovery notice. Keep
     // this strictly presentational: isConnected and send checks stay live.
@@ -348,10 +357,8 @@ import UIKit
         // Consume the intent once. An interruption, manual cancellation,
         // denial or subsequent re-key must never request a second unmute.
         if openingOnEntry && isConnected && audioInterruption == nil && !changingMicrophone {
-            #if os(macOS)
             // Starting voice processing can stop and restart the already warm output.
             sounds.waitingForEntryMicrophone = true
-            #endif
             changeMicrophone(.unmute)
         }
         watchAudioStart(waiting: entry.screen == .connecting && connected && connectionFinished && audioInterruption == nil)
