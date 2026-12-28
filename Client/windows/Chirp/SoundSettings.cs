@@ -26,13 +26,14 @@ public sealed partial class MainPage
         return control;
     }
     private static Grid Range(string title, int value, Action<int> update, out Slider slider, int step,
-        string suffix = "%", int min = 0, int max = 200)
+        string suffix = "%", int min = 0, int max = 200, string? valueId = null)
     {
         slider = new Slider { Minimum = min, Maximum = max, StepFrequency = step, SmallChange = step, Value = value };
         Label(slider, title);
         var count = Text(value + suffix, 13, "ChirpAccent");
+        if (valueId != null) Identify(count, valueId);
         var badge = new Border { Style = Design("ChirpPill"), Child = count };
-        var row = Line(Text(title), trailing: badge);
+        var row = Line(Heading(title, 15), trailing: badge);
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -117,6 +118,7 @@ public sealed partial class MainPage
             return Task.CompletedTask;
         }, glyph: "\uE777"), "ResetAdaptiveGainLimit");
         var gainSettings = Stack(gainLimit, gainHelp, resetGain);
+        gainSettings.Spacing = 7;
         // Coalesce pointer movement into one native update per UI tick.
         // A final change is also committed when closing the dialog.
         void ApplyGain()
@@ -204,6 +206,7 @@ public sealed partial class MainPage
         {
             audio.Activation = activate.IsOn;
             threshold.Visibility = Visible(activate.IsOn);
+            if (activate.IsOn) threshold.StartBringIntoView();
             DesktopStorage.Set("activation", activate.IsOn ? 1 : 0);
             protocol?.Notify("logs", new { action = "voiceActivation", enabled = activate.IsOn });
         };
@@ -274,7 +277,7 @@ public sealed partial class MainPage
             }
         }
 
-        Grid Picker(ComboBox choice, string icon, Tone tone, TextBlock? status = null)
+        Grid Picker(ComboBox choice, Gull pose, TextBlock? status = null)
         {
             var label = (string)choice.Header;
             choice.Header = null;
@@ -282,7 +285,7 @@ public sealed partial class MainPage
             var heading = Heading(label, 16);
             var field = Stack(status == null ? heading : Line(status, heading), choice);
             field.Spacing = 5;
-            return Line(field, Tile(icon, tone));
+            return Line(field, Illustration(pose, 58));
         }
         Grid Preference(ToggleSwitch toggle, string hint = "")
         {
@@ -299,8 +302,8 @@ public sealed partial class MainPage
                 > 100 => T("已放大你的声音。如果听到破音或明显的底噪，请调低音量。", "Your voice is boosted. Lower the volume if you hear distortion or noise."),
                 _ => T("100% 为原音量，向右拖动可以放大你的声音。", "100% keeps your voice unchanged. Move right to boost it.")
             });
-        var devices = Stack(Picker(input, "\uE720", Tone.Mint, currentInput),
-            Picker(output, "\uE767", Tone.Blue, currentOutput), routeNote, Rule(), micVolume);
+        var devices = Stack(Picker(input, Gull.Microphone, currentInput),
+            Picker(output, Gull.Speaker, currentOutput), routeNote, Rule(), micVolume);
         var meterPanel = Stack(Line(level, Glyph("\uE9D9", 15)), levelBar);
         meterPanel.Spacing = 4;
         var monitor = Inset(test, meterPanel);
@@ -317,11 +320,21 @@ public sealed partial class MainPage
                 _ => T("只调节 Chirp 的声音，不改变 Windows 系统音量。", "Adjusts Chirp only. Windows volume stays the same.")
             });
         var listenRow = Preference(listen);
-        var playback = Stack(outputVolume, listenRow, listenNote, resume, Rule(), Heading(T("房间提示音", "Room alerts"), 16),
-            Preference(cuesSwitch));
+        var alerts = Stack(Heading(T("房间提示音", "Room alerts"), 16),
+            Preference(cuesSwitch, T("核验邀请和房间安全提示不受此开关影响。",
+                "This setting does not affect verification invitations or room security alerts.")));
+        alerts.Spacing = 6;
+        alerts.VerticalAlignment = VerticalAlignment.Center;
+        outputVolume.VerticalAlignment = VerticalAlignment.Center;
+        var volumeRow = Line(outputVolume, Illustration(Gull.Music, 84));
+        var alertsRow = Line(alerts, Illustration(Gull.Chime, 84));
+        var playback = Stack(volumeRow, listenRow, listenNote, resume, Rule(), alertsRow);
+        playback.Spacing = 20;
         var activationRow = Preference(activate, T("说话达到设定音量时才传出声音。等待时仍在采集，要停止采集请静音。",
             "Your voice is sent when it reaches the threshold. The microphone stays active while waiting. Mute to stop capture."));
-        var effects = Stack(Picker(preset, "\uE9E9", Tone.Iris), processing, gainSettings, Rule(), activationRow, threshold);
+        var effects = Stack(Picker(preset, Gull.Mixer), processing, gainSettings, Rule(), activationRow, threshold);
+        effects.Spacing = 9;
+        threshold.Spacing = 4;
         var sectionPanel = Stack(devices, monitor, playback, effects);
         sectionPanel.SizeChanged += FitTabs;
         void UpdateMonitor()
@@ -362,6 +375,8 @@ public sealed partial class MainPage
             devices.Visibility = Visible(tabs.SelectedItem == devicesTab);
             effects.Visibility = Visible(tabs.SelectedItem == processTab);
             playback.Visibility = Visible(tabs.SelectedItem == playbackTab);
+            // Center the shorter playback form without moving the tabs or the command bar.
+            sectionPanel.VerticalAlignment = tabs.SelectedItem == playbackTab ? VerticalAlignment.Center : VerticalAlignment.Top;
             UpdateMonitor();
         }
         tabs.SelectionChanged += (_, _) =>
@@ -409,7 +424,7 @@ public sealed partial class MainPage
             Update();
             timer.Start();
             await Dialogs.Show(Dialogs.Box(XamlRoot, T("声音与麦克风", "Sound and microphone"), sectionPanel,
-                T("完成", "Done"), minWidth: 498, tabs: tabs, preferredHeight: 468));
+                T("完成", "Done"), minWidth: 498, tabs: tabs, preferredHeight: english ? 500 : 456, compactPadding: true));
             if (audio.Threshold != originalThreshold)
                 protocol?.Notify("logs", new { action = "voiceThreshold" });
         }
@@ -420,7 +435,7 @@ public sealed partial class MainPage
         var volume = Range(T("我听到的音量", "Volume on this PC"), (int)audio.PeerVolume(id), value =>
         {
             if (peer() != null) audio.SetPeerVolume(id, value);
-        }, out var level, 5);
+        }, out var level, 5, valueId: "PeerVolumeValue");
         Identify(level, "PeerVolume");
         var quiet = Identify(new Button { Style = Design("ChirpButton") }, "PeerMute");
         var reset = Identify(QuietButton(T("恢复 100%", "Reset to 100%"), () =>

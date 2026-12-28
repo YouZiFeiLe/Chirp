@@ -477,7 +477,7 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
     #expect(!invalid.permits(nil))
 }
 
-#if os(macOS) && DEBUG
+#if DEBUG
 @MainActor @Test func accountDeletionNeverSendsATargetOrRetriesAnUnconfirmedMutation() async throws {
     let challenge = Data(repeating: 9, count: 1568)
     let mac = Data(repeating: 3, count: 48)
@@ -500,15 +500,15 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
 }
 
 @MainActor @Test func accountDeletionRequiresExactAcknowledgement() async throws {
-    for (status, value, expected) in [(200, CBOR.null, nil as ClientErrorCode?),
-                                      (200, .map([:]), .accountDeletionUncertain),
-                                      (503, .text("INTERNAL"), .accountDeletionUncertain),
-                                      (404, .text("NOT_FOUND"), .accountDeletionUnavailable),
-                                      (409, .text("LAST_ADMIN"), .lastAdministrator)] {
+    for (status, value, expected) in [(200, CBOR.null, nil as ClientFailure?),
+                                      (200, .map([:]), ClientFailure(.accountDeletionUncertain)),
+                                      (503, .text("INTERNAL"), ClientFailure(.accountDeletionUncertain)),
+                                      (404, .text("NOT_FOUND"), ClientFailure(.notFound, httpStatus: 404)),
+                                      (409, .text("LAST_ADMIN"), ClientFailure(.lastAdministrator))] {
         let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in (status, value) }
         defer { api.close() }
         if let expected {
-            await #expect(throws: ClientFailure(expected)) {
+            await #expect(throws: expected) {
                 try await api.submitAccountDeletion(mac: Data(count: 48))
             }
         } else {

@@ -63,6 +63,8 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     private var enrollment: Enrollment? = null
     private var pendingRecovery: Recovery? = null
     private var awaitingAdminReply: ActiveAccount? = null
+    private var deleting: ActiveAccount? = null
+    private var deletionStreamFailure: Exception? = null
     private val launchGate = LaunchLoginGate()
     // Keep sensitive transient UI routing and SAF picker tokens process-local, never in savedInstanceState.
     internal var audioPageEntry: String? = null
@@ -1144,6 +1146,12 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     }
     private fun ended(session: ActiveAccount, error: Exception) {
         if (account !== session) return
+        // Committing deletion ends /events, sometimes before the HTTP receipt
+        // arrives. Recovery must neither cancel that read nor start another login.
+        if (deleting === session) {
+            deletionStreamFailure = error
+            return
+        }
         val transient = session.canRestore(error)
         val checkLastChange = awaitingAdminReply === session ||
             current.failure?.code in setOf("ADMIN_UNKNOWN", "RESTORED_CHANGE_UNKNOWN")
@@ -1251,7 +1259,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         }
     }
     fun logout() {
-        if (account == null || current.busy == Operation.SigningOut) return
+        if (account == null || current.busy == Operation.SigningOut || current.busy == Operation.DeletingAccount) return
         launchGate.disarm()
         val old = command
         val exit = calls.exiting(old?.takeIf { current.busy?.joining == true })
@@ -1283,6 +1291,81 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             if (failure == null) done(Success.SignedOut) else report(failure)
         }
     }
+
+    fun dismissDeletionNotice() { mutable.update { it.copy(deletionNotice = null) } }
+
+    fun deleteAccount(target: AccountDeletionTarget) {
+        if (!current.canChangeDevices || current.deletionTarget != target) return
+        perform(Operation.DeletingAccount) {
+            val session = active()
+            val api = session.api
+            fun checkTarget() {
+                ensure(session)
+                verify(tunnel === api && api.site == target.site && session.local.ref == target.ref &&
+                    current.deletionTarget == target && exchange == null, "IDENTITY_CHANGED")
+            }
+            checkTarget()
+            val slot = current.choice?.active ?: invalid("IDENTITY_REQUIRED")
+            val proof = vault.unlock(api.core, slot, auth).use { local ->
+                checkTarget()
+                verify(local.ref == target.ref && local.bundle.wire.contentEquals(session.local.bundle.wire),
+                    "IDENTITY_CHANGED")
+                val challenge = api.accountDeletionChallenge()
+                checkTarget()
+                api.deviceProof(local, challenge)
+            }
+            proof.using { mac ->
+                deleting = session
+                try {
+                    val marker = session.login.continuity
+                    val enabled = vault.disarmForDeletion(target.site, target.ref, marker)
+                    val receipt = try {
+                        currentCoroutineContext().ensureActive()
+                        deletionStreamFailure?.let { throw it }
+                        checkTarget()
+                        api.submitAccountDeletion(mac)
+                    } catch (e: Exception) {
+                        // Only a pre-submit failure or a definite refusal is thrown.
+                        if (account === session) vault.restoreAfterRefusal(target.site, target.ref, marker, enabled)
+                        throw e
+                    }
+                    if (account === session) finishAccountDeletion(target, receipt)
+                } finally {
+                    deleting = null
+                    val failure = deletionStreamFailure
+                    deletionStreamFailure = null
+                    if (failure != null && account === session) ended(session, failure)
+                }
+            }
+        }
+    }
+
+    private suspend fun finishAccountDeletion(target: AccountDeletionTarget, receipt: DeletionReceipt) =
+        withContext(NonCancellable) {
+            launchGate.disarm()
+            val exit = calls.exiting(null)
+            val watching = monitors
+            val retiring = reset(false)
+            mutable.update {
+                it.withoutAccountIndex().copy(connected = false, lastLogin = null, autoSignIn = false, choosingSite = true)
+            }
+            try { exit.awaitRelease() } finally { retiring?.close() }
+            watching?.join()
+            val removed = receipt == DeletionReceipt.Deleted && runCatching {
+                vault.removeDeletedAccount(target.site, target.ref)
+                app.pins.forgetDeletedAccount(target.site, target.ref)
+            }.isSuccess
+            val refreshed = runCatching {
+                accounts(target.site)
+                refreshSavedOverview()
+            }.isSuccess
+            val notice = when {
+                receipt == DeletionReceipt.Uncertain -> AccountDeletionNotice.Uncertain
+                removed && refreshed -> AccountDeletionNotice.Deleted
+                else -> AccountDeletionNotice.LocalCleanupIncomplete
+            }
+            mutable.update { it.copy(deletionNotice = notice) }
+        }
 
     override fun onCleared() {
         val exit = calls.exiting(command?.takeIf { current.busy?.joining == true })
@@ -1737,7 +1820,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         start(opened, ComparisonKind.Friend, shown)
     }
 
-    fun editComparison(shown: Comparison, note: String = shown.note, minimized: Boolean = shown.minimized) {
+    fun editComparison(shown: Comparison, note: String, minimized: Boolean) {
         if (shown.room == null || current.comparison != shown || note.length > NOTE_DRAFT_LIMIT) return
         mutable.update { it.copy(comparison = shown.copy(note = note, minimized = minimized)) }
     }

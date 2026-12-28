@@ -66,8 +66,13 @@ pub unsafe extern "C" fn chirp_aec_set_max_gain(
     .unwrap_or(false)
 }
 
-/// The capture callback owns this processor. The two input buffers and one
-/// independent output buffer each hold exactly 10 ms of mono PCM at 48 kHz.
+/// Processes 10 ms of mono PCM at 48 kHz.
+///
+/// # Safety
+/// For the duration of the call, the caller must have exclusive access to a
+/// live processor. Each buffer must hold 480 aligned, initialized `i16` samples.
+/// The inputs must remain readable and unchanged. The output must be writable
+/// and must not overlap either input or the processor.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_aec_frame(
     state: *mut AudioProcessing,
@@ -79,6 +84,8 @@ pub unsafe extern "C" fn chirp_aec_frame(
     if state.is_null() || render.is_null() || microphone.is_null() || output.is_null() {
         return false;
     }
+    // SAFETY: The caller guarantees exclusive access to the processor and
+    // output, and valid input slices for the entire frame.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let apm = &mut *state;
         let render = std::slice::from_raw_parts(render, SAMPLES);
@@ -91,9 +98,13 @@ pub unsafe extern "C" fn chirp_aec_frame(
     .unwrap_or(false)
 }
 
+/// # Safety
+/// `state` must be null or a live pointer returned by `chirp_aec_new`.
+/// Finish all calls using the processor before freeing it exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_aec_free(state: *mut AudioProcessing) {
     if !state.is_null() {
+        // SAFETY: The caller transfers sole ownership back to the original Box.
         drop(unsafe { Box::from_raw(state) });
     }
 }

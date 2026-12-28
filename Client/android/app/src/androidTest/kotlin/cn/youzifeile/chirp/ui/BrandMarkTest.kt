@@ -5,9 +5,11 @@ import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
@@ -48,7 +50,7 @@ class BrandMarkTest {
     @Test fun launcherAndPrivacyScreenUseFullColorArtwork() {
         val activity = compose.activity
         val width = (160 * activity.resources.displayMetrics.density).toInt()
-        listOf(R.mipmap.ic_chirp_launcher, R.mipmap.ic_chirp_launcher_round, R.drawable.ic_chirp_splash,
+        listOf(R.mipmap.ic_chirp_launcher, R.drawable.ic_chirp_splash,
             R.drawable.ic_chirp_avatar, R.drawable.chirp_privacy_cover).forEach {
             val image = checkNotNull(activity.getDrawable(it)).toBitmap(width, width)
             verifyColor(activity.resources.getResourceEntryName(it), image)
@@ -80,6 +82,28 @@ class BrandMarkTest {
         assertTrue("$name lost the blue background", blue > pixels.size / 25)
     }
 
+    @Test fun theWelcomePaintingAndAllTwentyGullCellsArePackaged() {
+        val art = CoastalArtStore()
+        val assets = compose.activity.assets
+        kotlinx.coroutines.runBlocking {
+            art.welcome.load(assets)
+            art.coast.load(assets)
+            art.gulls.values.forEach { it.load(assets) }
+        }
+        assertTrue(checkNotNull(art.welcome.image).width >= 1080)
+        checkNotNull(art.coast.image)
+        val cells = GullPose.entries.map { it.sheet to it.cell }.toSet()
+        assertTrue(cells.size == 20)
+        for ((sheet, cell) in cells) {
+            val bitmap = checkNotNull(art.gulls.getValue(sheet).image).asAndroidBitmap()
+            val side = bitmap.width / 2
+            val pixels = IntArray(side * side)
+            bitmap.getPixels(pixels, 0, side, cell % 2 * side, cell / 2 * side, side, side)
+            assertTrue("Missing illustration in $sheet $cell", pixels.count { Color.alpha(it) > 128 } > pixels.size / 10)
+            assertTrue("Missing transparency in $sheet $cell", pixels.count { Color.alpha(it) == 0 } > pixels.size / 10)
+        }
+    }
+
     @Test fun theAppShipsBothFullResolutionGullPanoramasAndSwitchesWithTheTheme() {
         val assets = compose.activity.assets
         val day = TidePainting(false)
@@ -109,7 +133,7 @@ class BrandMarkTest {
 
     @Test fun roomAndKeyBannersKeepTextReadableOverTheActualPaintings() {
         val samples = listOf(TidePainting(false), TidePainting(true))
-        val placements = listOf(TidePlacement.Room, TidePlacement.Keys)
+        val placements = listOf("room", "keys")
         val ink = mutableMapOf<String, ComposeColor>()
         kotlinx.coroutines.runBlocking {
             samples.forEach { it.load(compose.activity.assets) }
@@ -122,10 +146,12 @@ class BrandMarkTest {
                             val tag = "$index-$placement"
                             Box(Modifier.width(375.dp).testTag(tag)) {
                                 // Measure the finished crop and gradient without glyphs masking the background.
-                                TideBanner(placement) {
+                                val measureInk: @Composable ColumnScope.() -> Unit = {
                                     val color = LocalContentColor.current
                                     SideEffect { ink[tag] = color }
                                 }
+                                if (placement == "room") CoastalRoomBanner(CoastScene.Tide, 136.dp, measureInk)
+                                else TideKeyBanner(measureInk)
                             }
                         }
                     }

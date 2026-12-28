@@ -51,7 +51,9 @@ struct RoomRotationDetails: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: info.rotating)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: info.number)
             }
+            #if os(macOS)
             coverage
+            #endif
         }
         .foregroundStyle(ChirpTheme.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -94,6 +96,7 @@ struct RoomRotationDetails: View {
         }
     }
 
+    #if os(macOS)
     private var coverage: some View {
         HStack(spacing: 12) {
             Image(systemName: "lock.shield")
@@ -117,6 +120,7 @@ struct RoomRotationDetails: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("room-encryption-coverage")
     }
+    #endif
 }
 
 private struct RotationTimeline: View {
@@ -309,6 +313,37 @@ struct MacRotationPopover: View {
         .scrollBounceBehavior(.basedOnSize)
         .frame(width: 384, height: min(height ?? 340, 540))
         .background(ChirpTheme.surface)
+    }
+}
+#else
+struct PhoneRotationSheet: View {
+    let call: CallController
+    @Environment(\.dismiss) private var dismiss
+    @State private var panelHeight: CGFloat = 290
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                RoomRotationPanel(call: call)
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { height in
+                        panelHeight = height
+                    }
+                    .clipShape(.rect(cornerRadius: 20)).phonePanel()
+                    .frame(maxWidth: 560)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(ChirpTheme.canvas)
+            .navigationTitle("加密与换钥详情").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+        }
+        .chirpSheet()
+        .presentationDetents([.height(panelHeight + 104), .large])
+        .presentationContentInteraction(.scrolls)
+        .presentationDragIndicator(.visible)
     }
 }
 #endif

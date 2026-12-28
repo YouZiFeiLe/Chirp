@@ -2,14 +2,10 @@ import ChirpMLS
 import Foundation
 
 extension APIClient {
-    #if os(macOS)
     // The server chooses the account from this tunnel. Never send an ID
     // supplied by the UI, and never reuse a normal sign-in challenge.
     func accountDeletionChallenge() async throws -> Data {
-        let (status, reply) = try await request("/account/delete/challenge")
-        if status == 404 { throw ClientFailure(.accountDeletionUnavailable) }
-        guard status == 200 else { throw failure(status, reply) }
-        return try reply.blob
+        try await post("/account/delete/challenge").blob
     }
 
     func submitAccountDeletion(mac: Data) async throws {
@@ -24,12 +20,10 @@ extension APIClient {
         switch result {
         case (200, .null): return
         case (409, .text("LAST_ADMIN")): throw ClientFailure(.lastAdministrator)
-        case (404, _): throw ClientFailure(.accountDeletionUnavailable)
         case (400..<500, _): throw failure(result.0, result.1)
         default: throw ClientFailure(.accountDeletionUncertain)
         }
     }
-    #endif
 
     enum LoginMode {
         case signIn

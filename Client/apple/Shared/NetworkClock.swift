@@ -22,6 +22,15 @@ final class NetworkClock {
     private static let manualRetryInterval: Duration = .seconds(16)
     private(set) var status: Status = .checking
     private(set) var canRetry = false
+
+    /// A nil value means a check is pending. The display and button share
+    /// the same monotonic deadline that check(manual:) enforces.
+    var secondsUntilManualRetry: Int? {
+        guard inFlight == nil, let lastAttempt else { return nil }
+        let remaining = Self.manualRetryInterval - lastAttempt.duration(to: instant())
+        return max(0, Int(ceil(remaining / .seconds(1))))
+    }
+
     private var reference: NetworkTimeSample?
     private var lastAttempt: ContinuousClock.Instant?
     private var lastAttemptSucceeded = false

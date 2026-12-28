@@ -22,7 +22,7 @@ MLS = ROOT / "Client/apple/MLS/native"
 CPP = ANDROID / "app/src/main/cpp"
 PACKAGE = "cn.youzifeile.chirp"
 SOURCE = Path("kotlin/cn/youzifeile/chirp")
-DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex Authorization Friends TrustCleanup RoomVerification TrustSync
+DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex AccountDeletion Authorization Friends TrustCleanup RoomVerification TrustSync
           SessionRepository Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
           AttachmentState AttachmentTransport"""
 MEDIA = """GroupIdentity RoomTrust SmoothJoin CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
@@ -32,7 +32,7 @@ PROFILE_TESTS = """data.ProtocolTest data.TunnelProfileTest data.LocalStorageTes
 DIRECTORY_TESTS = "data.DirectoryTest data.DirectoryTunnelTest"
 TRUST_TESTS = "data.TrustStoreTest data.TrustSyncTest data.TrustCleanupTest"
 TESTS = PROFILE_TESTS + " " + DIRECTORY_TESTS + " " + TRUST_TESTS + """
-           data.IdentityVectorTest data.AdministrationTest
+           data.IdentityVectorTest data.AdministrationTest data.AccountDeletionTest
            data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest
            media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest media.TrackDiagnosticTest media.MediaPermitTest media.RoomIdentityTest media.RoomChatTest media.SecureGroupTest
            media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.RoomVerificationTest media.SmoothJoinTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"""

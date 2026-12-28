@@ -4,6 +4,9 @@ struct AttachmentCacheSettingsView: View {
     private let cache: AttachmentCache
     init(cache: AttachmentCache = .shared) { self.cache = cache }
     @State private var bytes: Int64?
+    #if os(iOS)
+    @State private var reservation: AttachmentCache.Reservation?
+    #endif
     @State private var busy = false
     @State private var confirmingClear = false
     @State private var didClear = false
@@ -20,7 +23,7 @@ struct AttachmentCacheSettingsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(ChirpTheme.secondary)
                             if let bytes {
-                                Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
+                                Text(bytes, format: .byteCount(style: .binary, spellsOutZero: false))
                                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                                     .monospacedDigit()
                                     .foregroundStyle(ChirpTheme.ink)
@@ -30,14 +33,34 @@ struct AttachmentCacheSettingsView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    #if os(iOS)
+                    if let reservation {
+                        let capacity = RoomChat.maxMessages
+                        let fraction = Double(reservation.bytes) / Double(AttachmentLease.maxBytes)
+                        Divider()
+                        VStack(alignment: .leading, spacing: 9) {
+                            LabeledContent("本房间已预留") {
+                                Text("\(reservation.bytes, format: .byteCount(style: .binary, spellsOutZero: false)) / \(AttachmentLease.maxBytes, format: .byteCount(style: .binary))")
+                                    .foregroundStyle(ChirpTheme.ink)
+                            }
+                            .font(.subheadline.weight(.semibold)).monospacedDigit()
+                            ProgressView(value: fraction)
+                                .tint(fraction >= 0.85 ? ChirpTheme.warning.foreground : ChirpTheme.accent)
+                            MessageText("已预留 \(reservation.count) / \(capacity) 份附件。待下载的文件按完整大小预留空间。")
+                                .font(.footnote).lineSpacing(2)
+                                .foregroundStyle(ChirpTheme.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    #else
                     if let bytes {
-                        let limit: Int64 = 512 * 1024 * 1024
+                        let limit = AttachmentLease.maxBytes
                         let fraction = min(1.0, max(0.0, Double(bytes) / Double(limit)))
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: fraction)
                                 .tint(fraction >= 0.85 ? ChirpTheme.warning.foreground : ChirpTheme.accent)
                             HStack {
-                                Text("临时缓存上限 512 MB")
+                                Text("每个房间的上限 \(limit, format: .byteCount(style: .binary))")
                                 Spacer(minLength: 0)
                                 Text(fraction, format: .percent.precision(.fractionLength(0)))
                                     .monospacedDigit()
@@ -46,25 +69,29 @@ struct AttachmentCacheSettingsView: View {
                             .foregroundStyle(ChirpTheme.secondary)
                         }
                     }
+                    #endif
                 }
                 .padding(.vertical, 8)
                 .accessibilityElement(children: .combine)
             } footer: {
                 #if os(iOS)
                 MessageText("离开房间时会清空缓存。如果应用意外退出，缓存会在下次打开时清空。")
+                    .font(.subheadline).lineSpacing(2)
                     .foregroundStyle(ChirpTheme.secondary)
                 #else
                 MessageText("离房时自动清理附件缓存；如果应用意外退出，下次启动时也会自动清理。").foregroundStyle(ChirpTheme.secondary)
                 #endif
             }
             Section {
-                Label("清理会停止传输，当前聊天中的附件将无法再打开。另存的文件会保留。", systemImage: "info.circle")
+                let warning = Label("清理会停止传输，当前聊天中的附件将无法再打开。另存的文件会保留。", systemImage: "info.circle")
                     .foregroundStyle(ChirpTheme.secondary).fixedSize(horizontal: false, vertical: true)
-                    #if os(macOS)
-                    .lineSpacing(3).padding(.vertical, 4)
-                    #else
-                    .font(.callout).padding(.vertical, 6)
-                    #endif
+                #if os(macOS)
+                warning.lineSpacing(3).padding(.vertical, 4)
+                #else
+                if reservation != nil || (bytes ?? 0) > 0 {
+                    warning.font(.callout).lineSpacing(2).padding(.vertical, 6)
+                }
+                #endif
                 Button(role: .destructive) { confirmingClear = true } label: {
                     #if os(macOS)
                     MessageLabel(busy ? "正在清理附件" : "清空全部附件缓存", systemImage: "trash")
@@ -97,6 +124,7 @@ struct AttachmentCacheSettingsView: View {
         .messageNavigationTitle("附件缓存")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable { if !busy { await measure() } }
         #endif
         .task {
             ClientLog.shared.record(.navigation, "attachmentCache")
@@ -105,7 +133,15 @@ struct AttachmentCacheSettingsView: View {
     }
 
     private func measure() async {
+        #if os(iOS)
+        let snapshot = await Task.detached(priority: .utility) { [cache] in
+            (cache.size(), cache.singleRoomReservation)
+        }.value
+        bytes = snapshot.0
+        reservation = snapshot.1
+        #else
         bytes = await Task.detached(priority: .utility) { [cache] in cache.size() }.value
+        #endif
     }
 
     private func clear() {

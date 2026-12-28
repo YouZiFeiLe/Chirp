@@ -106,6 +106,31 @@ final class LanguageUITests: XCTestCase {
         XCTAssertFalse(destination.exists)
     }
 
+    func testReturnAfterEnteringAFullLinkOpensOnlyThePreview() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "zh-Hans"]
+        app.launch()
+        let manual = app.buttons["manual-invite"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 6))
+        manual.tap()
+        let field = app.textFields["server-invite"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.typeText(link)
+        let next = app.buttons["submit-invite"]
+        XCTAssertTrue(next.wait(for: \.isEnabled, toEqual: true, timeout: 4))
+        XCTAssertTrue(next.isHittable)
+        XCTAssertTrue(app.buttons["clear-invite"].isHittable)
+        let destination = app.staticTexts["connection-destination"]
+        XCTAssertFalse(destination.exists)
+        XCTAssertFalse(app.buttons["connect-server"].exists)
+        field.typeText("\n")
+        XCTAssertTrue(destination.waitForExistence(timeout: 5))
+        XCTAssertEqual(destination.label, "fixture.test:443")
+        XCTAssertTrue(field.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["connect-server"].isHittable)
+        XCTAssertFalse(app.buttons["continue-saved-login"].exists)
+    }
+
     func testExternalLinkOpensServerPreviewDuringManualEntry() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
@@ -257,8 +282,18 @@ final class LanguageUITests: XCTestCase {
         XCTAssertTrue(clear.waitForExistence(timeout: 3))
         if !clear.isHittable { app.swipeUp() }
         clear.tap()
-        XCTAssertTrue(app.alerts.buttons["confirm-clear-local-data"].waitForExistence(timeout: 3))
-        app.alerts.buttons["Cancel"].tap()
+        let confirmClear = app.buttons["confirm-clear-local-data"]
+        XCTAssertTrue(confirmClear.waitForExistence(timeout: 3))
+        XCTAssertFalse(confirmClear.isEnabled)
+        let hasAccess = app.switches["acknowledge-account-access"].firstMatch
+        hasAccess.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertTrue(confirmClear.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+        app.buttons["cancel-clear-local-data"].tap()
+        XCTAssertTrue(confirmClear.waitForNonExistence(timeout: 3))
+        clear.tap()
+        XCTAssertTrue(confirmClear.waitForExistence(timeout: 3))
+        XCTAssertFalse(confirmClear.isEnabled)
+        app.buttons["cancel-clear-local-data"].tap()
         let done = app.buttons["close-login-settings"]
         done.tap()
         XCTAssertTrue(destination.waitForExistence(timeout: 3))

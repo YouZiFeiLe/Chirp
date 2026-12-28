@@ -56,22 +56,35 @@ class ReleaseFiles(unittest.TestCase):
         self.config = self.folder / "Chirp.runtimeconfig.json"
         self.deps = self.folder / "Chirp.deps.json"
         self.config.write_text(json.dumps({"runtimeOptions": {
-            "tfm": "net11.0", "includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "11.0.0"}],
+            "tfm": "net11.0", "includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "11.0.1"}],
         }}), encoding="utf-8")
         target = ".NETCoreApp,Version=v11.0/win-x64"
         self.deps.write_text(json.dumps({
             "runtimeTarget": {"name": target}, "targets": {target: {
-                "Chirp/1.0.0": {}, "runtimepack.Test.Runtime/2.0": {}, "Test.Package/1.2": {}}},
+                "Chirp/1.0.0": {}, "runtimepack.Microsoft.NETCore.App.Runtime.win-x64/11.0.1": {}, "Test.Package/1.2": {}}},
         }), encoding="utf-8")
         digest = sha256(b"fixture").hexdigest()[:16]
         for path in (self.folder / "Licenses").glob("*.txt"):
-            path.write_text(f"Test.Runtime/2.0\n  LICENSE: {digest}\nTest.Package/1.2\n  LICENSE: {digest}\n\n"
+            path.write_text(f"Microsoft.NETCore.App.Runtime.win-x64/11.0.1\n  LICENSE: {digest}\nTest.Package/1.2\n  LICENSE: {digest}\n\n"
                             + "=" * 72 + f"\n{digest}\n\nfixture\n", encoding="utf-8")
 
     def test_runtime_notice_version(self):
         path = self.folder / "Licenses/DotNet.txt"
-        path.write_text(path.read_text().replace("Test.Runtime/2.0", "Test.Runtime/1.0"))
-        with self.assertRaisesRegex(ValueError, "Test.Runtime/2.0"):
+        path.write_text(path.read_text().replace("11.0.1", "11.0.0"))
+        with self.assertRaisesRegex(ValueError, "Runtime.win-x64/11.0.1"):
+            payload["check"](self.folder)
+
+    def test_runtime_patch_floor(self):
+        config = self.config.read_text()
+        for version in ("11.0.0", "11.0.1-preview.1", ""):
+            with self.subTest(version=version):
+                self.config.write_text(config.replace("11.0.1", version))
+                with self.assertRaisesRegex(ValueError, "11.0.101"):
+                    payload["check"](self.folder)
+
+    def test_mismatched_runtime_pack(self):
+        self.deps.write_text(self.deps.read_text().replace("11.0.1", "11.0.0"))
+        with self.assertRaisesRegex(ValueError, "runtime pack must match"):
             payload["check"](self.folder)
 
     def test_missing_license_text(self):
@@ -105,14 +118,6 @@ class ReleaseFiles(unittest.TestCase):
         (self.folder / "{userdocs}").mkdir()
         with self.assertRaisesRegex(ValueError, "directory"):
             payload["installer_dirs"](self.folder)
-
-    def test_retired_sdk_excludes_current_files(self):
-        cleanup = payload["retired_sdk_files"](self.folder)
-        self.assertIn("RemoveRetiredSdkFile('onnxruntime.dll', '", cleanup)
-        self.assertIn("RemoveRetiredSdkFile('Microsoft.Windows.Search.dll', '", cleanup)
-        self.assertNotIn("coreclr.dll", cleanup)
-        (self.folder / "Microsoft.Windows.Search.dll").write_bytes(image())
-        self.assertNotIn("Microsoft.Windows.Search.dll", payload["retired_sdk_files"](self.folder))
 
     def test_framework_dependent_publish(self):
         for name in ("framework", "frameworks"):

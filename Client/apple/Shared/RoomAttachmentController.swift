@@ -80,6 +80,11 @@ final class RoomAttachmentController: ObservableObject {
     private var hiddenSince: [String: ContinuousClock.Instant] = [:]
     private var receipts: [String: (job: UUID, task: Task<Void, Never>)] = [:]
 
+    #if os(iOS)
+    /// Once a descriptor exists its staging card or chat row owns Cancel.
+    var preparingAttachment: Bool { isSending && sendingID == nil }
+    #endif
+
     var unpublished: [AttachmentInfo] {
         outgoing.values.filter(\.unpublished).map(\.info).sorted { $0.id < $1.id }
     }
@@ -545,7 +550,7 @@ final class RoomAttachmentController: ObservableObject {
             state.delivery = state.outgoing && info.sender == admission?.entryID ? remote.delivery : nil
         }
         state.expiresAt = remote.expires_at
-        state.remoteState = remote.state; state.remoteRevision = remote.revision; state.completedAt = remote.completed_at
+        state.remoteState = remote.state; state.remoteRevision = remote.revision
         if remote.state.distributionEnded {
             receipts.removeValue(forKey: info.id)?.task.cancel()
             state.receipt = .idle

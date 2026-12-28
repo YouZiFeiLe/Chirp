@@ -1,12 +1,13 @@
 # Requires Build-Native.ps1 -Test and a local LiveKit server binary.
 param(
     [Parameter(Mandatory)][string]$LiveKit,
-    [ValidateSet('E01','E02','Both','Soak','Mixed','Loss')][string]$Case = 'Both',
+    [ValidateSet('E01','E02','Both','Soak','Mixed','Loss','DTLS')][string]$Case = 'Both',
     [ValidateSet(2,11,100)][int]$Rounds = 11,
     [string]$Serial,
     [int]$AdbPort,
     [switch]$Race,
-    [switch]$ProtocolRace
+    [switch]$ProtocolRace,
+    [switch]$RequireHybridDTLS
 )
 $ErrorActionPreference = 'Stop'
 if ($Race -and $ProtocolRace) { throw 'Choose either -Race or -ProtocolRace' }
@@ -72,6 +73,34 @@ se := webrtc.SettingEngine{}
     # Test-only probes. Require an unambiguous match for every insertion,
     # including the post, return and obsolete paths of renewPermit.
     $files = @{ $path = $local; $transport = $testTransport }
+    # Only the test binary observes the negotiated parameters. Check the
+    # completed handshake used for SRTP, never the offer or a configured list.
+    if ($RequireHybridDTLS -or $Case -eq 'DTLS') {
+        $rtc = go list "-modfile=$dest/windows.mod" -f '{{.Dir}}' github.com/pion/webrtc/v4
+        if ($LASTEXITCODE) { throw 'Missing private WebRTC module' }
+        $dtls = Join-Path $rtc 'dtlstransport.go'
+        $body = Get-Content -LiteralPath $dtls -Raw -Encoding utf8
+        $imports = @'
+import (
+    "os"
+    dtlsGroup "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+    "github.com/pion/dtls/v4/pkg/protocol"
+'@
+        $extract = 'err := srtpConfig.ExtractSessionKeysFromDTLS(&connState, t.role() == DTLSRoleClient)'
+        foreach ($anchor in @('import (', $extract)) {
+            if ($body.Split($anchor, [StringSplitOptions]::None).Count -ne 2) { throw 'Review WebRTC DTLS probe' }
+        }
+        $probe = @'
+    version, group, role := connState.NegotiatedVersion(), connState.NegotiatedGroup(), connState.Role()
+    fmt.Fprintf(os.Stderr, "WebRTC DTLS %04X %s localServer=%t\n", uint16(version), group, role == dtls.RoleServer)
+    if role != dtls.RoleClient || version != protocol.Version1_3 || group != dtlsGroup.X25519MLKEM768 {
+        return fmt.Errorf("expected Windows as DTLS 1.3 client with X25519MLKEM768")
+    }
+'@
+        $files[$dtls] = Join-Path $run 'dtlstransport.go'
+        $body = $body.Replace('import (', $imports)
+        $body.Replace($extract, $probe + "`n" + $extract) | Set-Content -LiteralPath $files[$dtls] -Encoding utf8NoBOM
+    }
     function Add-MediaObservation([string]$name, [System.Collections.IDictionary]$edits) {
         $original = (Resolve-Path "Client/windows/engine/$name").Path
         $body = (Get-Content -LiteralPath $original -Raw -Encoding utf8).Replace("`r`n", "`n")

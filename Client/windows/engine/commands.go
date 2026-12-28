@@ -97,17 +97,25 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 	if db == nil {
 		return nil, failure("HELLO_KEY_UNAVAILABLE")
 	}
-	if l := e.l; l != nil && c.Op != "stopReconnect" && c.Op != "cancelSAS" && c.Op != "leave" {
-		if err := l.requireCurrent(); err != nil {
-			return nil, err
+	switch c.Op {
+	case "deleteAccount":
+		// Deletion itself ends /events. Read its final receipt under the
+		// command deadline, independently of login cancellation.
+		return e.deleteAccount(ctx, a)
+	case "stopReconnect", "cancelSAS", "leave":
+		// These operations can finish even after the session has ended.
+	default:
+		if l := e.l; l != nil {
+			if err := l.requireCurrent(); err != nil {
+				return nil, err
+			}
+			// Session termination must interrupt a slow UI request.
+			request, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(l.ctx, cancel)
+			defer stop()
+			defer cancel()
+			ctx = request
 		}
-		// Session termination must also interrupt a slow UI request. The
-		// leave path uses its own deadline to retrieve the release receipt.
-		request, cancel := context.WithCancel(ctx)
-		stop := context.AfterFunc(l.ctx, cancel)
-		defer stop()
-		defer cancel()
-		ctx = request
 	}
 	switch c.Op {
 	case "prepareHello":
@@ -180,7 +188,7 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		}
 		s, known := db.Sites[a.Scope]
 		if !known {
-			if e.proposal == nil || e.proposal.scope() != a.Scope {
+			if e.proposal == nil {
 				return nil, changed
 			}
 			s = *e.proposal
@@ -368,7 +376,7 @@ func (e *application) online(ctx context.Context, op string, a arguments) (any, 
 			return nil, err
 		}
 		e.admin = intent
-		return obj{"id": intent.id, "action": a.Form.Action, "digest": hx(digest(intent.body)), "deadline": intent.until}, nil
+		return obj{"id": intent.id, "action": a.Form.Action, "deadline": intent.until}, nil
 	case "commit", "cancelChallenge":
 		if e.admin == nil || e.admin.id != a.ID {
 			return nil, failure("CONFIRMATION_EXPIRED")

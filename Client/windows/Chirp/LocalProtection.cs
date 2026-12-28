@@ -27,6 +27,7 @@ public sealed partial class MainPage
         var covered = lockedByOS || locking || prompting;
         ShieldText.Text = lockedByOS ? T("Windows 已锁定", "Windows is locked") :
             locking ? T("正在关闭当前会话", "Closing the current session") :
+            deletingAccount ? T("正在删除本站账号…", "Deleting your account on this server…") :
             T("等待 Windows Hello 验证", "Waiting for Windows Hello");
         // Collapsing the workspace also removes its controls from tab
         // navigation and accessibility. ContentDialog is a separate popup.
@@ -99,7 +100,7 @@ public sealed partial class MainPage
         try { await Task.Run(() => new WindowsHelloLoginKey(Storage).Delete(hwnd)); }
         catch (CryptographicException) { Notice(Error("HELLO_KEY_DELETE_FAILED"), InfoBarSeverity.Warning); }
     }
-    private async Task WithHello(string op)
+    private async Task WithHello(string op, Func<byte[]?, Task>? deleteAccount = null)
     {
         if (prompting || locking || lockedByOS || !Owner.AtFront()) throw new OperationCanceledException();
         var version = Volatile.Read(ref unlockVersion);
@@ -107,7 +108,8 @@ public sealed partial class MainPage
         var hwnd = WindowHandle;
         var key = new WindowsHelloLoginKey(Storage);
         var enabling = op == "enable";
-        var prompt = enabling ? T("启用 Chirp 登录保护", "Enable Chirp sign-in protection") :
+        var prompt = deleteAccount != null ? T("验证身份以永久删除当前站点账号", "Verify to permanently delete your account on this server") :
+            enabling ? T("启用 Chirp 登录保护", "Enable Chirp sign-in protection") :
             op == "disable" ? T("关闭 Chirp 登录保护", "Disable Chirp sign-in protection") :
             T("确认使用这台电脑上的 Chirp 身份", "Confirm use of your Chirp identity on this PC");
         void Check()
@@ -134,19 +136,33 @@ public sealed partial class MainPage
         helloWatch.Start();
         try
         {
-            JsonNode? wrapped;
-            if (enabling)
+            if (deleteAccount != null && !state.Bool("hello"))
             {
-                var publicKey = await Task.Run(() => key.Enroll(hwnd));
-                Check();
-                wrapped = await Rpc("prepareHello", new { data = publicKey });
+                // A DPAPI-only vault has no Chirp Hello key. Require a fresh
+                // Windows verification without enrolling or changing protection.
+                await VerifyWindowsUser(hwnd, prompt);
             }
-            else wrapped = await Rpc("helloBox");
-            Check();
-            var cipher = wrapped.Data();
-            try { secret = await Task.Run(() => key.Unlock(hwnd, prompt, cipher)); }
-            finally { CryptographicOperations.ZeroMemory(cipher); }
+            else
+            {
+                JsonNode? wrapped;
+                if (enabling)
+                {
+                    var publicKey = await Task.Run(() => key.Enroll(hwnd));
+                    Check();
+                    wrapped = await Rpc("prepareHello", new { data = publicKey });
+                }
+                else wrapped = await Rpc("helloBox");
+                Check();
+                var cipher = wrapped.Data();
+                try { secret = await Task.Run(() => key.Unlock(hwnd, prompt, cipher)); }
+                finally { CryptographicOperations.ZeroMemory(cipher); }
+            }
             await ForegroundAfterPrompt();
+            if (deleteAccount != null)
+            {
+                await deleteAccount(secret);
+                return;
+            }
             var reply = op switch
             {
                 "enable" or "disable" => await Rpc("setHello", new { enabled = enabling, secret }),
@@ -195,8 +211,8 @@ public sealed partial class MainPage
     {
         var on = state.Bool("hello");
         if (!await Ask(T("Windows Hello 登录保护", "Windows Hello sign-in protection"),
-            Text(on ? T("关闭后，此 Windows 用户无需再次验证即可使用本机保存的所有身份。", "This Windows user will be able to open all saved identities without a new verification.") :
-                T("为所有服务器的本机身份加锁。请先确认有其他设备或可用的恢复文件。重置 Windows Hello 可能导致本机身份无法解锁。", "Lock identities for all servers on this PC. First check that you have another device or a working recovery file. Resetting Windows Hello can make local identities inaccessible.")),
+            Line(Text(on ? T("关闭后，此 Windows 用户无需再次验证即可使用本机保存的所有身份。", "This Windows user will be able to open all saved identities without a new verification.") :
+                T("为所有服务器的本机身份加锁。请先确认有其他设备或可用的恢复文件。重置 Windows Hello 可能导致本机身份无法解锁。", "Lock identities for all servers on this PC. First check that you have another device or a working recovery file. Resetting Windows Hello can make local identities inaccessible.")), Illustration(Gull.Key, 76)),
             on ? T("验证并关闭", "Verify and disable") : T("验证并启用", "Verify and enable"), true)) return;
         await WithHello(on ? "disable" : "enable");
         if (section == "settings") Navigate("settings", true);
@@ -208,8 +224,9 @@ public sealed partial class MainPage
         var detail = Stack(Text(section == "settings" ? SettingsSignOutHint :
             T("本机将保留账号身份，并关闭启动时自动登录。", "Your identity stays on this PC. Automatic sign-in on launch will be turned off.")));
         if (call != null) detail.Children.Insert(0, Text(LeaveWarning()));
+        detail.VerticalAlignment = VerticalAlignment.Center;
         var title = call == null ? T("退出登录？", "Sign out?") : T("离房并退出登录？", "Leave and sign out?");
-        if (!await Ask(title, detail, T("退出登录", "Sign out"), danger: true)) return;
+        if (!await Ask(title, Line(detail, Illustration(Gull.SignOut, 64)), T("退出登录", "Sign out"), danger: true)) return;
         RequireSession(owner);
         await EndSession("logout");
     }
@@ -223,7 +240,7 @@ public sealed partial class MainPage
         var entry = new TextBox { Header = T("请输入 Chirp 确认清空", "Type Chirp to confirm"), MaxLength = 5 };
         var warning = Text(T("这会清空本机上所有服务器的身份、连接记录、待审申请和待领取的配对。未激活的注册可能无法恢复。服务器上的设备登记、另存的文件和诊断日志仍会保留。",
             "This deletes local identities, connection records, applications and pending pairings for all servers on this PC. An unactivated account may be lost. Registered devices, exported files and diagnostics are kept."));
-        var box = Dialogs.Box(XamlRoot, T("清空本机所有账号", "Clear all local accounts"), Stack(warning, entry),
+        var box = Dialogs.Box(XamlRoot, T("清空本机所有账号", "Clear all local accounts"), Stack(Line(warning, Illustration(Gull.Delete, 76)), entry),
             T("取消", "Cancel"), T("永久清空", "Clear permanently"), false, danger: true);
         box.IsPrimaryButtonEnabled = false;
         entry.TextChanged += (_, _) => box.IsPrimaryButtonEnabled = entry.Text == "Chirp";

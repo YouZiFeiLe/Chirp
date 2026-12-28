@@ -258,35 +258,18 @@ struct AvatarTests {
         #expect(try #require(sample.data).load(as: UInt8.self) > 150)
     }
 
-    @Test(arguments: [48, 64, 96])
-    func legacyLoginPhotoRemainsReadableUntilSync(_ side: Int) async throws {
+    @Test func malformedPortraitCannotChangeTheSelectedDeviceOrRequireUnboundedDecoding() async throws {
         let core = try v6Core(), local = try v6Device(core)
         let own = try TrustedDevice(local.bundle, core.verify(local.bundle))
         let site = try ServerConnection(invite: v6Invite())
         let saved = SavedSignIn(site: site, own: own, name: "Robin", enabled: false)
-        let jpeg = try AvatarFixture.encode(#require(AvatarFixture.canvas(side, side).makeImage()), as: .jpeg)
-        let png = try AvatarFixture.solid()
-        let revision = Data(SHA384.hash(data: png))
-        var fields = try CBOR.decode(saved.data).items
-        fields[6] = .array([.bytes(revision), .bytes(jpeg)])
-        let old = CBOR.array(fields).data
-        var loaded = try SavedSignIn(old)
-        #expect(loaded.data == old && loaded.pin == saved.pin)
-        let preview = try await AvatarImage.openPortrait(#require(loaded.portrait), png: nil)
-        #expect(preview.width == side)
-        loaded.portrait = SignInPortrait(revision: revision)
-        let upgraded = try SavedSignIn(loaded.data)
-        #expect(upgraded.portrait?.legacyJPEG == nil && upgraded.pin == saved.pin)
-        let image = try await AvatarImage.openPortrait(#require(upgraded.portrait), png: png)
-        #expect(image.width == AvatarImage.size)
-    }
-
-    @Test func malformedPortraitCannotChangeTheSelectedDeviceOrRequireUnboundedDecoding() async throws {
         let revision = Data(count: 48)
-        #expect(SignInPortrait(revision: revision, legacyJPEG: Data(count: 3_073)) == nil)
-        #expect(SignInPortrait(revision: Data(count: 47)) == nil)
-        let invalid = try #require(SignInPortrait(revision: revision, legacyJPEG: Data([0, 1])))
-        await #expect(throws: ClientFailure(.avatarInvalid)) { try await AvatarImage.openPortrait(invalid, png: nil) }
+        var fields = try CBOR.decode(saved.data).items
+        for invalid in [CBOR.bytes(Data(count: 47)), .array([.bytes(revision), .bytes(Data([0, 1]))])] {
+            fields[6] = invalid
+            let loaded = try SavedSignIn(CBOR.array(fields).data)
+            #expect(loaded == saved && loaded.data == saved.data)
+        }
         let portrait = try #require(SignInPortrait(revision: revision))
         await #expect(throws: ClientFailure(.avatarInvalid)) {
             try await AvatarImage.openPortrait(portrait, png: Data(count: AvatarImage.byteLimit + 1))

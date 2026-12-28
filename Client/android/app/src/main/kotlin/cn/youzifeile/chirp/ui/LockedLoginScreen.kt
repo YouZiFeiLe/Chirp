@@ -23,11 +23,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 
 /** A credential screen can pause the Activity. Only its original, resumed window may use the result.
  * The task's ViewModel survives recreation, so it cannot own the system prompt's lifetime. */
-internal suspend fun authenticateLogin(activity: ComponentActivity, cipher: Cipher): Cipher? =
+internal suspend fun authenticateLogin(activity: ComponentActivity, cipher: Cipher, deletingAccount: Boolean): Cipher? =
     activity.lifecycle.approveInWindow(
         current = { !activity.isFinishing && !activity.isDestroyed && !activity.isChangingConfigurations },
         unlocked = { !activity.getSystemService(KeyguardManager::class.java).isDeviceLocked },
-    ) { requestCredential(activity, cipher) }
+    ) { requestCredential(activity, cipher, deletingAccount) }
 
 internal suspend fun Lifecycle.approveInWindow(
     current: () -> Boolean, unlocked: () -> Boolean, prompt: suspend () -> Cipher?,
@@ -51,12 +51,14 @@ internal suspend fun Lifecycle.approveInWindow(
     }
 }
 
-private suspend fun requestCredential(activity: ComponentActivity, cipher: Cipher): Cipher? = suspendCancellableCoroutine { result ->
+private suspend fun requestCredential(
+    activity: ComponentActivity, cipher: Cipher, deletingAccount: Boolean,
+): Cipher? = suspendCancellableCoroutine { result ->
     val signal = CancellationSignal()
     result.invokeOnCancellation { signal.cancel() }
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle(activity.getString(R.string.unlock_chirp))
-        .setDescription(activity.getString(R.string.unlock_prompt_detail))
+        .setTitle(activity.getString(if (deletingAccount) R.string.delete_account_permanently else R.string.unlock_chirp))
+        .setDescription(activity.getString(if (deletingAccount) R.string.delete_account_unlock else R.string.unlock_prompt_detail))
         .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
         .build()
     prompt.authenticate(BiometricPrompt.CryptoObject(cipher), signal, activity.mainExecutor,

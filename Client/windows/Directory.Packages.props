@@ -2,7 +2,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
-    <ChirpWindowsAppSDKVersion>2.7.0</ChirpWindowsAppSDKVersion>
+    <ChirpWindowsAppSDKVersion>2.7.2</ChirpWindowsAppSDKVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- Keep the self-contained WinUI components in sync without pulling in ML, AI, Search or Widgets. -->
@@ -10,17 +10,17 @@
     <PackageVersion Include="Microsoft.WindowsAppSDK.DWrite" Version="$(ChirpWindowsAppSDKVersion)" />
     <PackageVersion Include="Microsoft.WindowsAppSDK.Runtime" Version="$(ChirpWindowsAppSDKVersion)" />
     <PackageVersion Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
-    <PackageVersion Include="Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer" Version="0.8.0" />
-    <PackageVersion Include="NAudio.Wasapi" Version="3.3.0" />
+    <PackageVersion Include="Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer" Version="0.9.0" />
+    <PackageVersion Include="NAudio.Wasapi" Version="3.4.0" />
     <PackageVersion Include="Concentus" Version="2.2.3" />
     <PackageVersion Include="OpusSharp.Natives" Version="1.6.1.4" />
-    <PackageVersion Include="QRCoder" Version="1.9.0" />
+    <PackageVersion Include="QRCoder" Version="1.10.0" />
     <PackageVersion Include="ZXing.Net" Version="0.16.11" />
   </ItemGroup>
   <ItemGroup>
     <!-- Other transitive dependencies of Windows App SDK, QRCoder and NAudio. -->
-    <PackageVersion Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
-    <PackageVersion Include="System.Drawing.Common" Version="11.0.0" />
-    <PackageVersion Include="System.Numerics.Tensors" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+    <PackageVersion Include="System.Drawing.Common" Version="11.0.1" />
+    <PackageVersion Include="System.Numerics.Tensors" Version="11.0.1" />
   </ItemGroup>
 </Project>

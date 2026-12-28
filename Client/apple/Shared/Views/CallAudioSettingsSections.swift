@@ -1,56 +1,147 @@
 import SwiftUI
 #if os(iOS)
+import AVFoundation
 import AVKit
+
+/// Keep the active test and pending preset in the presenter when changing categories.
+struct PhoneSoundSettings<Content: View>: View {
+    @State private var processing = false
+    var deviceTitle: LocalizedStringKey = "设备与收听"
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ChirpCategoryPicker(selection: $processing, options: [
+                .init(id: false, title: deviceTitle, icon: "speaker.wave.2", identifier: "sound-devices"),
+                .init(id: true, title: "声音处理", icon: "waveform", identifier: "sound-processing")
+            ])
+            .accessibilityLabel("声音设置分类")
+            .frame(maxWidth: 460).padding(.horizontal, 20).padding(.top, 6)
+            ChirpForm {
+                if processing {
+                    Section {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("音频预设").font(.headline).accessibilityAddTraits(.isHeader)
+                                Text("所有预设都在本机处理音频后再加密发送。")
+                                    .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            GullArtwork(pose: .mixer, size: 52)
+                        }
+                        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+                        .listRowBackground(Color.clear)
+                    }
+                }
+                content(processing)
+            }
+            .id(processing)
+        }
+        .background(ChirpTheme.canvas)
+    }
+}
 
 struct AudioDeviceSettingsSection: View {
     @ObservedObject var audio: CallAudioController
     let disabled: Bool
     @Binding var error: ClientFailure?
 
+    private var locked: Bool { disabled || audio.hasPendingWork || !audio.isAvailable }
+
+    private var inputLabel: some View {
+        MessageLabel("输入设备", systemImage: "mic")
+            .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal, artwork: .microphone))
+    }
+
+    private var outputLabel: some View {
+        MessageLabel("输出设备", systemImage: "speaker.wave.2")
+            .labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet, artwork: .speaker))
+    }
+
+    private var selectedInput: LocalizedMessage {
+        guard let device = audio.devices.inputs.first(where: { $0.id == audio.devices.inputID }) else {
+            return "系统默认"
+        }
+        return "\(device.name)"
+    }
+
+    private var selectedOutput: LocalizedMessage {
+        switch audio.output {
+        case .system: "跟随系统"
+        case .speaker: "扬声器"
+        case .receiver: "听筒"
+        }
+    }
+
+    private func fixedRoute(_ value: LocalizedMessage) -> some View {
+        HStack(spacing: 6) {
+            MessageText(value).multilineTextAlignment(.trailing)
+            Image(systemName: "lock.fill").font(.caption2).accessibilityHidden(true)
+        }
+        .foregroundStyle(ChirpTheme.secondary)
+    }
+
     var body: some View {
         Section(header: Text("麦克风与播放设备").foregroundStyle(ChirpTheme.secondary)) {
-            Picker(selection: Binding(get: { audio.devices.inputID }, set: { id in
-                perform { try await audio.selectInput(id) }
-            })) {
-                MessageText("系统默认").tag("system")
-                ForEach(audio.devices.inputs) { Text($0.name).tag($0.id) }
-            } label: {
-                MessageLabel("输入设备", systemImage: "mic").labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
-            }
-            .accessibilityIdentifier("audio-input-device")
-            Picker(selection: Binding(get: { audio.output }, set: { output in
-                perform { try await audio.preferOutput(output) }
-            })) {
-                MessageText("跟随系统").tag(CallAudioOutput.system)
-                MessageText("扬声器").tag(CallAudioOutput.speaker)
-                if audio.devices.supportsReceiver {
-                    MessageText("听筒").tag(CallAudioOutput.receiver)
+            VStack(alignment: .leading, spacing: 4) {
+                if audio.testPhase != .idle {
+                    LabeledContent { fixedRoute(selectedInput) } label: { inputLabel }
+                        .accessibilityIdentifier("audio-input-device")
+                } else {
+                    Picker(selection: Binding(get: { audio.devices.inputID }, set: { id in
+                        perform { try await audio.selectInput(id) }
+                    })) {
+                        MessageText("系统默认").tag("system")
+                        ForEach(audio.devices.inputs) { Text($0.name).tag($0.id) }
+                    } label: {
+                        inputLabel
+                    }
+                    .disabled(locked)
+                    .accessibilityIdentifier("audio-input-device")
                 }
-            } label: {
-                MessageLabel("输出设备", systemImage: "speaker.wave.2").chirpSectionIcon()
+                if !audio.devices.inputName.isEmpty {
+                    currentDevice("当前输入", value: "\(audio.devices.inputName)")
+                        .accessibilityIdentifier("audio-current-input")
+                }
             }
-            .pickerStyle(.menu)
-            .accessibilityIdentifier("audio-output-device")
+            VStack(alignment: .leading, spacing: 4) {
+                if audio.testPhase != .idle {
+                    LabeledContent { fixedRoute(selectedOutput) } label: { outputLabel }
+                        .accessibilityIdentifier("audio-output-device")
+                } else {
+                    Picker(selection: Binding(get: { audio.output }, set: { output in
+                        perform { try await audio.preferOutput(output) }
+                    })) {
+                        MessageText("跟随系统").tag(CallAudioOutput.system)
+                        MessageText("扬声器").tag(CallAudioOutput.speaker)
+                        if audio.devices.supportsReceiver {
+                            MessageText("听筒").tag(CallAudioOutput.receiver)
+                        }
+                    } label: {
+                        outputLabel
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(locked)
+                    .accessibilityIdentifier("audio-output-device")
+                }
+                if !audio.devices.outputName.isEmpty {
+                    currentDevice("当前输出", value: audio.devices.outputTitle)
+                        .accessibilityIdentifier("audio-current-output")
+                }
+            }
             HStack {
                 MessageLabel("耳机与蓝牙", systemImage: "headphones").labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
                 Spacer(minLength: 4)
-                CallAudioRoutePicker().frame(width: 44, height: 44)
-                    .accessibilityLabel("耳机与蓝牙")
+                if audio.testPhase == .idle {
+                    CallAudioRoutePicker().frame(width: 44, height: 44)
+                        .accessibilityLabel("耳机与蓝牙")
+                } else {
+                    Image(systemName: "lock.fill").font(.caption2)
+                        .frame(height: 44).foregroundStyle(ChirpTheme.secondary)
+                        .accessibilityHidden(true)
+                }
             }
-            if !audio.devices.inputName.isEmpty {
-                LabeledContent {
-                    Text(audio.devices.inputName).foregroundStyle(ChirpTheme.secondary).multilineTextAlignment(.trailing)
-                } label: { MessageText("当前输入") }
-            }
-            if !audio.devices.outputName.isEmpty {
-                LabeledContent {
-                    MessageText(audio.devices.outputTitle).foregroundStyle(ChirpTheme.secondary).multilineTextAlignment(.trailing)
-                } label: { MessageText("当前输出") }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("当前输出")
-                .messageAccessibilityValue(audio.devices.outputTitle)
-                .accessibilityIdentifier("audio-current-output")
-            }
+            .disabled(locked)
             if audio.devices.fellBackToDefault {
                 MessageLabel("原设备已断开，已回退到系统默认设备", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
@@ -58,7 +149,17 @@ struct AudioDeviceSettingsSection: View {
             }
             if audio.isChangingDevice { ProgressView("正在切换音频设备") }
         }
-        .disabled(disabled || audio.hasPendingWork || !audio.isAvailable)
+    }
+
+    private func currentDevice(_ title: LocalizedMessage, value: LocalizedMessage) -> some View {
+        LabeledContent {
+            MessageText(value).multilineTextAlignment(.trailing)
+        } label: { MessageText(title) }
+        .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+        .padding(.leading, 46)
+        .accessibilityElement(children: .ignore)
+        .messageAccessibilityLabel(title)
+        .messageAccessibilityValue(value)
     }
 
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
@@ -77,12 +178,16 @@ struct RoomCuesSettingsSection: View {
 
     var body: some View {
         Section {
-            Toggle("成员进出提示", isOn: Binding(get: { audio.membershipSounds }, set: { audio.setMembershipSounds($0) }))
-                .accessibilityIdentifier("room-membership-sounds")
+            Toggle(isOn: Binding(get: { audio.membershipSounds }, set: { audio.setMembershipSounds($0) })) {
+                MessageLabel("成员进出提示", systemImage: "bell")
+                    .labelStyle(PhoneSectionIcon(colors: ChirpTheme.sand, artwork: .chime))
+            }
+            .accessibilityIdentifier("room-membership-sounds")
         } header: {
             Text("房间提示音").foregroundStyle(ChirpTheme.secondary)
         } footer: {
             Text("有人加入或离开时播放语音。核验邀请和安全提醒单独播放。")
+                .font(.footnote).foregroundStyle(ChirpTheme.secondary).lineSpacing(2)
         }
     }
 }
@@ -102,38 +207,17 @@ struct CallListeningSettingsSection: View {
                         .foregroundStyle(ChirpTheme.warning.foreground)
                         .listRowBackground(ChirpTheme.warning.background)
                 }
-                VStack(alignment: .leading, spacing: 8) {
+                if call.listening || call.isMuted {
                     MessageText("暂停收听只会关闭本机播放，不会让麦克风静音。")
                         .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-                    MessageLabel(call.audioInterruption?.status ?? call.status,
-                                 systemImage: call.audioInterruption == nil ? "waveform" : "exclamationmark.circle")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(call.audioInterruption == nil ? ChirpTheme.secondary : ChirpTheme.warning.foreground)
-                }
-                .padding(.vertical, 4)
-                if call.canResumeAudio {
-                    Button("恢复音频", action: call.resumeAudio).accessibilityIdentifier("resume-call-audio")
-                        .chirpPrimaryAction()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 2)
                 }
             }
         }
     }
 }
 
-struct CallAudioSettingsSections: View {
-    @ObservedObject var call: CallController
-    @ObservedObject var audio: CallAudioController
-    @Binding var deviceError: ClientFailure?
-
-    var body: some View {
-        AudioDeviceSettingsSection(audio: audio,
-                                   disabled: call.isBusy || call.isChangingAudioPreset || call.isChangingMicrophone,
-                                   error: $deviceError)
-        CallListeningSettingsSection(call: call)
-        RoomCuesSettingsSection(audio: audio)
-        VoiceActivationSettingsSection(activation: audio.voiceActivation, capturing: call.isConnected && call.isMicrophoneEnabled, muted: call.isMuted)
-    }
-}
 #endif
 
 extension View {
@@ -159,6 +243,7 @@ struct MicrophoneTestView: View {
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     #endif
     @ObservedObject var audio: CallAudioController
     @ObservedObject private var activation: VoiceActivationController
@@ -170,6 +255,31 @@ struct MicrophoneTestView: View {
     @State private var error: ClientFailure?
 
     #if os(iOS)
+    private var permissionNeeded: Bool {
+        (error ?? audio.error)?.code == ClientErrorCode.microphonePermissionRequired.rawValue
+    }
+
+    private var canStartTest: Bool {
+        !permissionNeeded && request == nil && audio.testPhase == .idle && !audio.hasPendingWork
+    }
+
+    @ViewBuilder private var testExplanation: some View {
+        switch audio.testPhase {
+        case .playing:
+            PhonePageSummary(title: "回听刚才的声音",
+                             detail: "正在播放最近录下的片段，最长 3 秒。播放结束后可以再试一次。", pose: .music)
+        case .measuring:
+            PhonePageSummary(title: "仅在本机录音",
+                             detail: "点「停止并试听」回听最后 3 秒。倒计时结束时会自动停止，不保留录音。", pose: .microphone)
+        case .starting, .stopping:
+            PhonePageSummary(title: "正在调整测试音频", detail: "录音不会上传，也不会存成文件。", pose: .music)
+        case .idle:
+            PhonePageSummary(title: "仅在本机试听",
+                             detail: "说几句话，在 10 秒内点「停止并试听」回听最后 3 秒。录音不会上传，也不会存成文件。",
+                             pose: .music)
+        }
+    }
+
     private var testMeter: some View {
         VoiceInputMeter(activation: activation, capturing: audio.testPhase == .measuring,
                         identifier: "microphone-test-level")
@@ -226,18 +336,54 @@ struct MicrophoneTestView: View {
             }
             #else
             NavigationStack {
-                ChirpForm {
-                    microphoneTestSection
-                    AudioDeviceSettingsSection(audio: audio, disabled: request != nil, error: $error)
-                    RoomCuesSettingsSection(audio: audio)
-                    Section {
-                        AudioPresetPicker(selection: $preset).disabled(audio.hasPendingWork || request != nil)
-                    } header: {
-                        Text("音频预设").foregroundStyle(ChirpTheme.secondary)
-                    } footer: {
-                        Text("此预设用于下次麦克风测试和通话。")
+                PhoneSoundSettings(deviceTitle: "设备与试音") { processing in
+                    if let failure = error ?? audio.error {
+                        ChirpFailureNotice(failure)
+                        if permissionNeeded {
+                            Button("打开系统设置", systemImage: "gearshape") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                            }
+                            .phoneAction(.primary, expand: true)
+                            .accessibilityIdentifier("microphone-open-settings")
+                        }
                     }
-                    VoiceActivationSettingsSection(activation: activation, capturing: audio.testPhase == .measuring, muted: false, testing: true)
+                    if processing {
+                        Section {
+                            AudioPresetPicker(selection: $preset).disabled(audio.hasPendingWork || request != nil)
+                        } footer: {
+                            Text("此预设用于下次麦克风测试和通话。")
+                        }
+                        VoiceActivationSettingsSection(activation: activation, capturing: audio.testPhase == .measuring,
+                                                       muted: false, testing: true,
+                                                       startTest: canStartTest ? { request = UUID() } : nil)
+                    } else {
+                        AudioDeviceSettingsSection(audio: audio, disabled: request != nil, error: $error)
+                        if !permissionNeeded {
+                            Section {
+                                VStack(spacing: 12) {
+                                    testExplanation
+                                    if audio.testPhase == .idle && request == nil {
+                                        Button { request = UUID() } label: {
+                                            Label("开始麦克风测试", systemImage: "mic.fill").frame(maxWidth: .infinity)
+                                        }
+                                        .chirpPrimaryAction().controlSize(.large)
+                                        .disabled(audio.hasPendingWork)
+                                        .accessibilityIdentifier("start-microphone-test")
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                            }
+                        }
+                        RoomCuesSettingsSection(audio: audio)
+                    }
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if request != nil || audio.testPhase != .idle { phoneTestControls.phoneFooter() }
+                }
+                .onChange(of: scenePhase) {
+                    guard scenePhase == .active, permissionNeeded,
+                          AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+                    error = nil
                 }
                 .messageNavigationTitle("入房前声音设置")
                 .navigationBarTitleDisplayMode(.inline)
@@ -302,60 +448,44 @@ struct MicrophoneTestView: View {
         .background(ChirpTheme.raised)
     }
     #else
-    private var microphoneTestSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("仅在本机试听", systemImage: "waveform")
-                    .font(.headline).labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
-                Text("说几句话，在 10 秒内点「停止并试听」回听最后 3 秒。录音不会上传，也不会存成文件。")
-                    .font(.subheadline).lineSpacing(2).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                testMeter
-            }
-            .padding(.top, 4)
-            .listRowSeparator(.hidden)
-            if audio.testPhase == .idle {
-                Button {
-                    request = UUID()
-                } label: {
-                    Label("开始麦克风测试", systemImage: "mic.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .chirpPrimaryAction().controlSize(.large)
-                .disabled(request != nil || audio.hasPendingWork)
-                .accessibilityIdentifier("start-microphone-test")
-                if request != nil { ProgressView("正在调整测试音频") }
-            } else {
-                if audio.testPhase == .measuring {
-                    if let testEnd {
-                        LabeledContent("正在录音") {
+    private var phoneTestControls: some View {
+        VStack(spacing: 10) {
+            if audio.testPhase == .measuring {
+                if let testEnd {
+                    LabeledContent {
+                        HStack(spacing: 4) {
+                            Text("剩余")
                             Text(timerInterval: testEnd.addingTimeInterval(-10)...testEnd, countsDown: true)
-                                .monospacedDigit().multilineTextAlignment(.trailing)
-                        }.foregroundStyle(ChirpTheme.accent)
-                    }
-                    Button {
-                        audio.cancelTest(owner: owner, playSample: true)
-                    } label: {
-                        Label("停止并试听", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .chirpPrimaryAction().controlSize(.large)
-                    .accessibilityIdentifier("play-microphone-test")
+                                .monospacedDigit().frame(width: 42, alignment: .trailing)
+                        }
+                    } label: { Label("正在录音", systemImage: "record.circle") }
+                    .font(.subheadline.bold()).foregroundStyle(ChirpTheme.danger.foreground)
                 }
-                Button { audio.cancelTest(owner: owner) } label: {
-                    if audio.testPhase == .playing { Label("停止播放", systemImage: "stop.fill") }
-                    else { Label("停止测试", systemImage: "stop.fill") }
+                testMeter
+            } else if audio.testPhase == .playing {
+                Label {
+                    Text("正在试听本机录音")
+                } icon: {
+                    Image(systemName: "speaker.wave.3.fill")
+                        .symbolEffect(.variableColor.iterative, options: .repeating)
                 }
-                .phoneAction(.neutral, expand: true)
-                .accessibilityIdentifier("stop-microphone-test")
-                if audio.testPhase == .starting || audio.testPhase == .stopping { ProgressView("正在调整测试音频") }
-                if audio.testPhase == .playing { MessageText("正在试听本机录音").font(.callout) }
+                .font(.subheadline.bold()).foregroundStyle(ChirpTheme.accent)
+            } else {
+                ProgressView("正在调整测试音频")
             }
-            if let error = error ?? audio.error {
-                ChirpFailureNotice(error)
-                if error.code == ClientErrorCode.microphonePermissionRequired.rawValue {
-                    Button("打开系统设置") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            if audio.testPhase != .idle {
+                HStack(spacing: 10) {
+                    Button { audio.cancelTest(owner: owner) } label: {
+                        Label(audio.testPhase == .playing ? "停止播放" : "停止测试", systemImage: "stop.fill")
+                    }
+                    .phoneAction(.neutral, expand: true)
+                    .accessibilityIdentifier("stop-microphone-test")
+                    if audio.testPhase == .measuring {
+                        Button { audio.cancelTest(owner: owner, playSample: true) } label: {
+                            Label("停止并试听", systemImage: "play.fill")
+                        }
+                        .phoneAction(.primary, expand: true)
+                        .accessibilityIdentifier("play-microphone-test")
                     }
                 }
             }
@@ -367,11 +497,14 @@ struct MicrophoneTestView: View {
 #if os(iOS)
 struct CallAudioRoutePicker: UIViewRepresentable {
     @Environment(\.locale) private var locale
+    var showsSystemIcon = true
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.prioritizesVideoDevices = false
-        picker.activeTintColor = UIColor(ChirpTheme.accent)
-        picker.tintColor = UIColor(ChirpTheme.accent)
+        let tint = showsSystemIcon ? UIColor(ChirpTheme.accent) : .clear
+        picker.activeTintColor = tint
+        picker.tintColor = tint
         return picker
     }
     func updateUIView(_ picker: AVRoutePickerView, context: Context) {

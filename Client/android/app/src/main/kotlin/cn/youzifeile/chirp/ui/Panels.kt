@@ -93,14 +93,16 @@ internal fun PageContent(padding: PaddingValues, refresh: PageRefresh?, content:
     }
 }
 
-/** Height of the floating bottom overlay (navigation capsule / active call bar) for scroll content padding. */
-internal val LocalFloatingBottomInset = compositionLocalOf { 0.dp }
+/** Measured height of the navigation capsule, return-to-call bar and verification strip together. */
+internal data class BottomOverlay(val height: Dp = 0.dp, val hasNavigation: Boolean = false)
+internal val LocalBottomOverlay = compositionLocalOf { BottomOverlay() }
 
+/** Leave space after the last item without clipping the viewport above the floating controls. */
 @Composable
-internal fun floatingBottomPadding(extra: Dp = 16.dp): Dp {
+internal fun floatingBottomPadding(): Dp {
     val nav = if (WindowInsets.isImeVisible) 0.dp
         else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    return maxOf(nav, LocalFloatingBottomInset.current) + extra
+    return maxOf(nav, LocalBottomOverlay.current.height)
 }
 
 @Composable
@@ -113,7 +115,8 @@ internal fun SettingsPage(
 ) {
     BackHandler(enabled = back != null && !backEnabled) {}
     val bar = TopAppBarDefaults.pinnedScrollBehavior()
-    val bottomPad = floatingBottomPadding(16.dp)
+    val bottomInset = floatingBottomPadding()
+    val behindTabs = LocalBottomOverlay.current.hasNavigation
     FormPane {
         Scaffold(
             Modifier.nestedScroll(bar.nestedScrollConnection),
@@ -123,8 +126,12 @@ internal fun SettingsPage(
         ) { padding ->
             PageContent(padding, refresh) {
                 Column(
-                    Modifier.widthIn(max = 664.dp).fillMaxWidth().verticalScroll(rememberScrollState())
-                        .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPad),
+                    Modifier.widthIn(max = 664.dp).fillMaxWidth()
+                        // Forms without tabs keep focused fields and actions above the system and call bars.
+                        .padding(bottom = if (behindTabs) 0.dp else bottomInset)
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 16.dp, end = 16.dp, top = 10.dp,
+                            bottom = if (behindTabs) 16.dp + bottomInset else 16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     content = content,
                 )
@@ -134,10 +141,14 @@ internal fun SettingsPage(
 }
 
 @Composable
-internal fun ItemHeading(title: String, caption: String?) {
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-        if (!caption.isNullOrEmpty()) Detail(caption)
+internal fun ItemHeading(title: String, caption: String?, gull: GullPose? = null) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+            if (!caption.isNullOrEmpty()) Detail(caption)
+        }
+        if (gull != null) GullIllustration(gull, size = 80.dp)
     }
 }
 
@@ -426,6 +437,7 @@ internal fun Decision(
     enabled: Boolean = true, danger: Boolean = false, icon: Int = R.drawable.ic_notice,
     dismissLabel: String = stringResource(R.string.cancel),
     status: (@Composable () -> Unit)? = null,
+    gull: GullPose? = null,
     description: @Composable ColumnScope.() -> Unit,
 ) {
     ChirpDialog(dismiss, { Text(title) },
@@ -436,7 +448,7 @@ internal fun Decision(
                     contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) { Text(action) }
         },
         dismissButton = { TextButton(dismiss) { Text(dismissLabel) } },
-        icon = icon, destructive = danger, status = status)
+        icon = icon, destructive = danger, status = status, gull = gull)
 }
 
 @Composable
@@ -459,10 +471,10 @@ internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false) {
 
 @Composable
 internal fun ReadOnlyDialog(title: String, dismiss: () -> Unit, icon: Int = R.drawable.ic_info,
-                            body: @Composable ColumnScope.() -> Unit) {
+                            gull: GullPose? = null, body: @Composable ColumnScope.() -> Unit) {
     ChirpDialog(dismiss, { Text(title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = body)
-    }, confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.close)) } }, icon = icon)
+    }, confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.close)) } }, icon = icon, gull = gull)
 }
 
 @Composable
@@ -518,9 +530,6 @@ internal fun secondsUntil(end: Long): Long {
 }
 
 internal fun clockDuration(seconds: Long) = "%d:%02d".format(java.util.Locale.ROOT, seconds / 60, seconds % 60)
-
-@Composable
-internal fun remainingTime(end: Long) = clockDuration(secondsUntil(end))
 
 @Composable
 internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {

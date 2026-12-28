@@ -102,9 +102,13 @@ def check_runtime(folder):
     # even if someone copied runtime DLLs beside them.
     config = json.loads((folder / "Chirp.runtimeconfig.json").read_text(encoding="utf-8-sig"))
     options = config.get("runtimeOptions", {})
-    if (not options.get("tfm") or "framework" in options or "frameworks" in options or
-            not any(f.get("name") == "Microsoft.NETCore.App" for f in options.get("includedFrameworks", []))):
+    versions = [f.get("version") for f in options.get("includedFrameworks", [])
+                if f.get("name") == "Microsoft.NETCore.App"]
+    if not options.get("tfm") or "framework" in options or "frameworks" in options or len(versions) != 1:
         raise ValueError("Chirp must be a self-contained .NET deployment")
+    version = versions[0]
+    if not isinstance(version, str) or not re.fullmatch(r"11\.0\.[1-9][0-9]*", version):
+        raise ValueError("Rebuild with .NET SDK 11.0.101 or newer to bundle a stable .NET 11.0.1+ runtime")
     if options.get("configProperties", {}).get("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault") is False:
         raise ValueError("Chirp requires JSON reflection for protocol messages and localized errors")
     for name in ("onnxruntime.dll", "DirectML.dll"):
@@ -114,6 +118,9 @@ def check_runtime(folder):
     target = deps.get("runtimeTarget", {}).get("name", "")
     if not target.endswith("/win-x64") or not deps.get("targets", {}).get(target):
         raise ValueError("Chirp.deps.json is missing the win-x64 runtime target")
+    prefix = "runtimepack.Microsoft.NETCore.App.Runtime.win-x64/"
+    if [key for key in deps["targets"][target] if key.startswith(prefix)] != [prefix + version]:
+        raise ValueError("Chirp.deps.json runtime pack must match Chirp.runtimeconfig.json")
     # Restore also downloads build tools and unused frameworks. Check what
     # actually ships, including reference assemblies and runtime packs.
     required = {key.removeprefix("runtimepack.") for key in deps["targets"][target] if not key.startswith("Chirp/")}
@@ -157,21 +164,6 @@ def installer_dirs(folder):
     return "\n".join(rows) + "\n"
 
 
-def retired_sdk_files(folder):
-    # The 2.7.0 metapackage used to ship these files. Never remove a file
-    # from the new publish tree, even if a later SDK reuses an old name.
-    current = {item.name.casefold() for item in folder.iterdir()}
-    rows = []
-    for line in (WINDOWS / "installer/retired-sdk.sha256").read_text(encoding="ascii").splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*\.(?:dll|winmd|pri|json))", line)
-        if not match:
-            raise ValueError("Invalid retired SDK file entry")
-        digest, name = match.groups()
-        if name.casefold() not in current:
-            rows.append(f"    RemoveRetiredSdkFile('{name}', '{digest}');")
-    return "\n".join(rows) + "\n"
-
-
 def check(folder):
     check_resources(folder)
     check_runtime(folder)
@@ -193,11 +185,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--dirs", type=Path, help="Write the Inno Setup [Dirs] include outside the payload")
-    parser.add_argument("--retired-sdk", type=Path, help="Write the Inno Setup upgrade cleanup include")
     args = parser.parse_args()
     check(args.folder)
-    for output, render in ((args.dirs, installer_dirs), (args.retired_sdk, retired_sdk_files)):
-        if output:
-            if output.resolve().is_relative_to(args.folder.resolve()):
-                parser.error("Keep the generated include outside the payload")
-            output.write_text(render(args.folder), encoding="ascii")
+    if args.dirs:
+        if args.dirs.resolve().is_relative_to(args.folder.resolve()):
+            parser.error("Keep the generated include outside the payload")
+        args.dirs.write_text(installer_dirs(args.folder), encoding="ascii")

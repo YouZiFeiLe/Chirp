@@ -177,7 +177,7 @@ def services(directory, *, address="127.0.0.1", image=None, isolated=True):
     try:
         start("livekit", "--platform", "linux/amd64", "--user", "65532:65532", "-p", f"{address}:{udp}:{udp}/udp",
               "-v", f"{data}/keys/livekit.keys:/etc/livekit.keys:ro", "-v", f"{directory}/livekit.yaml:/etc/livekit.yaml:ro",
-              "livekit/livekit-server:v1.13.11", "--config", "/etc/livekit.yaml")
+              "livekit/livekit-server:v1.14.1", "--config", "/etc/livekit.yaml")
         start("app", "-v", f"{data}:/data", "-v", f"{data}/keys:/data/keys:ro", "-e", "CHIRP_PUBLIC_ORIGIN=" + origin, image)
         start("nginx", "-p", f"{address}:{tcp}:443", "-v", f"{directory}/nginx.conf:/etc/nginx/conf.d/default.conf:ro",
               "-v", f"{directory}/server.pem:/etc/server.pem:ro", "-v", f"{directory}/server.key:/etc/server.key:ro", "nginx:alpine")

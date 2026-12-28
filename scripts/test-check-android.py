@@ -24,6 +24,58 @@ def elf_header(machine):
 
 
 class AndroidCheckTest(unittest.TestCase):
+    def test_icon_pack_checks_retained_layers_and_lossless_splash_compaction(self):
+        res = check["RES"]
+        prefix = "Chirp-Android-Icon-Pack/Android/res/"
+        splash = res / "drawable/ic_chirp_splash.xml"
+        paths = [*res.glob("drawable-*/*.png"), *res.glob("values*/chirp_icon_colors.xml"),
+                 res / "mipmap-anydpi/ic_chirp_launcher.xml"]
+        files = {p.relative_to(res).as_posix().replace("mipmap-anydpi/", "mipmap-anydpi-v33/"): p.read_bytes()
+                 for p in paths}
+        files["drawable/ic_chirp_splash.xml"] = b'M 2.00,1.50 L 4.50,3.00 L 6.00,7.50 Z\r\n'
+        original = Path.read_bytes
+
+        def read(path):
+            return b'M 2,1.5 L 4.5,3 6,7.5 Z\n' if path == splash else original(path)
+
+        for fault in ("none", "missing", "coordinate", "replaced"):
+            data = BytesIO()
+            with ZipFile(data, "w") as archive:
+                for name, content in files.items():
+                    if fault == "missing" and name.endswith("ic_chirp_launcher.xml"):
+                        continue
+                    if fault == "coordinate" and name.endswith("ic_chirp_splash.xml"):
+                        content = content.replace(b"7.50", b"7.51")
+                    if fault == "replaced" and name == "drawable-hdpi/ic_chirp_launcher_monochrome.png":
+                        content = content[::-1]
+                    archive.writestr(prefix + name, content)
+            with self.subTest(fault=fault), patch.object(Path, "read_bytes", read):
+                if fault == "none":
+                    check["icons"](data)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "icon pack"):
+                        check["icons"](data)
+
+    def test_packaged_artwork_requires_exact_files_and_contents(self):
+        names = ("Coast.jpg", "Welcome.png", "Gulls.png", "SettingsGulls.png",
+                 "ChirpPreferences.png", "ChirpSoundAndSafety.png", "ChirpAccountGulls.png")
+        files = {"assets/artwork/" + name: name.encode() for name in names}
+        for fault in ("none", "missing", "extra", "replaced"):
+            data = BytesIO()
+            with ZipFile(data, "w") as archive:
+                for name, content in files.items():
+                    if fault == "missing" and name.endswith("/ChirpPreferences.png"):
+                        continue
+                    archive.writestr(name, content[::-1] if fault == "replaced" else content)
+                if fault == "extra":
+                    archive.writestr("assets/artwork/extra.jpg", b"extra")
+            with self.subTest(fault=fault), ZipFile(data) as archive:
+                if fault == "none":
+                    check["packaged_artwork"](archive, files)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "artwork"):
+                        check["packaged_artwork"](archive, files)
+
     def test_each_load_segment_requires_16k_and_matching_machine(self):
         data = elf_header(183)
         check["check_elf"](data, 183, "arm64")
@@ -93,6 +145,12 @@ class AndroidCheckTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.reject("routes", tunnel, line, "// " + line, "production POST /session/profile")
 
+    def test_android_must_send_both_account_deletion_requests(self):
+        source = check["PKG"] / "data/AccountDeletion.kt"
+        for call in ('post("/account/delete/challenge")', 'request("/account/delete", wire)'):
+            with self.subTest(call=call):
+                self.reject("routes", source, call, "/* " + call + " */", "Android call sites missing.*account/delete")
+
     def test_apple_must_send_the_profile_and_consume_a_finite_directory(self):
         shared = check["ROOT"] / "Client/apple/Shared"
         for file, call, reason in (
@@ -101,6 +159,7 @@ class AndroidCheckTest(unittest.TestCase):
             ("StatusDirectory", "request(ChirpProtocol.directoryPath,", "finite Apple POST /status/targets"),
             ("StatusDirectory", "return try directory.finish()", "finite Apple POST /status/targets"),
             ("ApplicationSession", "api.statusTargets(own: own)", "finite Apple POST /status/targets"),
+            ("ClientLogin", 'request("/account/delete/challenge")', "Apple call sites missing.*account/delete/challenge"),
             ("NativeAdministration", 'adminList("/admin/rooms",', "Apple call sites missing.*admin/rooms"),
         ):
             with self.subTest(file=file, call=call):

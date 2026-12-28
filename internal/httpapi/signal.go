@@ -39,10 +39,28 @@ func readSignalFrame(r io.Reader) ([]byte, error) {
 // means it will negotiate after JOIN. Never forward a caller-supplied join URL,
 // identity, capabilities, initial publications or resume state. The encoded
 // query contains SDP and must stay out of logs.
-func signalJoin(frame []byte) (string, error) {
+func signalJoin(frame []byte, mediaSDK []string) (string, error) {
+	info := &livekit.ClientInfo{Protocol: 16}
+	if len(mediaSDK) != 0 {
+		// LiveKit can answer these SDKs as the DTLS server and prefer X25519MLKEM768.
+		// This hint never grants access. Keep unmarked clients on UNKNOWN.
+		if len(mediaSDK) != 1 {
+			return "", errors.New("invalid media SDK")
+		}
+		switch mediaSDK[0] {
+		case "swift":
+			info.Sdk = livekit.ClientInfo_SWIFT
+		case "android":
+			info.Sdk = livekit.ClientInfo_ANDROID
+		case "windows":
+			// The Windows media process uses the LiveKit Go SDK.
+			info.Sdk = livekit.ClientInfo_GO
+		default:
+			return "", errors.New("invalid media SDK")
+		}
+	}
 	join := &livekit.JoinRequest{
-		// Match the signal protocol implemented by the pinned Swift SDK.
-		ClientInfo:         &livekit.ClientInfo{Protocol: 16},
+		ClientInfo:         info,
 		ConnectionSettings: &livekit.ConnectionSettings{AutoSubscribe: false},
 	}
 	if len(frame) != 0 {
@@ -102,7 +120,7 @@ func (t *Tunnel) proxySignal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	join, err := signalJoin(first)
+	join, err := signalJoin(first, r.Header.Values("Chirp-Media-SDK"))
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return

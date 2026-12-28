@@ -12,7 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,6 +23,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
@@ -144,27 +144,26 @@ private fun ProfilePreview(profile: Profile, name: String, draft: ProfileDraft, 
         }
     }
     val shown = if (draft.removing) null else draft.replacement?.preview ?: bitmap
+    val previewName = name.trim().takeIf(::validName) ?: profile.name
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        val size = 112.dp
-        Box(
-            Modifier
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .48f))
-                .padding(5.dp),
-        ) {
-            if (shown == null) Avatar(profile.id, name.trim().takeIf(::validName) ?: profile.name, null, null, size, padded = false)
-            else {
-                val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
-                Image(shown.asImageBitmap(), stringResource(description),
-                    Modifier.size(size).clip(CircleShape).border(.75.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), CircleShape))
+        Box(Modifier.fillMaxWidth().height(148.dp).clip(MaterialTheme.shapes.medium), contentAlignment = Alignment.Center) {
+            CoastalPanorama(
+                if (LocalChirpPalette.current.dark) CoastScene.Moon else CoastScene.Sail,
+                Modifier.matchParentSize(), CoastCrop.Portrait,
+            )
+            val size = 104.dp
+            Box(Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerLow).padding(4.dp)) {
+                if (shown == null) Avatar(profile.id, previewName, null, null, size, padded = false)
+                else {
+                    val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
+                    Image(shown.asImageBitmap(), stringResource(description),
+                        Modifier.size(size).clip(CircleShape).border(.75.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), CircleShape))
+                }
             }
         }
-        val previewName = name.trim()
-        if (previewName.isNotEmpty() && previewName != profile.name && validName(previewName)) {
-            Text(previewName, style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center)
-        }
+        Text(previewName, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (status != 0 && !draft.changesAvatar) {
             Detail(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 error = status == R.string.avatar_invalid)

@@ -75,6 +75,9 @@ function Assert-AboutChirp {
             Invoke-LoginUI @('wait-for', 'AppVersion', '--value', $number)
             Invoke-LoginUI @('wait-for', 'ProjectLabel', '--value', ($english ? 'Project link' : '项目地址'))
             Invoke-LoginUI @('wait-for', 'ProjectRepository', '-p', 'IsKeyboardFocusable', '--value', 'True')
+            $policy = $english ? 'Privacy policy and contact' : '隐私政策与联系方式'
+            Invoke-LoginUI @('wait-for', 'PrivacyPolicy', '--type', 'Hyperlink', '-p', 'Name', '--value', $policy)
+            Invoke-LoginUI @('wait-for', 'PrivacyPolicy', '-p', 'IsKeyboardFocusable', '--value', 'True')
         }
     } finally {
         # The system option itself is localized, unlike the two explicit choices.
@@ -85,13 +88,13 @@ function Assert-AboutChirp {
             Invoke-LoginUI @('wait-for', 'LanguageChoice', '--value', $original)
         }
     }
-    Write-Output 'PASS localized About Chirp, Windows version and accessible GitHub link'
+    Write-Output 'PASS localized About Chirp, Windows version and accessible project and privacy links'
 }
 
 function Assert-SiteDraftAfterSettings([string]$ExpectedCode) {
     Invoke-LoginUI @('invoke', 'WelcomeSettings')
     foreach ($id in 'LanguageChoice', 'ThemeChoice', 'CloseToTray', 'HelloProtection', 'EraseLocal',
-                    'Diagnostics', 'Licenses', 'ProjectRepository') {
+                    'Diagnostics', 'Licenses', 'ProjectRepository', 'PrivacyPolicy') {
         Invoke-LoginUI @('wait-for', $id)
     }
     $logs = (Invoke-LoginUI @('get-property', 'Diagnostics', '--json') -ReadJson).element

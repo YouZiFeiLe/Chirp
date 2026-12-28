@@ -17,7 +17,7 @@ internal class TrustSync(
 
     private suspend fun accept(
         body: Any?, request: Fields? = null, publish: (TrustSnapshot) -> Unit = {},
-        pinning: Boolean = false,
+        pinning: Boolean,
     ): TrustSnapshot = commitAuthorization {
         val next = try {
             val row = body.obj()

@@ -46,6 +46,7 @@ internal class SilentPublisher(private val context: Context, private val group: 
     @Volatile private var handoff: CaptureHandoff? = null
     @Volatile private var failure: String? = null
     private val room: Room
+    override val sdk get() = room
     private val module: JavaAudioDeviceModule
     private val voice = NativeVoice(group.core)
     private var stopped = false
@@ -263,7 +264,7 @@ internal class SilentPublisher(private val context: Context, private val group: 
             try {
                 val lease = checkNotNull(group.lease) - SystemClock.elapsedRealtime()
                 check(lease > 0)
-                fence.block(recording = true, leaseMillis = minOf(lease, 2_000L))
+                fence.blockUntilRead(minOf(lease, 2_000L))
                 checkPublication()
                 check(group.active == round && group.permitted && request.current === next)
                 track.withFreshAudioEncoder { sender ->

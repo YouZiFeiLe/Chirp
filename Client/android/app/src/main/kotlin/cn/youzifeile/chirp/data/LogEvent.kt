@@ -76,10 +76,8 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
         EventRecorder.current?.recordEvent(this, outcome, error)
     }
 
-    fun begin(started: Boolean = false): LogSpan? = EventRecorder.current?.begin(this, started)
-
     inline fun <T> measure(started: Boolean = false, block: () -> T): T {
-        val span = begin(started) ?: return block()
+        val span = EventRecorder.current?.begin(this, started) ?: return block()
         var failure: Throwable? = null
         try {
             return block()

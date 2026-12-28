@@ -165,14 +165,8 @@ func TestVaultRequiresCurrentTables(t *testing.T) {
 	}
 }
 
-func TestVaultLockAndFloors(t *testing.T) {
-	v, e := loadVault(t.TempDir(), testProtection)
-	check(t, e)
-	s := site{Origin: "https://example.org", Authority: "example.org:443", SID: id(), Pin: digest(id())}
-	check(t, v.remember(s, 3))
-	if !errors.Is(v.remember(s, 2), stale) {
-		t.Fatal("generation rollback")
-	}
+func enableTestHello(t *testing.T, v *vault) []byte {
+	t.Helper()
 	k, e := rsa.GenerateKey(rand.Reader, 2048)
 	check(t, e)
 	pk, e := x509.MarshalPKIXPublicKey(&k.PublicKey)
@@ -182,6 +176,18 @@ func TestVaultLockAndFloors(t *testing.T) {
 	sk, e := rsa.DecryptPKCS1v15(rand.Reader, k, w)
 	check(t, e)
 	check(t, v.setHello(sk, true))
+	return sk
+}
+
+func TestVaultLockAndFloors(t *testing.T) {
+	v, e := loadVault(t.TempDir(), testProtection)
+	check(t, e)
+	s := site{Origin: "https://example.org", Authority: "example.org:443", SID: id(), Pin: digest(id())}
+	check(t, v.remember(s, 3))
+	if !errors.Is(v.remember(s, 2), stale) {
+		t.Fatal("generation rollback")
+	}
+	sk := enableTestHello(t, v)
 	v, e = loadVault(filepath.Dir(v.path), testProtection)
 	check(t, e)
 	if v.snapshot() != nil || v.unlock(id()) == nil {

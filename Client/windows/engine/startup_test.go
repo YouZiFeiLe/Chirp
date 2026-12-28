@@ -20,6 +20,27 @@ func portraitPNG(t *testing.T, red byte) []byte {
 	return data.Bytes()
 }
 
+func TestSignInChoices(t *testing.T) {
+	db := emptyDB()
+	accountID := id()
+	for _, host := range []string{"a", "z", "b"} {
+		s := site{Origin: "https://" + host + ".test"}
+		db.Sites[s.scope()] = s
+		db.slot(s, accountID).Active = &device{Account: accountID, ID: id(), Name: host}
+		if host == "z" {
+			db.Last = &s
+		}
+	}
+	rows := db.siteChoices()
+	if len(rows) != 3 || rows[0]["scope"] != db.Last.scope() ||
+		rows[1]["origin"] != "https://a.test" || rows[2]["origin"] != "https://b.test" {
+		t.Fatal("expected the recent server first, then the other servers in order")
+	}
+	if accounts := db.accountChoices(db.Last.scope()); len(accounts) != 1 || accounts[0]["name"] != "z" {
+		t.Fatal("expected only the identity belonging to the selected site")
+	}
+}
+
 func TestSavedPortrait(t *testing.T) {
 	g := gateway(t)
 	a := activeApp(t, g, nil, "海星")
@@ -75,8 +96,7 @@ func TestSavedPortrait(t *testing.T) {
 	invoke(t, a, "avatar", arguments{Account: selection.Account, Revision: updated["avatar"].(string)})
 	selection = restart(replacement)
 
-	// An older client saved only the launch choice. Loading the signed-in
-	// account's verified portrait should populate the missing preview.
+	// A device can sign in before fetching its first portrait.
 	check(t, a.v.update(func(db *database) error {
 		db.Launch = &launchChoice{Slot: db.Launch.Slot, Device: db.Launch.Device}
 		return nil

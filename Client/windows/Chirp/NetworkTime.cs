@@ -10,6 +10,7 @@ public sealed partial class MainPage
     private JsonNode? clockStatus;
     private readonly List<WeakReference<Button>> timedActions = [];
     private WeakReference<InfoBar>? pairingTime;
+    private bool? clockFolded;
     private bool ClockReady => clockStatus.Str("status") == "ready";
 
     private Button NeedsTime(Button control)
@@ -38,14 +39,22 @@ public sealed partial class MainPage
     }
     private void RefreshClock()
     {
-        UpdateClockNotice(ClockNotice, !closed && !stopped && !locking && !lockedByOS &&
-            (Online ? section == "profile" : state != null && !state.Bool("corrupt")));
+        var visible = !closed && !stopped && !locking && !lockedByOS && !ClockReady &&
+            (Online ? section == "profile" : state != null && !state.Bool("corrupt"));
+        if (!visible) clockFolded = null;
+        // Preserve a manual expand/collapse across automatic retries. In a short window,
+        // offer the same details on demand instead of covering the sign-in controls.
+        var space = (ActualHeight - WelcomeBody.ActualHeight) / 2;
+        var fits = Online || space >= (clockStatus.Str("status") == "checking" ? 80 : 192) * systemUI.TextScaleFactor;
+        var folded = visible && (clockFolded ?? !fits);
+        ClockSummary.Visibility = Visible(folded);
+        UpdateClockNotice(ClockNotice, visible && !folded);
+        FitNotices();
         if (pairingTime?.TryGetTarget(out var notice) == true) UpdateClockNotice(notice, true);
     }
     private void UpdateClockNotice(InfoBar bar, bool visible)
     {
-        bar.IsOpen = visible && !ClockReady;
-        if (!bar.IsOpen) return;
+        if (!visible || ClockReady) { bar.IsOpen = false; return; }
         var status = clockStatus.Str("status");
         long tenths = clockStatus.Num("offsetTenths");
         string seconds = Math.Abs(tenths / 10d).ToString("F1", DisplayCulture);
@@ -71,5 +80,6 @@ public sealed partial class MainPage
                 async () => await Rpc("retryClock")), "RetryNetworkClock");
         }
         if (bar.ActionButton != null) bar.ActionButton.IsEnabled = clockStatus.Bool("retry");
+        bar.IsOpen = true;
     }
 }

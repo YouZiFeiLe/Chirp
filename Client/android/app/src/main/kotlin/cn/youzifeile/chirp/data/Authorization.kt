@@ -59,6 +59,7 @@ internal class Pins(private val storage: Records) {
     private fun siteKey(site: Site) = "$APPLICATION_PROFILE/pin/" + sha384(site.pinAuthority.utf8()).hex()
     private fun revisionKey(site: Site, account: String) = "revision/${site.key}/$account"
     private fun directoryKey(site: Site) = "revisions/${site.key}"
+    private fun trustKey(site: Site, owner: DeviceRef) = "trust/${site.key}/${owner.account}"
 
     private suspend fun current(site: Site): Long {
         val data = storage.get(siteKey(site)) ?: return 0
@@ -90,6 +91,22 @@ internal class Pins(private val storage: Records) {
     }
     suspend fun history(site: Site, account: String) = writer.withLock { history(site, account, revisions(site)) }
 
+    // The site pin and every other account's authorization history are shared.
+    // Serialize with any outstanding trust or directory commit from the retired login.
+    suspend fun forgetDeletedAccount(site: Site, owner: DeviceRef) = writer.withLock {
+        val key = trustKey(site, owner)
+        storage.set(key, null)
+        unsaved.remove(key)
+        storage.set(revisionKey(site, owner.account), null)
+        val floors = revisions(site)
+        if (floors.remove(owner.account) != null) {
+            storage.set(directoryKey(site), if (floors.isEmpty()) null else encodeRevisions(floors))
+        }
+    }
+
+    private fun encodeRevisions(floors: Map<String, Long>) =
+        Cbor.encode(floors.map { listOf(it.key.unhex(), it.value) })
+
     suspend fun floors(site: Site, targets: List<StatusAccount>) = writer.withLock {
         val floors = revisions(site)
         targets.associate { it.account to history(site, it.account, floors).revision }
@@ -111,7 +128,7 @@ internal class Pins(private val storage: Records) {
             }
             val next = prepare(histories)
             currentCoroutineContext().ensureActive()
-            if (dirty) storage.set(directoryKey(api.site), Cbor.encode(floors.map { listOf(it.key.unhex(), it.value) }))
+            if (dirty) storage.set(directoryKey(api.site), encodeRevisions(floors))
             next
         }
 
@@ -131,7 +148,7 @@ internal class Pins(private val storage: Records) {
     suspend fun acceptTrust(
         site: Site, owner: DeviceRef, syncKey: ByteArray, body: Fields, observed: TrustSnapshot = TrustSnapshot(),
     ): TrustSnapshot = writer.withLock {
-        val key = "trust/${site.key}/${owner.account}"
+        val key = trustKey(site, owner)
         val record = storage.get(key)?.let { Cbor.decode(it).array(2) }
         val floor = record?.get(0)?.number() ?: 0L
         val prior = record?.let {
@@ -180,6 +197,7 @@ internal data class Directory(
     val allowed: Map<String, Authorized>, val until: Long, val wallUntilMs: Long = Long.MAX_VALUE,
     val blocked: Map<String, BlockedDevice> = emptyMap(),
     val conflicts: Map<String, Authorized> = emptyMap(),
+    val unlistedAccounts: Set<String> = emptySet(),
 ) {
     fun identity(id: String) = allowed[id]?.ref ?: blocked[id]?.ref ?: conflicts[id]?.ref
     val identities: Map<String, DeviceRef> get() = buildMap {
@@ -212,7 +230,8 @@ internal data class Directory(
 }
 
 internal class PendingDirectory(val own: DeviceRef, val devices: Map<String, Authorized>,
-                                val revisions: Map<String, Long>, val until: Long, val wallUntilMs: Long)
+                                val revisions: Map<String, Long>, val until: Long, val wallUntilMs: Long,
+                                val unlistedAccounts: Set<String> = emptySet())
 
 internal class Authority(
     private val api: Gateway,
@@ -289,11 +308,26 @@ internal class Authority(
         var wall = System.currentTimeMillis() + 60_000
         val targets = api.statusTargets(own)
         val known = previous?.identities.orEmpty()
-        val owners = buildMap { for (target in targets) for (id in target.devices) put(id, target.account) }
-        verify(owners.keys.containsAll(known.keys), "DIRECTORY_INVALID")
-        // A truncated sequence must never trigger even the first cold sync read.
+        verify(previous == null || previous.match(own) != null, "DIRECTORY_INVALID")
+        val listed = targets.mapTo(hashSetOf()) { it.account }
+        val devices = targets.flatMapTo(hashSetOf()) { it.devices }
+        val unlisted = mutableSetOf<String>()
+        fun checkPresence(account: String, id: String) {
+            if (id in devices) return
+            // Deletion removes a whole account. Even one missing device of a
+            // listed account (including bans and revocations) is still fatal.
+            verify(account != own.account && account !in listed, "DIRECTORY_INVALID")
+            unlisted += account
+        }
+        for (ref in known.values) checkPresence(ref.account, ref.id)
+        // Read the book only after the finite sequence and clean EOF were checked.
         val book = baseline()
-        verify(owners.keys.containsAll(book.owners.keys), "DIRECTORY_INVALID")
+        for ((id, account) in book.owners) checkPresence(account, id)
+        if (unlisted.isNotEmpty()) {
+            // Cross-check without sending old IDs back to the site. Absence grants
+            // no access and never erases a pin or establishes that deletion occurred.
+            verify(api.profiles(own.account).none { it.id in unlisted }, "DIRECTORY_INVALID")
+        }
         val roots = known.values.associate { it.account to it.root }
         val floors = tracking { pins.floors(api.site, targets) }
         val revisions = mutableMapOf<String, Long>()
@@ -346,7 +380,7 @@ internal class Authority(
         verify(result[own.id]?.ref == own, "IDENTITY_CHANGED")
         val deadline = minOf(until, elapsed() + (wall - System.currentTimeMillis()))
         verify(deadline > elapsed(), "AUTHORIZATION_STALE")
-        return PendingDirectory(own, result, revisions, deadline, wall)
+        return PendingDirectory(own, result, revisions, deadline, wall, unlisted)
     }
 
     suspend fun commit(pending: PendingDirectory, checkSession: () -> Unit = {}): Directory {
@@ -359,7 +393,8 @@ internal class Authority(
             pins.commitDirectory(api, pending.revisions) { histories ->
                 val banned = histories.filterValues { it.banned }.keys
                 val revoked = histories.values.flatMapTo(mutableSetOf()) { it.revoked }
-                val value = Directory(pending.devices, pending.until, pending.wallUntilMs).restrict(banned, revoked)
+                val value = Directory(pending.devices, pending.until, pending.wallUntilMs,
+                    unlistedAccounts = pending.unlistedAccounts).restrict(banned, revoked)
                 verify(value.match(pending.own) != null, "IDENTITY_BLACKLISTED")
                 checkCurrent()
                 value

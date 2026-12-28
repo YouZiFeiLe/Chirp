@@ -111,7 +111,7 @@ internal fun AudioSettingsForm(
             else call.outputName(audio.actualOutput) ?: stringResource(
                 if (call.chatVisible) R.string.audio_managed else R.string.output_pending)
         SettingsGroup {
-            SettingsDisclosure(R.drawable.ic_mic, stringResource(R.string.audio_input), inputName, tone = ChirpTone.Mint) {
+            SettingsDisclosure(R.drawable.ic_mic, stringResource(R.string.audio_input), inputName, tone = ChirpTone.Mint, gull = GullPose.Microphone) {
                 Column(Modifier.selectableGroup()) {
                     RadioSetting(defaultRoute, audio.input == 0, { chooseInput(0) }, canSelect)
                     audio.inputs.forEach { device ->
@@ -120,7 +120,7 @@ internal fun AudioSettingsForm(
                 }
             }
             SettingsDivider()
-            SettingsDisclosure(R.drawable.ic_speaker, stringResource(R.string.audio_output), outputName, tone = ChirpTone.Blue) {
+            SettingsDisclosure(R.drawable.ic_speaker, stringResource(R.string.audio_output), outputName, tone = ChirpTone.Blue, gull = GullPose.Speaker) {
                 if (call.room != null) CallOutputOptions(call, audio.changingPreset, audio.actualOutput, chooseEndpoint)
                 else Column(Modifier.selectableGroup()) {
                     RadioSetting(defaultRoute, selectedOutput == null, { chooseOutput(0) }, canSelect)
@@ -156,14 +156,14 @@ internal fun AudioSettingsForm(
         }
         SettingsGroup {
             SettingSwitchRow(
-                R.drawable.ic_speaker, stringResource(R.string.membership_sounds), membershipSounds,
+                stringResource(R.string.membership_sounds), membershipSounds,
                 setMembershipSounds, supporting = stringResource(R.string.membership_sounds_help),
-                tone = ChirpTone.Mint,
+                tone = ChirpTone.Amber, gull = GullPose.Chime,
             )
         }
 
-        SectionHeading(stringResource(R.string.audio_section_processing))
-        SettingsCard(title = stringResource(R.string.audio_presets)) {
+        SettingsCard {
+            ItemHeading(stringResource(R.string.audio_section_processing), stringResource(R.string.audio_presets), GullPose.Mixer)
             val palette = LocalChirpPalette.current
             Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AudioPreset.entries.forEach { preset ->
@@ -273,18 +273,32 @@ internal fun AudioSettingsForm(
             }
             if (call.room != null && selection != audio.preset) SettingsDescription(stringResource(R.string.audio_switch_help))
         }
-        SettingsCard(title = stringResource(R.string.voice_activation)) {
+        val activationCard = remember { BringIntoViewRequester() }
+        var revealOnEnable by remember { mutableStateOf(false) }
+        SettingsCard(
+            title = stringResource(R.string.voice_activation),
+            modifier = Modifier.bringIntoViewRequester(activationCard),
+        ) {
             SettingsToggle(stringResource(R.string.voice_activation_enable), audio.activation, enabled = !audio.changingPreset) {
                 view.chirpHaptic(confirm = true)
+                revealOnEnable = it
                 configure(enabled = it)
             }
-            VoiceActivationMeter(
-                audio = audio,
-                muted = call.room != null && (!call.wantsMic || call.held || call.systemMuted),
-                onThresholdChange = { configure(threshold = it) },
-            )
-            SettingsDescription(stringResource(R.string.audio_threshold_help))
-            SettingsDescription(stringResource(R.string.audio_wait_capture))
+            if (audio.activation) {
+                // Reveal the new controls on a tap, without jumping down when restoring a saved setting.
+                if (revealOnEnable) LaunchedEffect(Unit) {
+                    withFrameNanos { }
+                    activationCard.bringIntoView()
+                    revealOnEnable = false
+                }
+                VoiceActivationMeter(
+                    audio = audio,
+                    muted = call.room != null && (!call.wantsMic || call.held || call.systemMuted),
+                    onThresholdChange = { configure(threshold = it) },
+                )
+                SettingsDescription(stringResource(R.string.audio_threshold_help))
+                SettingsDescription(stringResource(R.string.audio_wait_capture))
+            }
         }
     }
 }
@@ -324,7 +338,7 @@ private fun MicrophoneTestCard(
     SettingsCard {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (idle) SettingsGullIcon(SettingsGullPose.Microphone, size = 42.dp)
+            if (idle) GullIllustration(GullPose.Music, size = 62.dp)
             else SettingIcon(if (playing) R.drawable.ic_headphones else R.drawable.ic_waveform,
                 tone = if (measuring) ChirpTone.Mint else ChirpTone.Blue)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -390,7 +404,7 @@ private fun VoiceActivationMeter(
         label = "Voice level",
     )
     val thresholdFraction = voiceLevelFraction(audio.threshold)
-    val gateOpen = !muted && audio.activation && audio.reading.processing && audio.reading.open
+    val gateOpen = !muted && audio.reading.processing && audio.reading.open
     val tones = LocalChirpTones.current
     val palette = LocalChirpPalette.current
     Surface(
@@ -411,7 +425,6 @@ private fun VoiceActivationMeter(
                 StatusPill(
                     text = stringResource(when {
                         muted -> R.string.microphone_off
-                        !audio.activation -> R.string.audio_activation_off
                         !audio.reading.processing -> R.string.audio_wait_input
                         audio.reading.open -> R.string.audio_activation_open
                         else -> R.string.audio_activation_wait
@@ -420,7 +433,7 @@ private fun VoiceActivationMeter(
                 )
             }
             val trackFill = colors.surfaceContainerHighest
-            val activeFill = if (gateOpen || !audio.activation && audio.reading.processing) tones.mint.ink else colors.onSurfaceVariant
+            val activeFill = if (gateOpen) tones.mint.ink else colors.onSurfaceVariant
             val markerColor = colors.onSurface
             Canvas(Modifier.fillMaxWidth().height(22.dp).clip(CircleShape)) {
                 val radius = CornerRadius(size.height * .5f)
@@ -432,16 +445,14 @@ private fun VoiceActivationMeter(
                         cornerRadius = radius,
                     )
                 }
-                if (audio.activation) {
-                    val x = (size.width * thresholdFraction).coerceIn(3.dp.toPx(), size.width - 3.dp.toPx())
-                    drawLine(colors.surface, Offset(x, 0f), Offset(x, size.height), strokeWidth = 6.dp.toPx())
-                    drawLine(
-                        color = markerColor,
-                        start = Offset(x, 2.dp.toPx()),
-                        end = Offset(x, size.height - 2.dp.toPx()),
-                        strokeWidth = 3.dp.toPx(),
-                    )
-                }
+                val x = (size.width * thresholdFraction).coerceIn(3.dp.toPx(), size.width - 3.dp.toPx())
+                drawLine(colors.surface, Offset(x, 0f), Offset(x, size.height), strokeWidth = 6.dp.toPx())
+                drawLine(
+                    color = markerColor,
+                    start = Offset(x, 2.dp.toPx()),
+                    end = Offset(x, size.height - 2.dp.toPx()),
+                    strokeWidth = 3.dp.toPx(),
+                )
             }
             Text(
                 if (muted) stringResource(R.string.mic_muted_hint)
@@ -456,7 +467,7 @@ private fun VoiceActivationMeter(
             ChirpSlider(
                 state = threshold,
                 onValueChange = onThresholdChange,
-                enabled = audio.activation && !audio.changingPreset,
+                enabled = !audio.changingPreset,
                 modifier = Modifier.semantics { contentDescription = label },
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -465,13 +476,6 @@ private fun VoiceActivationMeter(
             }
         }
     }
-}
-
-@Composable
-internal fun audioSliderColors(): SliderColors {
-    val clear = androidx.compose.ui.graphics.Color.Transparent
-    return SliderDefaults.colors(activeTickColor = clear, inactiveTickColor = clear,
-        disabledActiveTickColor = clear, disabledInactiveTickColor = clear)
 }
 
 internal fun AudioPreset.label() = when (this) {

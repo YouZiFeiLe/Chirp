@@ -40,7 +40,7 @@ services:
       start_period: 5s
 
   livekit:
-    image: docker.io/livekit/livekit-server:v1.13.11
+    image: docker.io/livekit/livekit-server:v1.14.1
     platform: linux/amd64
     user: "65532:65532"
     depends_on:

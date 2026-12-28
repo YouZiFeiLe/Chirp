@@ -37,20 +37,17 @@ internal static class BehaviorChecks
               {"room":"dock","name":"Pier","password":true,"capacity":10,"waiting":10,"hasPlace":true,"members":[]}
             ]
             """)!.AsArray();
-        RoomResult[] FindRooms(string query = "", RoomFilter filter = RoomFilter.All) =>
-            RoomResult.Search(rooms, query, filter, CultureInfo.InvariantCulture);
-        Check(FindRooms(" wrEN ").Single().Members.SequenceEqual(["Wren"]) &&
-              FindRooms("书").Single().Members.Length == 2 && FindRooms("dock").Single().Id == "dock",
-              "directory search omitted the matching person or room");
-        var filteredRooms = FindRooms(filter: RoomFilter.Available);
-        Check(filteredRooms.Select(x => x.Id).SequenceEqual(["west","dock"]) && filteredRooms[1].Capacity.Available == 0 &&
-              FindRooms(filter: RoomFilter.WithoutPassword).All(x => x.Id != "dock") &&
-              FindRooms(filter: RoomFilter.InUse).Length == 2, "room search must include held places in full rooms");
-        Check(RoomResult.Select(FindRooms(), "west", "dock") == "west" &&
-              RoomResult.Select(FindRooms(), "gone", "dock") == "dock" &&
-              RoomResult.Select(FindRooms(), "", "") == "friends" &&
-              RoomResult.Select(FindRooms("no match"), "west", "dock") == "", "selection fallback");
-        Console.WriteLine("PASS room search, occupancy, held places, filters and selection fallback");
+        var directory = RoomResult.From(rooms);
+        Check(directory.Select(x => x.Id).SequenceEqual(["west", "friends", "dock"]) &&
+              directory[1].Members.SequenceEqual(["Stone", "Wren"]), "room or member order changed");
+        Check(!directory[1].Capacity.CanRequest && directory[2].Capacity.Available == 0 &&
+              directory[2].Capacity.CanRequest && directory[2].Room.Bool("password"),
+              "a full room with a held place must allow entry");
+        Check(RoomResult.Select(directory, "west", "dock") == "west" &&
+              RoomResult.Select(directory, "gone", "dock") == "dock" &&
+              RoomResult.Select(directory, "", "") == "friends" &&
+              RoomResult.Select([], "west", "dock") == "", "selection fallback");
+        Console.WriteLine("PASS full room directory, occupancy, held places and selection fallback");
 
         const string query = "?v=6&origin=https%3A%2F%2Fchirp.invalid&v=6";
         foreach (var purpose in new[] { "connect", "pair" })
@@ -591,8 +588,17 @@ internal static class BehaviorChecks
         Check(results.Status("site", rejected) == "rejected", "declined application");
         results.Forget("site", rejected);
         Check(results.Status("site", rejected) == "" && results.Status("site", row) == "approved", "discard only the selected receipt");
+        results.Remember("other", receipt);
+        results.Remember("site", rejected);
+        var neighbor = receipt.DeepClone();
+        neighbor["account"] = "b";
+        results.Remember("site", neighbor);
+        results.ForgetAccount("site", "a");
+        Check(results.Status("site", rejected) == "" && results.Status("site", row) == "" &&
+            results.Status("other", row) == "approved" && results.Status("site", neighbor) == "approved",
+            "deleting an account must only forget its own receipts on that server");
         results.Clear();
-        Check(results.Status("site", row) == "", "erase receipt history");
+        Check(results.Status("other", row) == "", "erase receipt history");
         Console.WriteLine("PASS application decisions by site, account, request and device");
     }
 

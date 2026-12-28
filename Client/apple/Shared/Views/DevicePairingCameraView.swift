@@ -28,11 +28,16 @@ struct DevicePairingCameraView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
+                    #if os(iOS)
+                    if camera.failed {
+                        phoneCameraRecovery
+                    } else {
+                        phoneViewfinder
+                        photoButton.phoneAction(.neutral, expand: true)
+                    }
+                    #else
                     if let session = camera.session {
                         MessageText("请将一个 Chirp 二维码放入取景框")
-                            #if os(iOS)
-                            .font(.headline).foregroundStyle(ChirpTheme.ink)
-                            #endif
                         PairingCameraPreview(session: session)
                             .aspectRatio(1, contentMode: .fit)
                             .frame(maxWidth: 380)
@@ -49,34 +54,6 @@ struct DevicePairingCameraView: View {
                             }
                             .messageAccessibilityLabel("二维码取景框")
                     } else if camera.failed {
-                        #if os(iOS)
-                        Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(ChirpTheme.accent)
-                            .frame(width: 76, height: 76).background(ChirpTheme.hero, in: .circle)
-                            .accessibilityHidden(true)
-                        Text("无法使用摄像头").font(.title2.bold()).foregroundStyle(ChirpTheme.ink)
-                        if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
-                            Text("请在系统设置中允许 Chirp 使用摄像头。")
-                                .foregroundStyle(ChirpTheme.secondary)
-                            Button("打开系统设置") {
-                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                            }
-                            .loginAction(serverInvite ? .teal : .primary)
-                        } else {
-                            Text("可以从照片中选择一张含有二维码的图片。")
-                                .foregroundStyle(ChirpTheme.secondary)
-                        }
-                        if !serverInvite {
-                            Button(action: choosePhoto) {
-                                Label("从照片选择", systemImage: "photo.on.rectangle")
-                                    .frame(maxWidth: .infinity).contentShape(.rect)
-                            }
-                            .loginAction(AVCaptureDevice.authorizationStatus(for: .video) == .denied ? .secondary : .primary)
-                            .accessibilityIdentifier("camera-choose-photo")
-                        }
-                        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
-                            Button("重试") { retry += 1 }.phoneAction(.neutral, expand: true)
-                        }
-                        #else
                         Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(ChirpTheme.accent)
                             .frame(width: 68, height: 68).background(ChirpTheme.hero, in: .circle)
                             .accessibilityHidden(true)
@@ -90,10 +67,10 @@ struct DevicePairingCameraView: View {
                         }
                         Button("重试", systemImage: "arrow.clockwise") { retry += 1 }
                             .macAction(denied ? .neutral : .secondary)
-                        #endif
                     } else {
                         ProgressView("正在准备摄像头…")
                     }
+                    #endif
                 }
                 .controlSize(.large)
                 .multilineTextAlignment(.center)
@@ -108,7 +85,11 @@ struct DevicePairingCameraView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+            #if os(iOS)
+            .messageNavigationTitle(serverInvite ? "扫描服务器二维码" : "扫描新设备二维码")
+            #else
             .messageNavigationTitle("扫描二维码")
+            #endif
             #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 LoginActions {
@@ -122,18 +103,7 @@ struct DevicePairingCameraView: View {
                 }.macSheetFooter()
             }
             #else
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if serverInvite {
-                    Button(action: importPhoto) {
-                        Label("从照片选择", systemImage: "photo.on.rectangle")
-                    }
-                    .loginAction(.teal)
-                    .accessibilityIdentifier("camera-choose-photo")
-                    .phoneFooter()
-                }
-            }
             .toolbar {
-                ToolbarItem(placement: .primaryAction) { PhoneSheetMute() }
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { MessageText("取消") }.keyboardShortcut(.cancelAction)
                 }
@@ -154,7 +124,97 @@ struct DevicePairingCameraView: View {
         }
         .onDisappear { camera.stop() }
     }
+
+    #if os(iOS)
+    private var photoButton: some View {
+        Button(action: importPhoto) {
+            Label("从照片选择", systemImage: "photo.on.rectangle")
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .contentShape(.rect)
+        }
+        .accessibilityIdentifier("camera-choose-photo")
+    }
+
+    private var phoneViewfinder: some View {
+        VStack(spacing: 22) {
+            MessageText(serverInvite ? "请将服务器连接码放入取景框" : "请扫描你本人新设备上的配对码")
+                .font(.headline).foregroundStyle(ChirpTheme.ink)
+            ZStack {
+                ChirpTheme.sea
+                if let session = camera.session {
+                    PairingCameraPreview(session: session)
+                        .messageAccessibilityLabel("二维码取景框")
+                } else {
+                    ProgressView("正在准备摄像头…")
+                        .font(.callout).tint(.white).foregroundStyle(.white)
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .clipShape(.rect(cornerRadius: 28))
+            .overlay {
+                // The inner edge stays legible against light and dark camera frames.
+                ScanGuide().stroke(ChirpTheme.overlay, lineWidth: 7)
+                    .overlay { ScanGuide().stroke(.white, style: .init(lineWidth: 4, lineCap: .round)) }
+                    .padding(28).allowsHitTesting(false)
+            }
+            .frame(maxWidth: 380)
+        }
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder private var phoneCameraRecovery: some View {
+        let permission = AVCaptureDevice.authorizationStatus(for: .video)
+        VStack(spacing: 12) {
+            Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(ChirpTheme.accent)
+                .frame(width: 84, height: 84).background(ChirpTheme.hero, in: .circle)
+                .accessibilityHidden(true)
+                .padding(.bottom, 10)
+            Text("无法使用摄像头").font(.title2.bold()).foregroundStyle(ChirpTheme.ink)
+            Text(permission == .denied
+                 ? "请在系统设置中允许 Chirp 使用摄像头。"
+                 : "可以从照片中选择一张含有二维码的图片。")
+                .foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 12)
+        if permission == .denied {
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            } label: {
+                Label("打开系统设置", systemImage: "gearshape")
+                    .frame(maxWidth: .infinity, minHeight: 30)
+            }
+            .chirpPrimaryAction()
+            photoButton.phoneTextAction()
+        } else {
+            photoButton.chirpPrimaryAction()
+            if permission == .authorized {
+                Button("重试", systemImage: "arrow.clockwise") { retry += 1 }.phoneTextAction()
+            }
+        }
+    }
+    #endif
 }
+
+#if os(iOS)
+private struct ScanGuide: Shape {
+    func path(in rect: CGRect) -> Path {
+        let radius = min(rect.width, rect.height) * 0.06
+        let length = radius * 2.4
+        var path = Path()
+        for x in [rect.minX, rect.maxX] {
+            for y in [rect.minY, rect.maxY] {
+                let dx = x == rect.minX ? length : -length
+                let dy = y == rect.minY ? length : -length
+                path.move(to: .init(x: x + dx, y: y))
+                path.addArc(tangent1End: .init(x: x, y: y), tangent2End: .init(x: x, y: y + dy), radius: radius)
+                path.addLine(to: .init(x: x, y: y + dy))
+            }
+        }
+        return path
+    }
+}
+#endif
 
 @MainActor @Observable
 private final class PairingCameraModel {

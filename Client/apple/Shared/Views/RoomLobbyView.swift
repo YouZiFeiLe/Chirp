@@ -1,19 +1,15 @@
 import SwiftUI
 
+#if os(macOS)
 struct RoomOccupancy: View {
     let room: LobbyRoom
-    var active = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) { items }.fixedSize(horizontal: true, vertical: false)
             VStack(alignment: .leading, spacing: 6) { items }
         }
-        #if os(macOS)
         .font(.callout.weight(.medium))
-        #else
-        .font(.subheadline.weight(.medium))
-        #endif
     }
 
     @ViewBuilder private var items: some View {
@@ -21,25 +17,11 @@ struct RoomOccupancy: View {
             Text(verbatim: "\(room.occupiedCount) / \(LobbyRoom.capacity)").monospacedDigit()
         } icon: { Image(systemName: "person.2") }
         .messageAccessibilityLabel(room.occupancyLabel)
-        #if os(iOS)
-        .foregroundStyle(room.occupiedCount == 0 ? ChirpTheme.secondary : ChirpTheme.accent)
-        #endif
         if room.waitingCount > 0 { MessageText(room.occupancyDetails) }
-        if room.isFull {
-            MessageText(room.fullLabel)
-                #if os(iOS)
-                .foregroundStyle(room.hasPlace ? ChirpTheme.accent : ChirpTheme.warning.foreground)
-                #endif
-        }
-        if active {
-            Label("返回通话", systemImage: "phone.fill").foregroundStyle(ChirpTheme.accent)
-        } else if room.passwordRequired {
-            Label("需要密码", systemImage: "lock.fill")
-        }
+        if room.isFull { MessageText(room.fullLabel) }
+        if room.passwordRequired { Label("需要密码", systemImage: "lock.fill") }
     }
 }
-
-#if os(macOS)
 
 struct ActiveRoomSidebarRow: View {
     let room: LobbyRoom
@@ -486,6 +468,21 @@ struct ReturnToCall: View {
                             joining: call.entry.screen != .call, action: action)
     }
     #else
+    var body: some View {
+        PhoneRoomShortcut(title: title, state: callStatus, unreadCount: call.chat.unreadCount,
+                          joining: call.entry.screen != .call, action: action)
+    }
+    #endif
+}
+
+#if os(iOS)
+struct PhoneRoomShortcut: View {
+    let title: String
+    let state: CallShortcutStatus
+    var unreadCount = 0
+    var joining = true
+    let action: () -> Void
+
     private func indicator(for status: CallShortcutStatus) -> (symbol: String, ink: Color, fill: Color) {
         switch status {
         case .attention:
@@ -499,23 +496,6 @@ struct ReturnToCall: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            returnButton
-            if call.wantsMicrophone {
-                Divider().frame(height: 24).accessibilityHidden(true)
-                // Keep this independent of navigation. A late tap may only mute.
-                CallMuteButton(call: call)
-                    .buttonStyle(.plain)
-                    .padding(.leading, 10).padding(.trailing, 18)
-                    .layoutPriority(1)
-                    .accessibilityValue("麦克风已开启")
-                    .accessibilityIdentifier("mute-from-other-tab")
-            }
-        }
-    }
-
-    private var returnButton: some View {
-        let state = callStatus
         let status = state.message
         let badge = indicator(for: state)
         return Button(action: action) {
@@ -529,31 +509,43 @@ struct ReturnToCall: View {
                     MessageText(status).font(.caption).foregroundStyle(badge.ink).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                if call.chat.unreadCount > 0 {
-                    Text(verbatim: "\(call.chat.unreadCount)").font(.caption.bold().monospacedDigit())
+                if unreadCount > 0 {
+                    Text(verbatim: "\(unreadCount)").font(.caption.bold().monospacedDigit())
                         .foregroundStyle(ChirpTheme.onAccent).padding(.horizontal, 7).frame(minHeight: 22)
                         .background(ChirpTheme.accent, in: .capsule).fixedSize()
                 }
-                Image(systemName: "chevron.up").font(.subheadline.bold())
-                    .foregroundStyle(ChirpTheme.accent).frame(width: 24)
+                if !joining {
+                    ViewThatFits(in: .horizontal) {
+                        Label("返回通话", systemImage: "chevron.up")
+                            .labelStyle(.titleAndIcon).fixedSize()
+                        Image(systemName: "chevron.up").frame(width: 24)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ChirpTheme.accent)
+                } else {
+                    Image(systemName: "chevron.up").font(.subheadline.bold())
+                        .foregroundStyle(ChirpTheme.accent).frame(width: 24)
+                }
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: 44).contentShape(.capsule)
+            .frame(minHeight: 44)
+            .background(ChirpTheme.raised.opacity(joining ? 0 : 0.78), in: .capsule)
+            .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .messageAccessibilityLabel(call.entry.screen == .call ? "返回通话" : "返回入房进度")
-        .messageHelp(call.entry.screen == .call ? "返回通话" : "返回入房进度")
-        .messageAccessibilityValue(call.chat.unreadCount > 0
-            ? "\(title)，\(status)，\(call.chat.unreadCount) 条新消息" : "\(title)，\(status)")
-        .accessibilityIdentifier("return-to-call")
+        .messageAccessibilityLabel(joining ? "返回入房进度" : "返回通话")
+        .messageHelp(joining ? "返回入房进度" : "返回通话")
+        .messageAccessibilityValue(unreadCount > 0
+            ? "\(title)，\(status)，\(unreadCount) 条新消息" : "\(title)，\(status)")
+        .accessibilityIdentifier(joining ? "return-to-join" : "return-to-call")
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .accessibilityShowsLargeContentViewer {
             VStack {
                 Text(verbatim: title)
                 MessageText(status)
-                if call.chat.unreadCount > 0 { MessageText("\(call.chat.unreadCount) 条新消息") }
+                if unreadCount > 0 { MessageText("\(unreadCount) 条新消息") }
             }
         }
     }
-    #endif
 }
+#endif

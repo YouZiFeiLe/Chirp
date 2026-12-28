@@ -46,7 +46,15 @@ public sealed partial class MainPage
     private TextBox? composer;
     private TextBlock? bytesLine, recentHint;
     private Button? sendText, attach, latest, cancelUpload;
-    private StackPanel? emptyTranscript;
+    private Grid? emptyTranscript;
+    private bool NoticeOverChat => section == "stage" && stageColumns is { Wide: false, RightVisible: true } &&
+        NoticeCard.Visibility == Visibility.Visible;
+    private void FitChatPlaceholder()
+    {
+        // Only the decoration yields space. Never resize or scroll the message history.
+        if (emptyTranscript != null)
+            emptyTranscript.Margin = new Thickness(0, 0, 0, NoticeOverChat ? NoticeCard.ActualHeight + 16 : 0);
+    }
     private ListView? messages;
     private ScrollViewer? chatScroll;
     private long extentChanged, enteringSequence = -1;
@@ -62,19 +70,21 @@ public sealed partial class MainPage
         var list = messages = Identify(ListBoxView(T("本次房间聊天", "Room messages")), "ChatMessages");
         list.ItemTemplate = (DataTemplate)Application.Current.Resources["ChirpMessage"];
         list.ItemsSource = chat.Items;
-        var icon = Illustration(Gull.Mail, 124);
+        var icon = Illustration(Gull.Mail, 132);
         var prompt = Heading(T("聊点什么吧", "Start a conversation"), 17);
         var detail = Secondary(T("只显示本次入房后的消息。", "Only messages from this visit appear here."));
         prompt.TextAlignment = detail.TextAlignment = TextAlignment.Center;
-        var empty = emptyTranscript = Identify(Stack(icon, prompt, detail), "ChatEmpty");
+        var empty = Identify(Stack(icon, prompt, detail), "ChatEmpty");
+        empty.Spacing = 7;
+        icon.Margin = new Thickness(0, 0, 0, -6);
         empty.VerticalAlignment = VerticalAlignment.Center;
         empty.HorizontalAlignment = HorizontalAlignment.Center;
         empty.IsHitTestVisible = false;
         empty.MaxWidth = 258;
         empty.Margin = new Thickness(12, 0, 12, 0);
-        empty.Visibility = Visible(chat.Items.Count == 0);
-        var transcript = new Grid { Children = { list, empty } };
-        transcript.SizeChanged += (_, args) =>
+        var placeholder = emptyTranscript = new Grid { Children = { empty }, Visibility = Visible(chat.Items.Count == 0) };
+        var transcript = new Grid { Children = { list, placeholder } };
+        placeholder.SizeChanged += (_, args) =>
         {
             icon.Visibility = Visible(args.NewSize.Height >= 206);
             detail.Visibility = Visible(args.NewSize.Height >= 96);
@@ -97,7 +107,8 @@ public sealed partial class MainPage
         }), "ChatLatest");
         cancelUpload = Identify(Tool("\uE711", T("取消当前上传", "Cancel current upload"), () =>
             chat.ActiveUpload is { } row ? FileAction(row, "cancel") : Task.CompletedTask), "ChatCancelUpload");
-        var heading = Line(recentHint, Heading(T("聊天", "Chat"), 18));
+        var title = Heading(T("聊天", "Chat"), 19);
+        var heading = Line(recentHint, title);
         // Match the member toolbar even when both contextual actions are hidden.
         heading.MinHeight = 36;
         var tools = Row(latest, cancelUpload);
@@ -105,7 +116,8 @@ public sealed partial class MainPage
         var input = composer = new TextBox
         {
             Text = chat.Draft, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MaxHeight = 104,
-            PlaceholderText = T("发送消息", "Write a message"), MinHeight = 42, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+            PlaceholderText = T("发送消息", "Write a message"), MinHeight = 44, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
+            Style = Design("ChirpComposer")
         };
         Identify(input, "ChatComposer");
         AutomationProperties.SetName(input, T("房间消息", "Room message"));
@@ -154,19 +166,21 @@ public sealed partial class MainPage
             args.Handled = true;
             if (action == ChatKeyAction.Send) await Run(PostText);
         };
-        attach = new Button { Style = Design("ChirpTool"), Content = Glyph("\uE723", 19) };
+        attach = new Button { Style = Design("ChirpTool"), Content = Glyph("\uE723", 19),
+            VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 4) };
         Label(attach, T("添加附件", "Add attachment"));
         sendText = ActionButton(T("发送", "Send"), PostText, true, "\uE724");
-        sendText.MinHeight = 42;
-        sendText.CornerRadius = input.CornerRadius = new CornerRadius(8);
-        sendText.Padding = new Thickness(14, 6, 14, 6);
+        sendText.MinHeight = 44;
+        sendText.CornerRadius = new CornerRadius(14);
+        sendText.Padding = new Thickness(12, 6, 12, 6);
+        sendText.VerticalAlignment = VerticalAlignment.Bottom;
         Identify(attach, "ChooseAttachment");
         Identify(sendText, "SendMessage");
         bytesLine = Secondary("", 12);
         bytesLine.Margin = new Thickness(8, 0, 4, 4);
         var entry = Line(input, attach, sendText);
         entry.ColumnSpacing = 8;
-        entry.VerticalAlignment = VerticalAlignment.Center;
+        entry.VerticalAlignment = VerticalAlignment.Bottom;
         var editor = new Grid { Children = { entry } };
 
         var header = Line(heading, trailing: tools);
@@ -184,11 +198,17 @@ public sealed partial class MainPage
             var compactChat = shortWindow || height < 390 * scale;
             input.MaxHeight = Math.Max(20 * scale + 18, shortWindow ? 44 : compactChat ? 64 : 104);
             input.PlaceholderText = args.NewSize.Width < 265 * scale ? T("消息", "Message") : T("发送消息", "Write a message");
-            var side = compactChat ? 10 : 18;
-            page.Padding = new Thickness(side, 0, side, shortWindow ? 0 : 6);
-            editor.Padding = shortWindow ? new Thickness(10, 4, 10, 4) : new Thickness(side, 14, side, 14);
-            header.Padding = shortWindow ? default : new Thickness(0, 10, 0, 10);
-            heading.Visibility = Visible(!shortWindow);
+            var side = stageColumns.Wide ? 14 : 0;
+            page.Padding = new Thickness(side, 0, 0, 0);
+            var tight = height < 380;
+            editor.Padding = new Thickness(stageColumns.Wide ? 6 : 0, tight ? 4 : 10, 0,
+                !stageColumns.Wide ? 0 : tight ? 6 : 16);
+            var pad = tight ? 6 : 10;
+            header.Padding = stageColumns.Wide ? new Thickness(0, pad, 0, pad) : default;
+            title.Visibility = Visible(stageColumns.Wide);
+            heading.MinHeight = stageColumns.Wide ? 36 : 22;
+            heading.ColumnSpacing = stageColumns.Wide ? 10 : 0;
+            heading.Visibility = Visible(stageColumns.Wide || !shortWindow);
             UpdateComposer();
         };
         return (page, editor);
@@ -248,7 +268,8 @@ public sealed partial class MainPage
             messages.ContainerFromItem(chat.Items[^1]) is FrameworkElement { IsLoaded: true, ActualHeight: > 0 } last)
         {
             var y = last.TransformToVisual(messages).TransformPoint(new Windows.Foundation.Point()).Y;
-            if (y < messages.ActualHeight && y + last.ActualHeight > 0)
+            var bottom = messages.ActualHeight - (NoticeOverChat ? NoticeCard.ActualHeight + 16 : 0);
+            if (y < bottom && y + last.ActualHeight > 0)
             {
                 followLatest = true;
                 if (UnreadCount > 0)
@@ -472,14 +493,14 @@ public sealed partial class MainPage
             byline.TextTrimming = TextTrimming.CharacterEllipsis;
             var stamp = row.Status == ChatTimeline.Delivery.Failed ? Text(when, 12, "ChirpDanger") : Secondary(when, 12);
             var details = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { info, stamp } };
-            if (!row.Own) details.Children.Insert(0, PlatformBadge(snapshot["author"], compact: true));
+            if (!row.Own) details.Children.Insert(0, PlatformBadge(snapshot["author"], compact: true, subtle: true));
             var header = Line(byline, row.Own ? null : Portrait(snapshot["author"], 28), details);
             header.ColumnSpacing = 8;
             header.HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             message = Stack(header, bubble);
         }
         message.MaxWidth = 510;
-        message.Spacing = 4;
+        message.Spacing = 3;
         message.HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         message.Margin = new Thickness(row.Own ? 22 : 0, continuation ? 0 : 3, row.Own ? 0 : 22, 0);
         cell.Content = message;

@@ -43,7 +43,6 @@
     <string name="test_remaining">剩余 %1$s</string>
     <string name="clear_reminder_action">移除提醒</string>
     <string name="clear_saved_reminder_detail">移除后会保留本机身份，服务器上的设备授权也不受影响。你可以继续配对，稍后再从本机账号登录。</string>
-    <string name="post_quantum_encryption">基于后量子加密设计</string>
     <string name="sas_group">第 %1$d 组</string>
     <string name="copied_value">已复制%1$s</string>
     <string name="hide_keyboard">收起键盘</string>
@@ -82,7 +81,7 @@
     <string name="preview_after_download">下载并预览</string>
     <string name="save_after_download">下载并另存…</string>
     <string name="file_validating">正在检查文件…</string>
-    <string name="file_prepare_busy">请先等待上一次发送完成。</string>
+    <string name="file_queued">附件已排队，稍后自动发送。</string>
     <string name="call_open_mic">开麦</string>
     <string name="call_close_mic">闭麦</string>
     <string name="call_to_speaker">扬声器</string>
@@ -124,7 +123,6 @@
     <string name="approved_instructions">申请已通过，现在可以登录开始了。</string>
     <string name="attach">添加附件</string>
     <string name="attention">Chirp 提醒</string>
-    <string name="audio_activation_off">语音激活已关闭</string>
     <string name="audio_activation_open">检测到声音</string>
     <string name="audio_activation_wait">等待声音超过阈值</string>
     <string name="audio_actual_input">当前输入 · %1$s</string>
@@ -166,7 +164,6 @@
     <string name="ban_this_device">这是你正在使用的设备。封禁后你将退出登录，本机将永久失去此身份的登录权限。</string>
     <string name="keep_admin_device">服务器必须保留至少一台可用的管理员设备，否则会拒绝本次封禁。</string>
     <string name="banned">账号已封禁</string>
-    <string name="batch_exceeds_cache">所选文件超过房间缓存额度。请减少文件数量，或先另存重要文件再清理缓存。</string>
     <string name="before_submit">请通过可信渠道将申请编号和完整设备指纹交给管理员核对。</string>
     <string name="cache_auto_clear">离开房间后会自动清理临时文件</string>
     <string name="cache_clear">清理附件缓存</string>
@@ -218,13 +215,12 @@
     <string name="clock_retry">重新校准</string>
     <string name="clock_settings">打开日期和时间设置</string>
     <string name="clock_settings_help">请在系统设置的「日期和时间」中开启自动设置时间。</string>
-    <string name="clock_unavailable">暂时无法校准网络时间，请检查网络连接后重试。</string>
+    <string name="clock_unavailable">暂时无法校准网络时间，请检查网络后重试。</string>
     <string name="close">关闭</string>
     <string name="close_registration">关闭注册</string>
     <string name="collapse">收起</string>
-    <string name="compare_own">请亲自核对两台设备上的全部数字，有任何不同就取消。</string>
+    <string name="compare_own">请亲自逐位核对两台设备的数字，有不同就取消。</string>
     <string name="confirm_and_save">解锁并接收</string>
-    <string name="confirm_files">核对附件和接收设备</string>
     <string name="confirm_nickname">确认昵称</string>
     <string name="confirm_origin">请确认这是你要连接的服务器地址。</string>
     <string name="confirming">正在等待确认…</string>
@@ -295,22 +291,28 @@
     <string name="file_reserving">正在预留</string>
     <string name="file_selected">已选择文件</string>
     <string name="file_slow_audio">优先保障通话，附件已限速。</string>
-    <string name="file_unknown_size">发送前将检查文件大小</string>
     <string name="file_uploading">正在上传</string>
     <string name="file_verifying">正在校验文件</string>
-    <string name="files_changed">接收设备已变化，请重新选择文件。</string>
     <string name="fingerprint_prefix">指纹 %1$s</string>
     <string name="finish_request_first">请先取消当前申请，或等待入房完成，再切换房间。</string>
     <string name="first_message">还没有消息</string>
-    <string name="first_visit_help">可以注册新账号，也可以把已有账号带到这台设备。</string>
     <string name="fit_image">适合屏幕</string>
     <string name="blacklist">黑名单</string>
-    <string name="blacklist_description">%1$d 个账号 · %2$d 台设备已停用</string>
+    <plurals name="blacklist_description">
+        <item quantity="other">%1$d 个账号 · %2$s</item>
+    </plurals>
+    <plurals name="restricted_device_count">
+        <item quantity="other">%1$d 台设备已停用</item>
+    </plurals>
     <string name="blacklist_empty">黑名单为空</string>
     <string name="no_denials">目前没有被封禁的账号或停用的设备。</string>
     <string name="browse_rooms">去看看房间</string>
-    <string name="friend_count">%1$d 位好友 · %2$d 台设备</string>
-    <string name="friend_devices">%1$d 台设备 · 账号 %2$s</string>
+    <string name="inactive_friend_devices">%1$d/%2$d 已失效</string>
+    <string name="friend_verification_hint">私人备注按账号保存，新设备需单独核验。</string>
+    <string name="blacklist_source">名单由服务器提供。移除本机信任不会把对方加入黑名单。</string>
+    <plurals name="friend_count">
+        <item quantity="other">%1$d 位好友 · %2$s</item>
+    </plurals>
     <string name="site_nickname">昵称：%1$s</string>
     <string name="unknown_platform">其他设备</string>
     <string name="authorized">正常</string>
@@ -325,7 +327,9 @@
     <string name="seen_device">设备编号 %1$s</string>
     <string name="review_seen">查看所选设备（%1$d）</string>
     <string name="confirm_forget">确认遗忘（%1$d）</string>
-    <string name="released_bytes">预计释放 %1$d 字节</string>
+    <plurals name="released_bytes">
+        <item quantity="other">预计释放 %1$d 字节</item>
+    </plurals>
     <string name="forget_effect">将从加密同步库中删除所选记录。下次遇到这些设备时，将像初次见面一样重新信任。</string>
     <string name="forget_root">其中 %1$d 个账号将失去最后一条记录。同时遗忘这些账号的根摘要后，将无法检查其账号根是否变化。</string>
     <string name="root_lost">同时遗忘账号根</string>
@@ -405,6 +409,24 @@
     <string name="logout">退出登录</string>
     <string name="logout_confirm">退出登录会离开当前房间并清空本次聊天。下次打开需要重新登录。</string>
     <string name="logout_info">退出当前登录，本机账号会保留</string>
+    <string name="delete_account">删除账号</string>
+    <string name="delete_account_hint">永久删除本站账号，所有设备将失去访问权限</string>
+    <string name="delete_account_busy">请先完成或取消当前核验，再删除账号。</string>
+    <string name="delete_account_title">删除这个账号？</string>
+    <string name="delete_account_permanently">永久删除账号</string>
+    <string name="delete_account_unlock">验证身份后将永久删除当前站点账号，无法撤销。</string>
+    <string name="delete_account_effect">本站将删除你的账号资料、头像、设备登记、申请、同步数据和上传的附件。所有设备都会退出，其他站点的账号不受影响。</string>
+    <string name="delete_account_call">本次通话将结束，聊天和附件缓存会清空。需要的文件请先另存。</string>
+    <string name="delete_account_admin">站点必须保留至少一名可用管理员。</string>
+    <string name="delete_account_retention">为防止旧身份被重新使用，站点会保留账号编号、设备编号和公钥的摘要。</string>
+    <string name="delete_account_backup">删除成功后，请手动删除 .chirpkey、密码文件和云盘副本。其他设备上的本机数据、另存的文件和他人保存的副本仍会保留。</string>
+    <string name="delete_account_ack">我明白，即使有备份也无法恢复此账号。</string>
+    <string name="deleting_account">正在删除本站账号…</string>
+    <string name="account_deleted">账号已删除</string>
+    <string name="account_deleted_detail">本站账号和对应的本机身份已删除。</string>
+    <string name="account_deleted_cleanup_incomplete">本站账号已删除，但本机清理未完成。请检查本机账号数据。</string>
+    <string name="delete_account_uncertain">无法确认删除结果</string>
+    <string name="delete_account_uncertain_detail">连接中断或回执异常。本机身份已保留，自动登录已关闭。请保留备份，先向站点管理员核实账号状态。</string>
     <string name="logs_clear_failed">未能清除日志，请重试。</string>
     <string name="logs_cleared">本机日志已清除</string>
     <string name="logs_empty">暂无可导出的日志</string>
@@ -499,7 +521,7 @@
     <string name="no_password">无需密码</string>
     <string name="no_requests">没有待审申请</string>
     <string name="no_sample">暂时没有连接数据</string>
-    <string name="not_found_request">服务器未查到原申请</string>
+    <string name="not_found_request">未查到原申请</string>
     <string name="not_registered">当前列表中未找到相应证书。</string>
     <string name="not_shared">尚未发布</string>
     <string name="note_sync">对方账号的已核验设备共用一份私人备注。修改会在你的设备间加密同步。</string>
@@ -534,6 +556,9 @@
     <string name="pause_download">暂停下载</string>
     <string name="pause_new_files">维护中，暂停发送新附件。</string>
     <string name="paused_for_keys">等待房间重新就绪，期间暂停发送。</string>
+    <string name="pending_card_help">点右上角的详情，和管理员核对申请编号和设备指纹。通过后即可登录。</string>
+    <string name="pick_nickname">取个昵称</string>
+    <string name="collapse_details">收起详情</string>
     <string name="pending_instructions">可以把下面的信息发给管理员核对，通过后点登录即可。</string>
     <string name="pending_review">等待管理员审批</string>
     <string name="people_waiting">%1$d 人在房内 · %2$d 人排队</string>
@@ -557,8 +582,8 @@
     <string name="preset_applying">正在应用 %1$s</string>
     <string name="preset_changing">正在切换音频预设</string>
     <string name="preset_desc_echo">保留更多原始声音细节，仅防止扬声器回声。</string>
-    <string name="preset_desc_rnnoise">智能过滤键盘声、风扇声等环境噪音，人声更清晰。</string>
-    <string name="preset_desc_webrtc">轻度消除回声与环境杂音，适合安静环境，更省电。</string>
+    <string name="preset_desc_rnnoise">过滤键盘声、风扇声，让人声更清晰。</string>
+    <string name="preset_desc_webrtc">减少回声和杂音，适合安静环境，更省电。</string>
     <string name="preset_echo">原声模式（仅消回声）</string>
     <string name="preset_in_use">当前使用：%1$s</string>
     <string name="preset_rnnoise">强效降噪（推荐）</string>
@@ -572,6 +597,8 @@
     <string name="private_label">私人备注</string>
     <string name="profile_changes_lost">尚未保存的昵称和头像修改会丢失。</string>
     <string name="project_link">项目地址</string>
+    <string name="privacy_policy">隐私政策与联系方式</string>
+    <string name="privacy_policy_hint">在 GitHub 查看数据处理说明和反馈渠道</string>
     <string name="protected_call">通话已端到端加密。</string>
     <string name="pair_qr_saved">已保存，仅供本人使用。配对后请删除图片。</string>
     <string name="quality_excellent">极佳</string>
@@ -584,7 +611,6 @@
     <string name="read_recovery">读取恢复文件</string>
     <string name="receipt_limit">确认表示接收设备已收到并验证文件。</string>
     <string name="receipt_summary">已接收 %1$d / %2$d · 等待 %3$d · 跳过 %4$d</string>
-    <string name="recipient_list">查看接收设备</string>
     <string name="recover">恢复账号</string>
     <string name="recover_hint">通过备份文件找回已有账号</string>
     <string name="recovering_voice">正在恢复语音</string>
@@ -595,7 +621,7 @@
     <string name="refresh_required">请刷新后继续</string>
     <string name="refresh_review">请刷新已登记设备列表。</string>
     <string name="register">注册账号</string>
-    <string name="register_hint">创建新账号并保存恢复备份</string>
+    <string name="register_hint">填写昵称，生成加密备份</string>
     <string name="registered">已登记</string>
     <string name="registration_closed">注册已关闭</string>
     <string name="registration_disable_effect">新用户将无法提交注册申请，已有账号仍可申请恢复。</string>
@@ -656,7 +682,6 @@
     <string name="room_create_help">新房间没有密码，创建后立即可见。</string>
     <string name="room_description">房间说明</string>
     <string name="room_details">房间详情</string>
-    <string name="room_directory_info">昵称和头像由服务器提供。请核对安全码确认身份。</string>
     <string name="room_full">已满 10 人</string>
     <string name="room_id">房间编号</string>
     <string name="room_members">房间成员</string>
@@ -670,18 +695,17 @@
     <string name="rooms_empty_member">管理员创建房间后，这里会自动更新。</string>
     <string name="rooms_tab">房间</string>
     <string name="root_pin">服务器根指纹</string>
-    <string name="root_value_help">逐字符核对原始链接中 root= 后的完整内容，注意大小写。</string>
+    <string name="root_value_help">逐字符核对原链接中 root= 后的内容，区分大小写。</string>
     <string name="key_round">第 %1$d 轮</string>
     <string name="key_seconds">%1$d 秒</string>
     <string name="next_rotation">下次自动换钥</string>
     <string name="save">保存</string>
     <string name="save_as">另存为…</string>
-    <string name="save_candidate">解锁后请停留在这里，等待另一台设备授权并交付身份。</string>
+    <string name="save_candidate">解锁后请留在此页，等待另一台设备授权并交付身份。</string>
     <string name="save_copy_privacy">另存的副本不受房间加密保护，离房后仍会保留。</string>
     <string name="save_description">保存说明</string>
     <string name="save_qr">保存二维码为 PNG</string>
     <string name="saved_copy">已另存副本，离房后仍会保留。</string>
-    <string name="saved_identity">本机已保存</string>
     <string name="saving">正在保存…</string>
     <string name="scan_camera_adjust">仍在扫描。请调整距离，让完整的 Chirp 二维码和四周留白都在框内。</string>
     <string name="scan_camera_hint">请对准一个二维码</string>
@@ -729,7 +753,6 @@
         <item quantity="other">%1$d 台设备</item>
     </plurals>
     <string name="site_id">服务器编号</string>
-    <string name="solo_files">目前没有其他接收设备。成员加入后，请重新选择文件并核对接收范围。</string>
     <string name="solo_note">目前只有你在房内。之后加入的成员不会收到此前的消息。</string>
     <string name="stage_first">请解锁以便先在本机保存身份，再提交申请。收到处理结果前请保留此应用。</string>
     <string name="stop_upload">取消上传</string>
@@ -957,7 +980,7 @@
         <item>CHAT_FAILED=消息发送结果不确定，请先核对房间再决定是否重发。</item>
         <item>CHAT_SEND_FAILED=消息发送结果不确定，请先核对房间再决定是否重发。</item>
         <item>INVALID_CHAT_TEXT=消息太长或包含不支持的字符，请精简后再发。</item>
-        <item>RECIPIENTS_CHANGED=房间成员已变动，请重新确认后再发。</item>
+        <item>RECIPIENTS_CHANGED=房间成员已变动，请复核草稿或重新选择附件。</item>
         <item>ATTACHMENT_BUSY=已有文件正在传输，请稍候。</item>
         <item>ATTACHMENT_LIMIT=一次最多可以选择 16 个文件。</item>
         <item>ATTACHMENT_CACHE_CLEAR_FAILED=未能更新附件缓存，请检查剩余存储空间。</item>
@@ -980,6 +1003,8 @@
         <item>ATTACHMENT_TOO_LARGE=每个文件最大为 100 MiB。</item>
         <item>SETTINGS_FAILED=无法读取或保存这项偏好。</item>
         <item>BROWSER_MISSING=没有可用的浏览器打开此链接。</item>
+        <item>ACCOUNT_DELETION_UNAVAILABLE=当前站点暂不支持删除账号。请联系站点管理员。</item>
+        <item>LAST_ADMIN=无法删除最后一名可用管理员的账号。请先安排另一名管理员。</item>
         <item>AUDIO_ROUND_EXHAUSTED=当前语音时段已满，请稍等几秒后重新开麦。</item>
         <item>TRUST_SYNC_INVALID=无法读取好友同步记录，请重新登录再试。</item>
         <item>SECURE_LOCK_REQUIRED=请先在系统设置中开启锁屏密码、图案或 PIN 码后再试。</item>
@@ -1019,7 +1044,7 @@
     <string name="discard_application">取消申请</string>
     <string name="keep_application">保留申请</string>
     <string name="registration_approved_title">注册已通过</string>
-    <string name="registration_approved_detail">点下方按钮登录即可开始使用。</string>
+    <string name="registration_approved_detail">请保留本机身份，校时正常后在申请卡片上点「激活并登录」。</string>
     <string name="registration_rejected_title">注册未通过</string>
     <string name="registration_rejected_detail">可以在账号列表中点击「取消申请」清除记录。</string>
     <string name="registration_pending_title">正在等待审批</string>
@@ -1027,10 +1052,11 @@
     <string name="registration_submitted_title">申请已提交</string>
     <string name="registration_submitted_detail">请等管理员通过，审批后就能登录使用。</string>
     <string name="application_receipt_title">申请回执</string>
-    <string name="recovery_approved_detail">恢复申请已通过，请登录。</string>
+    <string name="recovery_approved_detail">恢复申请已通过。校时正常后可从申请卡片登录。</string>
     <string name="recovery_rejected_detail">恢复申请已被拒绝。请在账号列表中点按「取消申请」移除本机记录。</string>
     <string name="ok">知道了</string>
-    <string name="later">稍后</string>
+    <string name="sign_in_later">稍后登录</string>
+    <string name="replaced_device_fingerprint">将被替换的设备指纹</string>
     <string name="application_not_received_title">申请未送达</string>
     <string name="discard_registration_title">取消注册申请？</string>
     <string name="discard_recovery_title">取消恢复申请？</string>

@@ -66,12 +66,10 @@ import Observation
         return failure
     }
     private(set) var busy = false
-    #if os(macOS)
     enum AccountDeletionNotice { case deleted, localCleanupIncomplete, uncertain }
     var accountDeletionNotice: AccountDeletionNotice?
     @ObservationIgnored private var deletingOn: APIClient?
     @ObservationIgnored private var deletionStreamFailure: ClientFailure?
-    #endif
     // Only the untouched link loaded at process launch can resume automatically.
     // Editing, scanning or opening a URL always requires an explicit connection.
     private var mayResume = true
@@ -864,14 +862,12 @@ import Observation
 
     private func ended(_ connection: APIClient, error: any Error) {
         guard api === connection, !Task.isCancelled else { return }
-        #if os(macOS)
         // Deletion closes /events as part of the commit. Leave its HTTP/2
         // sibling alive long enough to receive the final response.
         if deletingOn === connection {
             deletionStreamFailure = .capture(error)
             return
         }
-        #endif
         #if os(iOS)
         let expired = (error as? ClientFailure) == ClientFailure(.authorizationStale) && !authorizationCurrent
         if signedIn, let device, let previous = connection.loginContinuity, expired || Self.transportInterrupted(error) {
@@ -1557,7 +1553,6 @@ import Observation
         }) { try $0.forget(preview, protected: self.protectedDevices) }
     }
 
-    #if os(macOS)
     func deleteAccount(_ own: TrustedDevice, on connection: APIClient) async throws {
         func checkSession() throws {
             try current(connection)
@@ -1608,7 +1603,6 @@ import Observation
             accountDeletionNotice = .localCleanupIncomplete
         }
     }
-    #endif
 
     func logout() async {
         // Retire the local session first. A simultaneous stream failure or

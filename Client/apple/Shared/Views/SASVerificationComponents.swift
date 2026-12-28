@@ -6,6 +6,14 @@ struct SASDecimalGroups: View {
     var roomStyle = false
     @ScaledMetric(relativeTo: .title) private var digitSize: CGFloat = 28
 
+    private var codeSize: CGFloat {
+        #if os(iOS)
+        roomStyle ? digitSize * 0.94 : digitSize
+        #else
+        roomStyle ? digitSize * 1.1 : digitSize
+        #endif
+    }
+
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: roomStyle ? 12 : 8) { groups(inRow: true) }
@@ -22,7 +30,7 @@ struct SASDecimalGroups: View {
                     .font(roomStyle ? .callout.weight(.medium) : .caption)
                     .foregroundStyle(ChirpTheme.secondary)
                 Text(verbatim: value)
-                    .font(.system(size: roomStyle ? digitSize * 1.1 : digitSize, weight: .semibold, design: .monospaced))
+                    .font(.system(size: codeSize, weight: .semibold, design: .monospaced))
                     .foregroundStyle(roomStyle ? ChirpTheme.teal.ink : ChirpTheme.accent).textSelection(.enabled)
                     .lineLimit(1).minimumScaleFactor(0.65)
                     // Stack the groups before reducing the size of a security code.
@@ -40,6 +48,25 @@ struct SASDecimalGroups: View {
             .accessibilityElement(children: .ignore)
             .messageAccessibilityLabel("第 \(index + 1) 组安全码")
             .accessibilityValue(Text(verbatim: value.map(String.init).joined(separator: " ")))
+        }
+    }
+}
+
+extension DevicePairingSession.Phase {
+    func roomTitle(incoming: Bool) -> LocalizedMessage {
+        switch self {
+        case .waiting: incoming ? "正在连接对方设备" : "等待对方接受邀请"
+        case .comparing: "核对三组安全码"
+        case .confirming: "等待对方确认"
+        case .finalizing, .finished: "正在保存核验结果"
+        case .cancelled: "核验已取消，可重新发起"
+        }
+    }
+
+    var canCancelRoomVerification: Bool {
+        switch self {
+        case .waiting, .comparing, .confirming: true
+        case .finalizing, .finished, .cancelled: false
         }
     }
 }
@@ -70,15 +97,6 @@ private struct MacVerificationSheetSize: NSViewRepresentable {
     }
 }
 
-extension DevicePairingSession.Phase {
-    var canCancelRoomVerification: Bool {
-        switch self {
-        case .waiting, .comparing, .confirming: true
-        case .finalizing, .finished, .cancelled: false
-        }
-    }
-}
-
 struct MacRoomVerification: View {
     let phase: DevicePairingSession.Phase
     let incoming: Bool
@@ -96,15 +114,7 @@ struct MacRoomVerification: View {
     let cancel: () -> Void
     @Environment(\.locale) private var locale
 
-    private var title: LocalizedMessage {
-        switch phase {
-        case .waiting: incoming ? "正在连接对方设备" : "等待对方接受邀请"
-        case .comparing: "核对三组安全码"
-        case .confirming: "等待对方确认"
-        case .finalizing, .finished: "正在保存核验结果"
-        case .cancelled: "核验已取消，可重新发起"
-        }
-    }
+    private var title: LocalizedMessage { phase.roomTitle(incoming: incoming) }
 
     var body: some View {
         VStack(spacing: 0) {

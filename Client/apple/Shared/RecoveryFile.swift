@@ -3,6 +3,8 @@ import Darwin
 import Foundation
 
 enum RecoveryFile {
+    private static let byteLimit = 4096
+
     static func filename(nickname: String, now: Date = .now, timeZone: TimeZone = .current) -> String {
         let unsafe = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
         let cleaned = nickname.components(separatedBy: unsafe).joined(separator: "_")
@@ -21,13 +23,13 @@ enum RecoveryFile {
         return "\(name.isEmpty ? "Chirp" : name)_\(ClientVersion.platform)_\(date.string(from: now)).chirpkey"
     }
 
-    static func read(_ url: URL, limit: Int = 4096) throws -> Data {
+    static func read(_ url: URL) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= limit else { throw MLSError.invalid }
+        guard info.isRegularFile == true, let size = info.fileSize, (1...byteLimit).contains(size) else { throw MLSError.invalid }
         let f = try FileHandle(forReadingFrom: url); defer { try? f.close() }
-        guard let data = try f.read(upToCount: limit + 1), data.count == size else { throw MLSError.invalid }
+        guard let data = try f.read(upToCount: byteLimit + 1), data.count == size else { throw MLSError.invalid }
         return data
     }
     @concurrent static func unlock(_ core: MLSClient, _ file: Data, _ password: Data) async throws -> AccountMaterial {
@@ -138,7 +140,7 @@ extension RecoveryFile {
         var password = generatePassword()
         defer { password.resetBytes(in: password.indices) }
         var draft = try await Enrollment.register(core, name: nickname, password: password)
-        guard let bytes = draft.backup, (1...4096).contains(bytes.count)
+        guard let bytes = draft.backup, (1...byteLimit).contains(bytes.count)
         else { throw ClientFailure(.backupConfirmationFailed) }
         for copy in 1...1000 {
             try Task.checkCancellation()

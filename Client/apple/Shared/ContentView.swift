@@ -18,6 +18,14 @@ struct ContentView: View {
     @State private var search = ""
     #endif
 
+    #if os(iOS)
+    private var welcomeStatus: LocalizedStringKey {
+        if app.checkingOnWake { return "正在检查登录状态…" }
+        if app.reconnecting { return "正在恢复连接…" }
+        return app.savedLogin == nil ? "正在连接服务器…" : "正在自动登录…"
+    }
+    #endif
+
     var body: some View {
         Group {
             #if os(iOS)
@@ -28,9 +36,12 @@ struct ContentView: View {
                         .accessibilityHidden(app.checkingOnWake)
                 } else if !app.reconnecting && !app.resumingLaunch {
                     LoginView(app: app).sessionNotice(app)
+                        // A receipt can arrive behind the Face ID sheet. Keep the covered
+                        // content out of accessibility navigation until the scene returns.
+                        .accessibilityHidden(phase != .active)
                 }
                 if app.checkingOnWake || app.reconnecting || app.resumingLaunch {
-                    PhoneWelcomeView { app.signInManually() }
+                    PhoneWelcomeView(status: welcomeStatus) { app.signInManually() }
                 }
             }
             .onChange(of: app.signedIn || app.reconnecting) { _, hasSession in
@@ -47,8 +58,8 @@ struct ContentView: View {
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 500)
         .macWindowSurface()
-        .accountDeletionFeedback(app)
         #endif
+        .accountDeletionFeedback(app)
         .environment(app)
         .background(ChirpTheme.canvas)
         .alert("核验邀请", isPresented: Binding(get: { app.busyInvitation != nil }, set: {
@@ -167,6 +178,7 @@ struct PhoneWelcomeArtwork: View {
 }
 
 struct PhoneWelcomeView: View {
+    var status: LocalizedStringKey = "正在恢复连接…"
     let signInManually: () -> Void
     @Environment(\.scenePhase) private var phase
     @State private var showOptions = false
@@ -176,7 +188,10 @@ struct PhoneWelcomeView: View {
             .overlay(alignment: .bottom) {
                 if showOptions && phase == .active {
                     VStack(spacing: 18) {
-                        ProgressView().tint(ChirpTheme.accent).accessibilityHidden(true)
+                        HStack(spacing: 10) {
+                            ProgressView().tint(ChirpTheme.accent).accessibilityHidden(true)
+                            Text(status).font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                        }
                         Button("手动登录", action: signInManually)
                             .buttonStyle(.glass)
                             .controlSize(.large)
@@ -203,14 +218,21 @@ struct PhoneWelcomeView: View {
 // Keep feedback inside the selected tab so it never covers the tab bar or the call shortcut.
 extension View {
     func sessionNotice(_ app: ApplicationSession, visible: Bool = true) -> some View {
-        safeAreaInset(edge: .top, spacing: 0) {
+        // Keep a maintenance banner outside the navigation bar's drawing
+        // area. A top inset on the entire stack can cover the Back button.
+        VStack(spacing: 0) {
             if visible, let deadline = app.maintenance?.deadline {
                 MaintenanceNotice(deadline: deadline)
             }
+            self
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if visible, let failure = app.bannerFailure, !app.showingPairing {
-                PhoneFailureTray(failure: failure) { app.failure = nil }
+                let denied = !app.signedIn && !app.reconnecting && app.api == nil &&
+                    failure.code == ClientErrorCode.denied.rawValue
+                PhoneFailureTray(failure: failure, explanation: denied ? "请求被拒绝，请联系管理员确认访问权限。" : nil) {
+                    app.failure = nil
+                }
             }
         }
     }
@@ -299,6 +321,7 @@ struct MaintenanceNotice: View {
     }
 }
 
+#if os(macOS)
 private struct RoomSwitchConfirmation: ViewModifier {
     @Environment(\.locale) private var locale
     @Binding var request: RoomSwitchRequest?
@@ -314,6 +337,7 @@ private struct RoomSwitchConfirmation: ViewModifier {
         }
     }
 }
+#endif
 
 private struct SignedInView: View {
     let app: ApplicationSession
@@ -326,6 +350,8 @@ private struct SignedInView: View {
     @State private var roomSwitch = RoomSwitchPreview()
     #if os(iOS)
     @Binding var search: String
+    @State private var searchingRooms = false
+    @State private var openRoomCreation = false
     @Binding var selection: PhoneDestination
     @Binding var roomPath: [String]
     private var matches: [LobbyRoom] { LobbyRoom.matching(search, in: app.rooms) }
@@ -377,7 +403,16 @@ private struct SignedInView: View {
                 abandonSwitchPreview()
             }
             #else
-            .modifier(RoomSwitchConfirmation(request: $roomSwitch.confirmation, confirm: confirmSwitch))
+            .sheet(item: $roomSwitch.confirmation) { choice in
+                PhoneRoomSwitchReview(choice: choice, source: app.rooms.first { $0.id == choice.source.roomID },
+                                      cancel: roomSwitch.cancel) {
+                    // A change to the admission or the destination can dismiss the sheet.
+                    guard let current = roomSwitch.confirmation,
+                          current.source == choice.source, current.target.id == choice.target.id else { return }
+                    roomSwitch.cancel()
+                    confirmSwitch(current)
+                }
+            }
             .onChange(of: app.call?.chat.admission, initial: true) { _, admission in
                 let id = admission?.roomID
                 roomSwitch.cancel()
@@ -451,6 +486,7 @@ private struct SignedInView: View {
                 .id(id).navigationTitle("语音房间")
             #else
             PhoneRoomPreview(room: room, progress: progress(for: id), inAnotherRoom: elsewhere, canSwitch: elsewhere && callID != nil,
+                             pendingElsewhere: elsewhere && app.roomJoin != nil && app.call == nil,
                              maintenance: app.maintenance?.active == true,
                              busy: app.busy, failure: $passwordFailure) { requestJoin(room, password: $0) }.id(id)
             #endif
@@ -462,7 +498,7 @@ private struct SignedInView: View {
     @ViewBuilder private var administration: some View {
         if app.isAdmin, let api = app.api {
             #if os(iOS)
-            NativeAdminView(api: api, app: app, showsNotices: selection == .admin)
+            NativeAdminView(api: api, app: app, showsNotices: selection == .admin, openRoomCreation: $openRoomCreation)
             #else
             NativeAdminView(api: api, app: app)
             #endif
@@ -712,8 +748,8 @@ private struct SignedInView: View {
             Tab("房间", systemImage: "waveform", value: .rooms) {
                 NavigationStack(path: $roomPath) {
                     directory
-                        .navigationTitle("房间").navigationBarTitleDisplayMode(.inline)
-                        .navigationSubtitle(Text(verbatim: app.api?.site.authority ?? ""))
+                        .navigationTitle("房间")
+                        .toolbar(.hidden, for: .navigationBar)
                         .navigationDestination(for: String.self, destination: roomDestination)
                 }
                 .sessionNotice(app, visible: selection == .rooms)
@@ -739,24 +775,49 @@ private struct SignedInView: View {
             if let call = app.call {
                 ReturnToCall(call: call, app: app, title: activeTitle, action: returnToCall)
             } else if app.roomJoin != nil {
-                Button(action: returnToCall) {
-                    Label("返回入房进度", systemImage: "arrow.uturn.backward")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(.capsule)
-                }
+                PhoneRoomShortcut(title: activeTitle, state: .connecting("返回入房进度"), action: returnToCall)
             }
         }
-        .environment(\.phoneActiveCall, app.call)
     }
 
     private var directory: some View {
-        PhoneRoomDirectory(rooms: matches, activeID: callID, search: search)
-            .overlay {
-                if matches.isEmpty {
-                    PhoneRoomEmptyState(search: $search, hasRooms: !app.rooms.isEmpty,
-                                        isAdmin: app.isAdmin) { selection = .admin }
+        VStack(spacing: 0) {
+            Group {
+                if searchingRooms {
+                    PhoneDirectorySearch(prompt: "搜索房间、说明或成员", text: $search, identifier: "rooms") {
+                        search = ""
+                        searchingRooms = false
+                    }
+                } else {
+                    PhoneTabHeading("房间", server: app.api?.site.authority) {
+                        if !app.rooms.isEmpty {
+                            HStack(spacing: 14) {
+                                MessageText("共 \(app.rooms.count) 间")
+                                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                                    .foregroundStyle(ChirpTheme.secondary).fixedSize()
+                                Button("搜索房间", systemImage: "magnifyingglass") { searchingRooms = true }
+                                    .buttonStyle(ChirpGlassCircleStyle(side: 44))
+                                    .accessibilityIdentifier("rooms-search")
+                            }
+                        }
+                    }
                 }
             }
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 6)
+            if matches.isEmpty {
+                PhoneRoomEmptyState(search: $search, hasRooms: !app.rooms.isEmpty,
+                                    isAdmin: app.isAdmin) {
+                    openRoomCreation = true
+                    selection = .admin
+                }
+            } else {
+                PhoneRoomDirectory(rooms: matches, activeCall: callID == nil ? nil : app.call, search: search)
+            }
+        }
+        .background(ChirpTheme.canvas.ignoresSafeArea())
+        .onChange(of: selection) {
+            if selection != .rooms { search = ""; searchingRooms = false }
+        }
     }
     #endif
 

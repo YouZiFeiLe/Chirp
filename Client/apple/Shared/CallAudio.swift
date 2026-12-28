@@ -54,7 +54,8 @@ struct CallAudioSnapshot: Equatable, Sendable {
 }
 
 enum CallAudioSystemEvent: Equatable, Sendable {
-    case routeChanged, interrupted, takenOverByAnotherApp, systemSleep, resumeRecommended, resumeDeclined, servicesReset
+    case routeChanged, interrupted, mixedInputInterrupted, takenOverByAnotherApp, systemSleep
+    case resumeRecommended, resumeDeclined, servicesReset
 }
 
 enum CallAudioInterruption {
@@ -141,7 +142,17 @@ final class CallAudioController: ObservableObject {
 
     @Published private(set) var devices = CallAudioSnapshot()
     /// The picker follows the actual route, including changes made by iOS.
-    var output: CallAudioOutput { devices.route.output }
+    var output: CallAudioOutput {
+        #if os(iOS)
+        if devices.route == .unknown { return preferredOutput }
+        #endif
+        return devices.route.output
+    }
+    #if os(iOS)
+    private static let outputKey = "audio-output-preference"
+    private var preferredOutput: CallAudioOutput
+    private var needsInitialOutput = true
+    #endif
     @Published private(set) var testPhase: TestPhase = .idle
     @Published private(set) var isChangingDevice = false
     @Published private(set) var error: ClientFailure?
@@ -170,6 +181,8 @@ final class CallAudioController: ObservableObject {
         inputPercent = Self.savedVolume(Self.inputKey, in: defaults)
         playbackPercent = Self.savedVolume(Self.playbackKey, in: defaults)
         voiceActivation.control.setInputPercent(inputPercent)
+        #elseif os(iOS)
+        preferredOutput = defaults.string(forKey: Self.outputKey).flatMap(CallAudioOutput.init(rawValue:)) ?? .speaker
         #endif
         hardware?.setVoiceActivation(voiceActivation.control)
         hardware?.onEvent = { [weak self] event in
@@ -183,7 +196,7 @@ final class CallAudioController: ObservableObject {
             case let .failed(failure): error = failure; _ = cancelTest()
             case let .system(event):
                 switch event {
-                case .interrupted, .takenOverByAnotherApp, .systemSleep, .servicesReset: _ = cancelTest()
+                case .interrupted, .mixedInputInterrupted, .takenOverByAnotherApp, .systemSleep, .servicesReset: _ = cancelTest()
                 default: break
                 }
                 onSystemEvent?(event)
@@ -196,8 +209,29 @@ final class CallAudioController: ObservableObject {
     /// Keeps the system's input and output routes available while the picker is visible.
     func acquireSettingsSession() async throws -> () -> Void {
         guard let hardware else { throw ClientFailure(.audioControlUnavailable) }
-        return try await hardware.acquireSettingsSession()
+        let release = try await hardware.acquireSettingsSession()
+        #if os(iOS)
+        await applyInitialOutput()
+        #endif
+        return release
     }
+
+    #if os(iOS)
+    /// Apply the built-in preference once. Connecting headphones or using the
+    /// system route picker later must not switch the call back to the speaker.
+    private func applyInitialOutput() async {
+        guard needsInitialOutput, preferredOutput != .system, let hardware else { return }
+        await hardware.refresh()
+        guard needsInitialOutput else { return }
+        needsInitialOutput = false
+        guard devices.route == .speaker || devices.route == .receiver || devices.route == .unknown,
+              devices.route.output != preferredOutput,
+              preferredOutput != .receiver || devices.supportsReceiver else { return }
+        // Keep the current route if the preference can't be applied. change()
+        // reports the failure without blocking room entry.
+        try? await change { [preferredOutput] in try await $0.preferOutput(preferredOutput) }
+    }
+    #endif
 
     private func change(_ operation: StaticString = #function, _ action: @escaping @MainActor (any CallAudioHardware) async throws -> Void) async throws {
         guard let hardware else { throw ClientFailure(.audioControlUnavailable) }
@@ -219,12 +253,20 @@ final class CallAudioController: ObservableObject {
     func selectOutput(_ id: String) async throws { try await change { try await $0.selectOutput(id) } }
     func preferOutput(_ output: CallAudioOutput) async throws {
         try await change { try await $0.preferOutput(output) }
+        #if os(iOS)
+        needsInitialOutput = false
+        preferredOutput = output
+        defaults.set(output.rawValue, forKey: Self.outputKey)
+        #endif
     }
     func prepareForCall() async throws {
         await cancelTest()?.value
         if testPhase == .playing { await cancelTest()?.value }
         if cleanupFailed { throw error ?? ClientFailure(.microphoneTestFailed) }
         guard !hasPendingWork else { throw ClientFailure(.audioControlBusy) }
+        #if os(iOS)
+        await applyInitialOutput()
+        #endif
     }
 
     func startTest(preset: AudioPreset, owner: UUID? = nil) async throws {

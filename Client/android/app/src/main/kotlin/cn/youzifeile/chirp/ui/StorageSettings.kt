@@ -64,7 +64,7 @@ internal fun StorageSettingsForm(
     SettingsPage(stringResource(R.string.storage_cache), back) {
         SettingsCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                SettingsGullIcon(SettingsGullPose.Folder, size = 44.dp)
+                GullIllustration(GullPose.Folder, size = 74.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(stringResource(R.string.cache_size), style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurfaceVariant)

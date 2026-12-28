@@ -6,7 +6,7 @@ import Testing
 @testable import ChirpCore
 #else
 @testable import Chirp
-import LiveKit
+@testable import LiveKit
 #if os(iOS)
 import SwiftUI
 #endif
@@ -111,8 +111,12 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     var isTestPlaying = false
     var recording = false
     var failStop = false
-    private var devices = CallAudioSnapshot()
+    private var devices: CallAudioSnapshot
     private(set) var recordingPreset: AudioPreset?
+
+    init(devices: CallAudioSnapshot = CallAudioSnapshot()) {
+        self.devices = devices
+    }
 
     func acquireSettingsSession() async throws -> () -> Void { {} }
     func setVoiceActivation(_ control: VoiceActivationControl) {}
@@ -179,13 +183,132 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
 }
 
 #if os(iOS) && !SWIFT_PACKAGE
+@MainActor struct InitialAudioOutputTests {
+    @Test func speakerIsTheDefaultAndExplicitChoicesSurviveRelaunch() async throws {
+        let domain = "audio-test-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let phone = TestAudioHardware(devices: .init(route: .receiver, supportsReceiver: true))
+        let audio = CallAudioController(hardware: phone, defaults: defaults)
+        #expect(audio.output == .speaker)
+        try await audio.prepareForCall()
+        #expect(audio.devices.route == .speaker && !phone.recording)
+
+        try await audio.preferOutput(.receiver)
+        let next = TestAudioHardware(devices: .init(route: .speaker, supportsReceiver: true))
+        let restored = CallAudioController(hardware: next, defaults: defaults)
+        let release = try await restored.acquireSettingsSession()
+        defer { release() }
+        #expect(restored.devices.route == .receiver && !next.recording)
+
+        try await restored.preferOutput(.system)
+        let following = CallAudioController(hardware: phone, defaults: defaults)
+        try await following.prepareForCall()
+        await following.refresh()
+        #expect(following.devices.route == .receiver)
+    }
+
+    @Test(arguments: [CallAudioRoute.wired, .bluetooth, .usb, .airPlay, .other])
+    func firstCallKeepsExternalAudio(route: CallAudioRoute) async throws {
+        let domain = "audio-test-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let hardware = TestAudioHardware(devices: .init(route: route, supportsReceiver: true))
+        let audio = CallAudioController(hardware: hardware, defaults: defaults)
+        try await audio.prepareForCall()
+        #expect(audio.devices.route == route && audio.output == .system)
+    }
+}
+
 @Test func systemDeactivationDistinguishesCompetingAudioFromADeviceChange() {
-    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .default, otherAudioHasPriority: false) == .takenOverByAnotherApp)
-    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: nil, otherAudioHasPriority: true) == .takenOverByAnotherApp)
-    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .routeDisconnected, otherAudioHasPriority: true) == .interrupted)
-    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: .builtInMicMuted, otherAudioHasPriority: true) == .interrupted)
-    #expect(CallAudioSystemEvent(deactivationSource: .system, reason: nil, otherAudioHasPriority: false) == .interrupted)
-    #expect(CallAudioSystemEvent(deactivationSource: .app, reason: nil, otherAudioHasPriority: true) == nil)
+    func event(_ reason: AVAudioSession.InterruptionReason?, source: AVAudioSession.DeactivationSource = .system,
+               category: AVAudioSession.Category = .playAndRecord,
+               playing: Bool = false, inputAvailable: Bool = true,
+               options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]) -> CallAudioSystemEvent? {
+        CallAudioSystemEvent(deactivationSource: source, reason: reason, category: category, options: options,
+                             otherAudioPlaying: playing, inputAvailable: inputAvailable)
+    }
+    #expect(event(.default) == .mixedInputInterrupted)
+    #expect(event(.default, playing: true) == .interrupted)
+    #expect(event(.default, playing: true, inputAvailable: false) == .mixedInputInterrupted)
+    #expect(event(.default, category: .playback) == .interrupted)
+    #expect(event(.default, options: []) == .interrupted)
+    #expect(event(.routeDisconnected, inputAvailable: false) == .interrupted)
+    #expect(event(.builtInMicMuted) == .interrupted)
+    #expect(event(nil) == .interrupted)
+    #expect(event(.default, source: .app) == nil)
+}
+
+@Test @MainActor func playbackHintsAndCameraInterruptionsDoNotSignalMicrophoneTakeover() {
+    let hardware = LiveKitAudioHardware()
+    var events = [CallAudioSystemEvent]()
+    hardware.onEvent = { if case .system(let event) = $0 { events.append(event) } }
+    let center = NotificationCenter.default
+    center.post(name: AVAudioSession.silenceSecondaryAudioHintNotification, object: AVAudioSession.sharedInstance(),
+                userInfo: [AVAudioSessionSilenceSecondaryAudioHintTypeKey: AVAudioSession.SilenceSecondaryAudioHintType.begin.rawValue])
+    func interrupt(_ reason: AVCaptureSession.InterruptionReason) {
+        center.post(name: AVCaptureSession.wasInterruptedNotification, object: nil,
+                    userInfo: [AVCaptureSessionInterruptionReasonKey: reason.rawValue])
+    }
+    interrupt(.videoDeviceInUseByAnotherClient)
+    #expect(events.isEmpty)
+    interrupt(.audioDeviceInUseByAnotherClient)
+    #expect(events == [.takenOverByAnotherApp])
+}
+
+@Test func roomAudioMixesAcrossCapturePresetsMuteAndRouteChanges() {
+    var state = AudioSessionEngineObserver.State()
+    let room = UUID(), engine = UUID()
+    state.sessionRequirements[room] = .chirpRoomPlayback
+    let listener = AudioSessionEngineObserver.selectConfiguration(state: state)
+    #expect(listener.category == .playback && listener.categoryOptions.contains(.mixWithOthers))
+    #expect(!state.isRecordingEnabled)
+    for platform in [true, false] {
+        state.isPlatformVoiceProcessingExpected = platform
+        for speaker in [true, false] {
+            state.chirpSpeakerOutputOverride = speaker
+            state.sessionRequirements[engine] = .playbackAndRecording
+            let live = AudioSessionEngineObserver.selectConfiguration(state: state)
+            #expect(live.category == .playAndRecord && live.categoryOptions.contains(.mixWithOthers))
+            #expect(live.categoryOptions.contains(.defaultToSpeaker) == speaker)
+            #expect(live.categoryOptions.contains(.allowBluetoothHFP) && !live.categoryOptions.contains(.duckOthers))
+            #expect(live.mode == (platform ? (speaker ? .videoChat : .voiceChat) : .default))
+            state.hasRecorded = true
+            state.sessionRequirements[engine] = .playbackOnly
+            #expect(AudioSessionEngineObserver.selectConfiguration(state: state) == live)
+        }
+    }
+    state.sessionRequirements[room] = nil
+    #expect(!AudioSessionEngineObserver.selectConfiguration(state: state).categoryOptions.contains(.mixWithOthers))
+}
+
+@Test func microphoneReplayUsesMediaVolumeOnlyAfterCaptureStops() {
+    var state = AudioSessionEngineObserver.State()
+    let settings = UUID(), engine = UUID(), replay = UUID(), room = UUID()
+    state.sessionRequirements[settings] = .chirpRouteSelection
+    for speaker in [nil, true, false] as [Bool?] {
+        state.chirpSpeakerOutputOverride = speaker
+        let idle = AudioSessionEngineObserver.selectConfiguration(state: state)
+        #expect(idle.mode == (speaker == false ? .voiceChat : .videoChat))
+        state.sessionRequirements[engine] = .recordingOnly
+        state.hasRecorded = true
+        state.sessionRequirements[replay] = .chirpMicrophoneReplay
+        #expect(AudioSessionEngineObserver.selectConfiguration(state: state) == idle)
+
+        state.sessionRequirements[engine] = nil
+        state.hasRecorded = false
+        let playback = AudioSessionEngineObserver.selectConfiguration(state: state)
+        #expect(playback.category == .playAndRecord)
+        #expect(playback.categoryOptions.contains(.defaultToSpeaker) == (speaker ?? true))
+        #expect(playback.mode == (speaker == false ? .voiceChat : .default))
+
+        state.sessionRequirements[room] = .chirpRoomPlayback
+        let call = AudioSessionEngineObserver.selectConfiguration(state: state)
+        #expect(call.mode == idle.mode && call.categoryOptions.contains(.mixWithOthers))
+        state.sessionRequirements[room] = nil
+        state.sessionRequirements[replay] = nil
+        #expect(AudioSessionEngineObserver.selectConfiguration(state: state) == idle)
+    }
 }
 
 @Test @MainActor func audioPriorityDenialsAreDistinctFromLocalDeviceFailures() {
@@ -194,11 +317,36 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     let wrapped = LiveKitError(.audioSession, internalError: status(.siriIsRecording))
     #expect(LiveKitCallMedia.audioInterruption(for: wrapped) == .takenOverByAnotherApp)
     #expect(LiveKitCallMedia.audioInterruption(for: status(.resourceNotAvailable)) == .interrupted)
-    #expect(LiveKitCallMedia.audioInterruption(for: status(.cannotInterruptOthers), otherAudioHasPriority: false) == .interrupted)
-    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.audioSession), otherAudioHasPriority: false) == .interrupted)
-    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.audioSession), otherAudioHasPriority: true) == .takenOverByAnotherApp)
+    #expect(LiveKitCallMedia.audioInterruption(for: status(.cannotInterruptOthers)) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: status(.cannotStartRecording)) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.audioSession)) == .interrupted)
+    #expect(LiveKitCallMedia.audioInterruption(for: ClientFailure(.voiceConnectionFailed)) == .interrupted)
+    let nested = LiveKitError(.audioSession, internalError: LiveKitError(.audioEngine, internalError: status(.insufficientPriority)))
+    #expect(LiveKitCallMedia.audioInterruption(for: nested) == .takenOverByAnotherApp)
+    #expect(LiveKitCallMedia.audioInterruption(for: AVError(.deviceInUseByAnotherApplication)) == .takenOverByAnotherApp)
     #expect(LiveKitCallMedia.audioInterruption(for: LiveKitError(.deviceAccessDenied)) == nil)
 }
+
+#if DEBUG
+@Test @MainActor func recordingConflictFromTheEngineReachesTheRoomOnTheMainActor() async throws {
+    var events = [CallAudioSystemEvent]()
+    let media = LiveKitCallMedia(preset: .appleOnly, event: { event in
+        if case .audioSystem(let value) = event { events.append(value) }
+    })
+    defer { media.invalidate() }
+    await Task.detached {
+        for code in [AVAudioSession.ErrorCode.cannotStartRecording, .insufficientPriority] {
+            let status = NSError(domain: NSOSStatusErrorDomain, code: code.rawValue)
+            let wrapped = LiveKitError(.audioSession, internalError: status)
+            NotificationCenter.default.post(name: AudioSessionEngineObserver.chirpRecordingFailed,
+                                            object: AudioManager.shared.audioSession,
+                                            userInfo: [NSUnderlyingErrorKey: wrapped])
+        }
+    }.value
+    try await wait { !events.isEmpty }
+    #expect(events == [.takenOverByAnotherApp])
+}
+#endif
 #endif
 
 #if !SWIFT_PACKAGE
@@ -227,6 +375,11 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
         #endif
         do {
             #if os(iOS)
+            if output == .receiver, UIDevice.current.userInterfaceIdiom != .phone { return }
+            // The settings view keeps input routes available throughout the test.
+            // Also exercise standalone playback without the view for .system.
+            let releaseSettings = output == .system ? nil : try await audio.acquireSettingsSession()
+            defer { releaseSettings?() }
             try await hardware.preferOutput(output)
             #endif
             try await audio.startTest(preset: .apple)
@@ -243,6 +396,12 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
             #expect(playing.isPlaying && playing.currentTime > 0.1)
             #if os(iOS)
             #expect(deactivations.withLock { $0 } == 0, "Recording-to-playback must keep the session active")
+            if output != .system {
+                let session = AVAudioSession.sharedInstance()
+                let port: AVAudioSession.Port = output == .speaker ? .builtInSpeaker : .builtInReceiver
+                #expect(session.currentRoute.outputs.first?.portType == port)
+                if output == .speaker { #expect(session.mode == .default) }
+            }
             if let token = transitionObserver { NotificationCenter.default.removeObserver(token); transitionObserver = nil }
             #endif
             let deadline = ContinuousClock.now.advanced(by: .seconds(4))
@@ -336,7 +495,7 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
             #expect(snapshot.route.output == output, "Idle selection did not reach \(output)")
             #expect(!AudioManager.shared.isEngineRunning)
         }
-        let requirement = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
+        let requirement = try AudioManager.shared.acquireSessionRequirement(.chirpRoomPlayback)
         do {
             for output in [CallAudioOutput.receiver, .speaker, .receiver] {
                 try await hardware.preferOutput(output)
@@ -346,6 +505,7 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
                     try await Task.sleep(for: .milliseconds(100))
                 }
                 #expect(snapshot.route.output == output)
+                #expect(AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers))
                 #expect(!AudioManager.shared.isEngineRunning)
             }
             let inputID = try #require(snapshot.inputs.first?.id)
@@ -364,6 +524,7 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
                         try await Task.sleep(for: .milliseconds(100))
                     }
                     #expect(snapshot.route.output == output)
+                    #expect(AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers))
                     try await AudioPresetRuntime.waitUntilApplied(preset)
                 }
                 try await hardware.finishTest(playSample: false)

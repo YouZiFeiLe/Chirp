@@ -12,8 +12,9 @@ public sealed partial class MainPage
         var title = T("管理未核验设备", "Manage unverified devices");
         var used = usage.Num("used");
         var limit = usage.Num("limit");
-        var panel = Stack(Heading(T($"已用 {used:N0} 字节", $"{used:N0} bytes used"), 18),
-            Secondary(T($"信任库上限为 {limit:N0} 字节。", $"Trust storage limit is {limit:N0} bytes.")));
+        var summary = Caption(T($"已用 {used:N0} 字节", $"{used:N0} bytes used"),
+            T($"信任库上限为 {limit:N0} 字节。", $"Trust storage limit is {limit:N0} bytes."), 18);
+        var panel = Stack(Line(summary, Illustration(Gull.Privacy, 56)));
         var rows = usage.Rows("devices").ToArray();
         if (rows.Length == 0)
         {
@@ -26,7 +27,8 @@ public sealed partial class MainPage
             "Select idle devices to forget. Only devices with a first-contact record and no identity conflict appear here.")));
         var list = Identify(ListBoxView(title), "ForgetDeviceList");
         list.SelectionMode = ListViewSelectionMode.Multiple;
-        list.Height = 224;
+        list.ItemContainerStyle = Design("ChirpDeviceChoice");
+        list.MaxHeight = 224;
         // Let the list virtualize the summaries even when the store is full.
         list.ItemsSource = rows.Select(row => $"{Short(row.Str("device"), 16)} · {MemberName(row)}\n{Short(row.Str("fingerprint"), 26)}").ToArray();
         panel.Children.Add(list);

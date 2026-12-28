@@ -10,11 +10,12 @@ namespace Chirp;
 
 internal sealed partial class ActionDialog : ContentDialog
 {
-    internal bool StretchCloseButton { get; set; }
-    internal bool StretchTitle { get; set; }
+    internal bool CenterCloseButton { get; set; }
 
     protected override void OnApplyTemplate()
     {
+        if (Title is string { Length: > 0 })
+            TitleTemplate = (DataTemplate)Application.Current.Resources["ChirpDialogTitle"];
         // WinUI reapplies AccentButtonStyle on focus changes. Keep the Enter
         // default, but let each button's role determine its color and wrapping.
         foreach (var name in new[] { "CloseAsDefaultButton", "PrimaryAsDefaultButton" })
@@ -25,18 +26,19 @@ internal sealed partial class ActionDialog : ContentDialog
         }
         base.OnApplyTemplate();
 
-        // The stock title sizes to its text. A two-column header needs
-        // the full dialog width for the clock and window actions.
-        if (StretchTitle && GetTemplateChild("Title") is ContentControl title)
+        // Let both the text template and the illustrated headers measure
+        // against the full width, including when a longer title is assigned.
+        if (GetTemplateChild("Title") is ContentControl title)
             title.HorizontalAlignment = title.HorizontalContentAlignment = HorizontalAlignment.Stretch;
 
-        // A single acknowledgement can use the whole command row, while
-        // keeping the native Close button's keyboard and dismissal behavior.
-        if (StretchCloseButton && PrimaryButtonText.Length == 0 && SecondaryButtonText.Length == 0 &&
+        // A single button aligns to the dialog edge, or to the centre for a receipt.
+        if (PrimaryButtonText.Length == 0 && SecondaryButtonText.Length == 0 &&
             GetTemplateChild("CommandSpace") is Grid bar && GetTemplateChild("CloseButton") is Button only)
         {
             Grid.SetColumn(only, 0);
             Grid.SetColumnSpan(only, bar.ColumnDefinitions.Count);
+            only.HorizontalAlignment = CenterCloseButton ? HorizontalAlignment.Center : HorizontalAlignment.Right;
+            only.MinWidth = CenterCloseButton ? 144 : 112;
             return;
         }
         if (CloseButtonText.Length == 0 || (PrimaryButtonText.Length == 0 && SecondaryButtonText.Length == 0)) return;
@@ -177,9 +179,11 @@ internal static class Dialogs
         root is not null && dialogs.TryGetValue(root, out var dialog) &&
         presentations.TryGetValue(dialog, out var info) && info.Generation == generation ? info.Notice : null;
 
-    public static async Task<string?> Open(MainWindow owner, params string[] extensions)
+    public static Task<string?> Open(MainWindow owner, params string[] extensions) => Open(owner, extensions, null);
+    public static async Task<string?> Open(MainWindow owner, string[] extensions, string? commitButtonText)
     {
         var p = new FileOpenPicker(owner.AppWindow.Id);
+        if (commitButtonText != null) p.CommitButtonText = commitButtonText;
         foreach (var extension in extensions) p.FileTypeFilter.Add(extension);
         return (await p.PickSingleFileAsync())?.Path;
     }

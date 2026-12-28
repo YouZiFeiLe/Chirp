@@ -74,7 +74,6 @@ internal class CaptureCursor {
         private set
     var stamp = 0L
         private set
-    val reachedHead get() = head > 0 && consumed >= head
 
     fun read(frames: Int): Long {
         require(frames > 0 && consumed <= Long.MAX_VALUE - frames)

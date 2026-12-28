@@ -17,6 +17,9 @@ public sealed partial class MainPage
     private static readonly Lazy<BitmapImage> coast = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/Coast.jpg")));
     private static readonly Lazy<BitmapImage> gulls = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/Gulls.png")));
     private static readonly Lazy<BitmapImage> settingsGulls = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/SettingsGulls.png")));
+    private static readonly Lazy<BitmapImage> preferenceGulls = new(() => new BitmapImage(new Uri("ms-appx:///Brand/ChirpPreferences.png")));
+    private static readonly Lazy<BitmapImage> soundGulls = new(() => new BitmapImage(new Uri("ms-appx:///Brand/ChirpSoundAndSafety.png")));
+    private static readonly Lazy<BitmapImage> accountGulls = new(() => new BitmapImage(new Uri("ms-appx:///Brand/ChirpAccountGulls.png")));
     // Share the SVG path data, but give each visual its own WinUI geometry.
     private static readonly Lazy<string> gitHubOutline = new(() =>
     {
@@ -27,7 +30,7 @@ public sealed partial class MainPage
 
     private static Microsoft.UI.Xaml.Shapes.Path GitHubMark()
     {
-        var size = 20 * systemUI.TextScaleFactor;
+        const double size = 28;
         return new Microsoft.UI.Xaml.Shapes.Path
         {
             Style = Design("ChirpGitHubMark"), Width = size, Height = size,
@@ -35,8 +38,15 @@ public sealed partial class MainPage
         };
     }
 
-    private enum Gull { Search, Mail, Friends }
-    private enum SettingsGull { Microphone, Key, Folder, Journal }
+    // Each group of four follows the reading order of one transparent 2 × 2 sheet.
+    private enum Gull
+    {
+        Search, Mail, Friends, Music,
+        Microphone, Key, Folder, Journal,
+        Language, Palette, Laptop, Speaker,
+        Identity, License, Mixer, Chime,
+        Privacy, Delete, SignOut, Backup
+    }
     private enum Coast { Beacon, Sail, Moon, Tide }
 
     private static Coast SceneFor(string room)
@@ -47,12 +57,18 @@ public sealed partial class MainPage
         return (Coast)((seed + 3) % 4);
     }
 
-    private static Canvas Illustration(Gull pose, double size) => GullFrame(gulls.Value, (int)pose, size);
-
-    private static Canvas Illustration(SettingsGull pose, double size) => GullFrame(settingsGulls.Value, (int)pose, size);
-
-    private static Canvas GullFrame(BitmapImage sheet, int index, double size)
+    private static Canvas Illustration(Gull pose, double size)
     {
+        var sheet = ((int)pose / 4) switch
+        {
+            0 => gulls.Value,
+            1 => settingsGulls.Value,
+            2 => preferenceGulls.Value,
+            3 => soundGulls.Value,
+            4 => accountGulls.Value,
+            _ => throw new ArgumentOutOfRangeException(nameof(pose))
+        };
+        var index = (int)pose % 4;
         var image = new Image { Source = sheet, Width = size * 2, Height = size * 2, Stretch = Stretch.Fill };
         Canvas.SetLeft(image, -(index % 2) * size);
         Canvas.SetTop(image, -(index / 2) * size);
@@ -87,7 +103,7 @@ public sealed partial class MainPage
             var h = scene == Coast.Tide ? w / 3 : w;
             var x = scene switch { Coast.Tide => .68, Coast.Moon => .84, _ => .79 };
             // Keep the top of the lighthouse and the moon in short banners.
-            var y = scene switch { Coast.Beacon => .35, Coast.Sail => .5, Coast.Moon => .35, _ => .47 };
+            var y = scene switch { Coast.Beacon when !thumbnail => .40, Coast.Beacon or Coast.Moon => .35, Coast.Sail => .5, _ => .47 };
             var band = scene == Coast.Tide ? 0 : (int)scene;
             var bandHeight = w / 3;
             var top = Math.Clamp(bandHeight * y - size.Height / 2, bandHeight * .008, bandHeight * .992 - size.Height);
@@ -106,6 +122,62 @@ public sealed partial class MainPage
         Child = Panorama(scene, true), VerticalAlignment = VerticalAlignment.Center
     };
 
+    // Short headers use a paper-coloured wash instead of the dark room scrim.
+    // Limit the zoom by height, keeping a clear area for the title on the left.
+    private static Grid ShoreHeading(FrameworkElement content, Coast daylight, double height = 80)
+    {
+        var image = new Grid { IsHitTestVisible = false };
+        var art = new Grid
+        {
+            IsHitTestVisible = false, Children = { image, new Grid { Style = Design("ChirpShoreFade") } }
+        };
+        var label = new Grid
+        {
+            Children = { content }, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(16, 10, 8, 10)
+        };
+        // Overlap only the faded edge. Star columns reserve the illustration's
+        // space during measure, even when a long nickname wraps in the dialog.
+        Grid.SetColumn(art, 1);
+        Grid.SetColumnSpan(art, 2);
+        Grid.SetColumnSpan(label, 2);
+        var header = new Grid
+        {
+            Style = Design("ChirpShoreBackdrop"), MinHeight = height,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(38, GridUnitType.Star) },
+                new ColumnDefinition { Width = new GridLength(24, GridUnitType.Star), MaxWidth = height * 1.3 },
+                new ColumnDefinition { Width = new GridLength(38, GridUnitType.Star), MaxWidth = height * 2.1 }
+            },
+            Children = { art, label }
+        };
+        void Paint()
+        {
+            var scene = header.ActualTheme == ElementTheme.Dark ? Coast.Moon : daylight;
+            if (image.Tag is Coast current && current == scene) return;
+            image.Tag = scene;
+            image.Children.Clear();
+            image.Children.Add(Panorama(scene));
+        }
+        header.ActualThemeChanged += (_, _) => Paint();
+        header.Loaded += (_, _) => Paint();
+        header.SizeChanged += (_, args) =>
+        {
+            var narrow = args.NewSize.Width < 335 * systemUI.TextScaleFactor;
+            art.Opacity = narrow ? .22 : 1;
+            Grid.SetColumnSpan(label, narrow ? 3 : 2);
+        };
+        return header;
+    }
+
+    private static void ShoreTitle(ActionDialog dialog, FrameworkElement content, string name, Coast scene = Coast.Sail)
+    {
+        var header = ShoreHeading(content, scene);
+        header.Margin = new Thickness(3, 0, 5, 0);
+        dialog.Title = header;
+        AutomationProperties.SetName(dialog, name);
+    }
+
     private static Grid RoomPanorama(Coast scene)
     {
         // Let the sky extend behind the title instead of zooming in on a thin
@@ -116,11 +188,13 @@ public sealed partial class MainPage
             Children = { Panorama(scene), new Grid { Style = Design("ChirpCoastFade") } }
         };
         var backdrop = new Grid { Style = Design("ChirpCoastBackdrop"), Children = { art } };
-        backdrop.SizeChanged += (_, args) => art.Width = Math.Min(args.NewSize.Width, args.NewSize.Height * 4.5);
+        // The crescent sits much higher than the sail. Protect both it and its reflection.
+        var ratio = scene switch { Coast.Moon => 3.45, Coast.Sail => 4.8, Coast.Beacon => 4.4, _ => 4.5 };
+        backdrop.SizeChanged += (_, args) => art.Width = Math.Min(args.NewSize.Width, args.NewSize.Height * ratio);
         return backdrop;
     }
 
-    private static Border Cover(Coast scene, FrameworkElement content, double height = 166, bool profile = false, bool room = false)
+    private static Border Cover(Coast scene, FrameworkElement content, double height, bool profile = false, bool room = false)
     {
         var shade = new Grid { Style = Design("ChirpCover"), Children = { content }, Padding = new Thickness(24, 20, 24, 20) };
         if (profile) shade.SizeChanged += (_, args) => shade.Style = Design(args.NewSize.Width < 480 ? "ChirpNarrowCover" : "ChirpCover");

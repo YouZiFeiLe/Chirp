@@ -57,7 +57,11 @@ def go_packages(modfile):
         if name == "std":
             package = "Go standard library " + env["GOVERSION"]
         elif name == "github.com/livekit/server-sdk-go/v2":
-            package += " (Chirp changes to engine.go, localparticipant.go and transport.go for V6 signaling, cancellation, UDP and statistics)"
+            package += (" (Chirp changes to engine.go, localparticipant.go, transport.go, room.go and "
+                        "signalling/interfaces.go for V6 signaling, cancellation, UDP, statistics and DTLS v4)")
+        elif name == "github.com/pion/webrtc/v4":
+            package += (" (Chirp changes to certificate.go, constants.go, dtlstransport.go and settingengine.go "
+                        "for Pion DTLS v4 and negotiated protocol statistics)")
         paths = licenses(base)
         if name == "std" and not (base / "LICENSE").is_file() and base.name == "libexec":
             paths.append(base.parent / "LICENSE")

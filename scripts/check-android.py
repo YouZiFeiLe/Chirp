@@ -5,7 +5,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import struct
 import tomllib
@@ -104,8 +104,14 @@ def manifest():
     app = root.find("application")
     for name in ("allowBackup", "usesCleartextTraffic"):
         require(app.get(ATTR + name) == "false", f"check {name}")
-    require(app.get(ATTR + "icon") == "@mipmap/ic_chirp_launcher", "launcher")
-    require(app.get(ATTR + "roundIcon") == "@mipmap/ic_chirp_launcher_round", "round launcher")
+    require(app.get(ATTR + "icon") == app.get(ATTR + "roundIcon") == "@mipmap/ic_chirp_launcher",
+            "standard and round launcher must share the adaptive icon")
+    launcher = ET.parse(RES / "mipmap-anydpi/ic_chirp_launcher.xml").getroot()
+    require(launcher.tag == "adaptive-icon" and {layer.tag: layer.get(ATTR + "drawable") for layer in launcher} == {
+        "background": "@color/chirp_icon_background",
+        "foreground": "@drawable/ic_chirp_launcher_foreground",
+        "monochrome": "@drawable/ic_chirp_launcher_monochrome",
+    }, "adaptive launcher layers")
     exported = [item.get(ATTR + "name") for item in app if item.get(ATTR + "exported") == "true"]
     require(exported == [".MainActivity"], f"unexpected exported component {exported}")
     require([(d.get(ATTR + "scheme"), d.get(ATTR + "host")) for d in app.findall(".//data")] ==
@@ -456,15 +462,16 @@ def packaged_licenses(archive, notices):
 
 
 def routes():
-    expected = server_routes()
+    server = server_routes()
+    require({"/account/delete/challenge", "/account/delete"} <= server, "missing Go account deletion dispatch")
     shared = ROOT / "Client/apple/Shared"
     apple = production_sources(shared.rglob("*.swift"))
     apple["HTTP2"] = (ROOT / "Client/apple/MLS/Sources/ChirpMLS/HTTP2.swift").read_text(encoding="utf-8")
     android = production_sources(path for path in PKG.rglob("*.kt") if path.stem != "LogEvent")
     for label, sources in (("Android", android), ("Apple", apple)):
         actual = client_routes(sources, apple=label == "Apple")
-        require(actual == expected, f"{label} call sites missing {sorted(expected - actual)}, "
-                                    f"unexpected {sorted(actual - expected)}")
+        require(actual == server, f"{label} call sites missing {sorted(server - actual)}, "
+                                  f"unexpected {sorted(actual - server)}")
         tunnel = sources["APIClient" if label == "Apple" else "ChirpHttp"]
         require(all(f'+ "{path}"' in tunnel for path in ("/.well-known/chirp/v6", "/v6/tunnel")),
                 f"{label} discovery and tunnel URLs")
@@ -512,18 +519,38 @@ def dependencies():
 
 def icons(path):
     prefix = "Chirp-Android-Icon-Pack/Android/res/"
+    # Only the artwork used by the app is required from the original pack.
+    files = [
+        f"drawable-{density}/{name}.png"
+        for density in ("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi")
+        for name in ("ic_chirp_avatar", "ic_chirp_launcher_foreground", "ic_chirp_launcher_monochrome",
+                     "ic_file_chirpkey", "ic_file_chirplog", "ic_stat_chirp")
+    ]
+    files += ["values/chirp_icon_colors.xml", "values-night/chirp_icon_colors.xml",
+              "drawable/ic_chirp_splash.xml", "mipmap-anydpi/ic_chirp_launcher.xml"]
+
+    def compact_lines(match):
+        # The splash keeps every absolute vertex. One L accepts all consecutive coordinate pairs.
+        start, *points = match[0].split(b" L ")
+        line = start + b" L " + b" ".join(points)
+        return re.sub(rb"\.00(?=[, ])", b"", re.sub(rb"\.50(?=[, ])", b".5", line))
+
     with ZipFile(path) as archive:
-        names = [i for i in archive.infolist() if i.filename.startswith(prefix) and not i.is_dir()]
-        require(len(names) == 48 and len({i.filename for i in names}) == 48, "expected 48 Android icon resources")
-        for item in names:
-            relative = PurePosixPath(item.filename.removeprefix(prefix))
-            require(len(relative.parts) == 2 and ".." not in relative.parts and not relative.is_absolute()
-                    and relative.suffix in (".png", ".xml"), "unexpected icon path")
-            file = RES / relative
-            require(file.is_file() and file.stat().st_size == item.file_size and
-                    hashlib.sha256(file.read_bytes()).digest() == hashlib.sha256(archive.read(item)).digest(),
-                    f"icon pack mismatch {relative}")
-    print("PASS 48 icon pack resource hashes")
+        names = Counter(archive.namelist())
+        for relative in files:
+            original = relative.replace("mipmap-anydpi/", "mipmap-anydpi-v33/")
+            require(names[prefix + original] == 1, f"expected one icon pack entry for {original}")
+            actual = (RES / relative).read_bytes()
+            entry = archive.getinfo(prefix + original)
+            require(entry.file_size <= len(actual) * 2, f"oversized icon pack entry {original}")
+            expected = archive.read(entry)
+            if relative.endswith(".xml"):
+                expected = expected.replace(b"\r\n", b"\n")
+                actual = actual.replace(b"\r\n", b"\n")
+            if relative == "drawable/ic_chirp_splash.xml":
+                expected = re.sub(rb"M [0-9.,]+(?: L [0-9.,]+)+ Z", compact_lines, expected)
+            require(actual == expected, f"icon pack mismatch {relative}")
+    print(f"PASS {len(files)} retained icon pack resources")
 
 
 def room_sounds():
@@ -581,6 +608,15 @@ def packaged_native(archive, machines):
     print(f"PASS {len(items)} native libraries for {', '.join(machines)} and 16 KiB ELF segments")
 
 
+def packaged_artwork(archive, files):
+    items = [i for i in archive.infolist() if i.filename.startswith("assets/artwork/") and not i.is_dir()]
+    require(sorted(i.filename for i in items) == sorted(files), f"wrong artwork in {archive.filename}")
+    for item in items:
+        source = files[item.filename]
+        require(item.file_size == len(source) and archive.read(item) == source,
+                f"{archive.filename} differs from shared artwork {item.filename}")
+
+
 def shared_media(packages):
     folder = ROOT / "Client/apple/Shared/Brand.xcassets/ChirpTidePanorama.imageset"
     catalog = json.loads((folder / "Contents.json").read_text(encoding="utf-8"))
@@ -591,19 +627,20 @@ def shared_media(packages):
     files = {"assets/artwork/" + name: (folder / name).read_bytes() for name in expected}
     require(len(set(files.values())) == 2 and all(b.startswith(b"\xff\xd8") for b in files.values()),
             "expected two distinct JPEG panoramas")
-    print("PASS separate light and dark Chirp Tide assets")
+    art = ROOT / "Client/windows/Chirp/Assets/Art"
+    for name in ("Coast.jpg", "Welcome.png", "Gulls.png", "SettingsGulls.png"):
+        files["assets/artwork/" + name] = (art / name).read_bytes()
+    for sheet in ("ChirpPreferences", "ChirpSoundAndSafety", "ChirpAccountGulls"):
+        name = sheet + ".png"
+        files["assets/artwork/" + name] = (folder.parent / (sheet + ".imageset") / name).read_bytes()
+    print("PASS day and night panoramas, welcome and coastal paintings, and five gull sheets")
     cues = room_sounds()
     print("PASS eight original CN/EN room sounds and the verification invitation")
     notices = license_sources()
     print(f"PASS {len(notices)} third-party license notice sources")
     for package, machines in packages:
         with ZipFile(package) as archive:
-            items = [i for i in archive.infolist() if i.filename.startswith("assets/artwork/") and not i.is_dir()]
-            require(sorted(i.filename for i in items) == sorted(files), f"wrong artwork in {package.name}")
-            for item in items:
-                source = files[item.filename]
-                require(item.file_size == len(source) and archive.read(item) == source,
-                        f"{package.name} differs from Apple artwork {item.filename}")
+            packaged_artwork(archive, files)
             packaged_sounds(archive, cues)
             packaged_licenses(archive, notices)
             packaged_native(archive, machines)
@@ -612,7 +649,7 @@ def shared_media(packages):
 
 def main():
     options = argparse.ArgumentParser(description=__doc__)
-    options.add_argument("--icons", type=Path, help="Check original Chirp Android Icon Pack v1.0.0 without extracting it")
+    options.add_argument("--icons", type=Path, help="Check retained artwork against Chirp Android Icon Pack v1.0.0")
     options.add_argument("--apk", action="append", default=[], type=Path,
                          help="Check a full Debug APK (arm64-v8a and x86_64). May be repeated.")
     options.add_argument("--release-apk", action="append", default=[], type=Path,

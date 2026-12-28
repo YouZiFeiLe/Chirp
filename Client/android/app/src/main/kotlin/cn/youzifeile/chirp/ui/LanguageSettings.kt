@@ -52,8 +52,8 @@ internal fun LanguageSetting(activity: ComponentActivity) {
     val current = AppLanguage.option(AppLanguage.selected(activity))
     val choices = listOf("" to stringResource(R.string.language_system), "zh-CN" to "简体中文", "en" to "English")
     SettingRow(R.drawable.ic_language, stringResource(R.string.language),
-        supporting = choices.first { it.first == current }.second, onClick = { open = true }, tone = ChirpTone.Iris)
-    if (open) ChirpDialog(icon = R.drawable.ic_language, onDismissRequest = { open = false }, title = { Text(stringResource(R.string.language)) },
+        supporting = choices.first { it.first == current }.second, onClick = { open = true }, tone = ChirpTone.Blue, gull = GullPose.Language)
+    if (open) ChirpDialog(icon = R.drawable.ic_language, gull = GullPose.Language, onDismissRequest = { open = false }, title = { Text(stringResource(R.string.language)) },
         text = { Column(Modifier.selectableGroup()) {
             choices.forEach { (tag, label) ->
                 RadioSetting(label, current == tag, onSelect = {

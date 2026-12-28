@@ -5,12 +5,9 @@
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Light">
       <SolidColorBrush x:Key="AccentButtonBackground" Color="#195EB0"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFill" ResourceKey="AccentButtonBackground"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStroke" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ListViewItemSelectionIndicatorPointerOverBrush" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ListViewItemSelectionIndicatorPressedBrush" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ComboBoxItemPillFillBrush" ResourceKey="AccentButtonBackground"/>
-      <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ToggleButtonBorderBrushChecked" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeChecked" ResourceKey="AccentButtonBackground"/>
@@ -27,9 +24,6 @@
       <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentButtonBackground"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#104F9B"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFillPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStrokePointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="ToggleButtonBorderBrushCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
@@ -38,9 +32,6 @@
       <StaticResource x:Key="AccentButtonBorderBrushPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#0D4284"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFillPressed" ResourceKey="AccentButtonBackgroundPressed"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStrokePressed" ResourceKey="AccentButtonBackgroundPressed"/>
-      <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="ToggleButtonBorderBrushCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
@@ -49,16 +40,10 @@
       <StaticResource x:Key="AccentButtonBorderBrushPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFill" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="AccentButtonForeground"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="AccentButtonForeground"/>
       <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFillPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
-      <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
       <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFillPressed" ResourceKey="AccentButtonForegroundPressed"/>
-      <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="AccentButtonForegroundPressed"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="AccentButtonForegroundPressed"/>
       <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="AccentButtonForeground"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="#E0EAF9"/>
@@ -111,6 +96,12 @@
       <StaticResource x:Key="ListViewItemBackgroundSelectedPressed" ResourceKey="NavigationViewItemBackgroundSelectedPressed"/>
       <StaticResource x:Key="NavigationViewItemForegroundSelectedPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemForegroundSelectedPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
+      <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="NavigationViewItemBackgroundSelected"/>
+      <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="NavigationViewItemForegroundSelected"/>
+      <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="NavigationViewItemBackgroundSelectedPointerOver"/>
+      <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="NavigationViewItemForegroundSelectedPointerOver"/>
+      <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="NavigationViewItemBackgroundSelectedPressed"/>
+      <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="NavigationViewItemForegroundSelectedPressed"/>
       <SolidColorBrush x:Key="ContentDialogBackground" Color="#F4F7FC"/>
       <StaticResource x:Key="NavigationViewContentBackground" ResourceKey="ContentDialogBackground"/>
       <SolidColorBrush x:Key="ContentDialogTopOverlay" Color="#FFFFFF"/>
@@ -121,12 +112,9 @@
     </ResourceDictionary>
     <ResourceDictionary x:Key="Dark">
       <SolidColorBrush x:Key="AccentButtonBackground" Color="#98CAFF"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFill" ResourceKey="AccentButtonBackground"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStroke" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ListViewItemSelectionIndicatorPointerOverBrush" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ListViewItemSelectionIndicatorPressedBrush" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ComboBoxItemPillFillBrush" ResourceKey="AccentButtonBackground"/>
-      <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="ToggleButtonBorderBrushChecked" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeChecked" ResourceKey="AccentButtonBackground"/>
@@ -143,9 +131,6 @@
       <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentButtonBackground"/>
       <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentButtonBackground"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#BADBFF"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFillPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStrokePointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="ToggleButtonBorderBrushCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeCheckedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
@@ -154,9 +139,6 @@
       <StaticResource x:Key="AccentButtonBorderBrushPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentButtonBackgroundPointerOver"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#73B4FB"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedFillPressed" ResourceKey="AccentButtonBackgroundPressed"/>
-      <StaticResource x:Key="RadioButtonOuterEllipseCheckedStrokePressed" ResourceKey="AccentButtonBackgroundPressed"/>
-      <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="ToggleButtonBorderBrushCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="CheckBoxCheckBackgroundStrokeCheckedPressed" ResourceKey="AccentButtonBackgroundPressed"/>
@@ -165,16 +147,10 @@
       <StaticResource x:Key="AccentButtonBorderBrushPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentButtonBackgroundPressed"/>
       <SolidColorBrush x:Key="AccentButtonForeground" Color="#092641"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFill" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="AccentButtonForeground"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="AccentButtonForeground"/>
       <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFillPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
-      <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="AccentButtonForegroundPointerOver"/>
       <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="AccentButtonForeground"/>
-      <StaticResource x:Key="RadioButtonCheckGlyphFillPressed" ResourceKey="AccentButtonForegroundPressed"/>
-      <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="AccentButtonForegroundPressed"/>
       <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="AccentButtonForegroundPressed"/>
       <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="AccentButtonForeground"/>
       <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="#2A3E56"/>
@@ -227,6 +203,12 @@
       <StaticResource x:Key="ListViewItemBackgroundSelectedPressed" ResourceKey="NavigationViewItemBackgroundSelectedPressed"/>
       <StaticResource x:Key="NavigationViewItemForegroundSelectedPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemForegroundSelectedPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
+      <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="NavigationViewItemBackgroundSelected"/>
+      <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="NavigationViewItemForegroundSelected"/>
+      <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="NavigationViewItemBackgroundSelectedPointerOver"/>
+      <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="NavigationViewItemForegroundSelectedPointerOver"/>
+      <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="NavigationViewItemBackgroundSelectedPressed"/>
+      <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="NavigationViewItemForegroundSelectedPressed"/>
       <SolidColorBrush x:Key="ContentDialogBackground" Color="#142132"/>
       <StaticResource x:Key="NavigationViewContentBackground" ResourceKey="ContentDialogBackground"/>
       <SolidColorBrush x:Key="ContentDialogTopOverlay" Color="#1A2739"/>

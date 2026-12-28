@@ -128,6 +128,39 @@ class DirectoryTest {
         rejects("DIRECTORY_LIMIT") { parse(1, 8193) }
     }
 
+    @Test fun aMissingMemberMustBeAbsentFromBothCompleteLists() = runTest {
+        val missing = bob.copy(id = hexId(34))
+        val book = TrustBook().verified(missing, "Bob", "android")
+        val self = Authorized(own, DeviceBundle(own.account, own.root, emptyList()))
+        val peer = Authorized(missing, DeviceBundle(bob.account, bob.root, emptyList()))
+        val old = Directory(mapOf(own.id to self, missing.id to peer), 1234, 5678)
+        val profiles = listOf(own, bob).map {
+            fields("account" to it.account.unhex(), "display_name" to "Member", "profile_revision" to 1L)
+        }
+        val api = TestGateway { path, input, _ ->
+            when (path) {
+                "/status/targets" -> Reply(200, wire)
+                "/profiles" -> {
+                    assertArrayEquals(Cbor.encode(fields()), input)
+                    Reply(200, profiles)
+                }
+                else -> error("Unexpected request: $path")
+            }
+        }
+        val authority = Authority(api, Pins(MemoryRecords()), { 0 })
+        for (previous in listOf(null, old)) {
+            rejects("DIRECTORY_INVALID") { authority.inspect(own, previous) { book } }
+        }
+        val unlisted = setOf(bob.account)
+        val inactive = Directory(mapOf(own.id to self), 1234, unlistedAccounts = unlisted)
+        book.bind(book, inactive.identities, unlisted) { _, _ -> error("Unexpected conflict") }
+        assertTrue(book.friends(2, inactive, emptyMap()).entries.isEmpty())
+        assertNotNull(book.friends(2, old, emptyMap()).known(missing))
+        val changed = missing.copy(fingerprint = hexId(55, 48))
+        rejects("IDENTITY_CHANGED") { book.bind(book, mapOf(missing.id to changed), unlisted) { _, _ -> } }
+        rejects("IDENTITY_CHANGED") { TrustBook().bind(book, inactive.identities, unlisted) { _, _ -> } }
+    }
+
     @Test fun partialOrDisappearingTargetsNeverReachAChallengeOrHistory() = runTest {
         val records = MemoryRecords()
         val pins = Pins(records)
@@ -146,7 +179,10 @@ class DirectoryTest {
         val missing = bob.copy(id = hexId(34))
         val peer = Authorized(missing, DeviceBundle(bob.account, bob.root, emptyList()))
         val old = Directory(mapOf(missing.id to peer), 1234, 5678)
-        for (previous in listOf(old, old.restrict(setOf(bob.account), emptySet()))) {
+        val self = Authorized(own, DeviceBundle(own.account, own.root, emptyList()))
+        val extra = own.copy(id = hexId(34))
+        val partial = Directory(mapOf(own.id to self, extra.id to Authorized(extra, self.bundle)), 1234, 5678)
+        for (previous in listOf(old, old.restrict(setOf(bob.account), emptySet()), partial)) {
             rejects("DIRECTORY_INVALID") { authority.inspect(own, previous) { error("unexpected sync") } }
             assertEquals(1234L, previous.until)
             assertEquals(5678L, previous.wallUntilMs)

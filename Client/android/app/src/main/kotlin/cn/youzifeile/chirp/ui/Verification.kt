@@ -14,7 +14,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -45,7 +44,7 @@ internal fun NewDevice(state: MainState, model: MainViewModel, back: () -> Unit)
             if (pickup != null) PickupNotice(pickup, state, model)
             if (attempt != null) AttemptNotice(attempt, state, model)
         } else {
-            ItemHeading(stringResource(R.string.new_device_title), stringResource(R.string.pair_my_devices))
+            ItemHeading(stringResource(R.string.new_device_title), stringResource(R.string.pair_my_devices), GullPose.Laptop)
             SettingsCard {
                 Note(R.drawable.ic_qr, stringResource(R.string.pair_step_one))
                 Note(R.drawable.ic_shield, stringResource(R.string.pair_step_two))
@@ -180,6 +179,7 @@ internal fun ReplacingActiveIdentity(state: MainState, slot: IdentitySlot) {
     val previous = state.accounts.find { it.id == slot.account }?.active
     if (slot.pending && previous != null && previous.device != slot.device) {
         Notice(stringResource(R.string.active_identity_notice))
+        CopyValue(stringResource(R.string.replaced_device_fingerprint), previous.fingerprint)
     }
 }
 
@@ -235,7 +235,7 @@ internal fun CompareDevices(state: MainState, model: MainViewModel, minimize: ((
     var expanded by remember(session.id, code, peer) { mutableStateOf(false) }
     val locked = session.step == ComparisonStep.Confirming
     val cancel = { model.cancelComparison(session.id) }
-    ChirpDialog(cancel, { Text(title) }, status = {
+    ChirpDialog(cancel, { Text(title) }, gull = if (code == null) GullPose.Mail else GullPose.Friends, status = {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -279,9 +279,11 @@ internal fun CompareDevices(state: MainState, model: MainViewModel, minimize: ((
                 }
                 if (peer != null) {
                     TextButton({ expanded = !expanded }) {
-                        Text(stringResource(if (expanded) R.string.collapse else R.string.details))
+                        Text(stringResource(if (expanded) R.string.collapse_details else R.string.details))
                     }
-                    if (expanded) IdentityDetails(peer)
+                    DisclosureContent(expanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { IdentityDetails(peer) }
+                    }
                 }
             }
         }
@@ -338,7 +340,7 @@ internal fun VerificationAction(
 
 @Composable
 internal fun InvitationNotice(
-    choice: VerificationChoice, enabled: Boolean, modifier: Modifier = Modifier, open: () -> Unit,
+    choice: VerificationChoice, enabled: Boolean, modifier: Modifier, open: () -> Unit,
 ) {
     val invitation = stringResource(R.string.sas_invited, choice.author.deviceName())
     val colors = MaterialTheme.colorScheme
@@ -429,15 +431,17 @@ private fun VerificationPeer(
                     }
                 }
             }
-            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(if (expanded) 180f else 0f), tint = colors.onSurfaceVariant)
+            DisclosureArrow(expanded, tint = colors.onSurfaceVariant)
         }
         actions?.invoke(this)
     }
-    if (expanded) {
-        StatusPill(author.statusLabel(), author.statusTone())
-        author.Identifiers()
-        if (invitation != null) CopyValue(stringResource(R.string.sas_invitation_id), invitation)
-        if (actions == null) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+    DisclosureContent(expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatusPill(author.statusLabel(), author.statusTone())
+            author.Identifiers()
+            if (invitation != null) CopyValue(stringResource(R.string.sas_invitation_id), invitation)
+            if (actions == null) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+        }
     }
 }
 
@@ -445,10 +449,12 @@ private fun VerificationPeer(
 internal fun ReviewVerification(choice: VerificationChoice, state: MainState, model: MainViewModel, dismiss: () -> Unit) {
     val invite = choice.invitation
     val title = stringResource(if (invite == null) R.string.sas_invite else R.string.sas_accept_question)
-    Text(title, Modifier.semantics { heading(); paneTitle = title }, style = MaterialTheme.typography.titleLarge,
-        fontWeight = FontWeight.SemiBold)
+    CoastalHeading(if (invite == null) CoastScene.Sail else CoastScene.Beacon) {
+        Text(title, Modifier.semantics { heading(); paneTitle = title }, style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold)
+        Note(R.drawable.ic_clock, stringResource(R.string.sas_ten_minutes))
+    }
     VerificationPeer(choice.author, state, invite?.id)
-    Note(R.drawable.ic_clock, stringResource(R.string.sas_ten_minutes))
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         itemVerticalAlignment = Alignment.CenterVertically) {
         if (invite != null) TextButton({ model.startVerification(choice, decline = true) }, enabled = state.idle,

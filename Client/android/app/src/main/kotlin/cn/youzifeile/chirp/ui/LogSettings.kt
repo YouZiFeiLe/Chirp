@@ -7,7 +7,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,17 +29,15 @@ internal fun LogScreen(event: LogEvent) {
     DisposableEffect(event) {
         val log = ClientLog.current
         val generation = log?.generation ?: 0
-        if (generation != 0L) log?.record(event, details = LogDetails.Screen(true), expected = generation)
-        onDispose {
-            if (generation != 0L) log?.record(event, details = LogDetails.Screen(false), expected = generation)
-        }
+        log?.screen(event, true, generation)
+        onDispose { log?.screen(event, false, generation) }
     }
 }
 
 @Composable
 internal fun LogSettingsRow(open: () -> Unit) {
     SettingRow(R.drawable.ic_info, stringResource(R.string.log_management), stringResource(R.string.log_management_detail),
-        open, tone = ChirpTone.Neutral, gull = SettingsGullPose.Journal)
+        open, tone = ChirpTone.Neutral, gull = GullPose.Journal)
 }
 
 /** Only the current process can deliver the exact private snapshot that opened the picker. */
@@ -155,9 +152,9 @@ internal fun LogSettings(activity: ComponentActivity, logs: ClientLog = (activit
         if (actions.step == LogActions.Step.Ready) actions.choose { create.launch(it) }
     }
     SettingsPage(stringResource(R.string.log_management), back) {
-        SettingsCard {
-            SettingsToggle(stringResource(R.string.log_recording), enabled, !actions.busy, actions::toggle)
-            SettingsDescription(stringResource(R.string.log_retention))
+        SettingsGroup {
+            SettingSwitchRow(stringResource(R.string.log_recording), enabled, actions::toggle,
+                supporting = stringResource(R.string.log_retention), enabled = !actions.busy, gull = GullPose.Journal)
         }
         SettingsGroup {
             SettingRow(R.drawable.ic_file_chirplog, stringResource(R.string.export_logs), stringResource(R.string.log_export_detail),

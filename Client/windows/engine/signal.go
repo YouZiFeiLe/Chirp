@@ -204,6 +204,7 @@ func (s *signal) Join(ctx context.Context, _, _ string, params signalling.Connec
 		return invalid
 	}
 	req.Header.Set("Content-Type", signalType)
+	req.Header.Set("Chirp-Media-SDK", "windows")
 	req.Header.Set("Chirp-Room", s.r.room)
 	req.Header.Set("Chirp-Entry", s.r.entry)
 	s.workers.Go(func() { s.write(writer) })

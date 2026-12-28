@@ -273,8 +273,9 @@ internal fun chirpColors(
     fun surfaceTone(coastal: Color, wallpaper: Color?): Color =
         if (wallpaper == null) coastal else lerp(wallpaper, coastal, .14f)
 
-    val resolvedCanvas = surfaceTone(canvas, dynamic?.surface)
-    val resolvedCard = surfaceTone(card, dynamic?.surfaceContainerLow)
+    // Preserve the light theme's white cards on a subtly tinted background with wallpaper colors too.
+    val resolvedCanvas = surfaceTone(canvas, if (dark) dynamic?.surface else dynamic?.surfaceContainerLow)
+    val resolvedCard = surfaceTone(card, if (dark) dynamic?.surfaceContainerLow else dynamic?.surfaceContainerLowest)
     val resolvedSubtle = surfaceTone(subtle, dynamic?.surfaceContainer)
     val resolvedRaised = surfaceTone(raised, dynamic?.surfaceContainerHigh)
     val resolvedPrimaryContainer = container(hero, dynamic?.primaryContainer)

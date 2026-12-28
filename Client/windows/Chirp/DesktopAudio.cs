@@ -88,13 +88,20 @@ public sealed partial class MainPage
             DispatcherQueue.TryEnqueue(() => { if (Online && call != null) RenderFailed(); });
         }
     }
-    private void MicrophoneIssue() => Notice(Error("AUDIO_INPUT_FAILED") +
-        (call == null ? "" : T("已静音。检查后点「开麦」重试。", " Muted. Select Unmute to retry.")), InfoBarSeverity.Error,
-        Identify(new HyperlinkButton
+    private void MicrophoneIssue()
+    {
+        var message = Error("AUDIO_INPUT_FAILED") +
+            (call == null ? "" : T("已静音。检查后点「开麦」重试。", " Muted. Select Unmute to retry."));
+        var compact = section == "stage" && ActualHeight < 580;
+        var settings = T("打开麦克风隐私设置", "Open microphone privacy settings");
+        var link = Identify(new HyperlinkButton
         {
-            Content = T("打开麦克风隐私设置", "Open microphone privacy settings"),
+            Content = compact ? T("麦克风设置", "Mic settings") : settings,
             NavigateUri = new Uri("ms-settings:privacy-microphone")
-        }, "OpenMicrophoneSettings"));
+        }, "OpenMicrophoneSettings");
+        if (compact) Label(link, $"{settings} · {message}");
+        Notice(compact ? T("开麦失败，已静音。", "Mic unavailable. Muted.") : message, InfoBarSeverity.Error, link);
+    }
 
     private void AudioFailed(long version, string message) => DispatcherQueue.TryEnqueue(() =>
     {

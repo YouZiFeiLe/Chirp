@@ -286,14 +286,6 @@ struct MacSoundPresets: View {
         .soundPanel()
     }
 
-    private func summary(_ preset: AudioPreset) -> LocalizedStringKey {
-        switch preset {
-        case .apple: "在系统降噪的基础上，再用 RNNoise 过滤背景声。"
-        case .appleOnly: "由系统消除回声、降低噪声并自动调节音量。"
-        case .webRTC: "由 WebRTC 消除回声并调节音量，RNNoise 负责降噪。"
-        }
-    }
-
     private func option(_ preset: AudioPreset) -> some View {
         let selected = selection == preset
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -304,7 +296,7 @@ struct MacSoundPresets: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     MessageText(preset.title).font(.body.weight(.semibold))
-                    Text(summary(preset)).font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    MessageText(preset.summary).font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)

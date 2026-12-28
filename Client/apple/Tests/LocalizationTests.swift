@@ -7,22 +7,17 @@ import Testing
 @testable import Chirp
 #endif
 
-@Test func languagePreferenceUsesPlatformDefaultAndPersistsExplicitChoices() throws {
+@Test func languagePreferenceDefaultsToSystemAndPersistsExplicitChoices() throws {
     let suite = "ChirpLanguageTests.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    #if os(macOS)
-    let fallback = AppLanguage.system
-    #else
-    let fallback = AppLanguage.simplifiedChinese
-    #endif
-    #expect(AppLanguage.load(from: defaults) == fallback)
+    #expect(AppLanguage.load(from: defaults) == .system)
     for language in AppLanguage.allCases {
         defaults.set(language.rawValue, forKey: AppLanguage.preferenceKey)
         #expect(AppLanguage.load(from: try #require(UserDefaults(suiteName: suite))) == language)
     }
     defaults.set("removed-language", forKey: AppLanguage.preferenceKey)
-    #expect(AppLanguage.load(from: defaults) == fallback)
+    #expect(AppLanguage.load(from: defaults) == .system)
 }
 
 @Test(arguments: [

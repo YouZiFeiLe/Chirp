@@ -334,8 +334,8 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             }
         } onCancel: { Task { @MainActor in self.abort(id, CancellationError(), reset: true) } }
     }
-    @discardableResult func post(_ path: String, _ body: [String: CBOR] = [:], intent: String? = nil) async throws -> CBOR {
-        let (status, value) = try await request(path, .map(body), intent: intent)
+    @discardableResult func post(_ path: String, _ body: [String: CBOR] = [:]) async throws -> CBOR {
+        let (status, value) = try await request(path, .map(body))
         guard status == 200 else { throw failure(status, value) }
         return value
     }

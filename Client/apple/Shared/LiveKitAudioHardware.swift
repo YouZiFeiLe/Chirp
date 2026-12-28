@@ -8,9 +8,19 @@ import CoreAudio
 import UIKit
 
 extension CallAudioSystemEvent {
-    init?(deactivationSource: AVAudioSession.DeactivationSource, reason: AVAudioSession.InterruptionReason?, otherAudioHasPriority: Bool) {
+    init?(deactivationSource: AVAudioSession.DeactivationSource, reason: AVAudioSession.InterruptionReason?,
+          category: AVAudioSession.Category, options: AVAudioSession.CategoryOptions,
+          otherAudioPlaying: Bool, inputAvailable: Bool) {
         guard deactivationSource == .system else { return nil }
-        self = reason == .default || (reason == nil && otherAudioHasPriority) ? .takenOverByAnotherApp : .interrupted
+        // iOS identifies another session's activation, but not its purpose.
+        // If playback can explain the interruption and an input path remains,
+        // wait for an explicit call or recording conflict before leaving.
+        guard reason == .default, category == .playAndRecord, options.contains(.mixWithOthers),
+              !otherAudioPlaying || !inputAvailable else {
+            self = .interrupted
+            return
+        }
+        self = .mixedInputInterrupted
     }
 }
 #endif
@@ -100,10 +110,17 @@ final class LiveKitAudioHardware: CallAudioHardware {
         observe(AVAudioSession.availableInputsChangeNotification) { [weak self] _ in
             Task { @MainActor [weak self] in await self?.refresh() }
         }
+        observe(AVCaptureSession.wasInterruptedNotification) { [weak self] notification in
+            guard let reason = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int,
+                  reason == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue else { return }
+            MainActor.assumeIsolated { self?.onEvent?(.system(.takenOverByAnotherApp)) }
+        }
         observe(AVAudioSession.didBecomeInactiveNotification) { [weak self] notification in
+            let session = AVAudioSession.sharedInstance()
             guard let context = notification.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
                   let event = CallAudioSystemEvent(deactivationSource: context.source, reason: context.interruptionContext?.reason,
-                                                   otherAudioHasPriority: AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint) else { return }
+                                                   category: session.category, options: session.categoryOptions,
+                                                   otherAudioPlaying: session.isOtherAudioPlaying, inputAvailable: session.isInputAvailable) else { return }
             MainActor.assumeIsolated { self?.onEvent?(.system(event)) }
         }
         observe(AVAudioSession.resumptionRecommendationNotification) { [weak self] notification in
@@ -413,7 +430,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
         // stopping capture lets its deactivation interrupt the new player.
         var playbackFailure: Error?
         if playSample, !Task.isCancelled, sample != nil {
-            do { releasePlayback = try await CallAudioQueue.acquireSession(.playbackOnly) }
+            do { releasePlayback = try await CallAudioQueue.acquireSession(.chirpMicrophoneReplay) }
             catch { playbackFailure = error }
         }
         #endif

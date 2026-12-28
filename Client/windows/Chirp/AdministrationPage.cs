@@ -31,7 +31,7 @@ public sealed partial class MainPage
         selector.Header = null;
         Label(selector, T("管理类别", "Category"));
         var query = adminQuery = Identify(SearchBox(T("昵称、编号或指纹", "Name, ID or fingerprint"), T("搜索管理列表", "Filter records")), "AdminSearch");
-        var title = Heading(T("空间管理", "Administration"), 30);
+        var title = Heading(T("空间管理", "Administration"), 28);
         var site = (state?["site"]).Str("origin");
         var origin = Secondary(site);
         origin.MaxLines = 1;
@@ -39,10 +39,10 @@ public sealed partial class MainPage
         ToolTipService.SetToolTip(origin, site);
         origin.SizeChanged += (_, args) => origin.Text = args.NewSize.Width < 195 * systemUI.TextScaleFactor &&
             site.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? site[8..] : site;
-        var identity = Stack(title, origin);
+        var refresh = Identify(Tool("\uE72C", T("刷新管理数据", "Refresh administration"), ReloadAdministration), "RefreshAdministration");
+        var identity = Stack(Row(title, refresh), origin);
         identity.Spacing = 4;
-        var header = Line(identity, Tile("\uEA18", Tone.Iris),
-            trailing: Identify(Tool("\uE72C", T("刷新管理数据", "Refresh administration"), ReloadAdministration), "RefreshAdministration"));
+        var header = ShoreHeading(identity, Coast.Beacon, 96);
         var list = adminList = Identify(ListBoxView(T("服务器管理", "Server administration")), "AdminRecords");
         long expires = me.Num("expiry");
         if (DesktopText.CertificateDue(me.Bool("admin"), expires, UnixNow))
@@ -68,6 +68,7 @@ public sealed partial class MainPage
         adminPage = DirectoryPage(header, selector, list, english ? 820 : 690, query);
         adminPage.SizeChanged += (_, args) =>
         {
+            header.MinHeight = args.NewSize.Height >= 470 ? 96 : 72;
             if (english) title.Text = args.NewSize.Width < 345 * systemUI.TextScaleFactor ? "Admin" : "Administration";
         };
         _ = Run(ReloadAdministration);
@@ -129,7 +130,7 @@ public sealed partial class MainPage
                     Text(T("已提交的申请仍可审批，恢复和设备配对不受影响。", "Existing applications, recovery and pairing are unaffected.")))),
                     "ChangeRegistration");
                 var stateLabel = Line(Caption(T("新账号注册", "New registration"), open ? T("已开放", "Open") : T("已关闭", "Closed")),
-                    Tile("\uE8FA", open ? Tone.Mint : Tone.Amber));
+                    Illustration(Gull.Identity, SettingArtSize));
                 list.Items.Add(Card(WithActions(stateLabel, change, english ? 430 : 320)));
                 rows = data.Rows("requests").Where(r => r.Str("state") == "pending" && Matches(r)).ToArray();
                 list.Items.Add(Caption(T($"待审批  {rows.Length}", $"Pending  {rows.Length}"),
@@ -218,7 +219,7 @@ public sealed partial class MainPage
         return AdminDetails("request-" + id, $"{MemberName(row)}  {detail}", Line(WithActions(Caption(MemberName(row), detail),
                 Pill(T("待审批", "Pending"), Tone.Amber), 204), Portrait(row, 44)),
             Stack(CodeField(T("申请编号", "Request ID"), id), CodeField(T("设备指纹", "Device fingerprint"), fingerprint),
-                Row(ActionButton(T("批准申请", "Approve"), () => Decide("approve"), true, "\uE73E"),
+                Row(ConfirmButton(T("批准申请", "Approve"), () => Decide("approve"), "\uE73E"),
                     DestructiveButton(T("拒绝申请", "Reject"), () => Decide("reject"), "\uE711"))));
     }
     private FrameworkElement AdminDevice(JsonNode row)
@@ -246,7 +247,7 @@ public sealed partial class MainPage
             Line(WithActions(Caption(MemberName(row), detail), Pill(label, tone), english ? 260 : 202), Portrait(row, 44)),
             Stack(DeviceFields(row), buttons));
     }
-    private StackPanel RoomTarget(JsonNode room) => Stack(Heading(room.Str("name"), 17),
+    private StackPanel RoomTarget(JsonNode room) => Stack(Line(Heading(room.Str("name"), 17), Thumbnail(SceneFor(room.Str("room")))),
         CodeField(T("房间编号", "Room ID"), room.Str("room")));
     private FrameworkElement AdminRoom(JsonNode room)
     {
@@ -264,6 +265,7 @@ public sealed partial class MainPage
             var box = Dialogs.Box(XamlRoot, room.Str("name"),
                 Stack(input, count, Secondary(T("留空将恢复默认房间说明。", "Leave blank to restore the default description."))),
                 T("取消", "Cancel"), T("继续", "Continue"), false);
+            ShoreTitle(box, NameHeading(room.Str("name"), 20), room.Str("name"), SceneFor(id));
             void Validate()
             {
                 var text = DesktopText.WireText(input.Text).Trim();
@@ -326,8 +328,10 @@ public sealed partial class MainPage
         var create = room == null;
         var input = Identify(new TextBox { Header = T("房间名称", "Room name"), Text = room.Str("name"), MaxLength = 160 }, "AdminRoomName");
         var hint = Secondary(T("使用 1～80 个字符。", "Use 1–80 characters."));
-        var box = Dialogs.Box(XamlRoot, create ? T("创建房间", "Create room") : T("重命名", "Rename"),
+        var title = create ? T("创建房间", "Create room") : T("重命名", "Rename");
+        var box = Dialogs.Box(XamlRoot, title,
             Stack(input, hint), T("取消", "Cancel"), T("继续", "Continue"));
+        ShoreTitle(box, Heading(title, 20), title, create ? Coast.Beacon : SceneFor(room.Str("room")));
         box.IsPrimaryButtonEnabled = false;
         input.TextChanged += (_, _) =>
         {
@@ -388,7 +392,7 @@ public sealed partial class MainPage
         string note = active ? T("结束后将允许新入房与新附件预留。", "Ending maintenance allows room entry and new file reservations.") :
             T("维护会取消候场，暂停新入房和新附件预留。到时仍需手动结束。", "Maintenance cancels waiting entries and pauses new entries and uploads. End it manually, even after the target time.");
         var status = active ? T("维护中", "Maintenance active") : T("未开启维护", "Maintenance is off");
-        var header = Line(Caption(status, note, 19), Tile("\uE90F", active ? Tone.Amber : Tone.Blue));
+        var header = Line(Caption(status, note, 19), active ? Tile("\uE90F", Tone.Amber) : Illustration(Gull.Laptop, 64));
         FrameworkElement time = active ? Text($"{LocalTime(window.Num("start"))}  →  {LocalTime(window.Num("end"))}") : duration;
         var action = Identify(ActionButton(active ? T("结束维护", "End maintenance") : T("开始维护", "Start maintenance"), () =>
         {
@@ -398,7 +402,7 @@ public sealed partial class MainPage
             var details = Stack(Text(note));
             if (!active) details.Children.Insert(0, Heading(T($"{minutes} 分钟", $"{minutes} minutes"), 18));
             return ChangeAdmin(new AdminChange("maintenance", Revision: revision, Minutes: (int)minutes), details);
-        }, true, "\uE823"), "ToggleMaintenance");
+        }, glyph: "\uE823"), "ToggleMaintenance");
         action.VerticalAlignment = VerticalAlignment.Bottom;
         return Card(header, Rule(), WithActions(time, action, 410));
     }
@@ -434,7 +438,7 @@ public sealed partial class MainPage
             var panel = Stack(Secondary((state?["site"]).Str("origin")), details);
             var danger = form.Action is "ban-device" or "ban-account" or "room/delete" or "room/kick" or "reject" or "room/clear-password";
             var box = Dialogs.Box(XamlRoot, action, panel, T("取消", "Cancel"), action, false, danger: danger);
-            TimedTitle(box, action, remaining);
+            TimedTitle(box, action, remaining, Coast.Beacon);
             void Update()
             {
                 var left = Math.Max(0, (expiry - AudioService.Now + 999) / 1000);

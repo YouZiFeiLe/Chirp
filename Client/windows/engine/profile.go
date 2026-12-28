@@ -98,8 +98,8 @@ func (l *login) avatar(ctx context.Context, account, revision string) (obj, erro
 	if hx(digest(b)) != revision || !validAvatar(b) || p.AvatarRevision != revision {
 		return nil, invalid
 	}
-	// Backfill older profiles on the normal authenticated read. A failed
-	// preview write must not prevent displaying the verified online photo.
+	// Cache the first verified portrait after sign-in or a change on another
+	// device. A failed preview write must not block the online photo.
 	if bytes.Equal(p.ID, l.own.Account) {
 		c := l.v.snapshot().Launch
 		if c.matches(l.t.site.slot(p.ID), hx(l.own.ID)) &&

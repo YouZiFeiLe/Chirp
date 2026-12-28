@@ -1,6 +1,25 @@
 import ChirpMLS
 import Combine
 import Foundation
+#if os(iOS)
+import UIKit
+
+// A call can take away background audio before the server acknowledges
+// withdrawal. Release the assertion once, on completion or expiration.
+@MainActor private final class RoomWithdrawalTask {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "Leave voice room") { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+#endif
 
 @MainActor final class CallController: ObservableObject {
     let entry = RoomEntry()
@@ -75,7 +94,7 @@ import Foundation
         return AttachmentAudience(groupID: id, context: context)
     }
     var canResumeAudio: Bool { audioInterruption == .needsUser }
-    var isMicrophoneEnabled: Bool { media.isMicrophoneEnabled && audioInterruption == nil }
+    var isMicrophoneEnabled: Bool { !closed && audioInterruption == nil && media.isMicrophoneEnabled }
 
     let audio: CallAudioController
     private let presetDefaults: UserDefaults
@@ -447,6 +466,9 @@ import Foundation
         resuming?.cancel()
         connecting?.cancel()
         sending?.cancel()
+        #if os(iOS)
+        let backgroundTask = failure == ClientFailure(.audioTakenOver) ? RoomWithdrawalTask() : nil
+        #endif
         let withdrawal = group?.withdraw()
         group = nil
         attachments.end()
@@ -457,10 +479,14 @@ import Foundation
         displayedRequests.removeAll()
         displayedSecurity = RoomSecurity()
         openingOnEntry = false
+        changingMicrophone = false
         phase = .idle
         isMuted = true
         audioInterruption = nil
         cleanup = Task { [media, onRelease] in
+            #if os(iOS)
+            defer { backgroundTask?.end() }
+            #endif
             let stop = Task { await media.stop() }
             if let withdrawal {
                 let result = await withdrawal.result.mapError { ClientFailure.capture($0) }
@@ -504,7 +530,18 @@ import Foundation
         case .audioSystem(.systemSleep):
             if group != nil { leave(ClientFailure(.voiceDisconnected)) }
             return
-        case .audioSystem:
+        case .audioSystem(.resumeRecommended), .audioSystem(.resumeDeclined):
+            // A recommendation can arrive after a failed activation or a previous
+            // room. It must never suspend a healthy call or reopen the microphone.
+            return
+        case .audioSystem(let interruption):
+            guard group != nil else { return }
+            // A receiver selection can keep playAndRecord even while muted.
+            // Only infer input preemption when we were actually opening or using it.
+            if interruption == .takenOverByAnotherApp || (interruption == .mixedInputInterrupted && !isMuted) {
+                leave(ClientFailure(.audioTakenOver))
+                return
+            }
             sounds.stop()
             resuming?.cancel()
             media.suspendAudio()
@@ -563,7 +600,9 @@ import Foundation
     }
 
     func cancelPendingMicrophone() {
-        guard !closed, openingOnEntry || (changingMicrophone && !isMuted) else { return }
+        // Locking the screen backgrounds the app. The track can already be
+        // unmuted while its audio preset is still being confirmed.
+        guard !closed, openingOnEntry || (changingMicrophone && !isMuted && !isMicrophoneEnabled) else { return }
         changeMicrophone(.mute)
     }
 

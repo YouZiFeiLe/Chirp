@@ -171,6 +171,35 @@ internal class IdentityVault(context: Context) : Records {
         }
     }
 
+    private fun deletionAccount(site: Site, ref: DeviceRef): Account {
+        val user = load(site, path(site, ref.account)) ?: invalid("IDENTITY_CHANGED")
+        verify(user.root == ref.root && user.active?.slot?.matches(ref) == true, "IDENTITY_CHANGED")
+        return user
+    }
+
+    // Persist the opt-out before sending. Even a process death after the server
+    // commits must not automatically reopen this account on the next launch.
+    suspend fun disarmForDeletion(site: Site, ref: DeviceRef, continuity: ByteArray): Boolean = access {
+        deletionAccount(site, ref)
+        verify(selected(site) == ref.account, "IDENTITY_CHANGED")
+        val record = loadLaunch() ?: invalid("IDENTITY_CHANGED")
+        record.use {
+            verify(it.choice.matches(site, ref) && continuity.contentEquals(it.previous), "IDENTITY_CHANGED")
+            writeLaunch(it.choice.copy(enabled = false), null)
+            it.choice.enabled
+        }
+    }
+
+    suspend fun restoreAfterRefusal(site: Site, ref: DeviceRef, continuity: ByteArray, enabled: Boolean) = access {
+        deletionAccount(site, ref)
+        val record = loadLaunch() ?: invalid("IDENTITY_CHANGED")
+        record.use {
+            verify(selected(site) == ref.account && it.choice.matches(site, ref) && it.previous == null &&
+                !it.choice.enabled, "IDENTITY_CHANGED")
+            writeLaunch(it.choice.copy(enabled = enabled), continuity)
+        }
+    }
+
     // Signing out or ending a session clears continuity even if automatic sign-in was already off.
     suspend fun clearLaunchSession(site: Site) = access {
         val record = loadLaunch() ?: return@access
@@ -268,17 +297,16 @@ internal class IdentityVault(context: Context) : Records {
     // metadata record. No key requiring user presence is accessed to display the picker.
     suspend fun accountIndex(site: Site): AccountIndex = access { loadIndex(site) }
     private fun selected(site: Site) = read(diskKey("account/${site.key}"))?.bytes(32)?.hex()
+    private fun loadAttempt(site: Site) = read(diskKey("attempt/${site.key}"))?.let {
+        val row = Cbor.decode(it).array(2)
+        PairingAttempt(row[0].bytes(32).hex(), row[1].bytes(32).hex())
+    }
     private fun loadIndex(site: Site): AccountIndex {
         val names = directory.list() ?: invalid("VAULT_UNAVAILABLE")
         val choices = names.filter { it.startsWith("user-${site.key}-") && it.endsWith(".bin") }.map {
             checkNotNull(load(site, it.removeSuffix(".bin"))).choice
         }.sortedBy { it.id }
-        val attempt = read(diskKey("attempt/${site.key}"))?.let {
-            val row = Cbor.decode(it).array(2)
-            PairingAttempt(row[0].bytes(32).hex(), row[1].bytes(32).hex())
-        }
-        val pickup = loadPickup(site)?.summary
-        return AccountIndex(choices, selected(site), attempt, pickup)
+        return AccountIndex(choices, selected(site), loadAttempt(site), loadPickup(site)?.summary)
     }
     suspend fun selectPending(site: Site, pending: IdentitySlot) = access {
         val account = load(site, path(site, pending.account)) ?: invalid("IDENTITY_REQUIRED")
@@ -564,6 +592,27 @@ internal class IdentityVault(context: Context) : Records {
         write(key, user.copy(pending = null).encode())
         removeKey(pending.key)
     }
+
+    // Called only after a successful server receipt and retirement of the old
+    // session. Re-read the active identity before touching any envelope.
+    suspend fun removeDeletedAccount(site: Site, ref: DeviceRef) = access {
+        val user = deletionAccount(site, ref)
+        val selected = selected(site)
+        val attempt = loadAttempt(site)
+        val pickup = loadPickup(site)?.takeIf { it.summary.account == ref.account }
+        val launch = loadLaunch()?.use { it.choice }
+        write(path(site, ref.account), null)
+        val keys = listOfNotNull(user.active?.key, user.pending?.key, pickup?.key)
+        keys.forEach(::removeKey)
+        if (selected == ref.account) write(diskKey("account/${site.key}"), null)
+        if (launch?.siteKey == site.key && launch.account == ref.account) write(diskKey("launch"), null)
+        if (pickup != null) writePickup(site, null)
+        if (attempt?.account == ref.account) write(diskKey("attempt/${site.key}"), null)
+        write(issuedKey(site, ref.account), null)
+        write(diskKey(removalKey(site, ref)), null)
+        verify(keys.none { store.containsAlias(prefix + it) }, "VAULT_UNAVAILABLE")
+    }
+
     suspend fun rememberPairing(site: Site, value: PairingAttempt, replacing: IdentitySlot?) = access {
         val index = loadIndex(site)
         val currentReplacing = index.choices.find { it.id == value.account }?.pending

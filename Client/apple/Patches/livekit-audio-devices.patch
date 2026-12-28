@@ -1,8 +1,8 @@
 diff --git a/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift b/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
-index 6abd4cb..d8c9dc1 100644
+index 6abd4cb..c9df69c 100644
 --- a/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
 +++ b/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
-@@ -20,6 +20,12 @@
+@@ -20,8 +20,22 @@ import AVFoundation
  
  internal import LiveKitWebRTC
  
@@ -10,12 +10,22 @@ index 6abd4cb..d8c9dc1 100644
 +    /// Keep input routes discoverable while a device picker is open. Only an
 +    /// actual recording requirement should set the engine's hasRecorded flag.
 +    static let chirpRouteSelection: Self = [.playout, Self(rawValue: 1 << 2)]
++
++    /// Keep mixing for the lifetime of room playback, including mute and route changes.
++    static let chirpRoomPlayback: Self = [.playout, Self(rawValue: 1 << 3)]
++
++    /// Hold the session across local capture shutdown and sample playback.
++    static let chirpMicrophoneReplay: Self = [.playout, Self(rawValue: 1 << 4)]
 +}
 +
  /// An ``AudioEngineObserver`` that configures the `AVAudioSession` based on the state of the audio engine.
  public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @unchecked Sendable {
++    public static let chirpRecordingFailed = Notification.Name("cn.youzifeile.chirp.recording-failed")
++
      /// Controls automatic configuration of the `AVAudioSession` based on audio engine state.
-@@ -64,12 +70,29 @@
+     ///
+     /// - When `true`: The `AVAudioSession` is automatically configured based on the audio engine state
+@@ -64,12 +78,29 @@ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @uncheck
          set { _state.mutate { $0.isSpeakerOutputPreferred = newValue } }
      }
  
@@ -45,24 +55,48 @@ index 6abd4cb..d8c9dc1 100644
  
          // Whether the next capture is expected to use Apple's voice processing
          // path. Updated by AudioManager before recording starts, since the ADM
-@@ -269,11 +292,14 @@
+@@ -269,12 +300,24 @@ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @uncheck
      /// software processing the media-tuned presets keep remote audio at media
      /// playback loudness.
      static func selectConfiguration(state: State) -> AudioSessionConfiguration {
 -        guard state.isRecordingEnabled || state.hasRecorded else { return .playback }
+-        return if state.isPlatformVoiceProcessingExpected {
+-            state.isSpeakerOutputPreferred ? .playAndRecordSpeaker : .playAndRecordReceiver
 +        let selectingRoute = state.sessionRequirements.values.contains { $0.contains(.chirpRouteSelection) }
 +        guard state.isRecordingEnabled || state.hasRecorded || selectingRoute ||
 +            state.chirpSpeakerOutputOverride != nil || state.chirpInputSelected else { return .playback }
 +        let speaker = state.chirpSpeakerOutputOverride ?? state.isSpeakerOutputPreferred
-         return if state.isPlatformVoiceProcessingExpected {
--            state.isSpeakerOutputPreferred ? .playAndRecordSpeaker : .playAndRecordReceiver
++        let inRoom = state.sessionRequirements.values.contains { $0.contains(.chirpRoomPlayback) }
++        // Once Voice Processing I/O stops, videoChat attenuates AVAudioPlayer.
++        // Keep the picker's input routes and use media gain for speaker replay.
++        if speaker, !inRoom, !state.isRecordingEnabled, !state.hasRecorded,
++           state.sessionRequirements.values.contains(where: { $0.contains(.chirpMicrophoneReplay) }) {
++            return .playAndRecordSpeakerMedia
++        }
++        let config: AudioSessionConfiguration = if state.isPlatformVoiceProcessingExpected {
 +            speaker ? .playAndRecordSpeaker : .playAndRecordReceiver
          } else {
 -            state.isSpeakerOutputPreferred ? .playAndRecordSpeakerMedia : .playAndRecordReceiverMedia
 +            speaker ? .playAndRecordSpeakerMedia : .playAndRecordReceiverMedia
          }
++        guard inRoom else { return config }
++        return config.copyWith(categoryOptions: .value(config.categoryOptions.union(.mixWithOthers)))
      }
  
+     // MARK: - AudioEngineObserver
+@@ -289,6 +332,12 @@ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @uncheck
+         do {
+             try set(requirement: requirement, for: sessionRequirementId)
+         } catch {
++            // The ADM returns a single integer for all session failures. Preserve
++            // the original recording error for the room before it is discarded.
++            if isRecordingEnabled {
++                NotificationCenter.default.post(name: Self.chirpRecordingFailed, object: self,
++                                                userInfo: [NSUnderlyingErrorKey: error])
++            }
+             return kAudioEngineErrorFailedToConfigureAudioSession
+         }
+         return _state.next?.engineWillEnable(engine, isPlayoutEnabled: isPlayoutEnabled, isRecordingEnabled: isRecordingEnabled) ?? 0
 diff --git a/Sources/LiveKit/Audio/Manager/AudioManager+ChirpDevices.swift b/Sources/LiveKit/Audio/Manager/AudioManager+ChirpDevices.swift
 new file mode 100644
 index 0000000..a017dd9

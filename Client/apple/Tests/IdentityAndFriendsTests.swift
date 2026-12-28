@@ -27,7 +27,7 @@ import Testing
     let moved = target(3, entry: 4)
     let invites = try [invite(other, 5), invite(b, 6), invite(b, 7), invite(moved, 8)]
     let room = VerificationOptions(targets: [a, b], invitations: invites)
-    #expect(room.deviceCount == 2 && room.incoming.map(\.invitationID) == [bytes(6), bytes(7)])
+    #expect(room.incoming.map(\.invitationID) == [bytes(6), bytes(7)])
     #expect(room.outgoing == [.init(room: a)])
     let expired = VerificationOptions(targets: [a, b], invitations: [])
     #expect(expired.incoming.isEmpty && expired.outgoing.count == 2)

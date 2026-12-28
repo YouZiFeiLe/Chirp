@@ -13,7 +13,7 @@ import kotlinx.coroutines.ensureActive
 
 internal enum class Operation {
     Loading, OpeningSavedSite, Connecting, Unlocking, Recovering, Backup, Reading, Saving, Submitting, Checking,
-    RefreshingRooms, Joining, CheckingRoom, Switching, SigningOut, Preparing, Confirming, Clearing, ClearingFiles;
+    RefreshingRooms, Joining, CheckingRoom, Switching, SigningOut, DeletingAccount, Preparing, Confirming, Clearing, ClearingFiles;
 
     val joining get() = this == Joining || this == Switching || this == CheckingRoom
 }
@@ -50,6 +50,9 @@ internal data class ReceiptNotice(
     val slot: IdentitySlot?,
     val checked: Boolean,
 )
+
+internal data class AccountDeletionTarget(val session: Long, val site: Site, val ref: DeviceRef, val name: String)
+internal enum class AccountDeletionNotice { Deleted, LocalCleanupIncomplete, Uncertain }
 
 internal enum class DiscardStatus { Pending, Rejected, Missing, NonRegistration }
 
@@ -116,6 +119,7 @@ internal data class MainState(
     val accountsUnavailable: Boolean = false, val promoted: IdentitySlot? = null,
     val receipts: Map<ReceiptKey, Receipt> = emptyMap(),
     val receiptNotice: ReceiptNotice? = null,
+    val deletionNotice: AccountDeletionNotice? = null,
     val missing: IdentitySlot? = null,
     val missingResubmit: IdentitySlot? = null,
     val discardReview: DiscardReview? = null,
@@ -138,10 +142,26 @@ internal data class MainState(
 ) {
     val choice get() = accounts.find { it.id == selected }
 
+    val deletionTarget: AccountDeletionTarget? get() {
+        val user = signed ?: return null
+        val server = site ?: return null
+        if (!connected || accountsUnavailable || choice?.active?.matches(user.ref) != true ||
+            comparison != null || switching != null || intent != null) return null
+        return AccountDeletionTarget(sessionId, server, user.ref, user.me.name)
+    }
+
     fun receiptFor(slot: IdentitySlot): Receipt? {
         val currentSite = site ?: return null
         val key = ReceiptKey.forSlot(currentSite, slot) ?: return null
         return receipts[key]
+    }
+
+    val approvedSignInTarget get() = receiptNotice?.slot?.takeIf { slot ->
+        val form = slot.application ?: return@takeIf false
+        val receipt = receiptNotice.receipt
+        siteReady && site == receiptNotice.site && signed == null && setup == null && clock.ready &&
+            slot.pending && canSignIn(slot) && receipt.state == "approved" && receipt.matches(form, slot) &&
+            receiptFor(slot) == receipt
     }
 
     fun savedAvatarFor(slot: IdentitySlot): ByteArray? {
@@ -170,7 +190,7 @@ internal data class MainState(
     fun incomingSite(raw: String, launching: Boolean): Site? {
         if (connected || signed != null || interrupted || checkingOnWake || setup != null ||
             comparison != null || failure != null || pendingApplication != null ||
-            discardReview != null || receiptNotice != null || missingResubmit != null ||
+            discardReview != null || receiptNotice != null || deletionNotice != null || missingResubmit != null ||
             proposed != null || siteInput != null || busy != null && !(launching && busy == Operation.Loading))
             return null
         if (raw.length !in 1..4096) return null

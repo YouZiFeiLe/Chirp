@@ -8,8 +8,10 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -94,17 +96,40 @@ func (d *database) slot(s site, a []byte) *account {
 	}
 	return d.Accounts[k]
 }
-func (d *database) choices(s site, showAvatar bool) []obj {
+func (d *database) siteChoices() []obj {
+	scopes := slices.Collect(maps.Keys(d.Sites))
+	var last string
+	if d.Last != nil {
+		last = d.Last.scope()
+	}
+	sort.Slice(scopes, func(i, j int) bool {
+		a, b := scopes[i], scopes[j]
+		if (a == last) != (b == last) {
+			return a == last
+		}
+		return d.Sites[a].Origin < d.Sites[b].Origin
+	})
+	rows := make([]obj, len(scopes))
+	for i, scope := range scopes {
+		rows[i] = d.Sites[scope].view()
+		rows[i]["scope"] = scope
+	}
+	return rows
+}
+func (d *database) accountChoices(scope string) []obj {
+	prefix := scope + "/"
 	var keys []string
 	for k := range d.Accounts {
-		keys = append(keys, k)
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	rows := []obj{}
 	for _, k := range keys {
 		a := d.Accounts[k]
 		for _, item := range []*device{a.Pending, a.Active} {
-			if item == nil || s.slot(item.Account) != k {
+			if item == nil || prefix+hx(item.Account) != k {
 				continue
 			}
 			row := item.summary()
@@ -112,7 +137,7 @@ func (d *database) choices(s site, showAvatar bool) []obj {
 			selected := item == a.Active && d.Launch.matches(k, hx(item.ID))
 			row["selected"] = selected
 			row["restore"] = selected && d.Launch.Enabled
-			if showAvatar && selected {
+			if selected {
 				d.Launch.showAvatar(row)
 			}
 			rows = append(rows, row)

@@ -90,19 +90,19 @@ internal fun WaitingCard(request: WaitingRequest, call: CallState) {
     if (call.entryID != request.id || call.admitted) return
     val remaining = secondsUntil(request.expires)
     SettingsCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Text(stringResource(R.string.your_request), style = MaterialTheme.typography.titleMedium)
+        val status = when (request.status) {
+            WaitingStatus.checking -> when {
+                request.pairs.isEmpty() -> R.string.waiting_first_member
+                request.pairs.any { it.memberResult == TrustResult.unavailable || it.waitingResult == TrustResult.unavailable } ->
+                    R.string.waiting_for_authorization
+                else -> R.string.checking_eligibility
+            }
+            WaitingStatus.queued -> R.string.waiting_queued
+            WaitingStatus.preparing -> R.string.waiting_preparing
+        }
+        ItemHeading(stringResource(R.string.your_request), if (remaining > 0L) stringResource(status) else null, GullPose.Mail)
         if (remaining > 0L) {
             LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
-            Text(stringResource(when (request.status) {
-                WaitingStatus.checking -> when {
-                    request.pairs.isEmpty() -> R.string.waiting_first_member
-                    request.pairs.any { it.memberResult == TrustResult.unavailable || it.waitingResult == TrustResult.unavailable } ->
-                        R.string.waiting_for_authorization
-                    else -> R.string.checking_eligibility
-                }
-                WaitingStatus.queued -> R.string.waiting_queued
-                WaitingStatus.preparing -> R.string.waiting_preparing
-            }))
             if (call.retrying == request.id) Detail(stringResource(R.string.reports_retry))
         }
         Detail(stringResource(R.string.waiting_isolation))

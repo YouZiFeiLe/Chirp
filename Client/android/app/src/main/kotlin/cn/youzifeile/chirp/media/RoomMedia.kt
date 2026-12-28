@@ -692,7 +692,7 @@ internal class RoomMedia(
                         return
                     }
                 } else {
-                    capture.block(true, minOf(gate.remaining(), 2000L))
+                    capture.blockUntilRead(minOf(gate.remaining(), 2000L))
                     if (!authorized()) return revokeMicrophone(attempt)
                     capture.observer?.pause()
                     old.withFreshAudioEncoder { sender ->
@@ -724,13 +724,16 @@ internal class RoomMedia(
             if (track.options != options) track.applyOptions(options).getOrThrow()
             audio.resetObservation(denoiser)
             if (!audioMonitor.checkCapture() || !authorized()) return revokeMicrophone(attempt)
-            capture.resume()
-            gate.micAllowed = true
-            recording = true
-            module.setAudioRecordEnabled(true)
-            // Starting a recorder does not prove a fresh PCM buffer crossed the capture fence.
-            // Keep native Tx disabled until the capture and processing callbacks agree.
             withTimeout(3_000) {
+                // Publication can finish between WebRTC's initRecording and startRecording.
+                // Keep both in empty-input mode until the reader actually runs.
+                capture.blockUntilRead(gate.remaining())
+                if (!authorized() || !audioMonitor.checkCapture()) return@withTimeout revokeMicrophone(attempt)
+                capture.resume()
+                gate.micAllowed = true
+                recording = true
+                module.setAudioRecordEnabled(true)
+                // Keep native Tx disabled until the capture and processing callbacks agree.
                 while (gate.micAllowed && authorized()) {
                     val input = denoiser.reading
                     verify(!input.failed, "MICROPHONE_UNAVAILABLE")

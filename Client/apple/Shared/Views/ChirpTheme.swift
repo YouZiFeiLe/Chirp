@@ -106,6 +106,8 @@ enum ChirpTheme {
         background: adaptive(0xE1F6EE, 0x133A32),
         border: adaptive(0x368069, 0x63BDA2)
     )
+    static let invitationFill = adaptive(0xFFD27B, 0x68400F)
+    static let invitationInk = adaptive(0x59320A, 0xFFE8B3)
     static let warning = Status(
         foreground: adaptive(0x7F480D, 0xFFCF83),
         background: adaptive(0xFFF3DC, 0x402F1D),
@@ -160,8 +162,9 @@ enum ChirpTheme {
     }
 }
 
+#if os(macOS)
 struct ChirpWordmark: View {
-    var server: String?
+    let server: String?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -187,6 +190,7 @@ struct ChirpWordmark: View {
         .accessibilityElement(children: .combine)
     }
 }
+#endif
 
 /// Put row styling inside Form so it reaches sections and preserves per-row overrides.
 struct ChirpForm<Content: View>: View {
@@ -254,6 +258,14 @@ extension View {
 
 struct ReferenceIdentifier {
     let value: String
+    var groupBase64URL = false
+
+    var groups: Int {
+        // Only opt in for known, unpadded Base64URL identifiers. URLs and
+        // arbitrary server-provided strings keep their original spacing.
+        if groupBase64URL { return (value.utf8.count + 7) / 8 }
+        return hexGroups
+    }
 
     var hexGroups: Int {
         guard value.utf8.count >= 32, value.utf8.count.isMultiple(of: 8),
@@ -261,10 +273,10 @@ struct ReferenceIdentifier {
         return value.utf8.count / 8
     }
 
-    /// Space long hexadecimal identifiers without adding characters to selections.
+    /// Space identifiers without adding characters to selections.
     var displayValue: AttributedString {
         var result = AttributedString(value)
-        guard hexGroups > 0 else { return result }
+        guard groups > 0 else { return result }
         var start = result.startIndex
         while let next = result.characters.index(start, offsetBy: 8, limitedBy: result.endIndex),
               next != result.endIndex {
@@ -281,6 +293,7 @@ struct ReferenceIdentifier {
 struct IdentifierLayout: Layout {
     static let gap: CGFloat = 6
     let groups: Int
+    var characterCount: Int? = nil
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let text = subviews[0]
@@ -289,7 +302,10 @@ struct IdentifierLayout: Layout {
         }
         let full = text.sizeThatFits(.unspecified)
         if width >= full.width { return full }
-        let stride = (full.width + Self.gap) / CGFloat(groups)
+        // A Base64URL server ID can end with a partial group. Measure a
+        // complete eight-character stride before balancing the line breaks.
+        let count = CGFloat(characterCount ?? groups * 8)
+        let stride = (full.width - Self.gap * CGFloat(groups - 1)) * 8 / count + Self.gap
         let capacity = max(1, Int((width - 2) / stride))
         let rows = (groups + capacity - 1) / capacity
         let columns = (groups + rows - 1) / rows
@@ -469,32 +485,19 @@ struct ChirpFormField<Field: View>: View {
 /// available space so the wings stay intact and clear of labels.
 struct TidePanorama: View {
     enum Placement {
-        case roomCard, welcomePanel, rotation, roomCover, menuBar
+        case rotation
+        #if os(macOS)
+        case roomCover, menuBar
+        #endif
+    }
 
-        func imageFrame(in size: CGSize) -> CGRect {
-            guard size.width > 0, size.height > 0 else { return .zero }
-            let preferredHeight: CGFloat
-            let gullX: CGFloat
-            switch self {
-            case .roomCard:
-                preferredHeight = size.height / 0.56
-                gullX = size.width * 0.64
-            case .welcomePanel:
-                // In tall windows blend the water into the background above and below.
-                let height = min(size.height, size.width * 1.8)
-                return CGRect(x: size.width / 2 - height * 3 * 0.68, y: size.height * 0.48 - height / 2,
-                              width: height * 3, height: height)
-            case .rotation, .roomCover, .menuBar:
-                // The round and status occupy the leading half of the banner.
-                preferredHeight = min(size.height / 0.62, size.width * 0.55)
-                gullX = size.width * 0.76
-            }
-            let height = max(preferredHeight, size.height, size.width / 3)
-            let width = height * 3
-            let x = min(0, max(size.width - width, gullX - width * 0.68))
-            let y = (size.height - height) / 2
-            return CGRect(x: x, y: y, width: width, height: height)
-        }
+    static func imageFrame(in size: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0 else { return .zero }
+        let preferredHeight = min(size.height / 0.62, size.width * 0.55)
+        let height = max(preferredHeight, size.height, size.width / 3)
+        let width = height * 3
+        let x = min(0, max(size.width - width, size.width * 0.76 - width * 0.68))
+        return CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
     }
 
     static let roomTextOpacity = 0.26
@@ -504,7 +507,7 @@ struct TidePanorama: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let frame = placement.imageFrame(in: proxy.size)
+            let frame = Self.imageFrame(in: proxy.size)
             Image(.chirpTidePanorama)
                 .resizable().interpolation(.high)
                 .frame(width: frame.width, height: frame.height)
@@ -513,46 +516,23 @@ struct TidePanorama: View {
         .clipped()
         .mask {
             switch placement {
+            case .rotation:
+                LinearGradient(gradient: fade, startPoint: UnitPoint(x: 0.40, y: 0.5),
+                               endPoint: UnitPoint(x: 0.66, y: 0.5))
+            #if os(macOS)
             case .roomCover:
-                #if os(iOS)
-                LinearGradient(stops: [
-                    .init(color: .black.opacity(0.08), location: 0),
-                    .init(color: .black.opacity(Self.roomTextOpacity), location: 0.56),
-                    .init(color: .black.opacity(0.44), location: 0.61),
-                    .init(color: .black.opacity(0.85), location: 0.7),
-                    .init(color: .black, location: 0.82)
-                ], startPoint: .leading, endPoint: .trailing)
-                #else
                 LinearGradient(stops: [
                     .init(color: .black.opacity(0.08), location: 0),
                     .init(color: .black.opacity(Self.roomTextOpacity), location: 0.59),
                     .init(color: .black, location: 0.69)
                 ], startPoint: .leading, endPoint: .trailing)
-                #endif
-            case .roomCard:
-                Rectangle()
-            case .welcomePanel:
-                GeometryReader { proxy in
-                    let frame = placement.imageFrame(in: proxy.size)
-                    LinearGradient(stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black.opacity(0.42), location: 0.12),
-                        .init(color: .black, location: 0.34),
-                        .init(color: .black, location: 0.58),
-                        .init(color: .black.opacity(0.35), location: 0.8),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                    .frame(height: frame.height).position(x: proxy.size.width / 2, y: frame.midY)
-                }
-            case .rotation:
-                LinearGradient(gradient: fade, startPoint: UnitPoint(x: 0.40, y: 0.5),
-                               endPoint: UnitPoint(x: 0.66, y: 0.5))
             case .menuBar:
                 LinearGradient(stops: [
                     .init(color: .black.opacity(0.09), location: 0),
                     .init(color: .black.opacity(Self.roomTextOpacity), location: 0.44),
                     .init(color: .black, location: 0.68)
                 ], startPoint: .leading, endPoint: .trailing)
+            #endif
             }
         }
         .allowsHitTesting(false)

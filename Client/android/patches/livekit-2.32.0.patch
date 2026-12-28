@@ -18,26 +18,25 @@
 +            return
 +        }
          capturePostProcessor = audioProcessorOptions.capturePostProcessor
-@@ -61,3 +68,6 @@
+@@ -61,2 +68,5 @@
      fun getAudioProcessingFactory(): AudioProcessingFactory {
 +        // Match PeerConnectionFactory.Builder without an APM override. Native WebRTC
 +        // creates a per-factory APM so this playout cannot feed the publisher's AEC.
 +        if (isolatedPlayback) return AudioProcessingFactory { 0L }
          return externalAudioProcessor
-     }
 --- a/io/livekit/android/ConnectOptions.kt
 +++ b/io/livekit/android/ConnectOptions.kt
-@@ -71,6 +71,7 @@
+@@ -74,6 +74,7 @@
       * ```
       */
-     val singlePeerConnection: Boolean = false,
+     val singlePeerConnection: Boolean = true,
 +    val chirp: io.livekit.android.room.ChirpTransport? = null,
  ) {
      internal var reconnect: Boolean = false
      internal var participantSid: String? = null
 --- a/io/livekit/android/room/DuplexTransportObserver.kt
 +++ b/io/livekit/android/room/DuplexTransportObserver.kt
-@@ -40,6 +40,7 @@
+@@ -51,6 +51,7 @@
              if (receiver != null && streams != null) {
                  val track = receiver.track() ?: return@executeOnRTCThread
                  LKLog.v { "onAddTrack: ${track.kind()}, ${track.id()}, ${streams.fold("") { sum, it -> "$sum, $it" }}" }
@@ -115,7 +114,7 @@
          }
 --- a/io/livekit/android/room/RTCEngine.kt
 +++ b/io/livekit/android/room/RTCEngine.kt
-@@ -331,21 +331,8 @@
+@@ -339,21 +339,8 @@
          val joinResponse = try {
              client.join(url, token, options, roomOptions, offerValue)
          } catch (e: RoomException.ConnectException) {
@@ -139,7 +138,7 @@
          }
          ensureActive()
  
-@@ -530,7 +517,23 @@
+@@ -547,7 +534,23 @@
          val sessionState = signalSessionState
          val publisher = transport?.publisher ?: return null
          val transceiver = publisher.withPeerConnection {
@@ -158,13 +157,13 @@
 +                if (installed && enabled) check(rtcTrack.setEnabled(true))
 +                transceiver
 +            } catch (failure: Throwable) {
-+                transceiver.stop()
++                transceiver.stopStandard()
 +                throw failure
 +            }
          } ?: return null
          return SenderTransceiverHandle(publisher, transceiver, sessionState)
      }
-@@ -642,186 +645,7 @@
+@@ -659,258 +662,7 @@
      @Synchronized
      @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
      fun reconnect() {
@@ -192,17 +191,13 @@
 -            val reconnectStartTime = SystemClock.elapsedRealtime()
 -            val reconnectPolicy = this@RTCEngine.reconnectPolicy
 -
--            for (retries in 0 until MAX_RECONNECT_RETRIES) {
--                // First try use previously valid url.
--                if (retries != 0) {
--                    try {
--                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
--                    } catch (e: Exception) {
--                        e.rethrowIfCancellationSignal()
--                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
--                    }
--                }
+-            // Whether the next attempt may still resume. A resume keeps the peer connections, the
+-            // published tracks and the buffered reliable messages, so it is worth more than the
+-            // single try it used to get -- but only for as long as the server still has a
+-            // participant to resume onto. See [RESUME_WINDOW_MS].
+-            var mayResume = !forceFullReconnect
 -
+-            for (retries in 0 until MAX_RECONNECT_RETRIES) {
 -                ensureActive()
 -                if (retries != 0) {
 -                    yield()
@@ -226,11 +221,49 @@
 -                LKLog.i { "Reconnecting to signal, attempt ${retries + 1}" }
 -                delay(startDelay)
 -
+-                // A `RECONNECT` leave that landed while this episode was running is the server
+-                // saying it has already dropped the participant, so there is nothing left to
+-                // resume onto. Read here rather than only at the start of the episode: the leave
+-                // routinely arrives *during* an attempt, which is how the server answers a resume
+-                // it cannot honour.
+-                if (fullReconnectOnNext) {
+-                    fullReconnectOnNext = false
+-                    mayResume = false
+-                }
+-
+-                // The server can turn resume off for this client in its ClientConfiguration.
+-                // Checked each iteration so a setting that arrives on a reconnect response takes
+-                // effect too.
+-                if (mayResume && serverDisabledResume) {
+-                    LKLog.d { "Server disabled resume, using full reconnect." }
+-                    mayResume = false
+-                }
+-
+-                // Past the server's window the participant is gone and a resume can only be
+-                // rejected, so stop spending attempts on it.
+-                if (mayResume && SystemClock.elapsedRealtime() - reconnectStartTime > RESUME_WINDOW_MS) {
+-                    LKLog.d { "Resume window elapsed, switching to full reconnect." }
+-                    mayResume = false
+-                }
+-
 -                val isFullReconnect = when (reconnectType) {
--                    // full reconnect after first try.
--                    ReconnectType.DEFAULT -> retries != 0 || forceFullReconnect
+-                    ReconnectType.DEFAULT -> !mayResume
 -                    ReconnectType.FORCE_SOFT_RECONNECT -> false
 -                    ReconnectType.FORCE_FULL_RECONNECT -> true
+-                }
+-
+-                // A resume names a participant that only exists on the node its session was
+-                // established on, so it has to go back to the same url. Failing over to another
+-                // region belongs to a full reconnect, which brings up a new session and can be
+-                // served anywhere. Mirrors client-sdk-js, where only restartConnection() takes a
+-                // region url while resumeConnection() always reuses the connected one.
+-                if (isFullReconnect && retries != 0) {
+-                    try {
+-                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
+-                    } catch (e: Exception) {
+-                        e.rethrowIfCancellationSignal()
+-                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
+-                    }
 -                }
 -
 -                var lastMessageSeq: Int? = null
@@ -268,6 +301,8 @@
 -                            val rtcConfig = makeRTCConfig(Either.Right(reconnectResponse), connectOptions)
 -                            transport?.updateRTCConfig(rtcConfig)
 -                            lastMessageSeq = reconnectResponse.lastMessageSeq
+-                            serverDisabledResume = reconnectResponse.clientConfiguration.resumeConnection ==
+-                                LivekitModels.ClientConfigSetting.DISABLED
 -                        } else {
 -                            LKLog.w { "Did not receive reconnect response" }
 -                        }
@@ -275,7 +310,16 @@
 -                    } catch (e: Exception) {
 -                        e.rethrowIfCancellationSignal()
 -                        LKLog.w(e) { "Error during reconnection." }
--                        // ws reconnect failed, retry.
+-                        // The signal socket failed, which says nothing about the peer connections:
+-                        // they are untouched, and unless the media transport failed too the server
+-                        // has not started the timer that drops the participant. So leave
+-                        // `mayResume` set and try to resume again -- the window check above is what
+-                        // bounds it.
+-                        //
+-                        // This helps for failures that surface quickly: a refused connection while
+-                        // a node drains, a DNS failure, a TLS error. A resume that hangs instead is
+-                        // unaffected, because SIGNAL_CONNECT_TIMEOUT matches RESUME_WINDOW_MS, so
+-                        // the window has already elapsed by the time it gives up.
 -                        continue
 -                    }
 -
@@ -306,6 +350,17 @@
 -                    break
 -                }
 -
+-                // The socket can come back and then close again while ICE is recovering. Media
+-                // connecting afterwards would otherwise finish this episode with no signalling at
+-                // all, and the close that killed it found this job still running and returned.
+-                // Recovering is a signal-level failure like any other, so the peer connections are
+-                // still worth resuming onto -- leave `mayResume` alone and take another attempt.
+-                // Mirrors the re-check client-sdk-js does before declaring a resume done.
+-                if (!client.isConnected) {
+-                    LKLog.w { "Signal connection severed during reconnect, retrying." }
+-                    continue
+-                }
+-
 -                val connected = transport?.isConnected(hasPublished) == true
 -                if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) && connected
 -                ) {
@@ -331,6 +386,14 @@
 -                    return@launch
 -                }
 -
+-                // The signal side came back but the media transport did not. An ICE restart has
+-                // already been tried on these peer connections and did not converge, so there is
+-                // nothing a further resume could recover -- rebuild them instead.
+-                if (!isFullReconnect) {
+-                    LKLog.d { "Resume reached signal but not media, escalating to full reconnect." }
+-                    mayResume = false
+-                }
+-
 -                // Didn't manage to reconnect, check if should continue to next attempt.
 -                val curReconnectTime = SystemClock.elapsedRealtime() - reconnectStartTime
 -                if (curReconnectTime > MAX_RECONNECT_TIMEOUT) {
@@ -343,16 +406,24 @@
 -        }
 -
 -        reconnectingJob = job
--        job.invokeOnCompletion {
+-        job.invokeOnCompletion { cause ->
 -            if (reconnectingJob == job) {
 -                reconnectingJob = null
+-            }
+-            // A `RECONNECT` leave can land while this job is finishing its post-reconnect work.
+-            // The socket close that follows finds the job still active and returns, so nothing
+-            // else would pick the request up. Dispatch it here, once the job is clear -- any
+-            // earlier and reconnect() would bail on the job that is making the call.
+-            if (cause == null && fullReconnectOnNext && !isClosed) {
+-                LKLog.d { "Full reconnect requested during recovery, dispatching." }
+-                reconnect()
 -            }
 -        }
 +        if (!isClosed) connectOptions?.chirp?.disconnected()
      }
  
      internal fun negotiatePublisher() {
-@@ -841,121 +665,11 @@
+@@ -930,122 +682,11 @@
      }
  
      @CheckResult
@@ -374,18 +445,18 @@
 -                if (dataEncryptionEnabled && e2EEManager != null) {
 -                    val encryptedPacketPayload = dataPacket.asEncryptedPacketPayload()
 -                    if (encryptedPacketPayload != null) {
+-                        // Never fall back to sending the packet unencrypted.
 -                        val encryptedData = e2EEManager.encrypt(encryptedPacketPayload.toByteArray())
--                        if (encryptedData != null) {
--                            dataPacket = with(dataPacket.toBuilder()) {
--                                encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
--                                    encryptedValue = ByteString.copyFrom(encryptedData.payload)
--                                    iv = ByteString.copyFrom(encryptedData.iv)
--                                    keyIndex = encryptedData.keyIndex
--                                    encryptionType = LivekitModels.Encryption.Type.GCM
--                                    build()
--                                }
+-                            ?: return Result.failure(IllegalStateException("failed to encrypt data packet, is a key set for the current key index?"))
+-                        dataPacket = with(dataPacket.toBuilder()) {
+-                            encryptedPacket = with(LivekitModels.EncryptedPacket.newBuilder()) {
+-                                encryptedValue = ByteString.copyFrom(encryptedData.payload)
+-                                iv = ByteString.copyFrom(encryptedData.iv)
+-                                keyIndex = encryptedData.keyIndex
+-                                encryptionType = LivekitModels.Encryption.Type.GCM
 -                                build()
 -                            }
+-                            build()
 -                        }
 -                    }
 -                }
@@ -426,6 +497,7 @@
 -                    // ByteBuffer just sent has been drained by DataChannel.send.
 -                    reliableMessageBuffer.queue(DataPacketItem(ByteBuffer.wrap(packetBytes), dataPacket.sequence))
 -                    reliableDataSequence++
+-                    reliableMessageBuffer.trim(channel.bufferedAmount())
 -                }
 -            } catch (e: Exception) {
 -                e.rethrowIfCancellationSignal()
@@ -479,7 +551,7 @@
  
      internal suspend fun waitForBufferStatusLow(kind: LivekitModels.DataPacket.Kind) {
          try {
-@@ -1161,77 +875,15 @@
+@@ -1251,77 +892,15 @@
          serverResponse: Either<JoinResponse, ReconnectResponse>?,
          connectOptions: ConnectOptions,
      ): RTCConfiguration {
@@ -565,7 +637,7 @@
          }
  
          return rtcConfig
-@@ -1522,20 +1174,8 @@
+@@ -1620,20 +1199,8 @@
      /**
       * Forwards an encoded [LivekitRtc.SignalRequest] produced by a UniFFI data track manager.
       */
@@ -588,7 +660,7 @@
  
      // --------------------------------- DataChannel.Observer ------------------------------------//
  
-@@ -1545,111 +1185,8 @@
+@@ -1643,111 +1210,8 @@
      fun onStateChange(dataChannel: DataChannel) {
      }
  
@@ -702,9 +774,42 @@
  
      private inner class DataChannelObserver(val dataChannel: DataChannel) : DataChannel.Observer {
          override fun onBufferedAmountChange(p0: Long) {
+@@ -1894,7 +1358,9 @@
+             transport?.publisher?.withPeerConnection {
+                 for (transceiver in transceivers) {
+                     if (!transceiver.isStopped) {
+-                        transceiver.stopInternal()
++                        // Stop media now but keep the m-line until the answer. Forcing
++                        // Stopped during an outstanding offer can reorder the next offer.
++                        transceiver.stopStandard()
+                     }
+                 }
+             }
+@@ -1910,8 +1376,8 @@
+      * publisher is connected and idle. The sender retains its signal session state so an aborted
+      * publish cannot mutate the same publisher after a soft reconnect.
+      *
+-     * @param stopTransceiver releases the transceiver and its SDP m-section for reuse. Reserved
+-     * for video, matching the teardown an unpublish performs.
++     * @param stopTransceiver releases the transceiver and its SDP m-section for reuse. Used
++     * for audio too, matching the teardown an unpublish performs.
+      * @return whether the sender was detached, so the track can drop its reference to it.
+      */
+     internal fun rollbackSenderTransceiver(
+@@ -1933,7 +1399,7 @@
+                 val transceiver = senderTransceiver.transceiver
+                 removeTrack(transceiver.sender)
+                 if (stopTransceiver && !transceiver.isStopped) {
+-                    transceiver.stopInternal()
++                    transceiver.stopStandard()
+                 }
+                 true
+             } ?: false
 --- a/io/livekit/android/room/Room.kt
 +++ b/io/livekit/android/room/Room.kt
-@@ -602,4 +602,7 @@
+@@ -611,7 +611,10 @@
+             }
+ 
              ensureActive()
 -            networkCallbackManager.registerCallback()
 +            // The SDK reconnects after *any* network loss/availability pair, even
@@ -713,7 +818,8 @@
 +            if (options.chirp == null) networkCallbackManager.registerCallback()
              if (options.audio) {
                  var cancelPreconnect: (() -> Unit)? = null
-@@ -1298,6 +1301,7 @@
+ 
+@@ -1310,6 +1313,7 @@
       * @suppress
       */
      override fun onAddTrack(receiver: RtpReceiver, track: MediaStreamTrack, streams: Array<out MediaStream>) {
@@ -721,14 +827,6 @@
          if (streams.isEmpty()) {
              LKLog.i { "add track with empty streams?" }
              return
-@@ -1324,6 +1328,7 @@
-      * @suppress
-      */
-     override fun onTrackBound(receiver: RtpReceiver, track: MediaStreamTrack, trackSid: String): Boolean {
-+        track.setEnabled(false)
-         val participant = remoteParticipants.values.firstOrNull { it.getTrackPublication(trackSid) != null }
-         if (participant == null) {
-             LKLog.d { "no publication yet for bound track $trackSid" }
 --- a/io/livekit/android/room/SignalClient.kt
 +++ b/io/livekit/android/room/SignalClient.kt
 @@ -196,39 +196,22 @@
@@ -836,7 +934,7 @@
          val addTrackRequest = builder.apply {
              setCid(cid)
              setName(name)
-@@ -776,6 +735,10 @@
+@@ -782,6 +741,10 @@
          LKLog.v { "sending request: $request" }
          if (!isConnected || currentWs == null) {
              LKLog.w { "not connected, could not send request $request" }
@@ -847,7 +945,7 @@
              return
          }
          val message = request.toByteArray().toByteString()
-@@ -1222,6 +1185,7 @@
+@@ -1232,6 +1195,7 @@
  
      // new leave request handling
      v13(13),
@@ -857,36 +955,7 @@
  /**
 --- a/io/livekit/android/room/SinglePeerConnectionTransport.kt
 +++ b/io/livekit/android/room/SinglePeerConnectionTransport.kt
-@@ -54,4 +54,9 @@
-     // Receiver ID to the track ID it was last attached as.
-     private val attachedTrackIds: MutableMap<String, String> = ConcurrentHashMap<String, String>()
-+
-+    // WebRTC's getTransceivers() disposes earlier wrappers, including the sender needed
-+    // for key changes and unpublish. As sole offerer we create every receive section here.
-+    // Only access these PC-owned wrappers on the RTC thread via withPeerConnection.
-+    private val receiveSections = mutableListOf<RtpTransceiver>()
-     override val subscriber: PeerConnectionTransport
-         get() = publisher
-@@ -106,7 +111,8 @@
-      */
-     override suspend fun attachBoundTracks() {
-         publisher.withPeerConnection {
--            for (transceiver in transceivers) {
-+            receiveSections.removeAll { it.isStopped }
-+            for (transceiver in receiveSections) {
-                 val trackId = transceiver.mid?.let { midToTrackId[it] } ?: continue
-                 val receiver = transceiver.receiver ?: continue
-                 val track = receiver.track() ?: continue
-@@ -124,7 +130,7 @@
-         val receiverId = receiver.id()
-         val mid = runBlocking {
-             publisher.withPeerConnection {
--                transceivers.firstOrNull { it.receiver.id() == receiverId }?.mid
-+                receiveSections.firstOrNull { !it.isStopped && it.receiver.id() == receiverId }?.mid
-             }
-         } ?: return null
-         return midToTrackId[mid]
-@@ -134,13 +140,12 @@
+@@ -102,13 +102,11 @@
          if (publisher.isClosed()) {
              return
          }
@@ -898,8 +967,7 @@
 -            }
 -            for (i in 0..<requirement.numVideos) {
 -                addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, transceiverInit)
-+                val receiver = addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, transceiverInit)
-+                receiveSections.add(checkNotNull(receiver))
++                checkNotNull(addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, transceiverInit))
              }
          }
      }
@@ -923,7 +991,7 @@
  import dagger.assisted.Assisted
  import dagger.assisted.AssistedFactory
  import dagger.assisted.AssistedInject
-@@ -37,6 +36,7 @@
+@@ -38,6 +37,7 @@
  import io.livekit.android.room.Room
  import io.livekit.android.room.SenderTransceiverHandle
  import io.livekit.android.room.TrackBitrateInfo
@@ -931,7 +999,7 @@
  import io.livekit.android.room.datastream.outgoing.OutgoingDataStreamManager
  import io.livekit.android.room.datatrack.DataTrackPublishException
  import io.livekit.android.room.datatrack.DataTrackPublishOptions
-@@ -195,6 +195,16 @@
+@@ -200,6 +200,16 @@
          return LocalAudioTrack.createTrack(context, peerConnectionFactory, options, audioTrackFactory, name)
      }
  
@@ -948,7 +1016,7 @@
      /**
       * Creates a video track, recording video through the supplied [capturer].
       *
-@@ -506,7 +516,7 @@
+@@ -511,7 +521,7 @@
                  options = options,
                  requestConfig = {
                      disableDtx = !options.dtx
@@ -957,7 +1025,7 @@
                      addAllAudioFeatures(options.getFeaturesList())
                      source = options.source?.toProto() ?: LivekitModels.TrackSource.MICROPHONE
                  },
-@@ -750,6 +760,11 @@
+@@ -756,6 +766,11 @@
                  is LocalAudioTrack -> {
                      previousTrackTransceiver = track.transceiver
                      track.transceiver = transceiver
@@ -969,7 +1037,7 @@
                  }
  
                  else -> {
-@@ -871,7 +886,7 @@
+@@ -882,7 +897,7 @@
                  senderTransceiver?.let { createdTransceiver ->
                      val canRestorePreviousTransceiver = engine.rollbackSenderTransceiver(
                          senderTransceiver = createdTransceiver,
@@ -978,7 +1046,7 @@
                      )
                      val transceiver = createdTransceiver.transceiver
                      when (track) {
-@@ -1052,8 +1067,12 @@
+@@ -1063,8 +1078,12 @@
  
              // Each publish creates a new transceiver, plus one per backup codec. Removing the
              // track from its sender doesn't release them, so they would otherwise be retained

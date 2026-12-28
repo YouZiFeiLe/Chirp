@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -174,7 +173,8 @@ internal fun PairingCameraDialog(
     purpose: String, close: () -> Unit, chooseImage: () -> Unit, failed: Boolean, ready: Boolean,
     retry: (() -> Unit)?, preview: @Composable () -> Unit,
 ) {
-    ChirpDialog(icon = R.drawable.ic_camera, onDismissRequest = close, title = { Text(purpose) }, text = {
+    ChirpDialog(icon = R.drawable.ic_camera, gull = if (failed) GullPose.Search else null,
+        onDismissRequest = close, title = { Text(purpose) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (failed) {
                 Notice(stringResource(R.string.scan_camera_unavailable), icon = R.drawable.ic_camera)

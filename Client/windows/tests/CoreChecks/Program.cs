@@ -78,12 +78,13 @@ static async Task ExerciseProtocol()
     var order = new SessionOrder();
     var start = await pipe.Send("state") ?? throw new InvalidDataException();
     var account = start["lastLogin"] ?? throw new InvalidDataException();
-    Expect(order.Advance(start) && start.Bool("restore") && start["me"] == null &&
+    Expect(order.Advance(start) && start.Bool("restore") && start["me"] == null && start["accounts"] == null &&
+        start.Rows("sites").First().Str("scope") == account.Str("scope") &&
         start["clock"].Str("status") == "ready", "cold state");
     Expect(PngFrames.Single(account.Data("savedAvatar")), "offline sign-in portrait");
     var signedIn = await pipe.Send("resumeSaved", account.Selector(enabled: true)) ?? throw new InvalidDataException();
-    Expect(signedIn["lastLogin"] == null && signedIn.Rows("accounts").All(p => p["savedAvatar"] == null),
-        "offline portrait escaped into online state");
+    Expect(signedIn["lastLogin"] == null && signedIn["accounts"] == null &&
+        signedIn["sites"] == null && signedIn["pickup"] == null, "sign-in choices escaped into online state");
     var me = signedIn["me"];
     Expect(order.Advance(signedIn) && me.Bool("admin") && me.Str("id") == account.Str("id") &&
         me.Str("name") == "北海" && me.Str("fingerprint") == account.Str("fingerprint"), "idle login");
@@ -99,7 +100,7 @@ static async Task ExerciseProtocol()
     Expect(profile.Str("name") == name && profile.Num("revision") > 0, "profile");
     var form = new AdminChange("room/create", Name: "练习室");
     var draft = await pipe.Send("challenge", new { form });
-    Expect(draft.Str("action") == form.Action && draft.Str("digest").Length == 96 &&
+    Expect(draft.Str("action") == form.Action &&
         draft.Num("deadline") > 0 && draft.Str("id").Length == 64, "challenge");
     var ticket = new { id = draft.Str("id") };
     await pipe.Send("cancelChallenge", ticket);
@@ -131,7 +132,8 @@ static async Task ExerciseProtocol()
     Expect(order.Advance(signOut) && !signOut.Bool("restore") && signOut["me"] == null && signOut["site"] == null, "logout");
 
     var reconnected = await pipe.Send("connect", new { scope = account.Str("scope") });
-    Expect(!LaunchLogin.DefaultFor(reconnected.Rows("accounts").Single()), "explicit sign-out keeps automatic sign-in off");
+    Expect(reconnected?["sites"] == null && reconnected?["pickup"] != null &&
+        !LaunchLogin.DefaultFor(reconnected.Rows("accounts").Single()), "account selection after explicit sign-out");
     var documents = Directory.CreateTempSubdirectory("Chirp-Registration-");
     try
     {

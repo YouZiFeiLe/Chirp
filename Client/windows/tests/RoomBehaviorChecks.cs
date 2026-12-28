@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace Chirp;
@@ -15,14 +14,15 @@ internal static class RoomBehaviorChecks
             [{"room":"1","name":"海边客厅","members":[{"name":"青禾"}]},
              {"room":"2","name":"放映室","description":"周五电影夜","members":[]}]
             """)!.AsArray();
-        foreach (var language in new[] { "zh-CN", "en-US" })
-        {
-            RoomResult[] Find(string query) => RoomResult.Search(rooms, query, RoomFilter.All, CultureInfo.GetCultureInfo(language));
-            Check(Find("青禾").Single().Id == "1" && Find("电影").Single().Id == "2" &&
-                RoomResult.Select(Find("山谷"), "1", "2") == "" && Find("").Length == 2,
-                $"room search did not clear stale results for {language}");
-        }
-        Console.WriteLine("PASS room search by member and description, empty results and clearing the query");
+        var directory = RoomResult.From(rooms);
+        Check(directory.Length == 2 && directory[0].Members.Single() == "青禾" &&
+            directory[1].Members.Length == 0 && RoomResult.Select(directory, "", "2") == "2",
+            "sidebar lost an empty or active room");
+        rooms.RemoveAt(1);
+        Check(RoomResult.Select(RoomResult.From(rooms), "2", "2") == "1", "removed room stayed selected");
+        rooms.Clear();
+        Check(RoomResult.Select(RoomResult.From(rooms), "1", "2") == "", "empty directory kept stale selection");
+        Console.WriteLine("PASS active room selection and fallback across changes to the sidebar");
 
         var audio = new AudioReadiness();
         var call = JsonNode.Parse("""

@@ -7,8 +7,7 @@ class TideArtworkTest {
     @Test fun bothWingtipsFitAndStayOutsideTitleAndFooter() {
         val cases = mapOf(
             TidePlacement.Welcome to listOf(411 to 420, 411 to 320, 411 to 168),
-            TidePlacement.Room to listOf(379 to 132, 375 to 160, 375 to 210),
-            TidePlacement.Keys to listOf(371 to 108, 371 to 136),
+            TidePlacement.Keys to listOf(371 to 108, 371 to 136, 379 to 132, 375 to 160, 375 to 210),
         )
         for ((placement, sizes) in cases) for ((w, h) in sizes) {
             val frame = placement.frame(w.toFloat(), h.toFloat())

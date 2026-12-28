@@ -18,6 +18,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -51,6 +52,7 @@ class VisualReviewTest {
         require(it.matches(Regex("[a-zA-Z0-9_-]{1,40}")))
     } ?: "manual"
     private lateinit var activity: ComponentActivity
+    private lateinit var art: CoastalArtStore
     private val labelIndex by lazy { VisualLabelIndex(activity) }
     private val ready = MainState(busy = null, clock = ClockReading(ClockStatus.Ready))
     private val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
@@ -119,6 +121,8 @@ class VisualReviewTest {
         compose.setContent {
             val model = viewModel { MainViewModel(app) }
             ChirpTheme(darkTheme = theme == "dark") {
+                val store = LocalCoastalArt.current
+                SideEffect { art = store }
                 Surface(Modifier.fillMaxSize()) { key(scene) { scene(model) } }
             }
         }
@@ -208,16 +212,14 @@ class VisualReviewTest {
 
     private fun aboveKeyboard(title: String, matcher: SemanticsMatcher) {
         compose.waitUntil("The full $title control is above the keyboard", 6_000) {
-            val limit = compose.runOnUiThread {
-                // Dialogs have their own window and IME insets.
-                val view = android.view.inspector.WindowInspector.getGlobalWindowViews()
-                    .firstOrNull { it.hasWindowFocus() } ?: return@runOnUiThread 0
+            val node = compose.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull() ?: return@waitUntil false
+            compose.runOnUiThread {
+                // A dialog can own focus while the return-to-call bar belongs to the activity window.
+                val view = (node.root as? ViewRootForTest)?.view?.rootView ?: return@runOnUiThread false
                 val ime = view.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.ime())?.bottom ?: 0
-                if (ime > 0) view.height - ime else 0
+                ime > 0 && node.size.height > 0 && node.boundsInWindow.height >= node.size.height - 1 &&
+                    node.boundsInWindow.bottom <= view.height - ime
             }
-            val node = compose.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull()
-            limit > 0 && node != null && node.boundsInWindow.height >= node.size.height - 1 &&
-                node.size.height > 0 && node.boundsInWindow.bottom <= limit
         }
     }
 
@@ -227,6 +229,8 @@ class VisualReviewTest {
         if (name in setOf("30-pair-qr", "332-pair-clock")) {
             compose.waitUntil(5000) { compose.onAllNodesWithText(label(R.string.save_qr)).fetchSemanticsNodes().isNotEmpty() }
         }
+        compose.waitForIdle()
+        compose.waitUntil("Load illustrations for $name", 5_000) { !art.isLoading }
         compose.waitForIdle()
         instrument.waitForIdleSync()
         // Compose can be idle before a dialog's surface has disappeared from the emulator.
@@ -261,6 +265,38 @@ class VisualReviewTest {
             }
             labelIndex.write(dir, name, window, insets, width, height)
         }
+    }
+
+    /** Normal use alongside the interruption, expiry and unavailable-device fixtures. */
+    @Test fun portraitMilestones() {
+        val recent = SavedLogin(site, requireNotNull(saved.accounts.first().active), autoSignIn = false)
+        home("648-saved", ready.copy(lastLogin = recent, site = site))
+        home("649-change-site", ready.copy(lastLogin = recent, site = site, choosingSite = true,
+            sites = listOf(site, site.copy(origin = "https://studio.example.org"))))
+        home("650-last-identity", saved.copy(lastLogin = recent))
+        icon(R.string.identity_details)
+        capture("651-identity")
+        tap(R.string.close)
+
+        val draft = SetupState(me, application)
+        val check = BackupRecheck().apply { generateRecoveryPassword().using { bind(draft, it) } }
+        show("652-save-backup") { Setup(activity, true, connected.copy(setup = draft), it, check) {} }
+        scroll(R.string.save_password_file).performClick()
+        capture("653-password-warning")
+        tap(R.string.cancel)
+        home("654-pending-receipt", pending.copy(receiptNotice = ReceiptNotice(site, receipt, slot, checked = false)))
+
+        val normal = admin.copy(signed = admin.signed!!.copy(certificateExpiry = nowSeconds() + 90 * 86_400L))
+        for (tab in AdminPage.entries) {
+            manage(tab, normal)
+            capture("655-admin-${tab.name}")
+        }
+        manage(AdminPage.Requests, normal.copy(adminData = adminData.copy(requests = emptyList())))
+        capture("656-no-requests")
+        manage(AdminPage.Members, normal)
+        input(R.string.search_devices, "zzz")
+        aboveKeyboard(R.string.clear_search)
+        capture("657-no-results")
     }
 
     @Test fun loginOptionsAndSettings() {
@@ -329,7 +365,7 @@ class VisualReviewTest {
             }
         }
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.verify_saved_files)).assertIsEnabled()
+        compose.onNode(hasText(label(R.string.verify_saved_files)) and hasClickAction()).assertIsEnabled()
         compose.onNodeWithText(label(R.string.submit_review)).assertDoesNotExist()
         tap(R.string.choose_saved_files_manually)
         tap(R.string.choose_file)
@@ -430,6 +466,7 @@ class VisualReviewTest {
             ManageSeen(active, usage, it::previewForget, it::forgetSeen) {}
         }
         friends(active.copy(signed = user.copy(allowed = user.allowed - other.id)))
+        compose.onNodeWithText(label(R.string.inactive_friend_devices, 1, 1)).assertIsDisplayed()
         capture("60-unavailable-friend")
         friends(active.copy(signed = user.copy(friends = FriendList(), profiles = mapOf(me.account to user.me))))
         capture("61-no-friends")
@@ -451,7 +488,9 @@ class VisualReviewTest {
         tap(R.string.logout)
         capture("66-logout")
         show("67-profile") { EditProfile(activity, active, it) {} }
+        val nameTop = compose.onNode(hasSetTextAction()).fetchSemanticsNode().boundsInWindow.top
         show("68-changed-profile") { EditProfile(activity, active.copy(profileDraft = ProfileDraft(name = "云中漫步")), it) {} }
+        check(compose.onNode(hasSetTextAction()).fetchSemanticsNode().boundsInWindow.top == nameTop)
         var checking by mutableStateOf(false)
         show("69-local-settings") { LocalPreferences(activity, connected.copy(checkingOnWake = checking), it, {}, {}) }
         val clear = scroll(R.string.erase_all).fetchSemanticsNode()
@@ -533,7 +572,7 @@ class VisualReviewTest {
         show("84-active-preset") { AudioSettingsForm(options.copy(preset = AudioPreset.WebRTC, applied = true), CallState(), {}) }
         show("85-microphone") { AudioSettingsForm(measuring, CallState(), {}) }
         compose.onNodeWithText(label(R.string.microphone_test_listen)).assertIsDisplayed()
-        scroll(R.string.voice_activation)
+        frameAction(R.string.audio_wait_capture)
         capture("86-threshold")
         compose.runOnIdle { scene = { AudioSettingsForm(options.copy(changingPreset = true), call, {}) } }
         scroll(R.string.preset_changing)
@@ -563,7 +602,9 @@ class VisualReviewTest {
     @Test fun management() {
         manage(AdminPage.Requests)
         capture("91-requests")
-        frameAction(R.string.approve)
+        val approve = frameAction(R.string.approve).fetchSemanticsNode()
+        val nav = compose.onNode(hasText(label(R.string.admin_tab)) and hasClickAction()).fetchSemanticsNode()
+        check(approve.boundsInWindow.bottom <= nav.boundsInWindow.top)
         capture("92-approval")
         manage(AdminPage.Members)
         capture("93-members")
@@ -675,7 +716,7 @@ class VisualReviewTest {
     @Test fun transcriptAndFiles() {
         room("142-chat", call.copy(files = FilePanel(),
             chat = call.chat.copy(messages = call.chat.messages.filter { it.attachment == null })), chat = true)
-        compose.onNodeWithContentDescription(label(R.string.recipient_list)).assertDoesNotExist()
+        compose.onNode(isDialog()).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
         room("144-uploading", chat = true)
         icon(R.string.transfers)
@@ -707,43 +748,12 @@ class VisualReviewTest {
         capture("152-retry")
         tap(activity.getString(R.string.receipt_summary, 1, 2, 1, 0))
         capture("154-receipt")
-        compose.onAllNodes(hasScrollToIndexAction()).onLast().performScrollToIndex(rows.size)
+        compose.onAllNodes(hasScrollToIndexAction()).onLast().performScrollToIndex(rows.lastIndex)
         capture("153-saved")
     }
 
     @Test fun fileReviewAndPreview() {
         val file = requireNotNull(call.files.upload).info.copy(name = "海鸥.jpg", mime = "image/jpeg")
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), file.audience, file.sender)
-        val picked = listOf(file.name, "试听.wav", "曲谱.pdf", "旅途.mp4", "录音.zip", "附言.txt", "记录").mapIndexed { i, name ->
-            SelectedDocument(Uri.parse("content://example.org/$i"), name, if (i == 6) -1 else 123456L,
-                if (i == 0) file.mime else "application/octet-stream")
-        }
-        val reviewing = call.copy(files = FilePanel(), selecting = selection, selectedFiles = picked.map { it.uri })
-        fun review(name: String, state: CallState, result: Result<List<SelectedDocument>>?) = show(name) {
-            FileReview(state, selection, result, true, {}, {})
-        }
-        review("155-review-files", reviewing, Result.success(picked))
-        val fingerprint = checkNotNull(call.members.last().author.fingerprint)
-        val prefix = activity.getString(R.string.fingerprint_prefix, fingerprint.take(12))
-        compose.onNode(hasText(prefix) and hasClickAction()).performScrollTo().performClick()
-        compose.onAllNodesWithText(fingerprint.groupedID()).onLast().performScrollTo()
-        capture("156-review-devices")
-        review("157-review-changed", reviewing.copy(audience = file.audience.copy(roster = "cf".repeat(48))), Result.success(picked.take(1)))
-        val single = reviewing.copy(selectedFiles = listOf(picked[0].uri))
-        fun sized(name: String, bytes: Long) {
-            val document = picked[0].copy(size = bytes, mime = attachmentMime(file.mime, file.name, bytes))
-            review(name, single, Result.success(listOf(document)))
-        }
-        sized("158-oversize", FILE_LIMIT + 1)
-        compose.onNodeWithText("> 100 MiB").assertIsDisplayed()
-        compose.onNode(hasText(label(R.string.send)) and hasClickAction()).assertIsNotEnabled()
-        sized("397-max-file", FILE_LIMIT)
-        compose.onNodeWithText("100 MiB").assertIsDisplayed()
-        compose.onNode(hasText(label(R.string.send)) and hasClickAction()).assertIsEnabled()
-        sized("398-max-preview", IMAGE_LIMIT)
-        sized("399-above-preview", IMAGE_LIMIT + 1)
-        review("159-reading-files", reviewing, null)
-        review("160-read-error", reviewing, Result.failure(ChirpException("DOCUMENT_UNAVAILABLE")))
         val bitmap = activity.assets.open("artwork/ChirpTidePanorama.jpg").use {
             checkNotNull(BitmapFactory.decodeStream(it))
         }
@@ -1018,7 +1028,8 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.ban_account)).assertIsDisplayed()
         val rows = devices.map { if (it.account == other.account) it.copy(banned = true) else it }
         manage(AdminPage.Members, admin.copy(adminData = adminData.copy(devices = rows)))
-        compose.onNodeWithText(label(R.string.own_account), substring = true).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.own_account), substring = true) and
+            hasText(devices[1].fingerprint.shortID(), substring = true)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.banned), substring = true).assertIsDisplayed()
         capture("596-account-and-device-status")
         tap("Cirrus")
@@ -1478,17 +1489,11 @@ class VisualReviewTest {
         icon(R.string.transfers)
         capture("309-slow-panel")
         val selection = AttachmentSelection(java.util.UUID.randomUUID(), base.info.audience, base.info.sender)
-        val track = SelectedDocument(Uri.parse("content://example.org/track"), "新年音乐会.wav", 4_321_000, "audio/wav")
-        val review = sample.copy(selecting = selection, selectedFiles = listOf(track.uri))
-        fun checkFile(name: String, value: CallState) {
-            show(name) { FileReview(value, selection, Result.success(listOf(track)), true, {}, {}) }
-            compose.onNode(hasText(label(R.string.send)) and hasClickAction()).assertIsNotEnabled()
-        }
-        checkFile("310-review-queued", review.copy(files = call.files.copy(policy = AttachmentPolicy.Paused)))
-        checkFile("311-review-maintenance", review.copy(maintenance = true))
-        checkFile("312-review-alone", review.copy(members = call.members.take(1)))
-        checkFile("313-review-key-change", review.copy(phase = CallPhase.Securing, audience = null))
-        checkFile("314-review-quota", review.copy(files = FilePanel(reserved = CACHE_LIMIT)))
+        val queued = call.copy(selecting = selection, selectedFiles = listOf(Uri.parse("content://example.org/track")))
+        room("310-queued-files", queued, true)
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.file_queued)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.transfers)).assertIsEnabled()
     }
 
     @Test fun friendActions() {
@@ -1785,6 +1790,7 @@ class VisualReviewTest {
         icon(R.string.password_hide)
         compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
         aboveKeyboard(R.string.join_room)
+        compose.onNodeWithText(label(R.string.empty_room_title)).assertDoesNotExist()
         capture("408-ready-to-switch")
         val pending = CallState(lobbyRoom, CallPhase.Joining, call.entryID)
         home("409-joining-elsewhere", active, pending)
@@ -2144,7 +2150,7 @@ class VisualReviewTest {
         scroll(R.string.unlock_sign_in).performClick()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertIsDisplayed()
         capture("486-recovery-choice")
-        tap(R.string.cancel)
+        tap(R.string.sign_in_later)
         scroll(R.string.use_active).performClick()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertDoesNotExist()
         capture("487-original-login")
@@ -2205,16 +2211,11 @@ class VisualReviewTest {
         capture("510-rekey-select")
         val original = checkNotNull(call.files.upload).info
         val selection = AttachmentSelection(java.util.UUID.randomUUID(), original.audience, original.sender)
-        val track = SelectedDocument(Uri.parse("content://example.org/track"), "周末录音.wav", 4_321_000, "audio/wav")
-        val review = change.copy(selecting = selection, selectedFiles = listOf(track.uri))
-        val comparing = active.copy(comparison = Comparison("cb".repeat(32), ComparisonKind.Authorize, deadline()))
-        fun file(name: String, value: CallState) = show(name) {
-            FileReview(value, selection, Result.success(listOf(track)), comparing.canUseChat(value, obscured = false), {}, {})
-        }
-        file("511-rekey-review", review)
-        compose.onNodeWithText(label(R.string.send)).assertIsNotEnabled()
-        file("512-minimized-review", review.copy(phase = CallPhase.Connected))
-        compose.onNodeWithText(label(R.string.send)).assertIsEnabled()
+        val queued = change.copy(selecting = selection, selectedFiles = listOf(Uri.parse("content://example.org/track")))
+        room("511-rekey-queued", queued, true)
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.file_queued)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.cancel)).assertIsEnabled()
         val picture = original.copy(id = "55".repeat(16), name = "海浪.jpg", mime = "image/jpeg", sender = call.members[1].person.entry)
         val download = TransferState(picture, incomingScope, TransferPhase.Waiting, remote = FileState.completed)
         val paused = download.copy(info = picture.copy(id = "76".repeat(16), name = "曲谱.jpg"), phase = TransferPhase.Paused)
@@ -2667,6 +2668,9 @@ class VisualReviewTest {
 
         var current by mutableStateOf(mic)
         compose.runOnIdle { scene = { ChirpApp(activity, inRoom, current, it) } }
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasText(label(R.string.friends_tab)) and isSelectable()).fetchSemanticsNodes().isNotEmpty()
+        }
         tap(R.string.friends_tab)
         tap("阿青")
         tap(R.string.edit_note)
@@ -2681,9 +2685,13 @@ class VisualReviewTest {
         compose.runOnIdle { scene = { ChirpApp(activity, active.copy(comparison = request), CallState(), it) } }
         tap(R.string.minimize_verification)
         tap(studio.name)
-        focusField(R.string.room_password)
+        // Pending verification blocks room entry. The profile editor still accepts keyboard input.
+        compose.onNodeWithText(label(R.string.room_password)).assertIsNotEnabled()
+        tap(R.string.my_tab)
+        tap(R.string.edit_profile)
+        focusField(R.string.nickname)
         aboveKeyboard(R.string.verification_pending)
-        capture("611-check-room-keyboard")
+        capture("611-check-profile-keyboard")
     }
 
     @Test fun composingDuringAnUploadAndVerificationLeavesRoomForTheLatestMessage() {
@@ -2813,7 +2821,7 @@ class VisualReviewTest {
         // 5. Admin search (Requests & Rooms), duplicate room IDs, default room non-deletable & Site certificate card
         manage(AdminPage.Requests)
         input(R.string.search_admin_requests, "小云")
-        compose.onNode(hasText("小云") and !hasSetTextAction()).assertIsDisplayed()
+        aboveKeyboard("小云", hasText("小云") and !hasSetTextAction())
         capture("641-admin-requests-search")
 
         val twinA = studio.copy(id = "studio-east", name = "合奏室")
@@ -2827,13 +2835,107 @@ class VisualReviewTest {
         )
         manage(AdminPage.Rooms, twinAdmin)
         input(R.string.search_admin_rooms, "studio-west")
-        compose.onNode(hasText("studio-west", substring = true) and !hasSetTextAction()).assertIsDisplayed()
+        aboveKeyboard("studio-west", hasText("studio-west", substring = true) and !hasSetTextAction())
+        compose.onNodeWithText(label(R.string.new_room_name)).assertDoesNotExist()
         compose.onNode(hasText("studio-east", substring = true) and !hasSetTextAction()).assertDoesNotExist()
         capture("642-admin-duplicate-rooms")
+        icon(R.string.clear_search)
+        compose.onNodeWithText(label(R.string.new_room_name)).assertIsDisplayed()
 
         manage(AdminPage.Site, twinAdmin)
         scroll(R.string.admin_certificate).assertIsDisplayed()
         scroll(R.string.admin_certificate_operator).assertIsDisplayed()
         capture("643-admin-site-certificate")
+    }
+
+    @Test fun accountDeletionAndApproval() {
+        val signed = saved.copy(signed = user)
+        compose.runOnIdle { scene = { Account(activity, signed, it, {}, inCall = true) } }
+        scroll(R.string.delete_account).assertIsDisplayed()
+        capture("644-account-privacy")
+        tap(R.string.delete_account)
+        compose.onNodeWithText(label(R.string.delete_account_permanently)).assertIsNotEnabled()
+        capture("645-delete-account")
+        scroll(R.string.delete_account_ack).performClick()
+        compose.onNodeWithText(label(R.string.delete_account_permanently)).assertIsEnabled()
+        capture("646-delete-account-acknowledged")
+        val approved = receipt.copy(state = "approved")
+        home("647-approved-sign-in", pending.copy(receipts = mapOf(receiptKey to approved),
+            receiptNotice = ReceiptNotice(site, approved, slot, true)))
+        val details = compose.onNode(hasText(label(R.string.identity_details)) and hasClickAction())
+        details.assert(hasStateDescription(label(R.string.settings_collapsed)))
+        compose.onNodeWithText(application.id.groupedID()).assertDoesNotExist()
+        compose.onNodeWithText(slot.fingerprint.groupedID()).assertDoesNotExist()
+        details.performScrollTo().performClick()
+        details.assert(hasStateDescription(label(R.string.settings_expanded)))
+        compose.onNodeWithText(application.id.groupedID()).assertExists()
+        compose.onNodeWithText(slot.fingerprint.groupedID()).assertExists()
+        details.performClick()
+        compose.onNodeWithText(application.id.groupedID()).assertDoesNotExist()
+    }
+
+    @Test fun floatingNavigationLeavesRoomForTheLastRow() {
+        assumeTrue(activity.resources.configuration.screenWidthDp < 680)
+        val directory = List(16) { studio.copy(id = "studio-$it", name = "海岸录音室 $it") }
+        val contacts = List(16) {
+            val id = (it + 16).toString(16).repeat(32)
+            Friend(other.copy(account = id, id = id), "小云 ${it + 10}")
+        }
+        val member = user.copy(
+            lobby = lobby.copy(rooms = directory),
+            friends = FriendList(1, contacts),
+            profiles = user.profiles + contacts.associate { it.ref.account to Profile(it.ref.account, it.label, 1, null) },
+            allowed = user.allowed + contacts.associate { it.ref.id to it.ref },
+        )
+        home("658-floating-rooms", active.copy(signed = member))
+        fun checkPage(last: String) {
+            val tab = compose.onNode(hasText(label(R.string.friends_tab)) and isSelectable()).fetchSemanticsNode().boundsInRoot
+            val list = compose.onNode(hasScrollAction())
+            val viewport = list.fetchSemanticsNode().boundsInRoot
+            check(viewport.bottom > tab.bottom) { "The list stops above the floating tabs" }
+            list.performSemanticsAction(SemanticsActions.ScrollBy) { scroll -> check(scroll(0f, viewport.height * 20)) }
+            val row = compose.onNodeWithText(last).assertIsDisplayed().fetchSemanticsNode()
+            check(row.boundsInRoot.height >= row.size.height - 1 && row.boundsInRoot.bottom < tab.top) {
+                "The last row must scroll clear of the navigation capsule"
+            }
+        }
+        checkPage(directory.last().name)
+        tap(R.string.friends_tab)
+        capture("659-floating-friends")
+        checkPage(contacts.last().label)
+        tap(R.string.my_tab)
+        capture("660-floating-account")
+        checkPage(label(R.string.delete_account))
+        capture("661-account-end")
+    }
+
+    @Test fun voiceActivationOnlyShowsControlsWhenEnabled() {
+        var audio by mutableStateOf(AudioState(threshold = -38f))
+        compose.runOnIdle {
+            scene = { AudioSettingsForm(audio, CallState(), {}, change = { preset, enabled, threshold ->
+                audio = audio.copy(preset = preset, activation = enabled, threshold = threshold)
+            }) }
+        }
+        val toggle = scroll(R.string.voice_activation_enable)
+        val slider = compose.onNodeWithContentDescription(label(R.string.voice_threshold, -38))
+        val hint = compose.onNodeWithText(label(R.string.audio_threshold_help))
+        val help = compose.onNodeWithText(label(R.string.audio_wait_capture))
+        toggle.assertIsOff()
+        slider.assertDoesNotExist()
+        hint.assertDoesNotExist()
+        help.assertDoesNotExist()
+        capture("662-voice-off")
+        toggle.performClick()
+        toggle.assertIsOn()
+        slider.assertIsDisplayed().assertIsEnabled()
+        hint.assertExists()
+        help.assertExists()
+        capture("663-voice-on")
+        toggle.performScrollTo().performClick()
+        slider.assertDoesNotExist()
+        hint.assertDoesNotExist()
+        help.assertDoesNotExist()
+        toggle.performScrollTo().performClick()
+        slider.assertIsEnabled()
     }
 }

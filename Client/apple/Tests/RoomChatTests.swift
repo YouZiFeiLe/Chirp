@@ -5,6 +5,13 @@ import Testing
 @testable import ChirpCore
 #else
 @testable import Chirp
+
+@MainActor
+func chatTranscriptForTesting(_ messages: [ChatMessage], unreadCount: Int = 0,
+                              markRead: @escaping (String) -> Void = { _ in }) -> RoomChatTranscript {
+    RoomChatTranscript(messages: messages, localIdentity: "me", attachments: .init(), draftIsEmpty: true,
+                       unreadCount: unreadCount, markRead: markRead, restore: { _ in }, inspect: { _ in })
+}
 #endif
 
 @Test func chatLimitsUseUTF8AndRejectControls() {

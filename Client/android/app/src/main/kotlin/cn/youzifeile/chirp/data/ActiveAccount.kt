@@ -309,7 +309,7 @@ internal class ActiveAccount(
         checkSession()
         verify(pending.devices.getValue(local.id).bundle.wire.contentEquals(local.bundle.wire), "IDENTITY_CHANGED")
         val fresh = sync.read()
-        fresh.book.bind(baseline.book, pending.devices.mapValues { it.value.ref }, ::quarantine)
+        fresh.book.bind(baseline.book, pending.devices.mapValues { it.value.ref }, pending.unlistedAccounts, ::quarantine)
         val removed = old?.removed ?: pins.removals(api.site, local.ref)
         val incoming = authority.commit(pending, ::checkSession).restrict(deniedAccounts, deniedDevices)
         install(Grant(incoming, fresh, removed))
@@ -328,7 +328,7 @@ internal class ActiveAccount(
     private fun publish(fresh: TrustSnapshot) {
         val signed = authorization
         val old = checkNotNull(grant)
-        fresh.book.bind(old.trust.book, signed.identities, ::quarantine)
+        fresh.book.bind(old.trust.book, signed.identities, signed.unlistedAccounts, ::quarantine)
         if (fresh != old.trust) install(Grant(signed, fresh, old.removed))
     }
 
@@ -572,7 +572,8 @@ internal class ActiveAccount(
             }
         }
         watch { while (isActive) { delay(1000); check() } }
-        fun repeatEvery(interval: Long, refresh: suspend () -> Unit) = watch {
+        fun poll(refresh: suspend () -> Unit) = watch {
+            val interval = 20_000L
             var next = elapsed() + interval
             while (isActive) {
                 delay(next - elapsed())
@@ -581,8 +582,8 @@ internal class ActiveAccount(
                 refresh()
             }
         }
-        repeatEvery(20_000, ::refreshRoomDirectory)
-        repeatEvery(20_000) { refreshProfiles() }
+        poll(::refreshRoomDirectory)
+        poll { refreshProfiles() }
         return job
     }
 

@@ -20,6 +20,13 @@ public sealed partial class MainPage : Page
     private string T(string zh, string en) => english ? en : zh;
     internal string TrayOpenLabel => T("打开 Chirp", "Open Chirp");
     internal string TrayExitLabel => T("退出 Chirp", "Exit Chirp");
+    internal string TrayRoomEntry => Online && !prompting ? Entry : "";
+    internal string TrayRoomLabel => T("返回房间", "Return to room");
+    internal void ReturnFromTray(string entry)
+    {
+        if (entry != "" && entry == TrayRoomEntry && Dialogs.NoticeFor(XamlRoot) == null)
+            Navigate("stage");
+    }
     internal string TrayStatus => "Chirp" + (!Online || call == null ? "" :
         MicLive && !audio.Listen ? T(" · 麦克风已开，未收听", " · Mic on, not listening") :
         CanMute && !MicLive ? MicPendingText : "");
@@ -36,16 +43,16 @@ public sealed partial class MainPage : Page
     private string Entry => call.Str("entry");
     private string Group => call.Str("group");
     private string CurrentUser => me.Str("account");
+    private Grid returnCallHost;
 
     public MainPage()
     {
         InitializeComponent();
+        returnCallHost = PaneCallHost;
         Loaded += async (_, _) =>
         {
             if (loaded || closed) return;
             loaded = true;
-            // Only interactive content clears the caption. Both backgrounds reach the window edge.
-            PagePanel.Padding = new Thickness(0, Owner.CaptionHeight, 0, 0);
             ApplyAppearance();
             FitWindow();
             await Run(Start);
@@ -57,16 +64,11 @@ public sealed partial class MainPage : Page
         {
             if (!changingPage && Online && args.SelectedItem is NavigationViewItem { Tag: string tag }) Navigate(tag);
         };
-        LinkNotice.CloseButtonClick += (_, _) =>
-        {
-            pendingCallback = "";
-            LinkNotice.ActionButton = null;
-        };
+        SetupNotices();
         WelcomeSettings.Click += async (_, _) => { DisarmLaunch(); await Run(WelcomeOptions); };
         ScanSite.Click += async (_, _) => await ImportSiteQr(CameraCode);
         OpenSiteImage.Click += async (_, _) => await ImportSiteQr(ImageCode);
         WorkspaceIdentity.Click += (_, _) => Navigate("profile");
-        Invitation.CloseButtonClick += (_, _) => DispatcherQueue.TryEnqueue(() => UpdateInvitations());
         ReturnCall.Click += (_, _) => Navigate("stage");
         clock.Tick += (_, _) => Tick();
         activityClock.Tick += (_, _) => ActivityTick();
@@ -74,8 +76,39 @@ public sealed partial class MainPage : Page
 
     private void FitWindow()
     {
-        NoticeList.MaxHeight = Math.Clamp(ActualHeight * .23, 110, 176);
+        if (loaded) FitWorkspace();
+        FitNotices();
         FitWelcome();
+    }
+
+    // On the desktop the room directory doubles as the workspace sidebar.
+    // Use the window width, not the remaining width after opening a pane.
+    private const double LobbySplitWidth = 760;
+    private bool LobbySidebar => Online && ActualWidth >= LobbySplitWidth;
+    private NavigationViewItem? SectionItem => section switch
+    {
+        "stage" => null, "admin" => AdminItem, "friends" => FriendsItem,
+        "profile" => ProfileItem, "settings" => SettingsItem, _ => RoomsItem
+    };
+
+    private void FitWorkspace()
+    {
+        var sidebar = LobbySidebar;
+        var pane = Online && !sidebar;
+        // The lobby can paint up to the top edge. Only the controls clear the drag strip.
+        PagePanel.Padding = new Thickness(0, sidebar ? 0 : Owner.CaptionHeight, 0, 0);
+        if (Nav.IsPaneVisible != pane)
+        {
+            // Clear the selection while its container is still realized. Updating
+            // it on a hidden WinUI pane can leave two items visually selected.
+            if (!pane) Nav.SelectedItem = null;
+            Nav.IsPaneVisible = pane;
+            Nav.PaneDisplayMode = pane ? NavigationViewPaneDisplayMode.Auto : NavigationViewPaneDisplayMode.LeftMinimal;
+            Nav.IsPaneOpen = pane && Nav.DisplayMode == NavigationViewDisplayMode.Expanded;
+            Owner.SetCaptionLeftInset(pane ? Nav.CompactPaneLength : 0);
+            if (pane) Nav.SelectedItem = SectionItem;
+        }
+        FitNavigation();
     }
 
     private void FitNavigation()
@@ -83,19 +116,23 @@ public sealed partial class MainPage : Page
         WorkspaceIdentity.Visibility = Visible(Online && Nav.IsPaneOpen);
         // Keep the pane footer in the layout so NavigationView can remeasure
         // its menu when the return button disappears.
-        ReturnCall.Visibility = Visible(Online && call != null && section != "stage");
-        if (ReturnCall.Visibility == Visibility.Collapsed) return;
+        var show = Online && call != null && section != "stage";
+        ReturnCall.Visibility = Visible(show);
 
         // Compact mode still has an icon rail. Only minimal mode hides it entirely.
-        var inline = !Nav.IsPaneOpen && Nav.DisplayMode == NavigationViewDisplayMode.Minimal;
-        var host = inline ? InlineCallHost : PaneCallHost;
-        if (host.Children.Count == 0)
+        var sidebar = show && LobbySidebar ? lobbyNavigation?.CallHost : null;
+        var inline = show && sidebar == null && !Nav.IsPaneOpen && Nav.DisplayMode == NavigationViewDisplayMode.Minimal;
+        var host = sidebar ?? (inline ? InlineCallHost : PaneCallHost);
+        if (host != returnCallHost)
         {
-            var previous = inline ? PaneCallHost : InlineCallHost;
-            previous.Children.Remove(ReturnCall);
+            // Parent can be null while the pane is unloaded. Its Children
+            // collection still owns the button until we explicitly remove it.
+            returnCallHost.Children.Remove(ReturnCall);
             host.Children.Add(ReturnCall);
+            returnCallHost = host;
         }
-        var compact = !Nav.IsPaneOpen && !inline;
+        if (!show) return;
+        var compact = sidebar == null && !Nav.IsPaneOpen && !inline;
         // Clear the navigation toggle and its focus ring when the pane is hidden.
         ReturnCall.Margin = inline ? new Thickness(12, 48 - Owner.CaptionHeight, 12, 8) : new Thickness(8, 0, 8, 6);
         ReturnCall.Padding = compact ? new Thickness(10, 0, 10, 0) : new Thickness(12, 8, 12, 8);
@@ -157,6 +194,8 @@ public sealed partial class MainPage : Page
         Owner.SetPreviewCaption(T("已隐藏窗口内容", "Preview hidden"));
         if (XamlRoot?.Content is FrameworkElement root) root.Language = Language;
         ApplyTheme();
+        ClockLabel.Text = T("校时未完成", "Clock check pending");
+        Label(ClockSummary, T("查看校时详情", "Check clock status"));
         BrandLine.Text = T("为你的声音加一把锁。", "A lock for your voice.");
         BrandPrivacy.Text = T("语音和消息端到端加密", "End-to-end encrypted voice and messages");
         BrandPostQuantum.Text = T("基于后量子加密设计", "Designed with post-quantum encryption");
@@ -167,7 +206,7 @@ public sealed partial class MainPage : Page
         WelcomeSettings.Content = Line(new TextBlock { Text = settings, VerticalAlignment = VerticalAlignment.Center }, Glyph("\uE713", 15));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(WelcomeSettings, settings);
         RoomsItem.Content = T("房间", "Rooms");
-        ReturnLabel.Text = T("返回房间", "Return to room");
+        ReturnLabel.Text = TrayRoomLabel;
         Label(ReturnCall, ReturnLabel.Text);
         FriendsItem.Content = T("好友", "Friends");
         AdminItem.Content = T("空间管理", "Administration");
@@ -233,16 +272,6 @@ public sealed partial class MainPage : Page
     }
     internal void UpdateProgress() => Working.Visibility = Visible(!closed && Dialogs.NoticeFor(XamlRoot) == null &&
         workingCount > (exchange?.Resume == null ? 0 : 1));
-    private void Notice(string message, InfoBarSeverity severity = InfoBarSeverity.Informational, FrameworkElement? details = null)
-    {
-        if (closed || lockedByOS) return;
-        var target = Dialogs.NoticeFor(XamlRoot) ?? Banner;
-        target.Content = details;
-        target.Message = message;
-        target.Severity = severity;
-        target.IsOpen = true;
-        if (target == Banner) NoticeList.ChangeView(null, 0, null, true);
-    }
     private void OnNotification(string kind, JsonNode? value)
     {
         if (closed) return;
@@ -312,6 +341,7 @@ public sealed partial class MainPage : Page
             RenderAccess();
             if (!state.Bool("reconnecting") && !state.Bool("expired") && state.Str("reason").Length != 0)
                 Notice(Error(state.Str("reason")), InfoBarSeverity.Warning);
+            ShowDeletionResult();
         }
         else if (section.Length == 0)
         {
@@ -335,20 +365,12 @@ public sealed partial class MainPage : Page
         RefreshClock();
         Welcome.Visibility = WelcomeScroller.Visibility = Visible(!Online);
         Surface.Visibility = Visible(Online);
-        if (Nav.IsPaneVisible != Online)
-        {
-            // An open but hidden pane can intercept the first click on the sign-in form.
-            Nav.IsPaneVisible = Online;
-            Nav.PaneDisplayMode = Online ? NavigationViewPaneDisplayMode.Auto : NavigationViewPaneDisplayMode.LeftMinimal;
-            Nav.IsPaneOpen = Online && Nav.DisplayMode == NavigationViewDisplayMode.Expanded;
-            Owner.SetCaptionLeftInset(Online ? Nav.CompactPaneLength : 0);
-            FitWelcome();
-        }
+        FitWorkspace();
+        FitWelcome();
         UpdateWorkspaceIdentity();
         AdminItem.Visibility = Visible(Online && me.Bool("admin"));
         UpdateAccountBadges();
-        FitNavigation();
-        if (!Online) { ServiceNotice.IsOpen = Invitation.IsOpen = false; return; }
+        if (!Online) { ServiceNotice.IsOpen = false; return; }
         if (call != null) UpdateDock();
         UpdateNotices();
     }
@@ -365,18 +387,21 @@ public sealed partial class MainPage : Page
         string origin = Online ? (state?["site"]).Str("origin") : "";
         WorkspaceSite.Text = origin.StartsWith("https://", StringComparison.Ordinal) ? origin[8..] : origin;
         Label(WorkspaceIdentity, profile == null ? "" : $"{ProfileItem.Content} · {WorkspaceName.Text}\n{origin}");
+        UpdateLobbyIdentity();
     }
     private void UpdateNotices()
     {
         var maintenance = lobby?["maintenance"];
-        ServiceNotice.IsOpen = Online && maintenance.Bool("active");
-        if (ServiceNotice.IsOpen)
+        if (!maintenance.Bool("active")) dismissedMaintenance = null;
+        var show = Online && maintenance.Bool("active") && dismissedMaintenance != maintenance.Num("revision");
+        if (show)
         {
             var end = maintenance.Num("end");
             var timing = end > UnixNow ? T($"预计至 {LocalTime(end)}", $"Planned until {LocalTime(end)}") :
                 T("等待管理员结束", "Waiting for the administrator to end maintenance");
             ServiceNotice.Message = T($"服务器正在维护，暂时无法加入房间或发送新附件。{timing}。", $"Maintenance pauses room entry and new uploads. {timing}.");
         }
+        ServiceNotice.IsOpen = show;
         UpdateInvitations();
     }
     private string CertificateTime(long expiry) => expiry is > 0 and <= 253402300799
@@ -390,11 +415,18 @@ public sealed partial class MainPage : Page
         bool due = Online && DesktopText.CertificateDue(me.Bool("admin"), me.Num("expiry"), UnixNow);
         if (due && AdminItem.InfoBadge == null) AdminItem.InfoBadge = new InfoBadge { Value = 1 };
         else if (!due) AdminItem.InfoBadge = null;
+        if (lobbyNavigation is { } nav)
+        {
+            nav.Admin.Visibility = AdminItem.Visibility;
+            nav.AdminBadge.Visibility = Visible(due);
+            nav.ProfileBadge.Visibility = Visible(count > 0);
+            nav.ProfileBadge.Value = count;
+        }
     }
     private void AccountReminders()
     {
         if (me.List("reviews").Count > 0)
-            Notice(T("有新授权的个人设备待核对，请打开「我的账号」。", "Review newly authorized devices in My account."), InfoBarSeverity.Warning);
+            Notice(T("请到「我的账号」核对新授权的设备。", "Review newly authorized devices in My account."), InfoBarSeverity.Warning);
     }
     private void LobbyUpdated()
     {
@@ -411,29 +443,21 @@ public sealed partial class MainPage : Page
         if (!Online) return;
         if (target == "stage" && call is null || target == "admin" && !me.Bool("admin")) target = "rooms";
         if (!force && target == section) return;
-        bool changed = section != target;
         if (section == "rooms" && target != section) CancelRoomCheck();
         if (target != section) protocol?.Notify("logs", new { action = target });
         changingPage = true;
         try
         {
             section = target;
-            Nav.SelectedItem = target switch
-            {
-                "stage" => null, "admin" => AdminItem, "friends" => FriendsItem,
-                "profile" => ProfileItem, "settings" => SettingsItem, _ => RoomsItem
-            };
+            FitWorkspace();
+            if (Nav.IsPaneVisible) Nav.SelectedItem = SectionItem;
             if (Nav.DisplayMode != NavigationViewDisplayMode.Expanded) Nav.IsPaneOpen = false;
-            Surface.Content = target switch
-            {
-                "stage" => StageView(), "admin" => AdministrationView(), "friends" => FriendsView(),
-                "profile" => ProfileView(), "settings" => SettingsView(), _ => RoomsView()
-            };
+            Surface.Content = WorkspaceView();
         }
         finally { changingPage = false; }
         if (call != null) UpdateInvitations();
         FitNavigation();
-        if (changed) Reveal(Surface);
+        FitNotices();
         UpdateActivityTimer();
         RefreshClock();
         UpdateDock();
@@ -484,10 +508,11 @@ public sealed partial class MainPage : Page
         CancelVerificationUI();
         invitationAlerts.Reset();
         Dialogs.Dismiss(XamlRoot);
-        Banner.IsOpen = Invitation.IsOpen = ServiceNotice.IsOpen = LinkNotice.IsOpen = false;
+        dismissedMaintenance = null;
+        Banner.IsOpen = ServiceNotice.IsOpen = LinkNotice.IsOpen = false;
         LinkNotice.ActionButton = null;
-        Banner.Message = ServiceNotice.Message = Invitation.Message = "";
-        Invitation.ActionButton = null;
+        Banner.ActionButton = null;
+        Banner.Message = ServiceNotice.Message = "";
         section = "";
         choosingSite = false;
         state = me = lobby = directory = null;

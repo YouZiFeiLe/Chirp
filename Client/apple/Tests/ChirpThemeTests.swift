@@ -184,17 +184,28 @@ struct ChirpThemeTests {
             #expect(frame.minY + frame.height * 727 / 1254 < window.height - 160)
         }
     }
+    #endif
 
-    @Test func callCoverKeepsEachSubjectInsideTheBanner() {
+    @Test func callArtworkKeepsEachSubjectVisible() {
+        #if os(iOS)
+        let banners = [CGSize(width: 32, height: 32)]
+        #else
+        let banners = [CGSize(width: 515, height: 142), CGSize(width: 915, height: 119),
+                       CGSize(width: 1920, height: 98)]
+        #endif
         // Visible vertical bounds within each 3:1 painting, taken from the source artwork.
         let subjects: [(CoastScene, ClosedRange<CGFloat>)] = [
             (.beacon, 0.13...0.66), (.sail, 0.24...0.74), (.moon, 0.05...0.77), (.tide, 0.29...0.64)
         ]
         for (scene, bounds) in subjects {
-            for banner in [CGSize(width: 515, height: 142), CGSize(width: 915, height: 119),
-                           CGSize(width: 1920, height: 98)] {
-                let size = MacRoomCover.artworkSize(for: scene, in: banner)
-                let image = MacRoomCover.imageFrame(for: scene, in: size)
+            for banner in banners {
+                #if os(iOS)
+                let size = banner
+                let image = scene.frame(in: size, thumbnail: true)
+                #else
+                let size = RoomCallCover.artworkSize(for: scene, in: banner)
+                let image = RoomCallCover.imageFrame(for: scene, in: size)
+                #endif
                 let row = scene == .tide ? 0 : CGFloat(scene.rawValue)
                 let top = image.minY + (row + bounds.lowerBound) * image.width / 3
                 let bottom = image.minY + (row + bounds.upperBound) * image.width / 3
@@ -203,36 +214,28 @@ struct ChirpThemeTests {
             }
         }
     }
-    #endif
 
     @Test func panoramaKeepsBothWingtipsVisible() {
-        let samples: [(TidePanorama.Placement, CGSize)] = [
-            (.roomCard, CGSize(width: 284, height: 108)),
-            (.roomCard, CGSize(width: 640, height: 108)),
-            (.welcomePanel, CGSize(width: 312, height: 500)),
-            (.welcomePanel, CGSize(width: 312, height: 900)),
-            (.welcomePanel, CGSize(width: 497, height: 720)),
-            (.roomCover, CGSize(width: 360, height: 208)),
-            (.roomCover, CGSize(width: 416, height: 134)),
-            (.roomCover, CGSize(width: 820, height: 208)),
-            (.menuBar, CGSize(width: 308, height: 96)),
-            (.menuBar, CGSize(width: 308, height: 109)),
-            (.rotation, CGSize(width: 350, height: 108)),
-            (.rotation, CGSize(width: 384, height: 94)),
+        let samples: [(CGSize, CGFloat)] = [
+            (CGSize(width: 360, height: 208), 0.61),
+            (CGSize(width: 416, height: 134), 0.61),
+            (CGSize(width: 820, height: 208), 0.61),
+            (CGSize(width: 308, height: 96), 0.61),
+            (CGSize(width: 308, height: 109), 0.61),
+            (CGSize(width: 350, height: 108), 0.5),
+            (CGSize(width: 384, height: 94), 0.5),
         ]
-        for (placement, size) in samples {
-            let frame = placement.imageFrame(in: size)
+        for (size, textFraction) in samples {
+            let frame = TidePanorama.imageFrame(in: size)
             let viewport = CGRect(origin: .zero, size: size)
-            if placement != .welcomePanel { #expect(frame.contains(viewport)) }
+            #expect(frame.contains(viewport))
             // Bounds of the painted wings in both versions of the 2172 × 724 panorama.
             let wings = CGRect(x: frame.minX + frame.width * 0.595, y: frame.minY + frame.height * 0.295,
                                width: frame.width * 0.168, height: frame.height * 0.333)
             #expect(viewport.contains(wings))
-            if placement == .roomCover || placement == .menuBar { #expect(wings.minX > size.width * 0.61) }
-            if placement == .welcomePanel { #expect(abs(wings.midX - viewport.midX) < size.width * 0.01) }
-            if placement == .rotation { #expect(wings.minX > size.width / 2) }
+            #expect(wings.minX > size.width * textFraction)
         }
-        #expect(TidePanorama.Placement.roomCover.imageFrame(in: CGSize(width: 0, height: 178)) == .zero)
+        #expect(TidePanorama.imageFrame(in: CGSize(width: 0, height: 178)) == .zero)
     }
 
     @Test(arguments: [false, true])

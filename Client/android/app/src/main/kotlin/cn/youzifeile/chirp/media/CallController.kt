@@ -992,14 +992,18 @@ internal class CallController(private val context: Context, settings: LocalSetti
         try { action(files ?: invalid("ATTACHMENT_CLEARED")) }
         catch (e: Exception) { showError(e.clientFailure("ATTACHMENT_FAILED").code) }
     }
-    fun discardSelection(id: String?) { mutable.update { it.discardSelection(id) } }
+    fun discardSelection(id: String, error: String? = null) { mutable.update { it.discardSelection(id, error) } }
     fun picked(id: String?, uris: List<Uri>) { mutable.update { it.picked(id, uris, group?.audience) } }
-    fun sendFiles(selection: AttachmentSelection, reviewed: List<SelectedDocument>) = transfer {
-        val uris = current.selectedFiles
-        verify(current.selecting == selection && uris.isNotEmpty() && reviewed.map { it.uri } == uris, "RECIPIENTS_CHANGED")
-        verify(current.canSendFile, "CHAT_NOT_READY")
-        verify(current.files.canFit(reviewed.map { doc -> doc.size }), "ATTACHMENT_CACHE_FULL")
-        it.send(reviewed.map(context.contentResolver::attachment), selection)
+    fun sendFiles(selection: AttachmentSelection, reviewed: List<SelectedDocument>) {
+        // The picker can be cancelled or replaced while the provider reads metadata.
+        if (current.selecting != selection) return
+        transfer {
+            val uris = current.selectedFiles
+            verify(uris.isNotEmpty() && reviewed.map { it.uri } == uris, "RECIPIENTS_CHANGED")
+            verify(current.canSendFile, "CHAT_NOT_READY")
+            verify(current.files.canFit(reviewed.map { doc -> doc.size }), "ATTACHMENT_CACHE_FULL")
+            it.send(reviewed.map(context.contentResolver::attachment), selection)
+        }
         discardSelection(selection.id)
     }
     private inline fun transfer(row: TransferState, action: (RoomAttachments, String) -> Unit) {

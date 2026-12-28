@@ -186,11 +186,6 @@ import Foundation
     isolated deinit { stop() }
 
     var members: [RoomMember] { snapshot?.members ?? [] }
-    // A local deadline or a pending roster change can temporarily hide a
-    // request. Keep its notification preferences until the ordered removal.
-    var reservationIDs: Set<Data> {
-        Set(snapshot?.reservations.map(\.entry) ?? []).subtracting(withdrawn)
-    }
     var requests: [WaitingRequest] {
         guard awaitingRemoval == nil else { return [] }
         let now = ContinuousClock.now

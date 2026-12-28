@@ -2,7 +2,6 @@ package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -187,12 +186,13 @@ private fun ConnectionCodeDialog(
 }
 
 @Composable
-internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, localAccessDenied: Boolean = false, connect: () -> Unit) {
+private fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, localAccessDenied: Boolean, connect: () -> Unit) {
     val blue = LocalChirpTones.current.blue
-    ItemHeading(stringResource(R.string.check_site), stringResource(R.string.confirm_origin))
+    CoastalHeading(CoastScene.Beacon, minHeight = 148.dp) {
+        ItemHeading(stringResource(R.string.check_site), stringResource(R.string.confirm_origin))
+    }
     SettingsCard(
-        containerColor = MaterialTheme.colorScheme.primaryContainer,
-        border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, blue.border) else null,
+        border = LocalChirpPalette.current.cardBorder,
     ) {
         Note(R.drawable.ic_link, stringResource(R.string.site_address), color = blue.ink)
         SelectionContainer {
@@ -203,7 +203,7 @@ internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, local
         }
     }
     SettingsGroup {
-        SettingsDisclosure(R.drawable.ic_info, stringResource(R.string.check_root), null, tone = ChirpTone.Neutral) {
+        SettingsDisclosure(R.drawable.ic_info, stringResource(R.string.check_root), null, tone = ChirpTone.Mint, gull = GullPose.Privacy) {
             Column(Modifier.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Detail(stringResource(R.string.root_value_help))
                 CopyValue(stringResource(R.string.root_pin), site.rootFingerprint, grouped = false)

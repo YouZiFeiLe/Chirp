@@ -1,17 +1,12 @@
 import Foundation
 
 enum AppLanguage: String, CaseIterable, Sendable {
+    case system = "system"
     case simplifiedChinese = "zh-Hans"
     case english = "en"
-    case system = "system"
 
     static let preferenceKey = "appLanguage"
-    #if os(macOS)
     static let defaultLanguage: AppLanguage = .system
-    static let allCases: [AppLanguage] = [.system, .simplifiedChinese, .english]
-    #else
-    static let defaultLanguage: AppLanguage = .simplifiedChinese
-    #endif
 
     static func load(from defaults: UserDefaults = .standard) -> AppLanguage {
         defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? defaultLanguage

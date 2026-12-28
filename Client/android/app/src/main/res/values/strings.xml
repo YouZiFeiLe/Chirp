@@ -43,7 +43,6 @@
     <string name="test_remaining">%1$s left</string>
     <string name="clear_reminder_action">Dismiss reminder</string>
     <string name="clear_saved_reminder_detail">The identity stays on this device and remains authorized on the server. You can sign in later from Local accounts or pair another device now.</string>
-    <string name="post_quantum_encryption">Designed with post-quantum encryption</string>
     <string name="sas_group">Group %1$d</string>
     <string name="copied_value">Copied %1$s</string>
     <string name="hide_keyboard">Hide keyboard</string>
@@ -82,7 +81,7 @@
     <string name="preview_after_download">Download and preview</string>
     <string name="save_after_download">Download and save…</string>
     <string name="file_validating">Checking file…</string>
-    <string name="file_prepare_busy">Wait for the current send to finish.</string>
+    <string name="file_queued">Attachments queued to send automatically.</string>
     <string name="call_open_mic">Mic</string>
     <string name="call_close_mic">Mute</string>
     <string name="call_to_speaker">Speaker</string>
@@ -124,7 +123,6 @@
     <string name="approved_instructions">Approved! Sign in now to get started.</string>
     <string name="attach">Add attachment</string>
     <string name="attention">Chirp</string>
-    <string name="audio_activation_off">Voice activation is off</string>
     <string name="audio_activation_open">Voice detected</string>
     <string name="audio_activation_wait">Waiting for your voice</string>
     <string name="audio_actual_input">Current input · %1$s</string>
@@ -166,7 +164,6 @@
     <string name="ban_this_device">This is the device you are using. You will be signed out and this device will permanently lose access to the account.</string>
     <string name="keep_admin_device">The server will reject a ban that leaves no usable administrator device.</string>
     <string name="banned">Account banned</string>
-    <string name="batch_exceeds_cache">This batch exceeds the room cache limit. Choose fewer files or save important files and clear the cache first.</string>
     <string name="before_submit">Share the request ID and full device fingerprint with your administrator through a trusted channel.</string>
     <string name="cache_auto_clear">Temporary files clear automatically when you leave a room</string>
     <string name="cache_clear">Clear attachment cache</string>
@@ -224,7 +221,6 @@
     <string name="collapse">Show less</string>
     <string name="compare_own">Compare the numbers on both devices in person. Cancel if anything differs.</string>
     <string name="confirm_and_save">Unlock to receive</string>
-    <string name="confirm_files">Review attachments</string>
     <string name="confirm_nickname">Confirm nickname</string>
     <string name="confirm_origin">Confirm this is the server you want to connect to.</string>
     <string name="confirming">Waiting for confirmation…</string>
@@ -296,22 +292,31 @@
     <string name="file_reserving">Reserving space</string>
     <string name="file_selected">File selected</string>
     <string name="file_slow_audio">Voice takes priority. Transfers are slower.</string>
-    <string name="file_unknown_size">Size will be checked before sending</string>
     <string name="file_uploading">Uploading</string>
     <string name="file_verifying">Checking file integrity</string>
-    <string name="files_changed">Recipients changed. Select the files again.</string>
     <string name="fingerprint_prefix">Fingerprint %1$s</string>
     <string name="finish_request_first">Cancel your current request or wait for it to finish before switching.</string>
     <string name="first_message">No messages yet</string>
-    <string name="first_visit_help">Set up a new account or bring your existing one to this device.</string>
     <string name="fit_image">Fit to screen</string>
     <string name="blacklist">Blacklist</string>
-    <string name="blacklist_description">%1$d accounts · %2$d restricted devices</string>
+    <plurals name="blacklist_description">
+        <item quantity="one">%1$d account · %2$s</item>
+        <item quantity="other">%1$d accounts · %2$s</item>
+    </plurals>
+    <plurals name="restricted_device_count">
+        <item quantity="one">%1$d restricted device</item>
+        <item quantity="other">%1$d restricted devices</item>
+    </plurals>
     <string name="blacklist_empty">The blacklist is empty</string>
     <string name="no_denials">No restricted accounts or revoked devices.</string>
     <string name="browse_rooms">Browse rooms</string>
-    <string name="friend_count">%1$d friends · %2$d devices</string>
-    <string name="friend_devices">Devices %1$d · Account %2$s</string>
+    <string name="inactive_friend_devices">%1$d/%2$d inactive</string>
+    <string name="friend_verification_hint">Your private note applies to the whole account. Verify each new device separately.</string>
+    <string name="blacklist_source">The server provides this list. Removing trust on this device does not block anyone.</string>
+    <plurals name="friend_count">
+        <item quantity="one">%1$d friend · %2$s</item>
+        <item quantity="other">%1$d friends · %2$s</item>
+    </plurals>
     <string name="site_nickname">Nickname: %1$s</string>
     <string name="unknown_platform">Other device</string>
     <string name="authorized">Active</string>
@@ -326,7 +331,10 @@
     <string name="seen_device">Device %1$s</string>
     <string name="review_seen">Review selection (%1$d)</string>
     <string name="confirm_forget">Forget selected devices (%1$d)</string>
-    <string name="released_bytes">Estimated space freed · %1$d bytes</string>
+    <plurals name="released_bytes">
+        <item quantity="one">Estimated space freed · %1$d byte</item>
+        <item quantity="other">Estimated space freed · %1$d bytes</item>
+    </plurals>
     <string name="forget_effect">This deletes the selected records from your encrypted sync store. Next time you meet these devices, you will trust them as on first contact.</string>
     <string name="forget_root">Accounts losing their last record · %1$d. Their root fingerprints will also be forgotten, so future root changes cannot be detected.</string>
     <string name="root_lost">Also forget the account root</string>
@@ -407,6 +415,24 @@
     <string name="logout">Sign out</string>
     <string name="logout_confirm">Signing out leaves the room and clears this call’s chat. Your saved account stays on this device.</string>
     <string name="logout_info">Sign out while keeping your saved account on this device</string>
+    <string name="delete_account">Delete account</string>
+    <string name="delete_account_hint">Permanently delete your account on this server and revoke access on all devices</string>
+    <string name="delete_account_busy">Finish or cancel verification before deleting this account.</string>
+    <string name="delete_account_title">Delete this account?</string>
+    <string name="delete_account_permanently">Permanently delete account</string>
+    <string name="delete_account_unlock">Verify your identity to permanently delete your account on this server. This cannot be undone.</string>
+    <string name="delete_account_effect">This server will delete your profile, avatar, registered devices, requests, synced data and uploaded attachments. All devices will sign out. Accounts on other servers are unaffected.</string>
+    <string name="delete_account_call">This call will end and its chat and cached attachments will be cleared. Save any files you need first.</string>
+    <string name="delete_account_admin">The server must keep at least one active administrator.</string>
+    <string name="delete_account_retention">To prevent identity reuse, the server keeps hashes of account IDs, device IDs and public keys.</string>
+    <string name="delete_account_backup">After deletion, remove your .chirpkey, password files and cloud backups manually. Local data on other devices, exported files and other people’s copies will remain.</string>
+    <string name="delete_account_ack">I understand that even a backup cannot restore this account.</string>
+    <string name="deleting_account">Deleting account…</string>
+    <string name="account_deleted">Account deleted</string>
+    <string name="account_deleted_detail">Your account on this server and its local identity have been deleted.</string>
+    <string name="account_deleted_cleanup_incomplete">The server deleted your account, but local cleanup was incomplete. Check the account data on this device.</string>
+    <string name="delete_account_uncertain">Deletion unconfirmed</string>
+    <string name="delete_account_uncertain_detail">The connection ended or the receipt was invalid. Your local identity is still on this device and automatic sign-in is off. Keep your backups and check the account status with the server administrator first.</string>
     <string name="logs_clear_failed">Could not clear logs. Try again.</string>
     <string name="logs_cleared">Local logs cleared</string>
     <string name="logs_empty">No logs to export</string>
@@ -538,6 +564,9 @@
     <string name="pause_download">Pause download</string>
     <string name="pause_new_files">New attachments are paused for maintenance.</string>
     <string name="paused_for_keys">Sending is paused until the room is ready again.</string>
+    <string name="pending_card_help">Open the details at the top right to check the request ID and device fingerprint with your admin. Sign in once approved.</string>
+    <string name="pick_nickname">Choose a nickname</string>
+    <string name="collapse_details">Hide details</string>
     <string name="pending_instructions">Share the details below with your admin if needed, then sign in once approved.</string>
     <string name="pending_review">Waiting for administrator review</string>
     <string name="people_waiting">%1$d in room · %2$d waiting</string>
@@ -576,6 +605,8 @@
     <string name="private_label">Private note</string>
     <string name="profile_changes_lost">Unsaved edits to your name and avatar will be lost.</string>
     <string name="project_link">Project link</string>
+    <string name="privacy_policy">Privacy policy and contact</string>
+    <string name="privacy_policy_hint">See how Chirp handles data and how to get help on GitHub</string>
     <string name="protected_call">The call is end-to-end encrypted.</string>
     <string name="pair_qr_saved">Code saved for your own device only. Delete the image after pairing.</string>
     <string name="quality_excellent">Excellent</string>
@@ -588,7 +619,6 @@
     <string name="read_recovery">Open recovery file</string>
     <string name="receipt_limit">A receipt means the receiving device verified and cached the file.</string>
     <string name="receipt_summary">Received %1$d of %2$d · Pending %3$d · Skipped %4$d</string>
-    <string name="recipient_list">Review recipient devices</string>
     <string name="recover">Recover account</string>
     <string name="recover_hint">Restore an account from your backup files</string>
     <string name="recovering_voice">Restoring voice</string>
@@ -599,7 +629,7 @@
     <string name="refresh_required">Refresh to continue</string>
     <string name="refresh_review">Refresh the list of registered devices.</string>
     <string name="register">Register account</string>
-    <string name="register_hint">Create a new account with an offline backup</string>
+    <string name="register_hint">Choose a display name and create an encrypted backup</string>
     <string name="registered">Registered</string>
     <string name="registration_closed">Registration is closed</string>
     <string name="registration_disable_effect">New users won’t be able to apply. Existing accounts can still request recovery.</string>
@@ -661,7 +691,6 @@
     <string name="room_create_help">New rooms have no password and are visible immediately.</string>
     <string name="room_description">Description</string>
     <string name="room_details">Room details</string>
-    <string name="room_directory_info">The server provides names and avatars. Compare security codes to confirm identity.</string>
     <string name="room_full">Full (10/10)</string>
     <string name="room_id">Room ID</string>
     <string name="room_members">Room members</string>
@@ -686,7 +715,6 @@
     <string name="save_description">Save description</string>
     <string name="save_qr">Save code as PNG</string>
     <string name="saved_copy">Copy saved outside the encrypted room.</string>
-    <string name="saved_identity">Saved on this device</string>
     <string name="saving">Saving…</string>
     <string name="scan_camera_adjust">Still scanning. Adjust the distance to fit the whole Chirp QR code and its border in the frame.</string>
     <string name="scan_camera_hint">Keep one code in view</string>
@@ -736,7 +764,6 @@
         <item quantity="other">%1$d devices</item>
     </plurals>
     <string name="site_id">Server ID</string>
-    <string name="solo_files">No other recipients yet. Once someone joins, select the files again to check who will receive them.</string>
     <string name="solo_note">You are here alone. New members will not receive earlier messages.</string>
     <string name="stage_first">Unlock to save the device identity here before sending the request. Keep this app installed until the request is resolved.</string>
     <string name="stop_upload">Cancel upload</string>
@@ -964,7 +991,7 @@
         <item>CHAT_FAILED=Delivery is uncertain. Check the room before sending again.</item>
         <item>CHAT_SEND_FAILED=Delivery is uncertain. Check the room before sending again.</item>
         <item>INVALID_CHAT_TEXT=Message is too long or contains unsupported characters.</item>
-        <item>RECIPIENTS_CHANGED=Room members changed. Review before sending again.</item>
+        <item>RECIPIENTS_CHANGED=Room members changed. Review your draft or select your attachments again.</item>
         <item>ATTACHMENT_BUSY=Another file is transferring. Wait a moment.</item>
         <item>ATTACHMENT_LIMIT=You can select up to 16 files at a time.</item>
         <item>ATTACHMENT_CACHE_CLEAR_FAILED=Could not update the attachment cache. Check free storage.</item>
@@ -987,6 +1014,8 @@
         <item>ATTACHMENT_TOO_LARGE=Each file must be at most 100 MiB.</item>
         <item>SETTINGS_FAILED=Could not save or load this preference.</item>
         <item>BROWSER_MISSING=No browser is available for this link.</item>
+        <item>ACCOUNT_DELETION_UNAVAILABLE=This server does not support account deletion yet. Contact the server administrator.</item>
+        <item>LAST_ADMIN=You cannot delete the last active administrator account. Assign another administrator first.</item>
         <item>AUDIO_ROUND_EXHAUSTED=Voice round limit reached. Wait a moment and turn your mic back on.</item>
         <item>TRUST_SYNC_INVALID=Couldn’t read friend sync data. Sign in again to retry.</item>
         <item>SECURE_LOCK_REQUIRED=Set a screen lock PIN, pattern or password in system settings, then try again.</item>
@@ -1026,7 +1055,7 @@
     <string name="discard_application">Discard application</string>
     <string name="keep_application">Keep application</string>
     <string name="registration_approved_title">Registration approved</string>
-    <string name="registration_approved_detail">Sign in below to get started.</string>
+    <string name="registration_approved_detail">Keep your identity on this device. Once the clock check succeeds, tap Activate and sign in on the request card.</string>
     <string name="registration_rejected_title">Registration declined</string>
     <string name="registration_rejected_detail">You can discard this application from the account list.</string>
     <string name="registration_pending_title">Waiting for approval</string>
@@ -1034,10 +1063,11 @@
     <string name="registration_submitted_title">Request submitted</string>
     <string name="registration_submitted_detail">Wait for an admin to approve your request, then sign in.</string>
     <string name="application_receipt_title">Application receipt</string>
-    <string name="recovery_approved_detail">Recovery approved. Sign in to continue.</string>
+    <string name="recovery_approved_detail">Recovery approved. Sign in from the request card once the clock check succeeds.</string>
     <string name="recovery_rejected_detail">Recovery declined. Discard this application from the account list.</string>
     <string name="ok">OK</string>
-    <string name="later">Later</string>
+    <string name="sign_in_later">Sign in later</string>
+    <string name="replaced_device_fingerprint">Fingerprint of the device being replaced</string>
     <string name="application_not_received_title">Application not received</string>
     <string name="discard_registration_title">Discard registration?</string>
     <string name="discard_recovery_title">Discard recovery?</string>
