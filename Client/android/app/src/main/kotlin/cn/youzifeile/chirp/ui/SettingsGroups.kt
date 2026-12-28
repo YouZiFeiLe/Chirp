@@ -1,11 +1,6 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.annotation.DrawableRes
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -27,17 +22,17 @@ private fun SettingsHeading(title: String?) {
     if (title != null) Text(
         title,
         Modifier
-            .padding(start = 14.dp, top = 8.dp, bottom = 2.dp)
+            .padding(start = 5.dp, top = 6.dp)
             .semantics { heading() },
-        style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+        style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 
 @Composable
 internal fun SettingsCard(
-    modifier: Modifier = Modifier,
     title: String? = null,
+    modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     border: BorderStroke? = if (containerColor == MaterialTheme.colorScheme.surfaceContainerLow) {
         LocalChirpPalette.current.cardBorder
@@ -85,7 +80,7 @@ internal fun SettingsGroup(title: String? = null, content: @Composable ColumnSco
 }
 
 @Composable
-internal fun SettingsDivider(inset: Dp = 66.dp) {
+internal fun SettingsDivider(inset: Dp = 70.dp) {
     HorizontalDivider(
         modifier = Modifier.padding(start = inset, end = 16.dp),
         thickness = 0.5.dp,
@@ -104,7 +99,7 @@ internal fun SettingsDisclosure(
     title: String,
     summary: String?,
     tone: ChirpTone = ChirpTone.Blue,
-    gull: SettingsGullPose? = null,
+    gull: GullPose? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -120,11 +115,7 @@ internal fun SettingsDisclosure(
         tone = tone,
         gull = gull,
     )
-    AnimatedVisibility(
-        visible = expanded,
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
-    ) {
+    DisclosureContent(expanded) {
         Column(
             Modifier
                 .fillMaxWidth()

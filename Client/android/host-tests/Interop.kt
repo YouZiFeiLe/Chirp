@@ -216,6 +216,12 @@ private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOn
                     admin.confirm(admin.prepare(AdminAction.Registration(true)))
                     check(admin.read().open)
                     println("PASS signed status, fresh trust store, lobby and admin intent")
+                    val lastAdmin = runCatching {
+                        api.deviceProof(device, api.accountDeletionChallenge()).using { api.submitAccountDeletion(it) }
+                    }.exceptionOrNull()
+                    check(lastAdmin is ChirpException && lastAdmin.code == "LAST_ADMIN")
+                    check(api.currentIdentity(device.ref).admin)
+                    println("PASS account deletion refuses the last administrator without ending the login")
                     if (windows != null) {
                         try {
                             windowsSas(windows, der, first, admin, ::elapsed,
@@ -699,6 +705,15 @@ private suspend fun recovery(http: ChirpHttp, site: Site, admin: Administration,
                     session.refreshTrust()
                     check(original.id !in session.snapshot().allowed)
                     println("PASS backup recovery, synchronized friends, displaced login and independent device revocation")
+                    val deleted = next.deviceProof(recovered, next.accountDeletionChallenge()).using {
+                        next.submitAccountDeletion(it)
+                    }
+                    check(deleted == DeletionReceipt.Deleted)
+                    check(runCatching { next.currentIdentity(recovered.ref) }.exceptionOrNull().let {
+                        it is ChirpException && it.status == 403
+                    })
+                    check(admin.read().devices.none { it.account == recovered.account })
+                    println("PASS server-confirmed account deletion ends the login and removes the account")
                 } finally { session.retire(retainDevice = false) }
             }
         }

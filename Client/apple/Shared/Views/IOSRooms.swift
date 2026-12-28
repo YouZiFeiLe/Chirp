@@ -1,6 +1,84 @@
 #if os(iOS)
 import SwiftUI
 
+extension RoomSwitchRequest: Identifiable {
+    var id: String { target.id }
+}
+
+/// Show both sides of a switch before releasing the current place. Never
+/// include the room password in the summary, its identity or accessibility.
+struct PhoneRoomSwitchReview: View {
+    let choice: RoomSwitchRequest
+    let source: LobbyRoom?
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(spacing: 14) {
+                        roomRow("即将离开", id: choice.source.roomID, name: source?.name)
+                        Divider().padding(.leading, 62)
+                        roomRow("申请加入", id: choice.target.id, name: choice.target.name)
+                    }
+                    .padding(16).phonePanel()
+                    Label("加入后默认开启麦克风", systemImage: "mic.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChirpTheme.teal.ink)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("离开会清空本房聊天和草稿，并停止附件传输。即使取消申请，返回原房也需重新加入。")
+                            .foregroundStyle(ChirpTheme.ink)
+                        Text("目标房间满员、密码更改或服务器维护时，可能无法加入。")
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
+                    .font(.subheadline).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(ChirpTheme.canvas)
+            .navigationTitle("切换房间？")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", role: .cancel, action: cancel)
+                        .accessibilityIdentifier("cancel-room-switch")
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button("离开并申请加入", role: .destructive, action: confirm)
+                    .chirpPrimaryAction(destructive: true)
+                    .accessibilityIdentifier("confirm-room-switch")
+                    .phoneFooter()
+            }
+        }
+        .presentationDetents([.height(510), .large])
+        .presentationDragIndicator(.visible)
+        .chirpSheet()
+    }
+
+    private func roomRow(_ title: LocalizedStringKey, id: String, name: String?) -> some View {
+        HStack(spacing: 14) {
+            RoomArtwork(roomID: id, thumbnail: true)
+                .frame(width: 48, height: 48).clipShape(.rect(cornerRadius: 13))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).foregroundStyle(ChirpTheme.secondary).font(.footnote)
+                Text(verbatim: name ?? id).font(.headline).foregroundStyle(ChirpTheme.ink)
+                if source?.name == choice.target.name {
+                    Text(verbatim: id).font(.footnote.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .privacySensitive().accessibilityElement(children: .combine)
+    }
+}
+
 /// Keep the title on the shaded side of the painting. Room details can wrap
 /// the entire name, even when the shorter directory label doesn't fit.
 struct PhoneRoomBanner<Caption: View>: View {
@@ -17,9 +95,11 @@ struct PhoneRoomBanner<Caption: View>: View {
         RoomHeadingLayout(allowsArtwork: art) {
             VStack(alignment: .leading, spacing: 10) {
                 if active {
-                    ChirpCoverBadge("当前通话", symbol: "waveform")
+                    ChirpCoverBadge("当前通话", symbol: "phone.fill")
                 } else if room.isDefault {
                     ChirpCoverBadge("默认房间", symbol: "house.fill")
+                } else if room.hasPassword {
+                    ChirpCoverBadge("需要密码", symbol: "lock.fill")
                 } else {
                     ChirpCoverBadge("语音房间", symbol: "waveform")
                 }
@@ -51,7 +131,7 @@ private struct PhoneRoomCover: View {
 
     var body: some View {
         PhoneRoomBanner(room: room.configuration, active: active, fullTitle: preview) {
-            if !preview && !room.description.isEmpty {
+            if !preview && !active && !room.description.isEmpty {
                 Text(verbatim: room.description)
                     .font(.footnote).lineSpacing(2)
                     .lineLimit(3).fixedSize(horizontal: false, vertical: true)
@@ -64,10 +144,24 @@ private struct PhoneRoomCover: View {
     }
 
     @ViewBuilder private var occupancy: some View {
-        PhoneRoomCount(room: room)
-        if room.passwordRequired {
+        if preview {
+            if room.waitingCount > 0 {
+                ViewThatFits(in: .horizontal) {
+                    MessageLabel(room.occupancyDetails, systemImage: "person.2.fill").fixedSize()
+                    VStack(alignment: .leading, spacing: 4) {
+                        MessageLabel("\(room.members.count) 人已加入", systemImage: "person.2.fill")
+                        MessageLabel("\(room.waitingCount) 人候场", systemImage: "clock")
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            } else {
+                MessageLabel("\(room.members.count) 人已加入", systemImage: "person.2.fill")
+            }
+        } else {
+            PhoneRoomCount(room: room)
+        }
+        if room.passwordRequired && room.isDefault && !active {
             Label("需要密码", systemImage: "lock.fill")
-                .labelStyle(.iconOnly)
         }
     }
 }
@@ -116,7 +210,7 @@ struct PhoneRoomEmptyState: View {
                 }
                 .phoneAction()
             } else if isAdmin {
-                Button(action: manage) { Label("前往管理", systemImage: "slider.horizontal.3") }
+                Button(action: manage) { Label("创建房间", systemImage: "plus") }
                     .phoneAction(.primary)
             }
         }
@@ -126,11 +220,14 @@ struct PhoneRoomEmptyState: View {
 /// The whole row opens the room. Only the explicit action in its preview joins a call.
 struct PhoneRoomDirectory: View {
     let rooms: [LobbyRoom]
-    let activeID: String?
+    let activeCall: CallController?
     let search: String
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var heightClass
 
+    @Environment(\.displayScale) private var displayScale
+
+    private var activeID: String? { activeCall?.chat.admission?.roomID }
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var featured: LobbyRoom? {
@@ -147,17 +244,22 @@ struct PhoneRoomDirectory: View {
                 if !remaining.isEmpty {
                     if first != nil {
                         Text("其他房间")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.accent)
-                            .padding(.leading, 18).padding(.top, 6).accessibilityAddTraits(.isHeader)
+                            .font(.headline).foregroundStyle(ChirpTheme.ink)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 4).padding(.top, 8)
                     }
                     LazyVStack(spacing: 0) {
                         ForEach(remaining) { room in
-                            if room.id != remaining.first?.id {
-                                Divider().overlay(ChirpTheme.separator)
-                                    .padding(.leading, typeSize.isAccessibilitySize ? 16 : 82)
-                                    .padding(.trailing, 16)
-                            }
                             link(room, featured: false)
+                                .overlay(alignment: .top) {
+                                    if room.id != remaining.first?.id && room.id != activeID {
+                                        Rectangle().fill(ChirpTheme.separator)
+                                            .frame(height: 1 / displayScale)
+                                            .padding(.leading, typeSize.isAccessibilitySize ? 16 : 82)
+                                            .padding(.trailing, 16)
+                                            .allowsHitTesting(false).accessibilityHidden(true)
+                                    }
+                                }
                         }
                     }
                     .phonePanel()
@@ -173,7 +275,11 @@ struct PhoneRoomDirectory: View {
     private func link(_ room: LobbyRoom, featured: Bool) -> some View {
         let active = room.id == activeID
         return NavigationLink(value: room.id) {
-            PhoneRoomRow(room: room, active: active, featured: featured, query: query)
+            if active, let activeCall {
+                PhoneActiveRoomRow(room: room, call: activeCall, featured: featured, query: query)
+            } else {
+                PhoneRoomRow(room: room, active: false, featured: featured, query: query)
+            }
         }
         .buttonStyle(ChirpInteractiveCardStyle(radius: 20))
         .accessibilityElement(children: .combine)
@@ -182,11 +288,28 @@ struct PhoneRoomDirectory: View {
     }
 }
 
+private extension CallController {
+    var hasSpeakingMember: Bool { members.contains { showsSpeech(for: $0) } }
+}
+
+// Only the active row needs to observe live changes in the call.
+private struct PhoneActiveRoomRow: View {
+    let room: LobbyRoom
+    @ObservedObject var call: CallController
+    let featured: Bool
+    let query: String
+
+    var body: some View {
+        PhoneRoomRow(room: room, active: true, featured: featured, query: query, speaking: call.hasSpeakingMember)
+    }
+}
+
 struct PhoneRoomRow: View {
     let room: LobbyRoom
     let active: Bool
     let featured: Bool
     let query: String
+    var speaking = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.locale) private var locale
 
@@ -194,12 +317,17 @@ struct PhoneRoomRow: View {
         VStack(spacing: 0) {
             if featured {
                 PhoneRoomCover(room: room, active: active)
-                RoomOccupancyBar(room: room)
-                    .padding(.horizontal, 18).padding(.top, 16)
+                    .overlay(alignment: .topTrailing) {
+                        if active && speaking { RoomSpeechBadge().padding(18) }
+                    }
+                if !active {
+                    RoomOccupancyBar(room: room)
+                        .padding(.horizontal, 18).padding(.top, 16)
+                }
             }
             HStack(spacing: 14) {
                 if !featured && !typeSize.isAccessibilitySize {
-                    RoomThumbnail(room: room.configuration, active: active, size: 52)
+                    RoomThumbnail(room: room.configuration, active: active, size: 52, speaking: speaking)
                 }
                 VStack(alignment: .leading, spacing: 5) {
                     if !featured { title }
@@ -209,7 +337,7 @@ struct PhoneRoomRow: View {
                     } else {
                         summary
                     }
-                    if room.waitingCount > 0 || (featured && room.isFull) {
+                    if room.waitingCount > 0 || (featured && (room.isFull || room.hasPlace)) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 8) { availability }.fixedSize()
                             VStack(alignment: .leading, spacing: 5) { availability }
@@ -225,7 +353,7 @@ struct PhoneRoomRow: View {
             }
             .multilineTextAlignment(.leading)
             .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-            .padding(.horizontal, featured ? 18 : 16).padding(.vertical, 14)
+            .padding(.horizontal, featured ? 18 : 16).padding(.vertical, active && featured ? 10 : 14)
         }
         .background(active ? ChirpTheme.accentSubtle : ChirpTheme.surface)
         .clipShape(.rect(cornerRadius: 20))
@@ -270,6 +398,9 @@ struct PhoneRoomRow: View {
     @ViewBuilder private var count: some View {
         if active {
             ChirpStatusPill("当前", tone: ChirpTheme.success)
+        } else if room.hasPlace {
+            ChirpStatusPill("已为你留位", symbol: "checkmark", tone: ChirpTheme.success)
+                .messageAccessibilityValue(room.occupancyLabel)
         } else if room.isFull {
             ChirpStatusPill(message: room.fullLabel, tone: ChirpTheme.warning)
                 .messageAccessibilityValue(room.occupancyLabel)
@@ -280,7 +411,9 @@ struct PhoneRoomRow: View {
     }
 
     @ViewBuilder private var availability: some View {
-        if featured && room.isFull {
+        if featured && room.hasPlace && !active {
+            ChirpStatusPill("已为你留位", symbol: "checkmark", tone: ChirpTheme.success)
+        } else if featured && room.isFull && !active {
             ChirpStatusPill(message: room.fullLabel, tone: ChirpTheme.warning)
         }
         if room.waitingCount > 0 { MessageText(room.occupancyDetails).font(.footnote) }
@@ -322,16 +455,19 @@ private struct PhoneRoomHeading: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("房间容量").font(.caption.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)
+                        if room.isFull && room.hasPlace {
+                            ChirpStatusPill("已为你留位", symbol: "checkmark", tone: ChirpTheme.success)
+                        }
                         Spacer(minLength: 0)
                         Text(verbatim: "\(room.occupiedCount) / \(LobbyRoom.capacity)")
                             .font(.caption.weight(.semibold)).monospacedDigit()
-                            .foregroundStyle(room.isFull ? ChirpTheme.warning.foreground : ChirpTheme.ink)
+                            .foregroundStyle(room.isFull && !room.hasPlace ? ChirpTheme.warning.foreground : ChirpTheme.ink)
                     }
                     RoomOccupancyBar(room: room)
                 }
-                if room.waitingCount > 0 { MessageText(room.occupancyDetails) }
-                Label("语音和消息端到端加密", systemImage: "lock.shield")
-                    .font(.footnote)
+                Label("语音和消息端到端加密", systemImage: "lock.shield.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChirpTheme.success.foreground)
             }
             .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
             .padding(18).frame(maxWidth: .infinity, alignment: .leading)
@@ -343,96 +479,40 @@ private struct PhoneRoomHeading: View {
     }
 }
 
-/// The room name can be truncated in the navigation bar. Keep its full server
-/// description separate from the verified device labels on the call stage.
-struct PhoneCallInfo: View {
-    let call: CallController
-    let title: String
-    let server: String?
-    let room: LobbyRoom?
-    @Environment(\.dismiss) private var dismiss
-    @State private var detent: PresentationDetent = .large
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    heading
-                    RoomRotationPanel(call: call)
-                        .clipShape(.rect(cornerRadius: 20)).phonePanel()
-                    if let room, !room.description.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("房间说明").font(.headline)
-                            Text(verbatim: room.description).textSelection(.enabled)
-                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        }
-                    }
-                }
-                .foregroundStyle(ChirpTheme.ink).frame(maxWidth: 560, alignment: .leading)
-                .padding(20).frame(maxWidth: .infinity)
-            }
-            .background(ChirpTheme.canvas).privacySensitive()
-            .navigationTitle("房间详情").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { PhoneSheetMute() }
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-            }
-        }
-        .chirpSheet()
-        .presentationDetents([.medium, .large], selection: $detent).presentationDragIndicator(.visible)
-    }
-
-    private var heading: some View {
-        let name = Text(verbatim: room?.name ?? title)
-            .font(.system(.title2, design: .rounded, weight: .bold))
-            .accessibilityAddTraits(.isHeader)
-        return VStack(alignment: .leading, spacing: 8) {
-            if let room {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        name.fixedSize()
-                        Spacer(minLength: 0)
-                        RoomOccupancy(room: room).fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        name
-                        RoomOccupancy(room: room)
-                    }
-                }
-            } else {
-                name
-            }
-            if let server {
-                Label { Text(verbatim: server) } icon: { Image(systemName: "server.rack") }
-                    .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-            }
-        }
-        .textSelection(.enabled)
-    }
-}
-
 struct PhoneRoomPreview: View {
     let room: LobbyRoom
     let progress: RoomJoinControls?
     private var joining: Bool { progress != nil }
     let inAnotherRoom: Bool
     let canSwitch: Bool
+    let pendingElsewhere: Bool
     let maintenance: Bool
     let busy: Bool
     @Binding var failure: ClientFailure?
     let join: (String) -> Void
     @State private var password = ""
+    @State private var showingPassword = false
     @FocusState private var focused: Bool
+    @State private var narrow = false
+
+    // Keep the room, the password and the first row of people together
+    // while the keyboard shares the screen on a smaller phone.
+    private var compact: Bool { narrow && focused }
 
     private var available: Bool { !maintenance && (!inAnotherRoom || canSwitch) && (joining || room.canRequestPlace) }
-    private var canJoin: Bool { available && !busy && !joining && (!room.passwordRequired || !password.isEmpty) }
+    private var validPassword: Bool { AdminRoomInput.validPassword(password) }
+    private var canJoin: Bool { available && !busy && !joining && (!room.passwordRequired || validPassword) }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                PhoneRoomHeading(room: room)
+            VStack(alignment: .leading, spacing: compact ? 12 : 20) {
+                if room.passwordRequired && focused && !joining {
+                    passwordSummary
+                } else {
+                    PhoneRoomHeading(room: room)
+                }
                 if room.passwordRequired && available && !joining { passwordEntry }
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: compact ? 8 : 12) {
                     Text("房间成员").font(.headline).accessibilityAddTraits(.isHeader)
                     if room.members.isEmpty {
                         VStack(spacing: 10) {
@@ -447,11 +527,11 @@ struct PhoneRoomPreview: View {
                         PhoneGridLayout(columns: .adaptive(minimum: 156, limit: 3), spacing: 12) {
                             ForEach(room.members) { member in
                                 HStack(spacing: 10) {
-                                    ProfileAvatar(name: member.name, account: member.account, size: 38)
+                                    ProfileAvatar(name: member.name, account: member.account, size: compact ? 32 : 38)
                                     Text(verbatim: member.name).font(.body.weight(.medium))
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .padding(14)
+                                .padding(compact ? 8 : 14)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                                 .phonePanel(radius: 16)
                             }
@@ -461,8 +541,11 @@ struct PhoneRoomPreview: View {
                 }
             }
             .foregroundStyle(ChirpTheme.ink)
-            .frame(maxWidth: 600, alignment: .leading).padding(20).frame(maxWidth: .infinity)
+            .frame(maxWidth: 600, alignment: .leading)
+            .padding(.horizontal, 20).padding(.vertical, compact ? 8 : 20)
+            .frame(maxWidth: .infinity)
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 400 } action: { narrow = $0 }
         .scrollDismissesKeyboard(.interactively)
         .background(ChirpTheme.canvas)
         .navigationTitle("房间详情").navigationBarTitleDisplayMode(.inline)
@@ -478,9 +561,16 @@ struct PhoneRoomPreview: View {
                 joinAction.phoneFooter()
             }
         }
-        .onChange(of: room.passwordRequired) { password = ""; failure = nil }
-        .onChange(of: room.name) { password = ""; failure = nil }
-        .onChange(of: available) { if !available { focused = false; password = ""; failure = nil } }
+        .onChange(of: room.passwordRequired) { clearPassword() }
+        .onChange(of: room.name) { clearPassword() }
+        .onChange(of: available) { if !available { clearPassword() } }
+    }
+
+    private func clearPassword() {
+        focused = false
+        showingPassword = false
+        password = ""
+        failure = nil
     }
 
     @ViewBuilder private var joinAction: some View {
@@ -488,21 +578,27 @@ struct PhoneRoomPreview: View {
             progress
         } else if maintenance {
             joinNotice("维护中，暂停加入房间。", symbol: "wrench.and.screwdriver")
+        } else if pendingElsewhere {
+            joinNotice("正在申请加入其他房间。请等待结果，或返回进度页取消申请。", symbol: "hourglass")
         } else if inAnotherRoom && !canSwitch {
             joinNotice("请先退出当前房间或取消入房申请。", symbol: "phone.fill")
         } else if !available {
             joinNotice("房间已满，有空位后即可加入。", symbol: "person.2.fill")
         } else {
-            Text("接通后默认开麦，候场时不会采集声音。")
-                .font(.footnote).foregroundStyle(ChirpTheme.secondary).fixedSize(horizontal: false, vertical: true)
-            Button(action: submit) {
-                if canSwitch { Label("切换到此房间", systemImage: "arrow.left.arrow.right") }
-                else { Label("加入房间", systemImage: "phone.fill") }
+            VStack(spacing: 10) {
+                Label("加入后默认开启麦克风", systemImage: "mic.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChirpTheme.secondary)
+                    .accessibilityIdentifier("room-entry-microphone")
+                Button(action: submit) {
+                    if canSwitch { Label("切换到此房间", systemImage: "arrow.left.arrow.right") }
+                    else { Label("加入房间", systemImage: "phone.fill") }
+                }
+                .chirpPrimaryAction().disabled(!canJoin)
+                .accessibilityIdentifier("room-join")
+                .accessibilityValue(Text(verbatim: room.name))
+                .accessibilityHint("加入后默认开启麦克风")
             }
-            .chirpPrimaryAction().disabled(!canJoin)
-            .accessibilityIdentifier("room-join")
-            .accessibilityValue(Text(verbatim: room.name))
-            .accessibilityHint("接通后默认开麦，候场时不会采集声音。")
         }
     }
 
@@ -515,23 +611,68 @@ struct PhoneRoomPreview: View {
             .chirpNotice(ChirpTheme.warning, radius: 16)
     }
 
+    private var passwordSummary: some View {
+        HStack(spacing: compact ? 8 : 14) {
+            RoomThumbnail(room: room.configuration, active: false, size: compact ? 44 : 56, speaking: false)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: room.name).font(.headline).lineLimit(2)
+                ViewThatFits(in: .horizontal) {
+                    Label("语音和消息端到端加密", systemImage: "lock.shield.fill").fixedSize()
+                    Label("端到端加密", systemImage: "lock.shield.fill")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(ChirpTheme.success.foreground)
+                .font(.footnote.weight(.medium))
+            }
+            Spacer(minLength: 0)
+            if room.isFull && room.hasPlace {
+                ChirpStatusPill("已为你留位", symbol: "checkmark", tone: ChirpTheme.success)
+            } else {
+                PhoneRoomCount(room: room).font(.footnote.weight(.semibold))
+                    .foregroundStyle(ChirpTheme.secondary).fixedSize()
+            }
+        }
+        .padding(compact ? 10 : 14).phonePanel()
+    }
+
     private var passwordEntry: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("房间密码").font(.headline)
-            SecureField("房间密码", text: $password, prompt: Text("输入房间密码").foregroundColor(ChirpTheme.muted))
-                .focused($focused).textContentType(.password)
-                .keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .chirpInput(isFocused: focused, invalid: failure?.code == ClientErrorCode.denied.rawValue) { focused = true }
-                .submitLabel(.join).onSubmit(submit)
-                .disabled(busy).privacySensitive()
-                .accessibilityLabel("房间密码")
-                .accessibilityIdentifier("room-password")
+        let showMinimum = focused && !password.isEmpty && password.unicodeScalars.count < 8
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("房间密码").font(.headline)
+                if showMinimum {
+                    Text("至少输入 8 位")
+                        .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                        .accessibilityIdentifier("room-password-hint")
+                }
+            }
+            PhonePasswordInput(title: "房间密码", hint: "输入 8 至 128 位密码", identifier: "room-password",
+                               text: $password, revealed: $showingPassword, focus: $focused, field: true,
+                               invalid: failure?.code == ClientErrorCode.denied.rawValue ||
+                                   (!password.isEmpty && !validPassword && !focused))
+                .submitLabel(validPassword ? .join : .done)
+                .onSubmit {
+                    if validPassword { submit() }
+                    else {
+                        showingPassword = false
+                        focused = false
+                    }
+                }
                 .onChange(of: password) { failure = nil }
+                .disabled(busy)
+            if !password.isEmpty && !validPassword && !showMinimum {
+                Text("请使用 8 至 128 位密码，避免换行和控制字符。部分表情和组合字符会占多位。")
+                    .font(.footnote)
+                    .foregroundStyle(focused ? ChirpTheme.secondary : ChirpTheme.danger.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("room-password-hint")
+            }
         }
     }
 
     private func submit() {
         guard canJoin else { return }
+        showingPassword = false
         focused = false
         join(room.passwordRequired ? password : "")
     }

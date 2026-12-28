@@ -177,11 +177,6 @@ internal sealed partial class AudioService
     {
         lock (sync) return identity != "" && identity == entry && id != "" && id == group && Now < lease;
     }
-    internal bool CanPlay(string identity, string id)
-    {
-        lock (sync) return identity != "" && identity == entry && id != "" && id == group &&
-            installed is { } current && mixer.Time < current.Receive;
-    }
 
     internal void RevokeCapture() => StopCapture(revoke: true);
     internal void PauseCapture() => StopCapture(reportFailure: true);

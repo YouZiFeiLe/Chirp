@@ -65,13 +65,12 @@ tests = {path.resolve() for path in (APPLE / "Tests").glob("*.swift")}
 manifest = APPLE / "Shared/Resources/PrivacyInfo.xcprivacy"
 brand = APPLE / "Shared/Brand.xcassets"
 for name in ("ChirpBrandMark", "ChirpGulls", "ChirpSettingsGulls", "ChirpPreferences",
-             "ChirpSoundAndSafety", "ChirpAccountGulls", "ChirpCoast", "ChirpWelcome"):
+             "ChirpSoundAndSafety", "ChirpAccountGulls", "ChirpCoast"):
     check_images(brand / f"{name}.imageset")
-for name in ("ChirpTide", "ChirpTidePanorama"):
-    images = check_images(brand / f"{name}.imageset")
-    require(any(not image.get("appearances") for image in images), f"{name}: missing daylight artwork")
-    dark = {"appearance": "luminosity", "value": "dark"}
-    require(any(dark in image.get("appearances", []) for image in images), f"{name}: missing night artwork")
+panorama = check_images(brand / "ChirpTidePanorama.imageset")
+require(any(not image.get("appearances") for image in panorama), "ChirpTidePanorama: missing daylight artwork")
+dark = {"appearance": "luminosity", "value": "dark"}
+require(any(dark in image.get("appearances", []) for image in panorama), "ChirpTidePanorama: missing night artwork")
 
 documents = {
     "cn.youzifeile.chirp.chirpkey": ("chirpkey", "ChirpKey"),
@@ -106,6 +105,7 @@ for platform in ("macOS", "iOS"):
         require(catalog in resources, f'{app["name"]}: missing asset catalog {catalog.name}')
     check_images(assets / "AppIcon.appiconset")
     if platform == "macOS":
+        check_images(assets / "ChirpWelcome.imageset")
         status = assets / "ChirpStatusTemplate.imageset"
         require({(entry["idiom"], entry["scale"]) for entry in check_images(status)} == {("mac", "1x"), ("mac", "2x")},
                 "Menu bar icon must cover standard and Retina displays")
@@ -167,6 +167,8 @@ for platform in ("macOS", "iOS"):
                             f"{label}: keep .chirplog export-only")
         for key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription", "NSLocalNetworkUsageDescription"):
             require(bool(info.get(key)), f"{label}: missing {key}")
+        if platform == "iOS":
+            require("audio" in info.get("UIBackgroundModes", []), f"{label}: calls need background audio while locked")
         require(not info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads"), f"{label}: unrestricted ATS exception")
     scheme = ET.parse(PROJECT / f"xcshareddata/xcschemes/Chirp-{platform}.xcscheme")
     references = scheme.findall("TestAction/Testables/TestableReference/BuildableReference")

@@ -26,10 +26,10 @@ Repository: https://github.com/RustCrypto/password-hashes
 Source: https://crates.io/api/v1/crates/argon2/0.6.0/download
 License texts: e8541ea93f027a6c, d9479c49b689a40d
 
-autocfg 1.5.1 — Apache-2.0 OR MIT
+autocfg 1.5.2 — Apache-2.0 OR MIT
 Authors: Josh Stone <cuviper@gmail.com>
 Repository: https://github.com/cuviper/autocfg
-Source: https://crates.io/api/v1/crates/autocfg/1.5.1/download
+Source: https://crates.io/api/v1/crates/autocfg/1.5.2/download
 License texts: 954f335b8baf5e1a, 99afaa30c1780120
 
 base16ct 1.0.0 — Apache-2.0 OR MIT
@@ -50,10 +50,10 @@ Repository: https://github.com/RustCrypto/hashes
 Source: https://crates.io/api/v1/crates/blake2/0.11.0/download
 License texts: e8541ea93f027a6c, ed4bb482ffa46e2d
 
-block-buffer 0.12.2 — MIT OR Apache-2.0
+block-buffer 0.12.3 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/block-buffer/0.12.2/download
+Source: https://crates.io/api/v1/crates/block-buffer/0.12.3/download
 License texts: e8541ea93f027a6c, 775a3e20a9af7160
 
 cfg-if 1.0.5 — MIT OR Apache-2.0
@@ -92,10 +92,10 @@ Repository: https://github.com/enarx/ciborium
 Source: https://crates.io/api/v1/crates/ciborium-ll/0.2.2/download
 License texts: 283ea6cc2997a1a7
 
-cipher 0.5.2 — MIT OR Apache-2.0
+cipher 0.5.3 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/cipher/0.5.2/download
+Source: https://crates.io/api/v1/crates/cipher/0.5.3/download
 License texts: e8541ea93f027a6c, 28afb21f14a032a5
 
 cmov 0.5.4 — Apache-2.0 OR MIT
@@ -122,10 +122,10 @@ Repository: https://github.com/RustCrypto/utils
 Source: https://crates.io/api/v1/crates/cpubits/0.1.1/download
 License texts: e8541ea93f027a6c, 34a493355890ad70
 
-cpufeatures 0.3.1 — MIT OR Apache-2.0
+cpufeatures 0.3.2 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/cpufeatures/0.3.1/download
+Source: https://crates.io/api/v1/crates/cpufeatures/0.3.2/download
 License texts: e8541ea93f027a6c, ea753cf1e3ec3e02
 
 crossbeam-deque 0.8.8 — MIT OR Apache-2.0
@@ -188,10 +188,10 @@ Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/digest/0.11.3/download
 License texts: e8541ea93f027a6c, c8d7f4fd612a2da8
 
-ecdsa 0.17.0 — Apache-2.0 OR MIT
+ecdsa 0.17.1 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/signatures
-Source: https://crates.io/api/v1/crates/ecdsa/0.17.0/download
+Source: https://crates.io/api/v1/crates/ecdsa/0.17.1/download
 License texts: f330b45715b8c05a, 44280199f723689a
 
 ed25519 3.0.0 — Apache-2.0 OR MIT
@@ -260,10 +260,10 @@ Repository: https://github.com/RustCrypto/MACs
 Source: https://crates.io/api/v1/crates/hmac/0.13.0/download
 License texts: e8541ea93f027a6c, 9c5127ab88e8f55b
 
-hpke-rs 0.8.2 — MPL-2.0
+hpke-rs 0.8.3 — MPL-2.0
 Authors: Franziskus Kiefer <franziskuskiefer@gmail.com>
 Repository: https://github.com/celabshq/libcrux
-Source: https://crates.io/api/v1/crates/hpke-rs/0.8.2/download
+Source: https://crates.io/api/v1/crates/hpke-rs/0.8.3/download
 License texts: fb72181dd02473b6
 
 hpke-rs-crypto 0.8.1 — MPL-2.0
@@ -278,10 +278,10 @@ Repository: https://github.com/celabshq/libcrux
 Source: https://crates.io/api/v1/crates/hpke-rs-rust-crypto/0.8.1/download
 License texts: fb72181dd02473b6
 
-hybrid-array 0.4.15 — MIT OR Apache-2.0
+hybrid-array 0.4.16 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/hybrid-array
-Source: https://crates.io/api/v1/crates/hybrid-array/0.4.15/download
+Source: https://crates.io/api/v1/crates/hybrid-array/0.4.16/download
 License texts: e8541ea93f027a6c, a1aa15c3898d79b7
 
 inout 0.2.6 — MIT OR Apache-2.0
@@ -302,10 +302,10 @@ Repository: https://github.com/RustCrypto/elliptic-curves
 Source: https://crates.io/api/v1/crates/k256/0.14.0/download
 License texts: e8541ea93f027a6c, b447a5a29f72f5cc
 
-keccak 0.2.2 — Apache-2.0 OR MIT
+keccak 0.2.4 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/sponges
-Source: https://crates.io/api/v1/crates/keccak/0.2.2/download
+Source: https://crates.io/api/v1/crates/keccak/0.2.4/download
 License texts: e8541ea93f027a6c, 836ed921bbad486c
 
 kem 0.3.0 — Apache-2.0 OR MIT
@@ -314,10 +314,10 @@ Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/kem/0.3.0/download
 License texts: ef7b30b73e355afa, dec912e37f888cf7
 
-libc 0.2.191 — MIT OR Apache-2.0
+libc 0.2.192 — MIT OR Apache-2.0
 Authors:
 Repository: https://github.com/rust-lang/libc
-Source: https://crates.io/api/v1/crates/libc/0.2.191/download
+Source: https://crates.io/api/v1/crates/libc/0.2.192/download
 License texts: 85ad950cce8752f7, c96302294382bf16
 
 libcrux-intrinsics 0.0.11 — Apache-2.0
@@ -362,22 +362,22 @@ Repository: https://github.com/BurntSushi/memchr
 Source: https://crates.io/api/v1/crates/memchr/2.8.4/download
 License texts: 65314a6c96683f76, 154c1af2b38e25e5
 
-ml-dsa 0.1.2 — Apache-2.0 OR MIT
+ml-dsa 0.1.3 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/signatures
-Source: https://crates.io/api/v1/crates/ml-dsa/0.1.2/download
+Source: https://crates.io/api/v1/crates/ml-dsa/0.1.3/download
 License texts: 570e505cb148758c, d61ccc9068807539
 
-ml-kem 0.3.7 — Apache-2.0 OR MIT
+ml-kem 0.3.8 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/KEMs
-Source: https://crates.io/api/v1/crates/ml-kem/0.3.7/download
+Source: https://crates.io/api/v1/crates/ml-kem/0.3.8/download
 License texts: e8541ea93f027a6c, 18a3f513c0150f57
 
-module-lattice 0.2.6 — Apache-2.0 OR MIT
+module-lattice 0.2.7 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/KEMs
-Source: https://crates.io/api/v1/crates/module-lattice/0.2.6/download
+Source: https://crates.io/api/v1/crates/module-lattice/0.2.7/download
 License texts: e8541ea93f027a6c, 18a3f513c0150f57
 
 num-traits 0.2.19 — MIT OR Apache-2.0
@@ -395,31 +395,31 @@ License texts: 954f335b8baf5e1a, 30fefc3a7d6a0041
 openmls 0.10.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/
-Source: https://github.com/openmls/openmls/tree/3f6a474809d0d79824c14e15454eca4f71c726ee
+Source: https://github.com/openmls/openmls/tree/a5570bdc75b07a8a35a870eceea53704c1d5bc1b
 License texts: 43e5e3c4b5cca67f
 
 openmls_memory_storage 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/memory_storage
-Source: https://github.com/openmls/openmls/tree/3f6a474809d0d79824c14e15454eca4f71c726ee
+Source: https://github.com/openmls/openmls/tree/a5570bdc75b07a8a35a870eceea53704c1d5bc1b
 License texts: 43e5e3c4b5cca67f
 
 openmls_rust_crypto 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/openmls_rust_crypto
-Source: https://github.com/openmls/openmls/tree/3f6a474809d0d79824c14e15454eca4f71c726ee
+Source: https://github.com/openmls/openmls/tree/a5570bdc75b07a8a35a870eceea53704c1d5bc1b
 License texts: 43e5e3c4b5cca67f
 
 openmls_serialization_helpers 0.1.1-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/serialization_helpers
-Source: https://github.com/openmls/openmls/tree/3f6a474809d0d79824c14e15454eca4f71c726ee
+Source: https://github.com/openmls/openmls/tree/a5570bdc75b07a8a35a870eceea53704c1d5bc1b
 License texts: 43e5e3c4b5cca67f
 
 openmls_traits 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/traits
-Source: https://github.com/openmls/openmls/tree/3f6a474809d0d79824c14e15454eca4f71c726ee
+Source: https://github.com/openmls/openmls/tree/a5570bdc75b07a8a35a870eceea53704c1d5bc1b
 License texts: 43e5e3c4b5cca67f
 
 p256 0.14.0 — Apache-2.0 OR MIT
@@ -476,10 +476,10 @@ Repository: https://github.com/RustCrypto/elliptic-curves
 Source: https://crates.io/api/v1/crates/primeorder/0.14.0/download
 License texts: e8541ea93f027a6c, 8a87674755cec4fe
 
-proc-macro2 1.0.107 — MIT OR Apache-2.0
+proc-macro2 1.0.109 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
 Repository: https://github.com/dtolnay/proc-macro2
-Source: https://crates.io/api/v1/crates/proc-macro2/1.0.107/download
+Source: https://crates.io/api/v1/crates/proc-macro2/1.0.109/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
 quote 1.0.47 — MIT OR Apache-2.0
@@ -494,10 +494,10 @@ Repository: https://github.com/rust-random/rand
 Source: https://crates.io/api/v1/crates/rand/0.10.5/download
 License texts: fee4d7ce394c9161, cc367a7134c2b07d
 
-rand_chacha 0.10.0 — MIT OR Apache-2.0
+rand_chacha 0.10.1 — MIT OR Apache-2.0
 Authors: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
-Repository: https://github.com/rust-random/rand
-Source: https://crates.io/api/v1/crates/rand_chacha/0.10.0/download
+Repository: https://github.com/rust-random/rngs
+Source: https://crates.io/api/v1/crates/rand_chacha/0.10.1/download
 License texts: fee4d7ce394c9161, cc367a7134c2b07d
 
 rand_core 0.10.1 — MIT OR Apache-2.0
@@ -530,10 +530,10 @@ Repository: https://github.com/djc/rustc-version-rs
 Source: https://crates.io/api/v1/crates/rustc_version/0.4.1/download
 License texts: 954f335b8baf5e1a, 8d1f81ea4e87111d
 
-rustls 0.23.48 — Apache-2.0 OR ISC OR MIT
+rustls 0.23.49 — Apache-2.0 OR ISC OR MIT
 Authors:
 Repository: https://github.com/rustls/rustls
-Source: https://crates.io/api/v1/crates/rustls/0.23.48/download
+Source: https://crates.io/api/v1/crates/rustls/0.23.49/download
 License texts: 954f335b8baf5e1a, af6da3f3f6b4929e, a3320aa8d192a02c
 
 rustls-pki-types 1.16.0 — MIT OR Apache-2.0
@@ -644,16 +644,16 @@ Repository: https://github.com/dtolnay/syn
 Source: https://crates.io/api/v1/crates/syn/3.0.10/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-thiserror 2.0.21 — MIT OR Apache-2.0
+thiserror 2.0.24 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/dtolnay/thiserror
-Source: https://crates.io/api/v1/crates/thiserror/2.0.21/download
+Source: https://crates.io/api/v1/crates/thiserror/2.0.24/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-thiserror-impl 2.0.21 — MIT OR Apache-2.0
+thiserror-impl 2.0.24 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/dtolnay/thiserror
-Source: https://crates.io/api/v1/crates/thiserror-impl/2.0.21/download
+Source: https://crates.io/api/v1/crates/thiserror-impl/2.0.24/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
 tls_codec 0.5.0 — Apache-2.0 OR MIT

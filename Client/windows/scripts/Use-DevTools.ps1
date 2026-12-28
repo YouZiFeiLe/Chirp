@@ -2,8 +2,9 @@
 $toolsRoot = Join-Path $PSScriptRoot '../../../.build/windows-tools'
 foreach ($relativePath in @(
     'git-2.56.1.2/cmd/git.exe'
-    'python-3.15.2-embed-amd64/python.exe'
-    'powershell-7.7.0/pwsh.exe'
+    'dotnet-11.0.101/dotnet.exe'
+    'python-3.15.3-embed-amd64/python.exe'
+    'powershell-7.7.1/pwsh.exe'
 )) {
     $portable = Get-Item -LiteralPath (Join-Path $toolsRoot $relativePath) -ErrorAction SilentlyContinue
     if (!$portable) { continue }

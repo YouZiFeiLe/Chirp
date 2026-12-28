@@ -40,7 +40,7 @@ public sealed partial class MainPage
         var heading = Stack(subtitle, title, lease);
         heading.Spacing = 6;
         heading.VerticalAlignment = VerticalAlignment.Center;
-        var banner = Cover(SceneFor(call.Str("room")), heading, 112);
+        var banner = Cover(SceneFor(call.Str("room")), heading, 112, room: true);
         banner.CornerRadius = new CornerRadius(8);
         banner.SizeChanged += (_, args) => heading.Margin = new Thickness(0, 0, args.NewSize.Width * .31, 0);
         var stateHint = Secondary("");
@@ -94,13 +94,7 @@ public sealed partial class MainPage
         var origin = Text("");
         var start = Identify(History(T("建立安全连接", "Secure connection established"), "\uE71B", Tone.Mint, origin, established), "RotationEstablished");
         var details = Stack(upcoming, reports, Rule(), last, start);
-        var coverage = Stack(Heading(T("端到端加密范围", "End-to-end encryption"), 16),
-            Text(T("语音、文字和附件内容", "Voice, text and attachment contents")),
-            Secondary(T("语音通过组内认证。发言提示不能单独证明说话人的身份。",
-                "Voice is authenticated within the group. A speaking indicator alone cannot establish who is talking.")));
-        coverage.Spacing = 4;
-        var encryption = Identify(Stack(coverage, Pill("Chirp V6 · MLS", Tone.Mint)), "EncryptionCoverage");
-        var panel = Identify(Stack(banner, stateHint, details, Rule(), encryption), "RotationDetails");
+        var panel = Identify(Stack(banner, stateHint, details), "RotationDetails");
 
         void UpdateReport(ProgressBar bar, TextBlock caption, string name, long value, long count, bool current)
         {

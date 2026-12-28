@@ -80,12 +80,20 @@ func TestApplicationRecovery(t *testing.T) {
 	e := testApplication(t, g)
 	info := invoke(t, e, "inspect", arguments{Link: authorization.Invite(g.keys.Instance)})
 	siteArgs := arguments{Scope: info["scope"].(string)}
+	if _, err := e.command(t.Context(), command{1, "connect", arguments{Scope: "different"}}); !errors.Is(err, changed) || e.t != nil {
+		t.Fatal("connected to a different site than the one confirmed", err)
+	}
 	invoke(t, e, "connect", siteArgs)
 	en := invoke(t, e, "prepareIdentity", arguments{Action: "register", Name: "Admin", Secret: password})
 	sel := arguments{Request: en["request"].(string), Account: en["account"].(string), Device: en["id"].(string), Fingerprint: en["fingerprint"].(string)}
 	invoke(t, e, "readBack", arguments{Data: en["data"].([]byte), Request: sel.Request, Secret: password})
 	// Lose the connection after the atomic local write but before sending.
 	check(t, e.v.stage(*e.site, e.enroll.device, identityReplacement{}))
+	wrong := sel
+	wrong.Request = hx(id())
+	if _, err := e.command(t.Context(), command{1, "requestStatus", wrong}); !errors.Is(err, changed) {
+		t.Fatal("accepted a different request for the same device", err)
+	}
 	reload := func(correctable bool) {
 		t.Helper()
 		invoke(t, e, "lock", arguments{})

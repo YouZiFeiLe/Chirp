@@ -3,14 +3,6 @@
 package cn.youzifeile.chirp.ui
 
 import android.graphics.Bitmap
-import androidx.activity.ComponentActivity
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -25,7 +17,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -46,62 +37,6 @@ import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.media.*
 import kotlinx.coroutines.*
-
-@Composable
-internal fun FileSelection(activity: ComponentActivity, call: CallState, controller: CallController, selection: AttachmentSelection,
-                           enabled: Boolean) {
-    val uris = call.selectedFiles
-    key(selection.id, uris) {
-        val result by produceState<Result<List<SelectedDocument>>?>(null) {
-            value = try {
-                Result.success(activity.contentResolver.reviewAttachments(uris))
-            } catch (e: Exception) { ensureActive(); Result.failure(e) }
-        }
-        FileReview(call, selection, result, enabled, { controller.discardSelection(selection.id) }) {
-            controller.sendFiles(selection, it)
-        }
-    }
-}
-
-@Composable
-internal fun FileReview(call: CallState, selection: AttachmentSelection, result: Result<List<SelectedDocument>>?,
-                        enabled: Boolean, discard: () -> Unit, send: (List<SelectedDocument>) -> Unit) {
-    val files = result?.getOrNull()
-    val changed = call.selecting != selection || call.entryID != selection.entry ||
-        (call.audience != null && call.audience != selection.audience) ||
-        (files != null && files.map { it.uri } != call.selectedFiles)
-    val fits = files != null && call.files.canFit(files.map { it.size })
-    Decision(stringResource(R.string.confirm_files), stringResource(R.string.send), discard,
-        { if (files != null) send(files) },
-        enabled = enabled && !changed && call.canSendFile && fits, icon = R.drawable.ic_attach) {
-        if (result == null) {
-            Detail(stringResource(R.string.file_reading))
-            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
-        }
-        (result?.exceptionOrNull() as? Exception)?.let { ErrorNote(it.clientFailure("DOCUMENT_UNAVAILABLE")) }
-        files?.forEach { file ->
-            FileHeading(file.name, file.mime.startsWith("image/"), if (file.size >= 0)
-                fileSizeLabel(file.size) else stringResource(R.string.file_unknown_size))
-        }
-        if (files != null && !fits) {
-            if (files.any { it.size > FILE_LIMIT }) ErrorNote("ATTACHMENT_TOO_LARGE")
-            else Notice(stringResource(R.string.batch_exceeds_cache), isError = true)
-        }
-        when {
-            changed -> Notice(stringResource(R.string.files_changed), isError = true)
-            call.maintenance -> Detail(stringResource(R.string.pause_new_files))
-            !call.dataReady -> Detail(stringResource(R.string.paused_for_keys))
-            call.files.senderBusy || call.chat.pending -> Detail(stringResource(R.string.file_prepare_busy))
-        }
-        if (!changed && call.dataReady && call.files.senderBusy) TransferPolicyNotice(call.files)
-        if (!changed && call.audience != null) {
-            if (call.recipients.isNullOrEmpty()) AudienceList(call)
-            else SettingsDisclosure(R.drawable.ic_group_outlined, stringResource(R.string.recipient_list), null, tone = ChirpTone.Blue) {
-                AudienceList(call)
-            }
-        }
-    }
-}
 
 internal fun attachmentSymbol(name: String, image: Boolean): Int {
     if (image) return R.drawable.ic_image
@@ -189,7 +124,9 @@ internal fun TransferList(
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (data.isEmpty() && !call.files.preparing) item { Detail(stringResource(R.string.no_files)) }
+                    if (data.isEmpty() && !call.files.preparing) item {
+                        ItemHeading(stringResource(R.string.no_files), null, GullPose.Folder)
+                    }
                     items(data, key = { it.info.id }) { row ->
                         val itemShape = MaterialTheme.shapes.large
                         Surface(
@@ -387,15 +324,14 @@ private fun TransferReport(row: TransferState, controller: CallController) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(row.info.id) { mutableStateOf(false) }
     val status = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(180), label = "Transfer report arrow")
     Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { expanded = !expanded }
         .semantics { stateDescription = status }.heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(stringResource(R.string.receipt_summary, report.received, report.total, report.pending, report.skipped),
             Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.primary)
-        Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.primary)
+        DisclosureArrow(expanded, tint = colors.primary)
     }
-    AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+    DisclosureContent(expanded) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Detail(stringResource(R.string.receipt_limit))
             val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused

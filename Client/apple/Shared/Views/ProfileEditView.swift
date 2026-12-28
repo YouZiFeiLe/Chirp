@@ -84,9 +84,12 @@ struct ProfileEditView: View {
             .navigationTitle("编辑资料")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { closeButton }
-                ToolbarItem(placement: .topBarLeading) { PhoneSheetMute().frame(maxWidth: 44) }
-                ToolbarItem(placement: .confirmationAction) { saveButton }
+                if !discard {
+                    ToolbarItem(placement: .cancellationAction) { closeButton }
+                    ToolbarItem(placement: .confirmationAction) {
+                        saveButton.buttonStyle(.glassProminent).tint(ChirpTheme.accent)
+                    }
+                }
             }
             #else
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -99,6 +102,9 @@ struct ProfileEditView: View {
         }
         #if os(macOS)
         .frame(minWidth: 440, idealWidth: 500, minHeight: 460, idealHeight: 560)
+        #else
+        .presentationDetents([.height(536), .large])
+        .presentationDragIndicator(.visible)
         #endif
         .interactiveDismissDisabled(changed || busy)
         .alert("保存失败", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } }),
@@ -111,7 +117,13 @@ struct ProfileEditView: View {
         .chirpConfirmation("放弃未保存的更改？", isPresented: $discard) {
             Button("放弃更改", role: .destructive) { dismiss() }
             Button("继续编辑", role: .cancel) {}
-        } message: { Text("已经保存的更改会保留。") }
+        } message: {
+            #if os(iOS)
+            Text("未保存的昵称或头像更改会丢失。已保存的内容不受影响。")
+            #else
+            Text("已经保存的更改会保留。")
+            #endif
+        }
         .photosPicker(isPresented: $showPhotos, selection: $photo, matching: .images, preferredItemEncoding: .current)
         .onChange(of: photo) { _, item in
             guard let item else { return }
@@ -141,7 +153,7 @@ struct ProfileEditView: View {
             Menu { avatarActions } label: { profilePreview }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                 .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             #endif
         }
         #if os(macOS)
@@ -192,10 +204,24 @@ struct ProfileEditView: View {
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         #else
-        let portrait = preview.padding(3).background(ChirpTheme.surface, in: .circle)
-            .shadow(color: ChirpTheme.shadow, radius: 5, y: 2)
-        return PhoneProfileHeader(portrait: portrait, identity: previewLabel)
-            .phoneProfileCard()
+        VStack(spacing: 8) {
+            preview
+                .padding(4).background(ChirpTheme.surface, in: .circle)
+                .shadow(color: ChirpTheme.shadow, radius: 7, y: 3)
+                .padding(.top, 22)
+            Label("更换头像", systemImage: "photo")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ChirpTheme.link)
+                .frame(minHeight: 36)
+                .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity)
+        .background(alignment: .top) {
+            CoastalCover(daylight: .sail, textWidth: 0).frame(height: 94)
+        }
+        .background(ChirpTheme.surface)
+        .contentShape(.rect)
+        .privacySensitive()
         #endif
     }
 
@@ -204,7 +230,7 @@ struct ProfileEditView: View {
         #if os(macOS)
         let side: CGFloat = 78
         #else
-        let side: CGFloat = 72
+        let side: CGFloat = 96
         #endif
         if let image = draft.avatar.preview(saved: account.flatMap { app.avatars.image(for: $0) }) {
             AvatarPhoto(image: image).frame(width: side, height: side)
@@ -221,21 +247,13 @@ struct ProfileEditView: View {
         }
     }
 
+    #if os(macOS)
     private var previewLabel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: name ?? app.name)
                 .font(.system(.title2, design: .rounded, weight: .bold))
                 .lineLimit(2).privacySensitive()
-                #if os(macOS)
                 .foregroundStyle(.white)
-                #else
-                .foregroundStyle(ChirpTheme.ink)
-                #endif
-            #if os(iOS)
-            Label("更换头像", systemImage: "photo")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ChirpTheme.link)
-            #else
             ChirpCoverBadge("更换头像", symbol: "photo")
                 .popover(isPresented: $showingAvatarOptions, arrowEdge: .bottom) {
                     VStack(spacing: 1) { avatarActions }
@@ -245,21 +263,29 @@ struct ProfileEditView: View {
                         .padding(5)
                         .onExitCommand { showingAvatarOptions = false }
                 }
-            #endif
         }
     }
+    #endif
 
     @ViewBuilder private var avatarStatus: some View {
         if preparing != nil {
             ProgressView("正在处理图片…")
         } else if draft.avatar.changed {
             HStack {
+                #if os(iOS)
+                Label(draft.avatar.removing ? "保存后将使用昵称首字" : "已选择新头像",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.success.foreground)
+                #else
                 if draft.avatar.removing { Text("保存后将使用昵称首字") }
                 else { Text("已选择新头像") }
+                #endif
                 Spacer()
                 Button("撤销") { stage(.unchanged) }
                     #if os(macOS)
                     .macAction(.neutral, compact: true)
+                    #else
+                    .buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
                     #endif
                     .disabled(app.busy).accessibilityIdentifier("undo-profile-avatar")
             }
@@ -284,6 +310,7 @@ struct ProfileEditView: View {
             .autocorrectionDisabled()
             #if os(iOS)
             .textInputAutocapitalization(.never)
+            .submitLabel(.done)
             #endif
             .privacySensitive()
             .accessibilityIdentifier("nickname-input")

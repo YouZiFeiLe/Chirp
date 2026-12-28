@@ -3,7 +3,6 @@
 package cn.youzifeile.chirp.ui
 
 import android.os.SystemClock
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -211,7 +210,7 @@ private fun KeyBanner(label: String, title: String, detail: @Composable ColumnSc
         border = LocalChirpPalette.current.cardBorder,
     ) {
         Column {
-            TideBanner(TidePlacement.Keys) {
+            TideKeyBanner {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Glyph(R.drawable.ic_key, Modifier.size(16.dp))
                     Text(label, style = MaterialTheme.typography.labelLarge)

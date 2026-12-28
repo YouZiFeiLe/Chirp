@@ -73,15 +73,23 @@ public sealed partial class MainPage
         return Identify(Disclosure(header, content, title), id);
     }
 
-    private Grid MemberHeading(JsonNode person, TextBlock status, FrameworkElement trailing)
+    private Grid MemberHeading(JsonNode person, TextBlock status, FrameworkElement? trailing = null, bool verification = false)
     {
-        var name = Heading(MemberName(person), 18);
-        name.MaxLines = 2;
-        name.TextTrimming = TextTrimming.CharacterEllipsis;
-        ToolTipService.SetToolTip(name, name.Text);
-        var profile = Stack(name, status);
+        var name = NameHeading(MemberName(person), 18);
+        var profile = Stack();
+        if (verification)
+        {
+            // Keep the platform with the peer through invitation, comparison and confirmation.
+            var identity = Line(name, trailing: Identify(PlatformBadge(person), "VerificationPlatform"));
+            identity.HorizontalAlignment = HorizontalAlignment.Left;
+            identity.ColumnSpacing = 8;
+            profile.Children.Add(identity);
+        }
+        else profile.Children.Add(name);
+        profile.Children.Add(status);
         profile.Spacing = 3;
-        return Line(WithActions(profile, trailing, 212), Portrait(person, 48));
+        profile.VerticalAlignment = VerticalAlignment.Center;
+        return Line(trailing == null ? profile : WithActions(profile, trailing, verification ? 302 : 212), Portrait(person, 48));
     }
 
     private void ShowMemberTrust(TextBlock text, JsonNode member)

@@ -108,7 +108,7 @@ func adminChallenge(t *testing.T, e *application, form adminForm) string {
 	reply := invoke(t, e, "challenge", arguments{Form: form})
 	token := reply["id"].(string)
 	deadline := reply["deadline"].(int64)
-	if key(token) == nil || reply["action"] != form.Action || reply["digest"] != hx(digest(canonical)) ||
+	if key(token) == nil || reply["action"] != form.Action || e.admin == nil || !bytes.Equal(e.admin.body, canonical) ||
 		deadline < started+60000 || deadline > ticks()+60000 {
 		t.Fatal("confirmation not bound to expected body and deadline")
 	}

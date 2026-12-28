@@ -142,6 +142,14 @@ class GatewayIntegrationTest {
                                     rejoin(alice, bob, carol, frames)
                                     passwordRoom(admin, alice, bob, carol)
                                 }
+                                val peer = carol.device.ref
+                                val before = bob.session.snapshot().friends
+                                check(before.known(peer) != null)
+                                deleteWithLiveEvents(carol, admin)
+                                bob.session.refreshTrust()
+                                val after = bob.session.snapshot()
+                                check(peer.id !in after.allowed && after.friends.known(peer) == null)
+                                check(after.friends.version == before.version && after.friends.known(alice.device.ref) != null)
                             }
                             if (telecom) verifyGatewayTelecom(context, alice, ::report)
                             // The issuer signs out during this last step, after both peers leave the room.
@@ -157,6 +165,26 @@ class GatewayIntegrationTest {
             http.outer.dispatcher.executorService.shutdown()
         }
         report("complete")
+    }
+
+    // A successful deletion ends /events on the very connection carrying its receipt.
+    private suspend fun deleteWithLiveEvents(user: User, admin: Administration) = withTimeout(25_000) {
+        val started = CompletableDeferred<Unit>()
+        val events = launch {
+            try { user.api.events("/events") { started.complete(Unit) } }
+            catch (e: Exception) {
+                ensureActive()
+                if (!started.isCompleted) throw e
+            }
+        }
+        started.await()
+        val proof = user.api.deviceProof(user.device, user.api.accountDeletionChallenge())
+        proof.using {
+            check(events.isActive)
+            check(user.api.submitAccountDeletion(it) == DeletionReceipt.Deleted)
+        }
+        events.join()
+        check(admin.read().devices.none { it.account == user.device.account })
     }
 
     // Trust only the fixture certificate in this test client. Keep hostname checks and V6 pinning.

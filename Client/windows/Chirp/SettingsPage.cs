@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Chirp;
@@ -16,18 +17,18 @@ public sealed partial class MainPage
         lobbyPage = peoplePage = adminPage = null;
         adminRosters.Clear();
         roomList = contacts = adminList = null;
-        roomQuery = adminQuery = null;
+        adminQuery = null;
         roomCount = contactCount = null;
-        contactIllustration = null;
         roomDetail = summaryHost = devicesHost = null;
         roomColumns = null;
+        roomPanes = null;
+        lobbyNavigation = null;
         roomRows.Reset();
-        roomEmpty = noRooms = filterButton = null;
+        noRooms = null;
         roomDetailStamp = roomDetailId = "";
         adminCategory = contactCategory = null;
         accountPage = null;
         lobbySignature = contactsKey = profileStamp = "";
-        shownInvitation = "";
         if (pendingCallback != "") LinkNotice.IsOpen = false;
     }
     private void ClearSessionViews()
@@ -39,7 +40,6 @@ public sealed partial class MainPage
         expandedAdminRows.Clear();
         personalDevices = administration = null;
         selectedRoom = "";
-        roomFilter = RoomFilter.All;
         roomUnread = 0;
         showingDetail = false;
         validDirectoryUntil = 0;
@@ -94,50 +94,62 @@ public sealed partial class MainPage
         return (language, theme, tray);
     }
 
-    private FrameworkElement AboutChirpSection()
+    private FrameworkElement AboutChirpSection(bool compact = false)
     {
-        var section = Stack(Identify(Heading(T("关于 Chirp", "About Chirp"), 15), "AboutTitle"));
-        section.Spacing = 3;
-        if (typeof(App).Assembly.GetName().Version is { } version)
-        {
-            var value = $"{version.ToString(3)} ({version.Revision})";
-            var caption = T("Chirp 版本", "Chirp version");
-            var label = Identify(Secondary(caption), "VersionLabel");
-            var number = Identify(Mono(value), "AppVersion");
-            number.Style = Design("ChirpSecondary");
-            number.FontFamily = label.FontFamily;
-            section.Children.Add(Row(label, number));
-        }
+        var heading = Identify(Heading(T("关于 Chirp", "About Chirp"), compact ? 15 : 17), "AboutTitle");
+        var version = typeof(App).Assembly.GetName().Version!;
+        var caption = T("Chirp 版本", "Chirp version");
+        var label = Identify(compact ? Secondary(caption) : Text(caption), "VersionLabel");
+        var number = Identify(Secondary($"{version.ToString(3)} ({version.Revision})"), "AppVersion");
+        number.IsTextSelectionEnabled = true;
 
-        const string address = "https://github.com/YouZiFeiLe/Chirp";
-        var title = Text(T("项目地址", "Project link"), 14, "ChirpAccent");
-        Identify(title, "ProjectLabel");
-        var link = new HyperlinkButton
+        HyperlinkButton Link(string address, string name, TextBlock text, FrameworkElement? leading)
         {
-            NavigateUri = new Uri(address), MinHeight = 44, Padding = new Thickness(0),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
-        };
-        Identify(link, "ProjectRepository");
-        AutomationProperties.SetName(link, T("在 GitHub 上查看 Chirp", "View Chirp on GitHub"));
-        ToolTipService.SetToolTip(link, address);
+            var arrow = Glyph("\uE8A7", 12);
+            arrow.Style = Design(compact ? "ChirpToolIcon" : "ChirpQuietIcon");
+            var row = Line(text, leading, arrow);
+            if (compact)
+            {
+                text.Style = Design("ChirpAccent");
+                text.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
+                row.ColumnSpacing = 6;
+            }
+            var link = new HyperlinkButton
+            {
+                NavigateUri = new Uri(address), Content = row, MinHeight = 32, Padding = new Thickness(0, 0, 10, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+            AutomationProperties.SetName(link, name);
+            ToolTipService.SetToolTip(link, address);
+            return link;
+        }
+        const string repository = "https://github.com/YouZiFeiLe/Chirp";
+        var projectLabel = Identify(Text(T("项目地址", "Project link")), "ProjectLabel");
+        var project = Link(repository, T("在 GitHub 上查看 Chirp", "View Chirp on GitHub"), projectLabel,
+            compact ? null : new Grid { Width = SettingArtSize, Children = { GitHubMark() } });
+        var privacyLabel = T("隐私政策与联系方式", "Privacy policy and contact");
+        var privacy = Link(repository + "/blob/main/PRIVACY.md", privacyLabel, Text(privacyLabel),
+            compact ? null : Illustration(Gull.Privacy, SettingArtSize));
+        Identify(project, "ProjectRepository");
+        Identify(privacy, "PrivacyPolicy");
+
+        // The sign-in dialog already has a title and a command bar. Keep the
+        // two external links on one wrapping line and leave the settings in focus.
+        if (compact)
+        {
+            var footer = Stack(WithActions(heading, Row(label, number), 310), Row(project, privacy));
+            footer.Spacing = 2;
+            return footer;
+        }
         var icon = new Image
         {
             Source = new BitmapImage(new Uri("ms-appx:///Assets/App.png")),
-            Width = 44, Height = 44
+            Width = 38, Height = 38
         };
         AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-        var projectLink = Line(title, GitHubMark(), Glyph("\uE8A7", 12));
-        projectLink.ColumnSpacing = 6;
-        link.Content = projectLink;
-        return Inset(WithActions(Line(section, icon), link, 360));
-    }
-
-    private static FontIcon WelcomeIcon(string glyph)
-    {
-        var icon = Glyph(glyph, 18);
-        icon.Style = Design("ChirpToolIcon");
-        return icon;
+        var versionRow = WithActions(Line(label, new Grid { Width = SettingArtSize, Height = SettingArtSize, Children = { icon } }), number, 280);
+        return SettingsGroup(heading, versionRow, project, privacy);
     }
 
     private static Grid SettingLabel(FrameworkElement icon, string label, string hint = "")
@@ -157,6 +169,7 @@ public sealed partial class MainPage
         choice.Header = null;
         AutomationProperties.SetName(choice, label);
         choice.MinWidth = 156;
+        choice.VerticalAlignment = VerticalAlignment.Center;
         return WithActions(SettingLabel(icon, label), choice, 284);
     }
 
@@ -165,7 +178,7 @@ public sealed partial class MainPage
         var enabled = state.Bool("hello");
         var hello = Identify(ActionButton(enabled ? T("关闭", "Disable") : T("启用", "Enable"), change), "HelloProtection");
         Label(hello, HelloAction);
-        hello.MinWidth = 104;
+        hello.MinWidth = enabled && !english ? 84 : 104;
         var actions = Row(hello);
         actions.VerticalAlignment = VerticalAlignment.Center;
         if (hint.Length != 0) actions.HorizontalAlignment = HorizontalAlignment.Right;
@@ -173,23 +186,25 @@ public sealed partial class MainPage
             actions.Children.Add(Identify(ActionButton(T("立即锁定", "Lock now"), lockNow), "LockNow"));
         var label = SettingLabel(icon, T("Windows Hello 登录保护", "Windows Hello sign-in protection"), hint);
         var breakpoint = enabled ? (english ? 452 : 400) : 330;
-        return WithActions(label, actions, hint.Length == 0 ? breakpoint : breakpoint + 64);
+        return WithActions(label, actions, hint.Length == 0 || !enabled && !english ? breakpoint : breakpoint + 64);
     }
 
     private Grid WelcomeTools(Func<Task> diagnostics, Func<Task> licenses)
     {
-        Button EntryButton(string label, string glyph, Func<Task> action)
+        Button EntryButton(string label, Gull pose, Func<Task> action)
         {
             var button = ActionButton(label, action);
-            button.Content = Line((FrameworkElement)button.Content, Glyph(glyph), Glyph("\uE76C", 12));
+            var row = Line((FrameworkElement)button.Content, Illustration(pose, 42), Glyph("\uE76C", 12));
+            row.ColumnSpacing = 8;
+            button.Content = row;
             button.HorizontalAlignment = HorizontalAlignment.Stretch;
             button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            button.MinHeight = 44;
+            button.Padding = new Thickness(8, 3, 12, 3);
             return button;
         }
-        var logs = Identify(EntryButton(T("日志管理", "Diagnostics"), "\uE9F9", diagnostics), "Diagnostics");
-        var notices = Identify(EntryButton(T("许可声明", "Licenses"), "\uE8A5", licenses), "Licenses");
-        var tools = WithActions(logs, notices, 350);
+        var logs = Identify(EntryButton(T("日志管理", "Diagnostics"), Gull.Journal, diagnostics), "Diagnostics");
+        var notices = Identify(EntryButton(T("许可声明", "Licenses"), Gull.License, licenses), "Licenses");
+        var tools = WithActions(logs, notices, english ? 362 : 320);
         tools.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
         return tools;
     }
@@ -202,10 +217,10 @@ public sealed partial class MainPage
         int language = DesktopStorage.GetInt("language", 0), theme = DesktopStorage.GetInt("theme", 0);
         Func<Task>? selected = null;
         var choices = Stack();
-        var box = Dialogs.Box(XamlRoot, T("设置", "Settings"), choices, T("完成", "Done"), minWidth: 416);
+        var box = Dialogs.Box(XamlRoot, T("设置", "Settings"), choices, T("完成", "Done"), minWidth: 458,
+            compactPadding: true, fitContent: height => choices.Spacing = height < 450 ? 6 : 11);
         box.Resources["ContentDialogPadding"] = new Thickness(20, 16, 20, 16);
         box.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 8);
-        box.TitleTemplate = (DataTemplate)Application.Current.Resources["ChirpSettingsTitle"];
         box.CloseButtonStyle = Design("ChirpDialogPrimary");
         Task Pick(Func<Task> command)
         {
@@ -228,22 +243,22 @@ public sealed partial class MainPage
         void Populate()
         {
             var (languages, themes, tray) = AppearanceControls(TranslateDialog, box);
-            tray.MinWidth = 0;
-            var general = Stack(SettingChoice(WelcomeIcon("\uE774"), languages), SettingChoice(WelcomeIcon("\uE790"), themes),
-                WithActions(SettingLabel(WelcomeIcon("\uE73F"), TrayLabel), tray, 210));
-            general.Spacing = 8;
+            static Canvas Art(Gull pose) => Illustration(pose, 44);
+            var general = Stack(SettingChoice(Art(Gull.Language), languages), SettingChoice(Art(Gull.Palette), themes),
+                SettingSwitch(Art(Gull.Laptop), TrayLabel, "", tray));
+            general.Spacing = 4;
             choices.Children.Add(general);
 
             var accounts = Stack();
-            accounts.Spacing = 8;
+            accounts.Spacing = 4;
             if (!state.Bool("locked") && !state.Bool("corrupt") && !state.Bool("reconnecting") && !state.Bool("expired"))
-                accounts.Children.Add(ProtectionSetting(WelcomeIcon("\uE72E"), () => Pick(ToggleProtection), () => Pick(() => EndSession("lock"))));
+                accounts.Children.Add(ProtectionSetting(Art(Gull.Key), () => Pick(ToggleProtection), () => Pick(() => EndSession("lock"))));
             if (CanEraseAccounts)
             {
                 var erase = Identify(DestructiveButton(T("清空全部", "Clear all"), () => Pick(EraseAll)), "EraseLocal");
                 Label(erase, T("清空本机所有账号", "Clear all local accounts"));
                 erase.MinWidth = 104;
-                accounts.Children.Add(WithActions(SettingLabel(WelcomeIcon("\uE77B"), T("本机账号", "Local accounts")), erase, 240));
+                accounts.Children.Add(WithActions(SettingLabel(Art(Gull.Identity), T("本机账号", "Local accounts")), erase, 260));
             }
             if (accounts.Children.Count != 0)
             {
@@ -252,7 +267,8 @@ public sealed partial class MainPage
             }
             choices.Children.Add(Rule());
             choices.Children.Add(WelcomeTools(() => Pick(Diagnostics), () => Pick(Licenses)));
-            choices.Children.Add(AboutChirpSection());
+            choices.Children.Add(Rule());
+            choices.Children.Add(AboutChirpSection(compact: true));
         }
         Populate();
         await Dialogs.Show(box);
@@ -262,23 +278,7 @@ public sealed partial class MainPage
         if (selected != null) await AtAccess(selected);
     }
 
-    private const double SettingArtSize = 46;
-
-    private static Border SettingTile(string glyph, Tone tone)
-    {
-        var tile = Tile(glyph, tone);
-        tile.Width = tile.Height = SettingArtSize;
-        tile.Padding = new Thickness(0);
-        tile.VerticalAlignment = VerticalAlignment.Center;
-        return tile;
-    }
-
-    private static Border SettingTile(SettingsGull pose) => new()
-    {
-        Style = Design("ChirpInset"), CornerRadius = new CornerRadius(12), Padding = new Thickness(0),
-        Width = SettingArtSize, Height = SettingArtSize, VerticalAlignment = VerticalAlignment.Center,
-        Child = Illustration(pose, SettingArtSize)
-    };
+    private const double SettingArtSize = 48;
 
     private static Grid SettingSwitch(FrameworkElement icon, string label, string hint, ToggleSwitch toggle)
     {
@@ -297,53 +297,75 @@ public sealed partial class MainPage
         return button;
     }
 
-    private static StackPanel SettingsGroup(string title, params FrameworkElement[] rows)
+    private static Border SettingsGroup(TextBlock heading, params FrameworkElement[] rows)
     {
-        var heading = Heading(title, 17);
         heading.Margin = new Thickness(12, 0, 12, 4);
         var group = Stack(heading);
         group.Spacing = 0;
         foreach (var row in rows)
         {
-            row.MinHeight = 60;
+            row.MinHeight = 62;
             if (row is Grid grid) grid.Padding = new Thickness(12, 4, 12, 4);
-            if (row is Button button) button.Padding = new Thickness(11, 3, 11, 3);
+            if (row is ButtonBase button) button.Padding = new Thickness(11, 3, 11, 3);
             group.Children.Add(row);
         }
-        return group;
+        return new Border { Style = Design("ChirpCard"), Padding = new Thickness(8, 14, 8, 8), Child = group };
+    }
+
+    private static Grid SettingsPair(FrameworkElement first, FrameworkElement second)
+    {
+        var pair = ActionGrid(first, second);
+        pair.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
+        pair.ColumnSpacing = 16;
+        pair.SizeChanged += (_, args) =>
+        {
+            bool stack = args.NewSize.Width < 792 * systemUI.TextScaleFactor;
+            ArrangeActions(pair, first, second, stack);
+            pair.RowSpacing = stack ? 16 : 0;
+        };
+        return pair;
     }
 
     private ScrollViewer SettingsView()
     {
         var (language, theme, tray) = AppearanceControls(ApplySettingsAppearance);
-        var general = SettingsGroup(T("常规", "General"),
-            SettingChoice(SettingTile("\uE774", Tone.Blue), language),
-            SettingChoice(SettingTile("\uE790", Tone.Iris), theme),
-            Identify(SettingLink(SettingTile(SettingsGull.Microphone), T("声音与麦克风", "Sound and microphone"), AudioOptions,
+        static Canvas Art(Gull pose) => Illustration(pose, SettingArtSize);
+        var general = SettingsGroup(Heading(T("常规", "General"), 17),
+            SettingChoice(Art(Gull.Language), language),
+            SettingChoice(Art(Gull.Palette), theme),
+            Identify(SettingLink(Art(Gull.Microphone), T("声音与麦克风", "Sound and microphone"), AudioOptions,
                 T("切换设备、试听麦克风、调整提示音", "Choose devices, test your mic and adjust alerts")), "OpenAudio"));
 
-        var signIn = SettingsGroup(T("窗口与登录", "Window and sign-in"),
-            SettingSwitch(SettingTile("\uE73F", Tone.Mint), TrayLabel,
+        var signIn = SettingsGroup(Heading(T("窗口与登录", "Window and sign-in"), 17),
+            SettingSwitch(Art(Gull.Laptop), TrayLabel,
                 T("保留通话并将麦克风静音", "Stay in the call with your mic muted"), tray),
-            SettingSwitch(SettingTile("\uE77B", Tone.Amber), LaunchLabel,
+            SettingSwitch(Art(Gull.Identity), LaunchLabel,
                 T("账号已在其他设备登录时跳过", "Skip if signed in on another device"), LaunchOption()),
-            ProtectionSetting(SettingTile(SettingsGull.Key), ToggleProtection, () => EndSession("lock"), state.Bool("hello")
+            ProtectionSetting(Art(Gull.Key), ToggleProtection, () => EndSession("lock"), state.Bool("hello")
                 ? T("退出登录或锁屏时锁定本机所有账号", "Lock all saved accounts on sign-out or screen lock")
                 : T("为本机所有账号增加身份验证", "Require verification for all saved accounts")));
 
-        var tools = SettingsGroup(T("存储与支持", "Storage and support"),
-            Identify(SettingLink(SettingTile(SettingsGull.Folder), T("附件缓存", "Attachment cache"), CacheOptions,
+        var tools = SettingsGroup(Heading(T("存储与支持", "Storage and support"), 17),
+            Identify(SettingLink(Art(Gull.Folder), T("附件缓存", "Attachment cache"), CacheOptions,
                 T("离开房间时自动清除", "Cleared when you leave the room")), "SettingsCache"),
-            Identify(SettingLink(SettingTile(SettingsGull.Journal), T("日志管理", "Diagnostics"), Diagnostics,
+            Identify(SettingLink(Art(Gull.Journal), T("日志管理", "Diagnostics"), Diagnostics,
                 T("默认关闭，可导出或清除日志", "Logging is off by default. Export or clear logs here.")), "Diagnostics"),
-            Identify(SettingLink(SettingTile("\uE8A5", Tone.Rose), T("许可声明", "Licenses"), Licenses), "Licenses"));
+            Identify(SettingLink(Art(Gull.License), T("许可声明", "Licenses"), Licenses), "Licenses"));
 
-        var signOut = Identify(ActionButton(T("退出登录", "Sign out"), ConfirmLogout, glyph: "\uE8A7"), "SettingsSignOut");
+        var signOutTitle = T("退出登录", "Sign out");
+        var signOut = Identify(ActionButton(signOutTitle, ConfirmLogout, glyph: "\uE8A7"), "SettingsSignOut");
         signOut.HorizontalAlignment = HorizontalAlignment.Right;
-        var footer = WithActions(Secondary(SettingsSignOutHint), signOut, english ? 410 : 300);
-        footer.Margin = new Thickness(12, 4, 12, 0);
-        return Article(Heading(SystemSettingsTitle, 30),
-            Card(general, Rule(), signIn, Rule(), tools, AboutChirpSection(), footer));
+        var footer = WithActions(Line(Caption(signOutTitle, SettingsSignOutHint), Art(Gull.SignOut)), signOut, AccountActionWidth);
+        var delete = DeleteAccountRow("SettingsDeleteAccount");
+        footer.VerticalAlignment = delete.VerticalAlignment = VerticalAlignment.Center;
+        footer.Padding = delete.Padding = new Thickness(20, 0, 20, 0);
+        var account = new Border
+        {
+            Style = Design("ChirpCard"), Padding = new Thickness(0, 12, 0, 12),
+            Child = SettingsPair(footer, delete)
+        };
+        return Article(Heading(SystemSettingsTitle, 28), SettingsPair(general, signIn),
+            SettingsPair(tools, AboutChirpSection()), account);
     }
     private async Task Diagnostics()
     {
@@ -356,7 +378,7 @@ public sealed partial class MainPage
         var warning = Text(T("导出的 .chirplog 是未加密的 SQLite 文件，时间和操作组合可能识别使用者。请私下分享必要的记录。", "An exported .chirplog is an unencrypted SQLite file. Timings and activity may identify you. Share only the entries you need, privately."));
         toggle.Header = null;
         var diagnosticsLabel = Heading(T("记录客户端日志", "Record client logs"), 16);
-        var box = Dialogs.Box(XamlRoot, T("日志管理", "Diagnostics"), Stack(Line(diagnosticsLabel, DocumentIcon(false), toggle), note,
+        var box = Dialogs.Box(XamlRoot, T("日志管理", "Diagnostics"), Stack(Line(diagnosticsLabel, Illustration(Gull.Journal, 60), toggle), note,
             Inset(Line(warning, Tile("\uE7BA", Tone.Amber)))),
             T("完成", "Done"), T("导出到文件夹", "Export…"), false);
         box.SecondaryButtonText = T("清除日志", "Clear logs");
@@ -404,7 +426,7 @@ public sealed partial class MainPage
         var next = Identify(new Button { Content = T("下一页", "Next"), Style = Design("ChirpButton") }, "LicenseNext");
         var count = Text("", 14, "ChirpAccent");
         count.HorizontalAlignment = HorizontalAlignment.Center;
-        var panel = Stack(chooser, Line(count, previous, next), Inset(text));
+        var panel = Stack(Line(chooser, Illustration(Gull.License, 68)), Line(count, previous, next), Inset(text));
         int index = 0, ticket = 0;
         var pages = new List<string>();
         void Display()

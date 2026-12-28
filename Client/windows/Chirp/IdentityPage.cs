@@ -27,7 +27,16 @@ public sealed partial class MainPage
         }
     }
     private Button AccessButton(string label, Func<Task> action, bool primary = false, string? glyph = null) =>
-        ActionButton(label, () => AtAccess(action), primary, glyph);
+        primary ? ConfirmButton(label, () => AtAccess(action), glyph) :
+            ActionButton(label, () => AtAccess(action), glyph: glyph);
+
+    private static Button CenteredAction(Button button)
+    {
+        button.HorizontalAlignment = HorizontalAlignment.Center;
+        button.MinWidth = 160;
+        button.MinHeight = 42;
+        return button;
+    }
 
     private static Button WideAccessButton(Button button, double height = 46)
     {
@@ -84,13 +93,12 @@ public sealed partial class MainPage
         if (LinkNotice.ActionButton is Button button) Identify(button, "ReviewLink");
         LinkNotice.IsOpen = true;
     }
-    private static StackPanel AccessState(string glyph, Tone tone, string title, string hint, params UIElement[] actions)
+    private static StackPanel AccessState(Gull pose, string title, string hint, params UIElement[] actions)
     {
-        var icon = Tile(glyph, tone);
-        icon.CornerRadius = new CornerRadius(18);
-        icon.Padding = new Thickness(17);
-        ((FontIcon)icon.Child).FontSize = 27;
-        var result = Stack(icon, Heading(title, 29), Secondary(hint, 15));
+        var name = Heading(title, 29);
+        var detail = Secondary(hint, 15);
+        name.TextAlignment = detail.TextAlignment = TextAlignment.Center;
+        var result = Stack(Illustration(pose, 112), name, detail);
         result.Spacing = 16;
         foreach (var action in actions) result.Children.Add(action);
         return result;
@@ -102,24 +110,24 @@ public sealed partial class MainPage
         FrameworkElement content;
         var showFooter = true;
         if (state.Bool("corrupt"))
-            content = AccessState("\uE7BA", Tone.Amber, T("无法读取本机身份", "Can't read local identities"),
+            content = AccessState(Gull.Folder, T("无法读取本机身份", "Can't read local identities"),
                 T("身份库不可用。请先检查 Windows 用户和本机存储。清空会删除所有服务器的本机身份。", "Check your Windows sign-in and storage first. Clearing removes local identities for all servers."),
-                WideAccessButton(AccessButton(T("重新读取", "Try again"), () => EndSession("lock"), true, "\uE72C")),
-                WideAccessButton(DestructiveButton(T("清空本机所有账号", "Clear all local accounts"), () => AtAccess(EraseAll), "\uE74D")));
+                CenteredAction(AccessButton(T("重新读取", "Try again"), () => EndSession("lock"), true, "\uE72C")),
+                CenteredAction(DestructiveButton(T("清空本机所有账号", "Clear all local accounts"), () => AtAccess(EraseAll), "\uE74D")));
         else if (state.Bool("locked"))
-            content = AccessState("\uE72E", Tone.Blue, T("欢迎回来", "Welcome back"),
+            content = AccessState(Gull.Key, T("欢迎回来", "Welcome back"),
                 T("用 Windows Hello 解锁本机保存的身份。", "Unlock your saved identities with Windows Hello."),
-                WideAccessButton(Identify(AccessButton(T("解锁", "Unlock"), () => WithHello("unlock"), true, "\uE785"), "Unlock")));
+                CenteredAction(Identify(AccessButton(T("解锁", "Unlock"), () => WithHello("unlock"), true, "\uE785"), "Unlock")));
         else if (state.Bool("reconnecting") || state.Bool("expired"))
         {
             var expired = state.Bool("expired");
-            var panel = AccessState(expired ? "\uE823" : "\uE895", expired ? Tone.Amber : Tone.Mint,
+            var panel = AccessState(expired ? Gull.Identity : Gull.Laptop,
                 expired ? T("需要再次验证", "Verification needed") : T("正在恢复登录", "Reconnecting"),
                 expired ? T("上次登录已过期。仅当账号没有其他活动登录时恢复。", "The previous login expired. Resume only if there is no other active sign-in.") :
                     T("正在确认上次连接。通话已结束，登录后可重新加入。", "Checking your previous connection. Rejoin the room after signing in."));
-            if (expired) panel.Children.Add(WideAccessButton(NeedsTime(AccessButton(T("用 Windows Hello 恢复", "Resume with Windows Hello"), () => WithHello("resumeIdle"), true, "\uE72E"))));
+            if (expired) panel.Children.Add(CenteredAction(NeedsTime(AccessButton(T("用 Windows Hello 恢复", "Resume with Windows Hello"), () => WithHello("resumeIdle"), true, "\uE72E"))));
             else panel.Children.Add(new ProgressBar { IsIndeterminate = true });
-            panel.Children.Add(WideAccessButton(AccessButton(T("返回账号选择", "Back to accounts"), async () => AcceptState(await Rpc("stopReconnect")), glyph: "\uE72B")));
+            panel.Children.Add(CenteredAction(AccessButton(T("返回账号选择", "Back to accounts"), async () => AcceptState(await Rpc("stopReconnect")), glyph: "\uE72B")));
             content = panel;
         }
         else if (state["site"] is { } site)
@@ -150,8 +158,11 @@ public sealed partial class MainPage
 
     private StackPanel SavedLogin(JsonNode last)
     {
-        var portrait = Portrait(last, 88);
-        portrait.HorizontalAlignment = HorizontalAlignment.Center;
+        var portrait = new Border
+        {
+            Style = Design("ChirpPortraitFrame"), HorizontalAlignment = HorizontalAlignment.Center,
+            Child = Portrait(last, 88)
+        };
         var name = Heading(MemberName(last), 26);
         var origin = Secondary(last.Str("origin"), 14);
         name.TextAlignment = origin.TextAlignment = TextAlignment.Center;
@@ -164,7 +175,7 @@ public sealed partial class MainPage
         var change = QuietButton(T("切换服务器或账号", "Switch server or account"), () => ShowSiteChooser(true));
         Identify(change, "SwitchSiteOrAccount");
         change.HorizontalAlignment = HorizontalAlignment.Center;
-        var actions = Stack(WideAccessButton(resume, 48), change);
+        var actions = Stack(CenteredAction(resume), change);
         actions.Margin = new Thickness(0, 12, 0, 0);
 
         var panel = Stack(portrait, identity, actions);
@@ -345,8 +356,8 @@ public sealed partial class MainPage
     }
 
     private Border SiteChoice(JsonNode site) => Card(Line(Caption(site.Str("origin"), Short(site.Str("fingerprint"), 18), 15),
-        Tile("\uE774"), AccessButton(T("连接", "Connect"), async () => AcceptState(await ConnectSite(site)))));
-    private StackPanel SiteIdentity(JsonNode site) => Stack(Line(Identify(Heading(site.Str("origin"), 17), "ReviewOrigin"), Tile("\uE774")),
+        Illustration(Gull.Language, 48), AccessButton(T("连接", "Connect"), async () => AcceptState(await ConnectSite(site)))));
+    private StackPanel SiteIdentity(JsonNode site) => Stack(Line(Identify(Heading(site.Str("origin"), 17), "ReviewOrigin"), Illustration(Gull.Language, 48)),
         CodeField(T("服务器编号", "Server ID"), site.Str("sid")), CodeField(T("根指纹", "Root fingerprint"), site.Str("fingerprint")));
     private async Task<JsonNode> InspectSite(string link)
     {
@@ -389,14 +400,13 @@ public sealed partial class MainPage
         return header;
     }
 
-    private Button AccountOption(string title, string hint, string glyph, Tone tone, Func<Task> action)
+    private Button AccountOption(string title, string hint, Gull pose, Func<Task> action)
     {
         var button = QuietButton(title, () => AtAccess(action));
-        var content = Line(Caption(title, hint), Tile(glyph, tone), Glyph("\uE76C", 13));
-        content.ColumnSpacing = 16;
+        var content = Line(Caption(title, hint), Illustration(pose, 56), Glyph("\uE76C", 13));
         button.Content = content;
         button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        button.Padding = new Thickness(14, 12, 14, 12);
+        button.Padding = new Thickness(12, 7, 14, 7);
         // The caption and icon have their own theme brushes. Pairing can start disabled before load.
         void UpdateOpacity() => content.Opacity = button.IsEnabled ? 1 : .55;
         button.Loaded += (_, _) => UpdateOpacity();
@@ -409,25 +419,29 @@ public sealed partial class MainPage
     {
         var label = T("注册新账号", "Create an account");
         Task Register() => Enroll(false);
-        var register = firstAccount
-            ? WideAccessButton(AccessButton(label, Register, true, "\uE8FA"), 50)
-            : AccountOption(label, T("填写昵称，自动生成离线备份", "Choose a display name. Chirp creates your offline backup."), "\uE8FA", Tone.Blue, Register);
-        Identify(register, "StartRegistration");
         var divider = Divider(firstAccount ? T("已有账号？", "Already have an account?") : T("其他方式", "Other options"));
-        divider.Margin = new Thickness(0, firstAccount ? 18 : 6, 0, 4);
-        var options = firstAccount ? Stack(register, divider) : Stack(divider, register);
-        options.Spacing = 10;
+        divider.Margin = new Thickness(0, firstAccount ? 12 : 4, 0, 2);
+        var options = Stack();
+        var methods = Stack();
+        methods.Spacing = 3;
+        var register = Identify(AccountOption(label, T("填写昵称，自动生成离线备份", "Choose a display name. Chirp creates your offline backup."), Gull.Identity, Register), "StartRegistration");
+        if (firstAccount)
+            options.Children.Add(new Border { Style = Design("ChirpPanel"), Child = register });
+        else
+            methods.Children.Add(register);
+        options.Children.Add(divider);
         if (canPair)
         {
             var pair = AccountOption(T("配对这台电脑", "Pair this PC"),
                 T("用已登录的设备扫码授权", "Scan with a signed-in device."),
-                "\uED14", Tone.Blue, () => StartVerification(new { action = "candidate" }));
-            options.Children.Add(Identify(NeedsTime(pair), "PairThisDevice"));
+                Gull.Laptop, () => StartVerification(new { action = "candidate" }));
+            methods.Children.Add(Identify(NeedsTime(pair), "PairThisDevice"));
         }
         var recover = AccountOption(T("恢复账号", "Recover account"),
             T("需要 .chirpkey 文件和恢复密码", "Use your .chirpkey file and password."),
-            "\uE785", Tone.Iris, () => Enroll(true));
-        options.Children.Add(Identify(recover, "StartRecovery"));
+            Gull.Key, () => Enroll(true));
+        methods.Children.Add(Identify(recover, "StartRecovery"));
+        options.Children.Add(new Border { Style = Design("ChirpPanel"), Child = methods });
         return options;
     }
 
@@ -460,9 +474,11 @@ public sealed partial class MainPage
                 _ when application && !row.Bool("correctable") => T("待查询", "Check for updates"),
                 _ => Short(row.Str("fingerprint"))
             };
-            var identity = Stack(Line(Caption(MemberName(row), $"{caption}  ·  {description}"), Portrait(row),
-                Tool("\uE946", T("查看身份", "Show identity"), () => Read(caption, DeviceIdentity(row)))));
-            if (row.Bool("selected")) identity.Children.Add(Pill(T("上次登录", "Last sign-in")));
+            var details = Caption(MemberName(row), $"{caption}  ·  {description}");
+            var info = Tool("\uE946", T("查看身份", "Show identity"), () => Read(caption, DeviceIdentity(row)));
+            var identity = Stack(Line(row.Bool("selected")
+                ? WithActions(details, Pill(T("上次登录", "Last sign-in")), english ? 304 : 246)
+                : details, Portrait(row), info));
             Button SignIn(bool primary) => NeedsTime(AccessButton(T("登录", "Sign in"), () => Login(row), primary, "\uE8FB"));
             if (!pending || status == "approved")
                 identity.Children.Add(WideAccessButton(SignIn(status == "approved" || row.Bool("selected") || rows.Length == 1)));
@@ -485,7 +501,7 @@ public sealed partial class MainPage
         }
         if (state.Bool("pickup") && attempt != null)
         {
-            panel.Children.Add(Card(Caption(T("继续设备配对", "Resume pairing"), T("领取并保存上次授权的设备证书。", "Collect the certificate for your previous authorization.")),
+            panel.Children.Add(Card(Line(Caption(T("继续设备配对", "Resume pairing"), T("领取并保存上次授权的设备证书。", "Collect the certificate for your previous authorization.")), Illustration(Gull.Key, 52)),
                 Row(NeedsTime(AccessButton(T("领取证书", "Collect"), async () =>
                 {
                     await LocalPresence();
@@ -517,14 +533,14 @@ public sealed partial class MainPage
             pickup ? T("请在下方领取证书。", "Collect the certificate below.") :
             T("本机没有完整身份。旧设备可能已签发，请在旧设备的「个人设备」核对编号和指纹。若已登记，请先撤销这台设备再重新配对。",
               "The identity is incomplete. Check the device ID and fingerprint in My devices on the original device. If it was registered, revoke it before pairing again.");
-        var body = Stack(Caption(T("最近的配对", "Recent pairing"), description),
+        var body = Stack(Line(Caption(T("最近的配对", "Recent pairing"), description), Illustration(Gull.Laptop, 52)),
             CodeField(T("账号编号", "Account ID"), account), CodeField(T("新设备编号", "New device ID"), device));
         var actions = Row();
         if (saved != null) actions.Children.Add(NeedsTime(AccessButton(T("登录这台设备", "Sign in on this device"), () => Login(saved), true)));
         if (!pickup) actions.Children.Add(AccessButton(T("移除提醒", "Dismiss reminder"), async () =>
         {
             if (await Ask(T("移除此配对提醒？", "Dismiss this pairing reminder?"),
-                Stack(Mono(device), Text(T("只移除提醒。已保存的身份和服务器上的设备登记都会保留。", "Saved identities and device registrations will stay in place."))),
+                Stack(CodeField(T("新设备编号", "New device ID"), device), Text(T("只移除提醒。已保存的身份和服务器上的设备登记都会保留。", "Saved identities and device registrations will stay in place."))),
                 T("移除提醒", "Dismiss"), true))
                 AcceptState(await Rpc("dismissPairing", new { account, device }));
         }));
@@ -553,6 +569,7 @@ public sealed partial class MainPage
     private async Task<bool?> ConfirmLogin(JsonNode row)
     {
         var registering = row.Bool("pending") && row.Str("kind") == "register";
+        var recovering = row.Bool("pending") && row.Str("kind") == "recover";
         var portrait = new Grid { Children = { Portrait(row, 76) } };
         if (registering)
         {
@@ -561,20 +578,27 @@ public sealed partial class MainPage
             portrait.Children.Add(new Border { Style = Design("ChirpApprovalBadge"), Child = check, Margin = new Thickness(0, 0, -4, -2) });
         }
         var photo = new Viewbox { Child = portrait, HorizontalAlignment = HorizontalAlignment.Center };
-        var name = Identify(Heading(MemberName(row), 23), "LoginDisplayName");
-        name.TextAlignment = TextAlignment.Center;
-        name.MaxLines = 2;
-        name.TextTrimming = TextTrimming.CharacterEllipsis;
-        name.IsTextTrimmedChanged += (_, _) => ToolTipService.SetToolTip(name, name.IsTextTrimmed ? name.Text : null);
-        var profile = Stack(photo, name);
+        var name = Identify(NameHeading(MemberName(row), 23), "LoginDisplayName");
+        var profile = Stack(name);
+        profile.VerticalAlignment = VerticalAlignment.Center;
+        profile.Spacing = 4;
+        var server = Identify(Secondary((state?["site"]).Str("origin")), "LoginServer");
+        var cover = ShoreHeading(Line(profile, photo), Coast.Sail, 94);
+        var globe = Glyph("\uE774", 15);
+        globe.Style = Design("ChirpQuietIcon");
+        var panel = Stack(cover, Line(server, globe));
+        if (registering || recovering)
+        {
+            var approved = Text(registering ? T("注册申请已批准", "Registration approved") :
+                T("恢复申请已通过", "Recovery approved"), 14, "ChirpMintText");
+            profile.Children.Add(Identify(approved, "ApplicationApproved"));
+        }
         if (!registering)
         {
             var note = Secondary(T("登录后，其他设备上的这个账号会退出登录。", "Signing in will sign this account out on other devices."));
-            note.TextAlignment = TextAlignment.Center;
-            profile.Children.Add(note);
+            panel.Children.Add(note);
         }
-        var panel = Stack(profile);
-        panel.MaxWidth = 320;
+        panel.Children.Add(CodeField(T("设备指纹", "Device fingerprint"), row.Str("fingerprint")));
         var prior = state.Rows("accounts").FirstOrDefault(x => !x.Bool("pending") && x.Str("account") == row.Str("account"));
         if (row.Bool("pending") && prior != null) panel.Children.Add(Field(T("成功后替换此本机身份", "Local identity replaced on success"), prior.Str("fingerprint")));
 
@@ -584,21 +608,20 @@ public sealed partial class MainPage
             IsOn = LaunchLogin.DefaultFor(row), MinWidth = 0, OnContent = null, OffContent = null
         }, "AutoSignInNextTime");
         AutomationProperties.SetLabeledBy(restore, label);
-        var option = Inset(Line(label, trailing: restore));
-        option.CornerRadius = new CornerRadius(14);
+        var option = Line(label, Illustration(Gull.Identity, 46), restore);
         panel.Children.Add(option);
         void Fit(double height)
         {
             var compact = height < 240 * systemUI.TextScaleFactor;
-            photo.Width = photo.Height = compact ? 44 : 76;
+            photo.Width = photo.Height = compact ? 44 : 60;
             name.FontSize = compact ? 19 : 23;
-            profile.Spacing = compact ? 5 : 10;
-            panel.Spacing = compact ? 10 : 20;
-            var padding = compact ? 4 : 10;
-            option.Padding = new Thickness(16, padding, 4, padding);
+            cover.MinHeight = compact ? 66 : 94;
+            panel.Spacing = compact ? 8 : 14;
         }
-        var box = Dialogs.Box(XamlRoot, "", panel, T("取消", "Cancel"), T("登录", "Sign in"),
-            defaultPrimary: false, minWidth: 320, fitContent: Fit);
+        var box = Dialogs.Box(XamlRoot, "", panel,
+            registering || recovering ? T("稍后登录", "Sign in later") : T("取消", "Cancel"),
+            registering ? T("激活并登录", "Activate and sign in") : T("登录", "Sign in"),
+            defaultPrimary: false, minWidth: 424, fitContent: Fit, compactPadding: true);
         AutomationProperties.SetName(box, T("登录确认", "Confirm sign-in"));
         return await Dialogs.Show(box) == ContentDialogResult.Primary ? restore.IsOn : null;
     }
@@ -645,12 +668,12 @@ public sealed partial class MainPage
             JsonNode? receipt;
             try { receipt = await Rpc("requestStatus", row.Selector()) ?? throw new IOException("REQUEST_FAILED"); }
             catch (ProtocolException e) when (e.Message == "APPLICATION_NOT_RECEIVED") { receipt = null; }
-            if (receipt != null) RememberReceipt(receipt);
             if (receipt.Str("state") == "approved")
             {
-                await ShowRegistrationReceipt("approved", row);
+                await ShowReceipt(receipt!, row);
                 return;
             }
+            if (receipt != null) RememberReceipt(receipt);
             title = T("取消注册申请？", "Discard registration?");
             panel = Stack(Line(Heading(MemberName(row), 17), Portrait(row, 40)));
             if (receipt.Str("state") == "pending")
@@ -740,7 +763,9 @@ public sealed partial class MainPage
     private Task ShowReceipt(JsonNode receipt, JsonNode? checkedRow = null)
     {
         RememberReceipt(receipt);
-        if (receipt.Str("kind") == "register") return ShowRegistrationReceipt(receipt.Str("state"), checkedRow);
+        if (checkedRow != null && ClockReady && receipt.Str("state") == "approved")
+            return Login(checkedRow);
+        if (receipt.Str("kind") == "register") return ShowRegistrationReceipt(receipt.Str("state"), checkedRow != null);
         var status = receipt.Str("state") switch
         {
             "approved" => T("恢复申请已通过，请登录。", "Recovery approved. Sign in to continue."),
@@ -750,16 +775,15 @@ public sealed partial class MainPage
         return Read(T("申请回执", "Application receipt"), Stack(Text(status), DeviceIdentity(receipt)));
     }
 
-    private async Task ShowRegistrationReceipt(string result, JsonNode? checkedRow)
+    private async Task ShowRegistrationReceipt(string result, bool checkedStatus)
     {
-        var offerLogin = result == "approved" && checkedRow != null && ClockReady;
         var (title, detail, glyph, tone) = result switch
         {
             "approved" => (T("注册申请已批准", "Registration approved"),
                 T("请登录以完成账号激活。", "Sign in to activate your account."), "\uE930", Tone.Mint),
             "rejected" => (T("注册申请已被拒绝", "Registration declined"),
                 T("请在账号列表中点「取消申请」移除本机记录。", "Discard this application from the account list."), "\uE7BA", Tone.Rose),
-            "pending" when checkedRow != null => (T("注册申请正在审批中", "Awaiting approval"),
+            "pending" when checkedStatus => (T("注册申请正在审批中", "Awaiting approval"),
                 T("请稍后再查看结果。", "Please check again later."), "\uE823", Tone.Blue),
             "pending" => (T("您的注册申请已提交", "Registration submitted"),
                 T("请等待管理员审批。", "Please wait for administrator approval."), "\uE823", Tone.Blue),
@@ -771,7 +795,7 @@ public sealed partial class MainPage
             Width = 110, Height = 110, CornerRadius = new CornerRadius(55),
             HorizontalAlignment = HorizontalAlignment.Center
         };
-        var gull = Illustration(Gull.Mail, 150);
+        var gull = Illustration(result == "approved" ? Gull.Key : Gull.Mail, 150);
         // Trim the transparent space above and below the bird in the square atlas.
         gull.Margin = new Thickness(0, -16, 0, -12);
         var art = new Viewbox
@@ -793,17 +817,12 @@ public sealed partial class MainPage
         var content = Stack(art, row, hint);
         content.Spacing = 8;
         content.MaxWidth = 320;
-        var box = Dialogs.Box(XamlRoot, "", content, offerLogin ? T("稍后", "Later") : T("知道了", "OK"),
-            offerLogin ? T("登录", "Sign in") : "", minWidth: 320,
+        var box = Dialogs.Box(XamlRoot, "", content, T("知道了", "OK"), minWidth: 320,
             fitContent: height => art.MaxHeight = Math.Max(48, height - 96 * systemUI.TextScaleFactor));
-        if (!offerLogin)
-        {
-            box.StretchCloseButton = true;
-            box.CloseButtonStyle = Design("ChirpDialogPrimary");
-        }
+        box.CenterCloseButton = true;
+        box.CloseButtonStyle = Design("ChirpDialogPrimary");
         AutomationProperties.SetName(box, T("注册申请", "Registration"));
         box.Opened += (_, _) => Reveal(art);
-        if (await Dialogs.Show(box) == ContentDialogResult.Primary && offerLogin)
-            await Login(checkedRow!);
+        await Dialogs.Show(box);
     }
 }

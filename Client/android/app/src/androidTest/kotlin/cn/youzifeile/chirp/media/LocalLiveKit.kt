@@ -8,12 +8,15 @@ import cn.youzifeile.chirp.ui.hasLocalAccess
 import io.livekit.android.room.Room
 import io.livekit.android.room.restartChirpPlayout
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import livekit.org.webrtc.RTCStatsReport
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 
 /** Only the disposable, debug emulator fixture calls this. Never ask for recording permission. */
@@ -27,9 +30,23 @@ internal fun requireNoCapturePermission(context: Context) {
 }
 
 internal interface LocalMediaPeer {
+    val sdk: Room
     suspend fun connect()
     fun sees(other: GroupSession): Boolean
     suspend fun close()
+}
+
+// M150 exposes the DTLS role and version in RTCStats. The selected key exchange
+// group must be checked separately in the SFU's ServerHello, not the cipher name.
+private suspend fun LocalMediaPeer.checkDtls() {
+    val stats = CompletableDeferred<RTCStatsReport>()
+    sdk.getPublisherRTCStats { stats.complete(it) }
+    val transport = withTimeout(5_000) { stats.await() }.statsMap.values.single {
+        it.type == "transport" && it.members["dtlsState"] == "connected"
+    }
+    check(transport.members["dtlsRole"] == "client" && transport.members["tlsVersion"] == "FEFC") {
+        "Expected the Android peer to negotiate DTLS 1.3 as the client"
+    }
 }
 
 private class SilentPeer(private val context: Context, scope: CoroutineScope, private val group: GroupSession) : LocalMediaPeer {
@@ -49,7 +66,7 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
 
     // Room.connect can finish the signalling handshake before the WebRTC peer connects.
     // Observe the SDK's actual state in this debug-only test without exposing it in the app.
-    private val sdk by lazy {
+    override val sdk by lazy {
         RoomMedia::class.java.getDeclaredField("room").apply { isAccessible = true }.get(media) as Room
     }
 
@@ -245,6 +262,8 @@ internal suspend fun withLocalLiveKit(
                 true
             } == true) { "LiveKit signalling did not finish" }
             verifyBoth()
+            left.checkDtls()
+            right.checkDtls()
             exchange()
             verifyBoth()
             if (right is SilentPublisher) {

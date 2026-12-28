@@ -1,5 +1,7 @@
 #if os(iOS) && !SWIFT_PACKAGE
+import AVKit
 import CoreImage
+import PhotosUI
 import QuickLookThumbnailing
 import SwiftUI
 import Testing
@@ -39,6 +41,18 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
 }
 
 @MainActor @Suite(.serialized) struct IOSInterfaceTests {
+    @Test func highlightingPreservesSelectableLicenseText() {
+        let text = "Chirp ☁️\nLegal notice for Aead\nhttps://fixture.test/aead?name=中文"
+        let result = LicenseView.highlight(text, query: "aead")
+        #expect(String(result.characters) == text)
+        let matches = result.runs.compactMap { run -> String? in
+            guard run.backgroundColor != nil else { return nil }
+            return String(result[run.range].characters)
+        }
+        #expect(matches == ["Aead", "aead"])
+        #expect(LicenseView.highlight(text, query: "") == AttributedString(text))
+    }
+
     // SwiftUI rounds text and grid edges to device pixels when measuring a proposed width.
     private var pixel: CGFloat {
         let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
@@ -100,42 +114,18 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     }
 
     @Test(arguments: ["zh-Hans", "en"])
-    func lobbyOccupancyFitsNarrowCards(language: String) throws {
-        let room = try LobbyRoom(.map(lobbyRoomFields(admitted: 8, waiting: 2, mine: true)))
-        let view = RoomOccupancy(room: room).environment(\.locale, Locale(identifier: language))
-        let wide = measure(view, width: 700)
-        let narrow = measure(view, width: 180)
-        let large = measure(view.dynamicTypeSize(.accessibility2), width: 180)
-        #expect(wide.height > 0 && narrow.height > wide.height && large.height > narrow.height)
-        #expect(narrow.width <= 180 + pixel && large.width <= 180 + pixel)
-    }
-
-    @Test(arguments: ["zh-Hans", "en"])
-    func chatRecipientsFitBesideLongNames(language: String) throws {
-        let recipients = try (1...9).map { n -> CallMember in
-            let id = Data(repeating: UInt8(n), count: 32)
-            let member = try RoomMember(.map(["entry_id": .text(id.hexString), "account": .text(id.hexString),
-                                              "device": .bytes(id), "admitted": .bool(true)]))
-            return CallMember(member, identity: .friend(label: String(repeating: "Member ", count: 8),
-                                                        fingerprint: Data(count: 48), account: id), participants: [])
-        }
-        let view = ChatRecipients(recipients: recipients, showsRecipients: .constant(false))
+    func draftReviewRecipientFitsWithALongName(language: String) throws {
+        let id = Data(repeating: 1, count: 32)
+        let member = try RoomMember(.map(["entry_id": .text(id.hexString), "account": .text(id.hexString),
+                                          "device": .bytes(id), "admitted": .bool(true), "platform": .text("ios")]))
+        let identity = RoomIdentity.friend(label: String(repeating: "Member ", count: 8),
+                                           fingerprint: Data(count: 48), account: id)
+        let view = PhoneRecipientRow(member: CallMember(member, identity: identity, participants: []))
             .environment(\.locale, Locale(identifier: language))
         for size in [DynamicTypeSize.large, .accessibility2] {
             let bounds = measure(view.dynamicTypeSize(size), width: 280)
             #expect(bounds.width <= 280 + pixel && bounds.height >= 44)
         }
-    }
-
-    @Test func soloChatScopeFitsAboveTheMessageField() {
-        let scope = ChatRecipients(recipients: [], showsRecipients: .constant(false))
-            .dynamicTypeSize(.large)
-        let chinese = measure(scope.environment(\.locale, Locale(identifier: "zh-Hans")), width: 338)
-        let english = measure(scope.environment(\.locale, Locale(identifier: "en")), width: 288)
-        let singleLine = measure(scope.environment(\.locale, Locale(identifier: "zh-Hans")), width: 800)
-        #expect(chinese.width <= 338 + pixel && abs(chinese.height - singleLine.height) <= pixel)
-        #expect(english.width <= 288 + pixel && english.height > singleLine.height)
-        #expect(english.height <= singleLine.height * 3 + pixel)
     }
 
     @Test(arguments: ["zh-Hans", "en"])
@@ -215,6 +205,16 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     }
 
     @Test(arguments: ["zh-Hans", "en"])
+    func friendDeviceManagementFitsBesideArtwork(language: String) {
+        let button = PhoneManageDevicesButton(action: {})
+            .environment(\.locale, Locale(identifier: language))
+        let regular = measure(button.dynamicTypeSize(.large), width: 220)
+        let narrow = measure(button.dynamicTypeSize(.accessibility2), width: 160)
+        #expect(regular.width <= 220 + pixel && regular.height >= 44)
+        #expect(narrow.width <= 160 + pixel && narrow.height > regular.height)
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
     func adminCategoriesFitPhoneWidths(language: String) {
         let locale = Locale(identifier: language)
         let header = AdminHeader(server: "long-server-name.international.cove.example:443",
@@ -249,9 +249,17 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
             #expect(size.width <= width + pixel && size.height >= 136)
         }
         let listSize = measure(row, width: 320)
+        let largeText = measure(row.dynamicTypeSize(.accessibility2), width: 280)
         let coverSize = measure(cover, width: 354)
         #expect(listSize.width <= 320 + pixel && listSize.height >= 44)
+        #expect(largeText.width <= 280 + pixel && largeText.height > listSize.height)
         #expect(coverSize.width <= 354 + pixel && coverSize.height > listSize.height)
+        for featured in [true, false] {
+            var active = PhoneRoomRow(room: room, active: true, featured: featured, query: featured ? "" : "Movie")
+            let quiet = measure(active.environment(\.locale, Locale(identifier: language)), width: 335)
+            active.speaking = true
+            #expect(measure(active.environment(\.locale, Locale(identifier: language)), width: 335) == quiet)
+        }
     }
 
     @Test func thumbnailButtonFitsTheImageAspectRatio() throws {
@@ -299,11 +307,41 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         #expect(small.width <= 245)
     }
 
+    @Test(arguments: ["zh-Hans", "en"])
+    func roomVerificationAndSoundSummariesFitPhoneWidths(language: String) {
+        let locale = Locale(identifier: language)
+        let groups = SASDecimalGroups(decimals: ["00017", "23456", "78901"], roomStyle: true)
+            .environment(\.locale, locale)
+        let row = measure(groups, width: 350)
+        let stack = measure(groups, width: 245)
+        #expect(row.width <= 350 + pixel && stack.width <= 245 + pixel && stack.height > 2 * row.height)
+        let heading = PhonePageSummary(title: "音频预设", detail: "所有预设都在本机处理音频后再加密发送。", pose: .mixer)
+            .environment(\.locale, locale)
+        #expect(measure(heading, width: 280).width <= 280 + pixel)
+        let progress = RoomJoinControls(call: nil, cancelling: false) {}.environment(\.locale, locale)
+        let compact = measure(progress, width: 250)
+        #expect(compact.width <= 250 + pixel && compact.height >= 44)
+    }
+
     @Test func memberCardsWrapLongNamesAndFingerprints() {
         let card = PhoneParticipantTile(identity: .friend(label: String(repeating: "Reading group ", count: 4),
                                                           fingerprint: Data(repeating: 3, count: 48), account: Data(count: 32)),
-                                        speaking: true, audio: RoomAudioStatus(microphone: true, listening: true))
+                                        speaking: true, audio: RoomAudioStatus(microphone: true, listening: true)) {}
         #expect(measure(card, width: 156).width <= 156)
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
+    func verificationIdentityFitsWithOrWithoutANickname(language: String) {
+        let peer = TrustedDevice(account: Data(repeating: 0xab, count: 32), root: Data(count: 32),
+                                 id: Data(count: 16), fingerprint: Data(count: 48))
+        for nickname in [nil, String(repeating: "Reading group ", count: 5)] {
+            let card = PhoneVerificationPeerCard(peer: peer, nickname: nickname, platform: "windows") {
+                FriendLabelField(text: .constant("Lin"), brief: true)
+            }.environment(\.locale, Locale(identifier: language))
+            for width in [335.0, 362.0, 400.0] {
+                #expect(measure(card, width: width).width <= width + pixel)
+            }
+        }
     }
 
     @Test(arguments: ["zh-Hans", "en"])
@@ -333,10 +371,10 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         let size = measure(controls, width: 252)
         #expect(size.width <= 252 + pixel && size.height >= 94)
         let tile = PhoneParticipantTile(identity: .pending(account: Data(count: 32)),
-                                        speaking: false, audio: nil)
+                                        speaking: false, audio: nil) {}
         #expect(measure(tile, width: 156).width <= 156)
         let guest = RoomIdentity.guest(name: nil, fingerprint: Data(repeating: 9, count: 48), account: Data(count: 32), newDevice: true)
-        let unverified = PhoneParticipantTile(identity: guest, speaking: false, audio: nil)
+        let unverified = PhoneParticipantTile(identity: guest, speaking: false, audio: nil) {}
             .environment(\.locale, locale)
         #expect(measure(unverified, width: 156).width <= 156 + pixel)
         #expect(measure(unverified.dynamicTypeSize(.accessibility2), width: 220).width <= 220 + pixel)
@@ -384,6 +422,13 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         #expect(displayed.runs.count > 1)
         let opaque = String(repeating: "Aa-_0123", count: 8)
         #expect(ReferenceIdentifier(value: opaque).displayValue == AttributedString(opaque))
+        for length in [43, 64] {
+            let serverValue = String(opaque.prefix(length))
+            let grouped = ReferenceIdentifier(value: serverValue, groupBase64URL: true)
+            #expect(grouped.groups == (length + 7) / 8)
+            #expect(String(grouped.displayValue.characters) == serverValue)
+            #expect(grouped.displayValue.runs.count > 1)
+        }
         let view = PhoneReferenceValue(title: "最近配对的设备编号", value: raw, share: true)
             .environment(\.locale, Locale(identifier: "en"))
         let narrow = measure(view, width: 240)
@@ -402,6 +447,13 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         }
     }
 
+    @Test func roomPhotoPickerDeliversOneImageOnTap() {
+        let configuration = RoomPhotoPicker.configuration
+        #expect(configuration.filter == .images)
+        #expect(configuration.selectionLimit == 1)
+        #expect(configuration.selection == .continuous)
+    }
+
     @Test func shortIdentifiersAndAttachmentMenuFitNarrowColumns() {
         let prefix = PhoneIdentifierPrefix(value: "0000ab12cd34")
         let narrow = measure(prefix, width: 88)
@@ -410,6 +462,8 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         let menu = RoomAttachmentMenu(choosePhoto: {}, chooseFile: {})
         let target = measure(menu, width: 88)
         #expect(target.width >= 44 && target.height >= 44)
+        let solo = RoomAttachmentMenu(choosePhoto: {}, chooseFile: {}, soloHint: {})
+        #expect(measure(solo, width: 88) == target)
     }
 
     private func incoming(_ text: String) -> ChatMessage {
@@ -434,43 +488,163 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         return nil
     }
 
+    @Test func accountHeaderDoesNotReserveSpaceForALargeNavigationTitle() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let app = ApplicationSession(savedInvite: "")
+        let account = AccountView(app: app, audio: CallAudioController(hardware: TestAudioHardware()))
+        window.rootViewController = UIHostingController(rootView: account.environment(app))
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        try await wait { scrollView(in: window) != nil }
+        let list = try #require(scrollView(in: window))
+        let navigation = try #require(sequence(first: list as UIResponder, next: { $0.next })
+            .compactMap { $0 as? UINavigationController }.first)
+        try await wait { navigation.isNavigationBarHidden && navigation.topViewController != nil }
+        let item = try #require(navigation.topViewController?.navigationItem)
+        #expect(!navigation.navigationBar.prefersLargeTitles || item.largeTitleDisplayMode == .never)
+    }
+
+    @Test func soundSettingsKeepTheSystemRoutePickerReachable() async throws {
+        let hardware = TestAudioHardware()
+        let audio = CallAudioController(hardware: hardware)
+        hardware.onEvent?(.devices(.init(inputName: "iPhone Microphone", outputName: "Bluetooth Headphones",
+                                         route: .bluetooth, supportsReceiver: true)))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let form = ChirpForm {
+            AudioDeviceSettingsSection(audio: audio, disabled: false, error: .constant(nil))
+            RoomCuesSettingsSection(audio: audio)
+        }.frame(width: 375).environment(\.locale, Locale(identifier: "en"))
+        window.rootViewController = UIHostingController(rootView: form)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func picker() -> AVRoutePickerView? { find(AVRoutePickerView.self, in: window) { !$0.bounds.isEmpty } }
+        try await wait { picker() != nil }
+        let route = try #require(picker())
+        let target = route.convert(route.bounds, to: window)
+        #expect(window.bounds.contains(target))
+        #expect(target.width >= 44 && target.height >= 44)
+        let hit = try #require(window.hitTest(CGPoint(x: target.midX, y: target.midY), with: nil))
+        #expect(hit.isDescendant(of: route))
+        hardware.onEvent?(.devices(.init(inputName: "Built-in microphone", outputName: "Speaker",
+                                         route: .speaker, supportsReceiver: true)))
+        #expect(audio.devices.inputName == "Built-in microphone" && audio.output == .speaker)
+        try await wait { picker()?.window === window }
+        #expect(!hardware.recording)
+    }
+
+    @Test func roomOutputPickerFillsTheSecondOfFourDockButtons() async throws {
+        try await withRotatingChatRoom { call, _ in
+            let app = ApplicationSession(savedInvite: "")
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            for width: CGFloat in [320, 430] {
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(rootView: NavigationStack {
+                    RoomStageView(call: call, title: "Room", app: app)
+                }.environment(app).dynamicTypeSize(.large).frame(width: width))
+                window.isHidden = false
+                defer { window.isHidden = true }
+                @MainActor func outputPicker() -> AVRoutePickerView? {
+                    find(AVRoutePickerView.self, in: window) { !$0.bounds.isEmpty }
+                }
+                try await wait { outputPicker() != nil }
+                let picker = try #require(outputPicker())
+                let frame = picker.convert(picker.bounds, to: window)
+                // The output picker must not cover the adjacent mic or chat button.
+                let inset: CGFloat = 16 + 6, spacing: CGFloat = 6
+                let buttonWidth = (width - 2 * inset - 3 * spacing) / 4
+                let center = window.bounds.midX - (buttonWidth + spacing) / 2
+                #expect(abs(frame.midX - center) <= pixel)
+                #expect(abs(frame.width - buttonWidth) <= pixel)
+                #expect(frame.width >= 44)
+                #expect(frame.height >= 52 - pixel)
+            }
+        }
+    }
+
+    @Test func rotationDetailsOpenAtHalfHeightOnPhone() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        guard scene.traitCollection.userInterfaceIdiom == .phone,
+              scene.traitCollection.verticalSizeClass == .regular else { return }
+        try await withRotatingChatRoom { call, _ in
+            let window = UIWindow(windowScene: scene)
+            let host = UIHostingController(rootView: Color.clear.sheet(isPresented: .constant(true)) {
+                PhoneRotationSheet(call: call)
+            })
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            try await wait {
+                guard let sheet = host.presentedViewController else { return false }
+                return !sheet.isBeingPresented && sheet.view.window != nil && sheet.view.bounds.height > 0
+            }
+            let sheet = try #require(host.presentedViewController)
+            #expect((0.4...0.6).contains(sheet.view.bounds.height / window.bounds.height))
+        }
+    }
+
+    @Test func poppingChatReturnsToVoiceWithTheDraftIntact() async throws {
+        try await withRotatingChatRoom { call, _ in
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let app = ApplicationSession(savedInvite: "")
+            let window = UIWindow(windowScene: scene)
+            let host = UIHostingController(rootView: NavigationStack {
+                RoomStageView(call: call, title: "Room", app: app, showingChat: true)
+            }.frame(width: 360).environment(app))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            try await wait { find(UITextView.self, in: window) { $0.isEditable && !$0.bounds.isEmpty } != nil }
+            let editor = try #require(find(UITextView.self, in: window) { $0.isEditable })
+            let navigation = try #require(sequence(first: editor as UIResponder, next: { $0.next })
+                .compactMap { $0 as? UINavigationController }.first)
+            try await wait { navigation.transitionCoordinator == nil }
+            #expect(navigation.interactivePopGestureRecognizer?.isEnabled == true)
+            call.setChatDraft("稍后发送", entryID: try #require(call.chat.admission?.entryID))
+            try await wait { editor.text == "稍后发送" }
+            navigation.popViewController(animated: false)
+            try await wait {
+                editor.window == nil && find(AVRoutePickerView.self, in: window) { !$0.bounds.isEmpty } != nil
+            }
+            #expect(call.isConnected && call.chat.draft == "稍后发送")
+        }
+    }
+
     @Test(arguments: [true, false])
     func rotatingKeysKeepsTheChatEditorAndMarkedText(continuous: Bool) async throws {
         try await withRotatingChatRoom(continuous: continuous) { call, rotate in
             let app = ApplicationSession(savedInvite: "")
             let host = UIHostingController(rootView: NavigationStack {
-                RoomStageView(call: call, title: "Room", app: app)
+                RoomStageView(call: call, title: "Room", app: app, showingChat: true)
             }.environment(app))
             let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let window = UIWindow(windowScene: scene)
             window.rootViewController = host
             window.makeKeyAndVisible()
             defer { window.isHidden = true }
-            // Enter the chat through the same control the user sees on a phone.
-            @MainActor func chatPicker() -> UISegmentedControl? {
-                find(UISegmentedControl.self, in: host.view) { $0.numberOfSegments == 2 }
-            }
             @MainActor func draftField() -> UITextView? { find(UITextView.self, in: host.view) { $0.isEditable } }
-            try await wait { chatPicker() != nil || draftField() != nil }
-            if let picker = chatPicker() {
-                picker.selectedSegmentIndex = 1
-                picker.sendActions(for: .valueChanged)
+            try await wait {
+                guard scene.activationState == .foregroundActive, window.isKeyWindow,
+                      let editor = draftField(), editor.window === window, editor.isUserInteractionEnabled else { return false }
+                return !editor.bounds.isEmpty && window.bounds.contains(editor.convert(editor.bounds, to: window))
             }
-            try await wait { draftField() != nil }
             let editor = try #require(draftField())
             try #require(editor.becomeFirstResponder())
+            // A new simulator can take several seconds to launch the keyboard for the first time.
+            var original = CGRect.null
+            var lastChange = ContinuousClock.now
+            try await wait(timeout: .seconds(20)) {
+                let frame = editor.convert(editor.bounds, to: window)
+                if frame != original { original = frame; lastChange = .now }
+                return editor.isFirstResponder && frame.width > 0 && window.bounds.contains(frame)
+                    && lastChange.duration(to: .now) >= .milliseconds(300)
+            }
             editor.insertText("等你")
             try await wait { call.chat.draft == "等你" }
             editor.setMarkedText("lai", selectedRange: NSRange(location: 3, length: 0))
-            // Let the keyboard and focus animation settle before measuring.
-            var original = CGRect.null
-            var lastChange = ContinuousClock.now
-            try await wait {
-                host.view.layoutIfNeeded()
-                let frame = editor.convert(editor.bounds, to: window)
-                if frame != original { original = frame; lastChange = .now }
-                return frame.width > 0 && window.bounds.contains(frame) && lastChange.duration(to: .now) >= .milliseconds(300)
-            }
+            try #require(editor.markedTextRange != nil)
             try await rotate {
                 try await Task.sleep(for: .milliseconds(250))
                 host.view.layoutIfNeeded()
@@ -486,7 +660,50 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
             #expect(call.canSendChat && call.chat.messages.isEmpty)
         }
     }
+
+    @Test func emptyChatDoesNotScrollWhenTheKeyboardLeavesLittleRoom() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        func transcript(height: CGFloat) -> some View {
+            chatTranscriptForTesting([]).frame(width: 335, height: height)
+        }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: transcript(height: 350))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await wait { scrollView(in: host.view)?.bounds.height == 350 }
+        for height: CGFloat in [88, 16, 350] {
+            host.rootView = transcript(height: height)
+            try await wait { scrollView(in: host.view)?.bounds.height == height }
+            let scroll = try #require(scrollView(in: host.view))
+            #expect(scroll.contentSize.height <= height + pixel)
+        }
+    }
     #endif
+
+    @Test func openingPopulatedChatFitsTheNewestMessageAfterFirstLayout() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let messages = ["周六去看海，几点集合？", "下午四点，在码头见吧。",
+                        "好呀。要不要顺着海边的步道走到灯塔？听说日落时那里特别漂亮。",
+                        "好，我来带相机！", "那就周六见 🌊"].enumerated().map { index, text in
+            index.isMultiple(of: 2) ? incoming(text) :
+                ChatMessage(messageID: UUID(), sender: "me", identity: .own, text: text, time: .now, delivery: .sent)
+        }
+        var readID: String?
+        let view = chatTranscriptForTesting(messages, unreadCount: 3, markRead: { readID = $0 })
+            .frame(width: 375, height: 452)
+            .environment(\.phoneChatVisible, true)
+            .environment(\.scenePhase, .active)
+        let host = UIHostingController(rootView: view)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await wait { readID == messages.last?.id }
+        let scroll = try #require(scrollView(in: host.view))
+        #expect(scroll.contentSize.height > scroll.bounds.height)
+        #expect(scroll.contentOffset.y + scroll.bounds.height >= scroll.contentSize.height - 18)
+    }
 
     @Test func chatReadsOnlyInTheForegroundWithTheLatestMessageVisible() async throws {
         let first = incoming("Hello"), next = incoming(String(repeating: "Long message\n", count: 70))
@@ -494,7 +711,7 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         var readID: String?
         func transcript(_ messages: [ChatMessage], visible: Bool = true, phase: ScenePhase = .active,
                         height: CGFloat = 260) -> some View {
-            RoomChatTranscript(messages: messages, localIdentity: "me", markRead: { readID = $0 })
+            chatTranscriptForTesting(messages, markRead: { readID = $0 })
                 .equatable()
                 .frame(width: 320, height: height)
                 .environment(\.phoneChatVisible, visible)

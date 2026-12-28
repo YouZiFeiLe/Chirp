@@ -36,6 +36,26 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
         mimeType: "application/octet-stream", size: size, digest: String(repeating: "0", count: 96), hasThumbnail: false)
 }
 
+@Test func attachmentCacheDistinguishesRoomReservationsFromDiskUsage() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cache = AttachmentCache(directory: root)
+    #expect(cache.singleRoomReservation == nil)
+    let first = try cache.begin()
+    let info = attachmentInfo(size: 8192)
+    try first.register(info, key: Data(repeating: 1, count: 32))
+    #expect(cache.size() == 0)
+    #expect(cache.singleRoomReservation == .init(bytes: info.ciphertextSize, count: 1))
+    let second = try cache.begin()
+    #expect(cache.singleRoomReservation == nil)
+    cache.end(second)
+    #expect(cache.singleRoomReservation?.bytes == info.ciphertextSize)
+    first.discard(info)
+    #expect(cache.singleRoomReservation == .init(bytes: 0, count: 0))
+    try cache.clearAll()
+    #expect(cache.singleRoomReservation == nil)
+}
+
 @Test func attachmentCacheReportsQuotaWhenValidFilesFillTheRoomCache() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -471,6 +491,7 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     var incoming = [RemoteAttachment]()
     var downloads = [String: Int]()
     var completeDownload = false
+    var downloadSource: URL?
     var downloadedFile: URL?
     var uploadedFile: URL?
     var receiptAttempts = 0
@@ -521,9 +542,10 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     func download(_ info: AttachmentInfo, lease: AttachmentLease, authorize: @escaping @Sendable () async throws -> Void,
                   progress: @escaping @Sendable (Double) async -> Void) async throws {
         downloads[info.id, default: 0] += 1
-        if completeDownload {
+        if completeDownload || downloadSource != nil {
             let file = try lease.url(info.id)
-            try Data(count: Int(info.ciphertextSize)).write(to: file)
+            if let downloadSource { try FileManager.default.copyItem(at: downloadSource, to: file) }
+            else { try Data(count: Int(info.ciphertextSize)).write(to: file) }
             downloadedFile = file
             return
         }
@@ -532,6 +554,46 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     func pause(_ id: String) async {}
     func reportCancellation(_ ids: [String]) async {}
     nonisolated func close() {}
+}
+
+@MainActor @Test(arguments: [false, true])
+func previewSavesOriginalImageWithoutOverwriting(existingFile: Bool) async throws {
+    let fixture = try ClientLogFixture(), relay = AttachmentRelay()
+    let cache = AttachmentCache(directory: fixture.root.appending(path: "cache"))
+    let sender = try cache.begin()
+    defer { cache.end(sender) }
+    let source = try photoFixture(in: fixture.root)
+    let original = try Data(contentsOf: source)
+    let from = RoomAdmission(roomID: "friends", entry: Data(repeating: 1, count: 32))
+    var photo = try RoomAttachmentController.prepareFile(source: source, lease: sender, admission: from, context: audience)
+    defer { photo.clearKey() }
+    try FileManager.default.removeItem(at: source)
+    relay.downloadSource = try sender.url(photo.info.id)
+    relay.incoming = [relay.report(photo.info, .completed)]
+    relay.onReceipt = { _ in .delivered }
+
+    let controller = RoomAttachmentController(cache: cache, log: fixture.log, makeTransport: { _, _, _ in relay })
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in throw MLSError.invalid }
+    defer { controller.end(); api.close() }
+    let recipient = RoomAdmission(roomID: from.roomID, entry: Data(repeating: 2, count: 32))
+    controller.begin(login: api, admission: recipient, authorize: {}, audience: { throw MLSError.invalid },
+                     announce: { _ in throw MLSError.invalid })
+    try #require(try controller.receive(photo))
+    await controller.showPreview(photo.info)
+    let preview = try #require(controller.preview)
+
+    let folder = fixture.root.appending(path: "Saved")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let destination = folder.appending(path: source.lastPathComponent)
+    let previous = Data("Previous file".utf8)
+    if existingFile { try previous.write(to: destination) }
+    try #require(await controller.prepareExport(preview.info))
+    let saved = await controller.export(preview.info, to: folder)
+    #expect(saved == !existingFile)
+    #expect((controller.error != nil) == existingFile)
+    #expect(try Data(contentsOf: destination) == (existingFile ? previous : original))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [source.lastPathComponent])
+    #expect(relay.downloads[photo.info.id] == 1)
 }
 
 @MainActor @Test(.serialized, arguments: ["selection", "preparation", "reserveDenied", "reserved", "lostAnnouncement", "resume", "refetch",

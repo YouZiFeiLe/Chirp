@@ -74,6 +74,8 @@ import NIOHTTP2
                                     (":path", "/room/signal"), ("content-type", Self.signalType)])
         headers.add(name: "chirp-room", value: room, indexing: .neverIndexed)
         headers.add(name: "chirp-entry", value: entry, indexing: .neverIndexed)
+        // Let LiveKit answer as the DTLS server and prefer X25519MLKEM768.
+        headers.add(name: "chirp-media-sdk", value: "swift", indexing: .neverIndexed)
         frame(HTTP2StreamID(id), .headers(.init(headers: headers, endStream: false)))
         // Go needs the initial offer before it can dial and return headers.
         // Zero length here means native negotiation will follow JOIN.

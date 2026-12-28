@@ -145,20 +145,18 @@ struct VerificationOptions {
         var continuation: Request? { matches.count == 1 ? matches[0] : nil }
     }
 
-    let deviceCount: Int
     let incoming: [Request]
     let outgoing: [Request]
     var singleInvitation: Request? { incoming.count == 1 ? incoming.first : nil }
     var requests: [Request] { incoming + outgoing }
 
     init(targets: [RoomVerification], invitations: [FriendInvitation]) {
-        deviceCount = targets.count
         let offers = targets.map { Request(room: $0) }
         incoming = invitations.compactMap { invitation in
             offers.lazy.compactMap { $0.accepting(invitation) }.first
         }
         let received = Set(incoming.map(\.room))
-        outgoing = targets.filter { !received.contains($0) }.map { Request(room: $0) }
+        outgoing = offers.filter { !received.contains($0.room) }
     }
 }
 

@@ -41,10 +41,19 @@ struct AttachmentComposerStatus: View {
     @ObservedObject var attachments: RoomAttachmentController
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if attachments.isSending {
+            #if os(iOS)
+            let preparing = attachments.preparingAttachment
+            #else
+            let preparing = attachments.isSending
+            #endif
+            if preparing {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
+                    #if os(iOS)
+                    Text("正在准备附件…").font(.subheadline.weight(.medium))
+                    #else
                     MessageText("正在准备或上传附件")
+                    #endif
                     Spacer(minLength: 4)
                     Button { attachments.cancelPreparation() } label: { MessageText("取消").attachmentActionLabel() }
                         #if os(macOS)
@@ -181,12 +190,23 @@ struct RoomAttachmentRow: View {
     @State private var saved = false
     @State private var folderError: ClientFailure?
     private var state: AttachmentTransferState? { attachments.states[info.id] }
+    private var cacheCleared: Bool {
+        !attachments.available(info) && state?.phase != .cancelled && state?.phase != .expired
+    }
     private var number: Int { Int((state?.progress ?? 0) * 100) }
     private var canOpen: Bool {
         attachments.available(info) && state?.busy != true && state?.phase != .cancelling
             && state?.phase != .failed && state?.phase != .retryableFailure && state?.phase != .downloadPaused
             && (state?.cached == true || state?.remoteState == .completed)
     }
+    private func transferStatus(_ state: AttachmentTransferState) -> some View {
+        let ready = state.phase == .completed && attachments.available(info)
+        return MessageText(state.title)
+            .font(detailFont)
+            .foregroundStyle(state.receipt == .retry ? ChirpTheme.warning.foreground :
+                state.failed ? ChirpTheme.danger.foreground : (ready ? ChirpTheme.success.foreground : ChirpTheme.secondary))
+    }
+
     private var fileSymbol: String {
         if info.isImage { return "photo.fill" }
         switch (info.name as NSString).pathExtension.lowercased() {
@@ -231,8 +251,18 @@ struct RoomAttachmentRow: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(ChirpTheme.ink)
                     #if os(iOS)
-                    Text(info.size, format: .byteCount(style: .file, spellsOutZero: false))
-                        .font(detailFont.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                    HStack(spacing: 6) {
+                        Text(info.size, format: .byteCount(style: .file, spellsOutZero: false))
+                            .monospacedDigit().fixedSize()
+                        if cacheCleared {
+                            Text(verbatim: "·").accessibilityHidden(true)
+                            Text("附件缓存已清理").fixedSize(horizontal: false, vertical: true)
+                        } else if let state, state.phase == .waiting {
+                            Text(verbatim: "·").accessibilityHidden(true)
+                            MessageText(state.title).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .font(detailFont).foregroundStyle(ChirpTheme.secondary)
                     #else
                     Text(verbatim: ByteCountFormatter.string(fromByteCount: info.size, countStyle: .file))
                         .font(detailFont.monospacedDigit())
@@ -242,31 +272,43 @@ struct RoomAttachmentRow: View {
                 Spacer(minLength: 0)
             }
             if let state {
-                let completedReady = state.phase == .completed && attachments.available(info)
-                MessageText(state.title)
-                    .font(detailFont)
-                    .foregroundStyle(state.receipt == .retry ? ChirpTheme.warning.foreground :
-                        state.failed ? ChirpTheme.danger.foreground : (completedReady ? ChirpTheme.success.foreground : ChirpTheme.secondary))
+                #if os(iOS)
+                if state.busy, state.phase != .cancelling {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            transferStatus(state)
+                            Spacer(minLength: 4)
+                            Text(state.progress, format: .percent.precision(.fractionLength(0)))
+                                .font(.footnote.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(ChirpTheme.link)
+                        }
+                        ProgressView(value: state.progress)
+                            .tint(ChirpTheme.accent)
+                    }
+                } else if state.phase != .waiting {
+                    transferStatus(state)
+                }
+                #else
+                transferStatus(state)
                 if state.busy, state.phase != .cancelling {
                     VStack(alignment: .leading, spacing: 5) {
                         ProgressView(value: state.progress)
                             .tint(ChirpTheme.accent)
                         MessageText(state.pendingUpload ? "本机上传 · \(number)%" : "传输中 · \(number)%")
-                            #if os(macOS)
                             .font(detailFont.monospacedDigit())
-                            #else
-                            .font(.caption.monospacedDigit())
-                            #endif
                             .foregroundStyle(ChirpTheme.secondary)
                     }
                 }
+                #endif
                 if state.delivery != nil || (state.remoteState?.distributionEnded == false && state.expiresAt != nil) {
                     AttachmentDeliveryView(info: info, attachments: attachments, state: state)
                 }
             }
-            if !attachments.available(info), state?.phase != .cancelled, state?.phase != .expired {
+            #if os(macOS)
+            if cacheCleared {
                 MessageText("附件缓存已清理").font(detailFont).foregroundStyle(ChirpTheme.secondary)
             }
+            #endif
             AttachmentTransferActions(info: info, attachments: attachments)
             if canOpen {
                 ViewThatFits(in: .horizontal) {
@@ -292,7 +334,11 @@ struct RoomAttachmentRow: View {
                 if let folderError { ChirpFailureNotice(folderError) { self.folderError = nil } }
             } else if attachments.available(info), state?.phase == .waiting, state?.outgoing != true {
                 Button { Task { await attachments.download(info) } } label: {
+                    #if os(iOS)
+                    MessageLabel(state?.remoteState == .completed ? "下载附件" : "上传完成后下载", systemImage: "arrow.down")
+                    #else
                     MessageLabel("下载附件", systemImage: "arrow.down").attachmentActionLabel()
+                    #endif
                 }
                 .font(.callout.weight(.medium))
                 #if os(macOS)
@@ -366,6 +412,16 @@ private struct AttachmentDeliveryView: View {
     @Environment(\.isEnabled) private var enabled
     @State private var expanded = false
 
+    #if os(iOS)
+    @ViewBuilder private func summary(_ delivery: AttachmentDelivery, total: Int) -> some View {
+        MessageText("已确认 \(String(delivery.received))/\(String(total))")
+            .font(.subheadline.weight(.semibold)).monospacedDigit()
+            .foregroundStyle(ChirpTheme.link)
+        MessageText("等待 \(String(delivery.pending)) · 跳过 \(String(delivery.skipped))")
+            .foregroundStyle(ChirpTheme.secondary)
+    }
+    #endif
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if state.remoteState?.distributionEnded == false, let expires = state.expiresAt {
@@ -382,11 +438,17 @@ private struct AttachmentDeliveryView: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 } label: {
+                    #if os(iOS)
+                    let total = delivery.received + delivery.pending + delivery.skipped
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { summary(delivery, total: total) }.fixedSize()
+                        VStack(alignment: .leading, spacing: 4) { summary(delivery, total: total) }
+                    }
+                    .frame(minHeight: 44)
+                    #else
                     MessageText("已确认 \(String(delivery.received)) · 等待 \(String(delivery.pending)) · 跳过 \(String(delivery.skipped))")
                         .fixedSize(horizontal: false, vertical: true)
-                        #if os(iOS)
-                        .frame(minHeight: 44)
-                        #endif
+                    #endif
                 }
                 #if os(macOS)
                 .disclosureGroupStyle(MacFormDisclosureStyle())
@@ -408,18 +470,79 @@ struct AttachmentPreviewPresenter: View {
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
             .sheet(item: $attachments.preview) { preview in
+                #if os(iOS)
+                AttachmentPreviewView(preview: preview, attachments: attachments).chirpSheet()
+                #else
                 AttachmentPreviewView(preview: preview).chirpSheet()
+                #endif
             }
     }
 }
 
 private struct AttachmentPreviewView: View {
     let preview: AttachmentPreview
+    #if os(iOS)
+    @ObservedObject var attachments: RoomAttachmentController
+    @State private var selectingFolder = false
+    @State private var saving = false
+    @State private var saved = false
+    @State private var folderError: ClientFailure?
+    #endif
     @Environment(\.dismiss) private var dismiss
     @State private var zoom: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
 
     private func bounded(_ scale: CGFloat) -> CGFloat { min(max(scale, 1), 6) }
+
+    #if os(iOS)
+    private var status: some View {
+        VStack(spacing: 8) {
+            if let folderError {
+                ChirpFailureNotice(folderError) { self.folderError = nil }
+            } else if saving {
+                ProgressView("正在保存…")
+            } else if saved {
+                Label("已保存到所选文件夹", systemImage: "checkmark.circle")
+            } else {
+                Text("另存的文件不受房间加密保护，离开后仍会保留。")
+            }
+        }
+        .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func chooseFolder() {
+        saved = false
+        folderError = nil
+        saving = true
+        Task {
+            defer { saving = false }
+            if await attachments.prepareExport(preview.info) {
+                selectingFolder = true
+            } else {
+                folderError = attachments.error ?? ClientFailure(.attachmentTransferFailed)
+            }
+        }
+    }
+
+    private func save(_ result: Result<URL, any Error>) {
+        switch result {
+        case .success(let folder):
+            saving = true
+            Task {
+                defer { saving = false }
+                saved = await attachments.export(preview.info, to: folder)
+                if !saved { folderError = attachments.error ?? ClientFailure(.attachmentTransferFailed) }
+            }
+        case .failure(let error):
+            if (error as? CocoaError)?.code != .userCancelled {
+                folderError = .capture(error, fallback: .attachmentTransferFailed)
+            }
+        }
+    }
+    #endif
 
     #if os(macOS)
     @ViewBuilder private var zoomControls: some View {
@@ -465,27 +588,46 @@ private struct AttachmentPreviewView: View {
                     .onEnded { zoom = bounded(zoom * $0.magnification) })
             }
             .navigationTitle(Text(verbatim: preview.info.name))
-            .background(ChirpTheme.roomDetailCanvas)
             #if os(iOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) { status }
+            .background(Color.black.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
+            .fileImporter(isPresented: $selectingFolder, allowedContentTypes: [.folder], onCompletion: save)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { PhoneSheetMute() }
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 2) {
+                        Text(verbatim: preview.info.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(preview.info.size, format: .byteCount(style: .file))
+                            .font(.caption.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                    }
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("保存到文件夹", systemImage: "square.and.arrow.down", action: chooseFolder)
+                        .disabled(saving)
+                        .accessibilityIdentifier("attachment-preview-save")
+                }
                 ToolbarItemGroup(placement: .bottomBar) {
                     Button("缩小", systemImage: "minus.magnifyingglass") { zoom = bounded(zoom / 2) }
                         .disabled(zoom == 1).help("缩小")
                     Spacer()
                     let scale = Text(bounded(zoom * magnification), format: .percent.precision(.fractionLength(0)))
-                    Button { zoom = 1 } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                            scale.monospacedDigit()
+                    if zoom > 1 {
+                        Button { zoom = 1 } label: {
+                            HStack(spacing: 9) {
+                                scale.monospacedDigit()
+                                Text("适应屏幕")
+                            }
+                            .font(.subheadline.weight(.medium))
                         }
-                        .font(.subheadline.weight(.medium))
+                        .accessibilityLabel("适应屏幕")
+                        .accessibilityValue(scale)
+                        .help("适应屏幕")
+                    } else {
+                        scale.font(.subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .accessibilityLabel("相对窗口的缩放比例")
+                            .accessibilityValue(scale)
                     }
-                    .disabled(zoom == 1)
-                    .accessibilityLabel("适应屏幕")
-                    .accessibilityValue(scale)
-                    .help("适应屏幕")
                     Spacer()
                     Button("放大", systemImage: "plus.magnifyingglass") { zoom = bounded(zoom * 2) }
                         .disabled(zoom == 6).help("放大")
@@ -493,6 +635,7 @@ private struct AttachmentPreviewView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             #else
+            .background(ChirpTheme.roomDetailCanvas)
             .safeAreaInset(edge: .top, spacing: 0) {
                 Text(verbatim: preview.info.name).font(.headline).lineLimit(2).truncationMode(.middle)
                     .textSelection(.enabled).help(Text(verbatim: preview.info.name))
@@ -515,6 +658,8 @@ private struct AttachmentPreviewView: View {
         }
         #if os(macOS)
         .frame(minWidth: 360, idealWidth: 720, minHeight: 320, idealHeight: 540)
+        #else
+        .preferredColorScheme(.dark)
         #endif
         .privacySensitive()
     }

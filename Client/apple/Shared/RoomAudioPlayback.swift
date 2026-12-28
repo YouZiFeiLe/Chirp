@@ -80,10 +80,9 @@ final class RoomAudioPlayback {
 
     /// Audio route/category changes can pause a player. The room's existing
     /// audio monitor restarts it while the call still owns the session.
-    func ensurePlaying(otherAudioHasPriority: @autoclosure () -> Bool = false) throws {
+    func ensurePlaying() throws {
         guard !suspended else { return }
         guard let player, !player.isPlaying else { return }
-        guard !otherAudioHasPriority() else { throw ClientFailure(.audioTakenOver) }
         guard player.play() else { throw ClientFailure(.voiceConnectionFailed) }
     }
 

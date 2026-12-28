@@ -52,17 +52,7 @@ import UniformTypeIdentifiers
 }
 
 extension EnvironmentValues {
-    @Entry var phoneActiveCall: CallController?
     @Entry var phoneChatVisible = true
-}
-
-/// Owned sheets can cover the return bar. They may mute an open mic, never turn it on.
-struct PhoneSheetMute: View {
-    @Environment(\.phoneActiveCall) private var call
-
-    var body: some View {
-        if let call { CallMuteButton(call: call) }
-    }
 }
 
 /// Size each row to its tallest label. Paired actions stack before either
@@ -87,7 +77,7 @@ struct PhoneGridLayout: Layout {
     private func metrics(_ views: Subviews, width: CGFloat?) -> Metrics {
         let total = max(1, views.count)
         func idealWidth() -> CGFloat {
-            let ideal = views.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+            let ideal = views.map { $0.sizeThatFits(.unspecified).width.rounded(.up) }.max() ?? 0
             return ideal * CGFloat(total) + spacing * CGFloat(total - 1)
         }
         let width = width.flatMap { $0.isFinite ? max(0, $0) : nil } ?? idealWidth()
@@ -99,7 +89,10 @@ struct PhoneGridLayout: Layout {
             let fitting = (width + spacing) / (minimum + spacing)
             count = max(1, Int(min(CGFloat(min(total, limit)), fitting)))
         }
-        let cell = max(0, (width - spacing * CGFloat(count - 1)) / CGFloat(count))
+        var cell = max(0, (width - spacing * CGFloat(count - 1)) / CGFloat(count))
+        // On odd-width phones keep paired choices identical down to the pixel.
+        // Put the fractional remainder in the gap and align both outside edges.
+        if case .choices = columns, count > 1 { cell.round(.down) }
         var heights = [CGFloat](repeating: 0, count: (views.count + count - 1) / count)
         for (index, view) in views.enumerated() {
             let height = view.sizeThatFits(.init(width: cell, height: nil)).height
@@ -115,11 +108,12 @@ struct PhoneGridLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let grid = metrics(subviews, width: bounds.width)
+        let stride = grid.count > 1 ? (bounds.width - grid.cellWidth) / CGFloat(grid.count - 1) : 0
         var y = bounds.minY
         for (index, view) in subviews.enumerated() {
             let column = index % grid.count
             let height = grid.heights[index / grid.count]
-            let x = bounds.minX + CGFloat(column) * (grid.cellWidth + spacing)
+            let x = bounds.minX + CGFloat(column) * stride
             view.place(at: CGPoint(x: x, y: y), proposal: .init(width: grid.cellWidth, height: height))
             if column == grid.count - 1 { y += height + spacing }
         }
@@ -164,15 +158,20 @@ struct PhoneActionRowLayout: Layout {
 struct PhoneSectionIcon: LabelStyle {
     var colors: ChirpTheme.Swatch = (ChirpTheme.accentSubtle, ChirpTheme.accent)
     var text: Color = ChirpTheme.ink
+    var artwork: GullArtwork.Pose?
     @ScaledMetric(relativeTo: .body) private var side: CGFloat = 34
 
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 12) {
-            configuration.icon.font(.body.weight(.medium)).foregroundStyle(colors.ink)
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .frame(width: min(side, 48), height: min(side, 48))
-                .background(colors.fill, in: .rect(cornerRadius: 10))
-                .accessibilityHidden(true)
+            if let artwork {
+                SettingsArt(pose: artwork, tint: colors.fill, size: min(side, 48))
+            } else {
+                configuration.icon.font(.body.weight(.medium)).foregroundStyle(colors.ink)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(width: min(side, 48), height: min(side, 48))
+                    .background(colors.fill, in: .rect(cornerRadius: 10))
+                    .accessibilityHidden(true)
+            }
             configuration.title.foregroundStyle(text)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -212,31 +211,90 @@ struct PhoneAccountPrefix: View {
     }
 }
 
-/// Only public IDs and fingerprints belong here. Group hexadecimal for comparison,
+/// The secure and readable editors share the same draft, keyboard and focus.
+struct PhonePasswordInput<Focus: Hashable>: View {
+    let title: LocalizedStringKey
+    let hint: LocalizedStringKey
+    let identifier: String
+    @Binding var text: String
+    @Binding var revealed: Bool
+    let focus: FocusState<Focus>.Binding
+    let field: Focus
+    let invalid: Bool
+    var contentType: UITextContentType = .password
+    var keyboard: UIKeyboardType = .default
+    var show: LocalizedStringKey = "显示房间密码"
+    var hide: LocalizedStringKey = "隐藏房间密码"
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let prompt = Text(hint).foregroundColor(ChirpTheme.muted)
+        HStack(spacing: 6) {
+            Group {
+                if revealed { TextField(title, text: $text, prompt: prompt) }
+                else { SecureField(title, text: $text, prompt: prompt) }
+            }
+            .focused(focus, equals: field)
+            .textContentType(contentType).keyboardType(keyboard)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .privacySensitive()
+            .accessibilityLabel(Text(title))
+            .accessibilityIdentifier(identifier)
+            Button {
+                revealed.toggle()
+                focus.wrappedValue = field
+            } label: {
+                Label(revealed ? hide : show, systemImage: revealed ? "eye.slash" : "eye")
+                    .labelStyle(.iconOnly).foregroundStyle(ChirpTheme.secondary)
+                    .frame(width: 44, height: 44).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(identifier + "-visibility")
+            .padding(.vertical, -9).padding(.trailing, -8)
+        }
+        .chirpInput(isFocused: focus.wrappedValue == field, invalid: invalid) { focus.wrappedValue = field }
+        .onChange(of: phase) { if phase != .active { revealed = false } }
+        .onChange(of: enabled) { if !enabled { revealed = false } }
+        .onDisappear { revealed = false }
+    }
+}
+
+/// Only public IDs and fingerprints belong here. Group digits for comparison,
 /// but copy, share and announce the original value, including any leading zeroes.
 struct PhoneReferenceValue: View {
     let title: LocalizedStringKey
     let value: String
     var share = false
-    var showsHeading = true
     var valueIdentifier: String?
+    enum Size {
+        case regular, compact, condensed
+
+        var font: Font {
+            switch self {
+            case .regular: .callout
+            case .compact: .subheadline
+            case .condensed: .footnote
+            }
+        }
+    }
+
+    var size: Size = .regular
+    var groupBase64URL = false
     @Environment(\.locale) private var locale
     @State private var copied: UUID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if showsHeading {
-                ViewThatFits(in: .horizontal) {
-                    HStack { heading.fixedSize(); Spacer(minLength: 4); actions.fixedSize() }
-                    VStack(alignment: .leading, spacing: 0) { heading; actions }
-                }
-            } else {
-                actions
+        VStack(alignment: .leading, spacing: size == .condensed ? 0 : 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack { heading.fixedSize(); Spacer(minLength: 4); actions.fixedSize() }
+                VStack(alignment: .leading, spacing: 0) { heading; actions }
             }
-            let identifier = ReferenceIdentifier(value: value)
-            IdentifierLayout(groups: identifier.hexGroups) {
+            let identifier = ReferenceIdentifier(value: value, groupBase64URL: groupBase64URL)
+            IdentifierLayout(groups: identifier.groups, characterCount: value.utf8.count) {
                 Text(identifier.displayValue)
-                    .font(.callout.monospaced()).lineSpacing(4)
+                    .font(size.font.monospaced())
+                    .lineSpacing(size == .regular ? 4 : 2)
                     .foregroundStyle(ChirpTheme.ink).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(Text(verbatim: value).speechSpellsOutCharacters())
@@ -244,13 +302,15 @@ struct PhoneReferenceValue: View {
             }
             .environment(\.layoutDirection, .leftToRight)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12).background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12))
+            .padding(.horizontal, size == .condensed ? 8 : 12)
+            .padding(.vertical, size == .regular ? 12 : size == .compact ? 8 : 6)
+            .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12))
         }
         .privacySensitive()
         .onChange(of: value) { copied = nil }
         .task(id: copied) {
             guard copied != nil else { return }
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
             copied = nil
         }
     }
@@ -267,11 +327,7 @@ struct PhoneReferenceValue: View {
                 copied = UUID()
                 AccessibilityNotification.Announcement(LocalizedMessage("已复制到本机，2 分钟后失效。").localized(in: locale)).post()
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: copied == nil ? "doc.on.doc" : "checkmark").accessibilityHidden(true)
-                    Text(copied == nil ? "复制" : "已复制")
-                }
-                .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                copyLabel.frame(minWidth: 44, minHeight: 44).contentShape(.rect)
             }
             .accessibilityLabel(Text("复制 \(Text(title))"))
             .accessibilityHint("仅复制到本机，2 分钟后失效。")
@@ -287,6 +343,26 @@ struct PhoneReferenceValue: View {
         .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.accent)
         .buttonStyle(.plain)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    @ViewBuilder private var copyLabel: some View {
+        if copied == nil {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.on.doc").accessibilityHidden(true)
+                Text("复制")
+            }
+        } else {
+            VStack(alignment: .trailing, spacing: 1) {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill").accessibilityHidden(true)
+                    Text("已复制到本机")
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ChirpTheme.success.foreground)
+                Text("2 分钟后失效")
+                    .font(.caption).foregroundStyle(ChirpTheme.secondary)
+            }
+        }
     }
 }
 
@@ -348,6 +424,140 @@ struct PhoneNoticeTray<Content: View>: View {
         .clipShape(.rect(cornerRadius: 16))
         .padding(.horizontal, 14).padding(.vertical, 6)
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// A common title line for the four tabs. Native navigation bars take over
+/// at the first push, so no second toolbar is needed at the root.
+struct PhoneTabHeading<Actions: View>: View {
+    let title: LocalizedStringKey
+    let server: String?
+    @ViewBuilder let actions: () -> Actions
+
+    init(_ title: LocalizedStringKey, server: String? = nil,
+         @ViewBuilder actions: @escaping () -> Actions = { EmptyView() }) {
+        self.title = title
+        self.server = server
+        self.actions = actions
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    .foregroundStyle(ChirpTheme.ink)
+                    .accessibilityAddTraits(.isHeader)
+                    .lineLimit(1).minimumScaleFactor(0.78)
+                if let server {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.fill").imageScale(.small).accessibilityHidden(true)
+                        Text(verbatim: server).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                    .privacySensitive()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            actions()
+        }
+        .frame(minHeight: 48)
+        .padding(.horizontal, 2)
+        .textCase(nil)
+    }
+}
+
+/// Search remains in the current tab, including when the result list is empty.
+struct PhoneDirectorySearch: View {
+    let prompt: LocalizedStringKey
+    @Binding var text: String
+    let identifier: String
+    let cancel: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(ChirpTheme.secondary)
+                    .accessibilityHidden(true)
+                TextField(prompt, text: $text)
+                    .focused($focused)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .accessibilityIdentifier("\(identifier)-search-field")
+                if !text.isEmpty {
+                    Button("清除搜索", systemImage: "xmark.circle.fill") {
+                        text = ""
+                        focused = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44).contentShape(.rect)
+                    .padding(.vertical, -10).padding(.trailing, -10)
+                    .foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+            .chirpInput(isFocused: focused) { focused = true }
+            Button("取消", action: cancel).fixedSize().frame(minHeight: 44)
+                .accessibilityIdentifier("\(identifier)-cancel-search")
+        }
+        .buttonStyle(.borderless)
+        .onAppear { focused = true }
+    }
+}
+
+/// Keep the illustration outside the identity and status text on narrow sheets.
+struct PhoneCoastalHeading<Content: View>: View {
+    let scene: CoastScene
+    var compact = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .foregroundStyle(ChirpTheme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: compact ? 40 : 68, alignment: .leading)
+            .padding(compact ? 12 : 16).padding(.trailing, 76)
+            .background {
+                GeometryReader { proxy in
+                    CoastalCover(daylight: scene, textWidth: max(0, proxy.size.width - 98))
+                }
+            }
+            .clipShape(.rect(cornerRadius: 20))
+    }
+}
+
+struct PhonePageSummary<Action: View>: View {
+    let title: LocalizedMessage
+    let detail: LocalizedMessage
+    let pose: GullArtwork.Pose
+    let action: Action
+
+    init(title: LocalizedMessage, detail: LocalizedMessage, pose: GullArtwork.Pose,
+         @ViewBuilder action: () -> Action = { EmptyView() }) {
+        self.title = title
+        self.detail = detail
+        self.pose = pose
+        self.action = action()
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                MessageText(title)
+                    .font(.system(.headline, design: .rounded, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .foregroundStyle(ChirpTheme.ink)
+                MessageText(detail).font(.footnote).lineSpacing(2)
+                    .foregroundStyle(ChirpTheme.secondary)
+                action
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            GullArtwork(pose: pose, size: 80)
+        }
+        .textCase(nil)
+        .padding(.bottom, 4)
     }
 }
 

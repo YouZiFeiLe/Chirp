@@ -48,9 +48,16 @@ private func ntpReply(nonce: Data) -> Data {
         #expect(throws: ClientFailure(.networkTimeRequired)) { try clock.requireReady() }
         await clock.check()
         #expect(clock.status == .unavailable && !clock.canRetry)
+        #expect(clock.secondsUntilManualRetry == 16)
+        fixture.elapsed = .milliseconds(15_750)
+        #expect(clock.secondsUntilManualRetry == 1)
+        fixture.elapsed = .seconds(16)
+        // The timeline can reach zero between monitor ticks.
+        #expect(clock.secondsUntilManualRetry == 0 && fixture.attempts == 1)
         fixture.elapsed = .seconds(59)
         await clock.check()
         #expect(clock.canRetry && fixture.attempts == 1)
+        #expect(clock.secondsUntilManualRetry == 0)
         fixture.elapsed = .seconds(60)
         fixture.samples = [fixture.sample()]
         await clock.check()
@@ -113,6 +120,7 @@ private func ntpReply(nonce: Data) -> Data {
         let first = Task.immediate { try await clock.verify() }
         let second = Task.immediate { await clock.check(manual: true) }
         #expect(clock.status == .checking && !clock.canRetry)
+        #expect(clock.secondsUntilManualRetry == nil)
         first.cancel()
         sender.yield([fixture.sample()])
         sender.finish()

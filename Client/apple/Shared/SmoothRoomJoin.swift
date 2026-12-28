@@ -176,8 +176,6 @@ struct WaitingRequest: Identifiable, Equatable, Sendable {
 }
 
 extension WaitingRequest {
-    var progress: LocalizedMessage { "已完成 \(pairs.filter(\.complete).count)/\(pairs.count)" }
-
     // Only the applicant sees every pair. Members receive one pair and the
     // aggregate status, so they cannot infer a count or name other participants.
     var delayReason: LocalizedMessage? {

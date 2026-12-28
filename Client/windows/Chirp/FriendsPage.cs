@@ -10,7 +10,6 @@ public sealed partial class MainPage
     private ComboBox? contactCategory;
     private ListView? contacts;
     private TextBlock? contactCount;
-    private Canvas? contactIllustration;
     private string contactsKey = "";
     private long validDirectoryUntil;
 
@@ -26,15 +25,9 @@ public sealed partial class MainPage
         contacts = Identify(ListBoxView(T("已核验设备和黑名单", "Verified devices and blacklist")), "ContactDirectory");
         var refresh = Identify(Tool("\uE72C", T("刷新好友", "Refresh friends"), Refresh), "RefreshFriends");
         var manage = Identify(Tool("\uE8B7", T("管理未核验设备", "Manage unverified devices"), ManageTrust), "ManageTrust");
-        var actions = Row(manage, refresh);
-        actions.VerticalAlignment = VerticalAlignment.Center;
-        var title = Stack(Heading(T("好友", "Friends"), 30), contactCount);
-        title.Spacing = 5;
-        title.VerticalAlignment = VerticalAlignment.Center;
-        var illustration = contactIllustration = Illustration(Gull.Friends, 78);
-        var label = Line(title, illustration);
-        illustration.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => label.ColumnSpacing = illustration.Visibility == Visibility.Visible ? 12 : 0);
-        var header = Line(label, trailing: actions);
+        var title = Stack(Row(Heading(T("好友", "Friends"), 28), manage, refresh), contactCount);
+        title.Spacing = 4;
+        var header = ShoreHeading(title, Coast.Sail, 96);
         contactCategory.SelectionChanged += (_, _) =>
         {
             manage.Visibility = Visible(contactCategory.SelectedIndex == 0);
@@ -45,7 +38,7 @@ public sealed partial class MainPage
         peoplePage.SizeChanged += (_, args) =>
         {
             var compact = args.NewSize.Height < 470;
-            illustration.Visibility = Visible(!compact && args.NewSize.Width >= 720 && directory.List("friends").Count != 0);
+            header.MinHeight = compact ? 66 : 96;
             contactCount.Visibility = Visible(!compact);
         };
         RefreshContacts(true);
@@ -60,8 +53,6 @@ public sealed partial class MainPage
     {
         if (contacts is null || contactCategory == null || contactCount == null || !Online) return;
         var blacklist = contactCategory.SelectedIndex == 1;
-        if (contactIllustration != null && peoplePage is { ActualWidth: >= 720, ActualHeight: >= 470 })
-            contactIllustration.Visibility = Visible(directory.List("friends").Count != 0);
         var rows = directory.List(blacklist ? "blacklist" : "friends");
         var digest = $"{directory.Num("used")}|{blacklist}|{call == null}|{validDirectoryUntil > AudioService.Now}|{rows.ToJsonString()}";
         if (!force && contactsKey == digest) return;
@@ -73,7 +64,7 @@ public sealed partial class MainPage
                 .ThenBy(p => p.Str("id"), StringComparer.Ordinal).ToArray();
             contactCount.Text = T($"{devices.Length} 台设备 · 由服务器提供，仅供查看", $"{devices.Length} devices · Read-only list from the server");
             if (devices.Length == 0)
-                contacts.Items.Add(Card(EmptyState(Gull.Friends, T("黑名单为空", "The blacklist is empty"),
+                contacts.Items.Add(Card(EmptyState(Gull.Privacy, T("黑名单为空", "The blacklist is empty"),
                     T("服务器没有列出被封禁或撤销的设备。", "The server lists no banned or revoked devices."))));
             else PageItems(contacts, devices, BlockedDeviceCard);
             return;
@@ -100,9 +91,9 @@ public sealed partial class MainPage
                 return Task.CompletedTask;
             }, glyph: "\uE80F"), "FriendsRooms") : null;
             var empty = EmptyState(Gull.Friends, T("还没有核验过的好友", "No verified friends yet"),
-                call == null ? T("加入同一房间，在对方的卡片上点「发起核验」。", "Join the same room and select Verify on your friend's card.") :
-                    T("在房间里，点对方卡片上的「发起核验」。", "Select Verify on your friend's card in the room."), rooms);
-            contacts.Items.Add(Card(empty));
+                call == null ? T("同房时，点对方卡片右上角的 ⓘ，选择「发起核验」。", "Join the same room, open your friend's details with ⓘ, then select Verify.") :
+                    T("在房间里点对方卡片右上角的 ⓘ，选择「发起核验」。", "Open your friend's details with ⓘ in the room, then select Verify."), rooms);
+            contacts.Items.Add(new Border { Style = Design("ChirpPanel"), Child = empty });
             return;
         }
         PageItems(contacts, friends, f => FriendCard(f, expanded.Contains(f.Profile.Str("account"))));
@@ -213,13 +204,7 @@ public sealed partial class MainPage
         input.TextChanged += (_, _) => Update();
         input.IsEnabledChanged += (_, _) => Update();
         Update();
-        if (inRoom)
-        {
-            var badge = Identify(PlatformBadge(peer), "VerificationPlatform");
-            badge.VerticalAlignment = VerticalAlignment.Bottom;
-            badge.Margin = new Thickness(0, 0, 0, 3);
-            return Stack(WithActions(input, badge, 235), count);
-        }
+        if (inRoom) return Stack(input, count);
         return Line(count, trailing: fill);
     }
 

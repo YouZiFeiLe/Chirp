@@ -118,14 +118,14 @@ internal class CaptureHandoff {
         }
     }
 
-    suspend fun block(recording: Boolean, leaseMillis: Long) {
+    suspend fun blockUntilRead(leaseMillis: Long) {
         val drained = CompletableDeferred<Boolean>()
         val next = Boundary(System.nanoTime(), drain = drained)
         observer?.fence()
         boundary = next
-        // The read thread calls nativeDataIsRecorded synchronously. Its next callback proves all
-        // preceding reads reached WebRTC before we stop and drain the old sender's encoder queue.
-        val crossed = !recording || withTimeoutOrNull(leaseMillis) { drained.await() } == true
+        // An empty callback proves the WebRTC reader has started. On an existing
+        // stream the next callback also proves the preceding JNI delivery returned.
+        val crossed = withTimeoutOrNull(leaseMillis) { drained.await() } == true
         verify(crossed && boundary === next, "GROUP_LEASE_LOST")
     }
 

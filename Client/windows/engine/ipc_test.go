@@ -92,6 +92,9 @@ func TestInterruptReconnect(t *testing.T) {
 			if a.resume == nil {
 				t.Fatal("no continuity")
 			}
+			if state := a.state(); state["reconnecting"] != true || state["accounts"] != nil || state["sites"] != nil {
+				t.Fatal("unexpected sign-in choices during reconnect")
+			}
 			a.resume.next = 0
 			dialed := make(chan struct{}, 1)
 			release := make(chan struct{})
@@ -146,6 +149,9 @@ func TestInterruptReconnect(t *testing.T) {
 				state := reply["data"].(map[string]any)
 				if state["me"] != nil || state["reconnecting"] != nil || state["expired"] != nil || op == "lock" && state["site"] != nil {
 					t.Fatal("auth survived interruption")
+				}
+				if accounts, _ := state["accounts"].([]any); op == "stopReconnect" && len(accounts) != 1 {
+					t.Fatal("missing account after cancelling reconnect")
 				}
 			}
 		})

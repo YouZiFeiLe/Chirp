@@ -2,7 +2,7 @@ import SwiftUI
 
 extension View {
     /// Put the action next to its subject. Long labels can use the full width.
-    func adaptiveActionRow<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+    func adaptiveActionRow<Label: View>(stackedInset: CGFloat = 0, @ViewBuilder label: () -> Label) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 label().fixedSize()
@@ -11,7 +11,7 @@ extension View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 label().fixedSize(horizontal: false, vertical: true)
-                self
+                self.padding(.leading, stackedInset)
             }
         }
     }
@@ -73,8 +73,7 @@ extension View {
         modifier(ChirpInputStyle(focused: isFocused, invalid: invalid, focus: focus))
     }
 
-    func chirpInputOutline(radius: CGFloat, focused: Bool, invalid: Bool,
-                           hovered: Bool = false, showIdleBorder: Bool = true) -> some View {
+    func chirpInputOutline(radius: CGFloat, focused: Bool, invalid: Bool, hovered: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let outline = invalid ? ChirpTheme.danger.border : focused || hovered ? ChirpTheme.focusRing : ChirpTheme.border
         return overlay {
@@ -82,9 +81,7 @@ extension View {
                 shape.stroke(ChirpTheme.focusRing.opacity(0.17), lineWidth: 4)
                     .padding(-1).allowsHitTesting(false)
             }
-            if showIdleBorder || focused || invalid || hovered {
-                shape.strokeBorder(outline, lineWidth: focused ? 2 : 1).allowsHitTesting(false)
-            }
+            shape.strokeBorder(outline, lineWidth: focused ? 2 : 1).allowsHitTesting(false)
             if focused && invalid {
                 shape.stroke(ChirpTheme.focusRing, lineWidth: 2).padding(-3).allowsHitTesting(false)
             }
@@ -590,27 +587,20 @@ struct ChirpCategoryPicker<Selection: Hashable>: View {
 
 /// Translucent frosted badge worn inside dark coastal photography cards.
 struct ChirpCoverBadge: View {
-    let title: Text
-    var symbol: String? = nil
+    let title: LocalizedStringKey
+    let symbol: String
 
-    init(_ title: LocalizedStringKey, symbol: String? = nil) {
-        self.title = Text(title)
-        self.symbol = symbol
-    }
-
-    init(verbatim: String, symbol: String? = nil) {
-        self.title = Text(verbatim: verbatim)
+    init(_ title: LocalizedStringKey, symbol: String) {
+        self.title = title
         self.symbol = symbol
     }
 
     var body: some View {
         HStack(spacing: 5) {
-            if let symbol {
-                Image(systemName: symbol)
-                    .font(.caption2.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            title
+            Image(systemName: symbol)
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text(title)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
         }
@@ -625,19 +615,17 @@ struct ChirpCoverBadge: View {
 
 /// Circular Liquid Glass icon button shared across login, media, and overlays.
 struct ChirpGlassCircleStyle: ButtonStyle {
-    var side: CGFloat = 40
-    var tint: Color? = nil
-    var foreground: Color = ChirpTheme.ink
+    let side: CGFloat
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let highlight = enabled && (hovered || configuration.isPressed)
-        let activeTint = tint ?? (highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil)
+        let activeTint = highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil
         configuration.label
             .labelStyle(.iconOnly)
-            .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
+            .foregroundStyle(enabled ? ChirpTheme.ink : ChirpTheme.disabledForeground)
             .frame(width: side, height: side)
             .glassEffect(.regular.tint(activeTint), in: .circle)
             .overlay {
@@ -657,56 +645,22 @@ struct ChirpGlassCircleStyle: ButtonStyle {
 
 /// Liquid Glass capsule button for floating pills, pagination, and dock actions.
 struct ChirpGlassCapsuleStyle: ButtonStyle {
-    var tint: Color? = nil
-    var foreground: Color = ChirpTheme.ink
-    var horizontalPadding: CGFloat = 14
-    var minHeight: CGFloat = 38
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let highlight = enabled && (hovered || configuration.isPressed)
-        let activeTint = tint ?? (highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil)
+        let activeTint = highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil
         configuration.label
-            .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
-            .padding(.horizontal, horizontalPadding)
-            .frame(minHeight: minHeight)
+            .foregroundStyle(enabled ? ChirpTheme.ink : ChirpTheme.disabledForeground)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
             .glassEffect(.regular.tint(activeTint), in: .capsule)
             .overlay {
                 Capsule()
                     .strokeBorder(contrast == .increased ? ChirpTheme.border : ChirpTheme.separator.opacity(0.65),
                                   lineWidth: contrast == .increased ? 1 : 0.6)
-                    .allowsHitTesting(false)
-            }
-            #if os(macOS)
-            .contentShape([.interaction, .focusEffect], Capsule())
-            #else
-            .contentShape(Capsule())
-            #endif
-            .onHover { hovered = $0 }
-    }
-}
-
-/// Translucent frosted capsule action worn inside dark coastal hero cards.
-struct ChirpCoverButtonStyle: ButtonStyle {
-    var prominent = false
-    @Environment(\.isEnabled) private var enabled
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let fill: Color = prominent
-            ? (configuration.isPressed ? ChirpTheme.accentActive : hovered ? ChirpTheme.accentHover : ChirpTheme.accent)
-            : ChirpTheme.sea.opacity(configuration.isPressed ? 0.66 : hovered ? 0.56 : 0.46)
-        let ink: Color = prominent ? ChirpTheme.onAccent : .white
-        configuration.label
-            .foregroundStyle(ink.opacity(enabled ? 1 : 0.55))
-            .padding(.horizontal, 14)
-            .frame(minHeight: 38)
-            .background(fill, in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(.white.opacity(prominent ? 0.24 : 0.36), lineWidth: 0.75)
                     .allowsHitTesting(false)
             }
             #if os(macOS)

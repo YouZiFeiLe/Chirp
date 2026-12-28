@@ -255,7 +255,7 @@ import Testing
     func emptyFriendDirectoryStaysCentered(language: String, blocked: Bool) async throws {
         for width in [400.0, 864.0] {
             let size = CGSize(width: width, height: 420)
-            let empty = FriendsEmptyState(blacklist: blocked, inRoom: false) {}
+            let empty = FriendsEmptyState(blacklist: blocked, inRoom: false, browseRooms: {}, manageDevices: {})
                 .environment(\.locale, Locale(identifier: language))
                 .environment(\.colorScheme, .light)
                 .scrollIndicators(.hidden)
@@ -339,8 +339,8 @@ import Testing
     @Test(arguments: ["zh-Hans", "en"])
     func accountDeletionRequiresAcknowledgement(language: String) async throws {
         var submissions = 0
-        let view = MacAccountDeletionSheet(name: "Robin", server: "https://friends.example",
-                                           account: String(repeating: "cab3", count: 16)) {
+        let view = AccountDeletionSheet(name: "Robin", server: "https://friends.example",
+                                        account: String(repeating: "cab3", count: 16)) {
             submissions += 1
             throw ClientFailure(.lastAdministrator)
         }
@@ -1096,7 +1096,7 @@ import Testing
         let first = incoming("Hello"), next = incoming("Hello again")
         var readID: String?
         func transcript(_ messages: [ChatMessage], active: Bool) -> some View {
-            RoomChatTranscript(messages: messages, localIdentity: "me", markRead: { readID = $0 })
+            chatTranscriptForTesting(messages, markRead: { readID = $0 })
                 .frame(width: 360, height: 280).environment(\.appearsActive, active)
         }
         let host = NSHostingView(rootView: transcript([first], active: false))
@@ -1116,7 +1116,7 @@ import Testing
         let first = incoming("Hello"), next = incoming(String(repeating: "Another line\n", count: 60))
         var readID: String?
         func transcript(_ messages: [ChatMessage]) -> some View {
-            RoomChatTranscript(messages: messages, localIdentity: "me", markRead: { readID = $0 })
+            chatTranscriptForTesting(messages, markRead: { readID = $0 })
                 .frame(width: 360, height: 280).environment(\.appearsActive, true)
         }
         let host = NSHostingView(rootView: transcript([first]))
@@ -1140,7 +1140,7 @@ import Testing
     @Test(arguments: [0, 3])
     func latestActionPreservesTheReadingPositionUntilClicked(unread: Int) async throws {
         let messages = (1...15).map { incoming("Message \($0)") }
-        let host = NSHostingView(rootView: RoomChatTranscript(messages: messages, localIdentity: "me", unreadCount: unread))
+        let host = NSHostingView(rootView: chatTranscriptForTesting(messages, unreadCount: unread))
         let window = showWindow(host)
         defer { window.orderOut(nil) }
         let scroll = try #require(scrollView(in: host))
@@ -1167,7 +1167,7 @@ import Testing
 
     @Test func shrinkingChatFollowsTheEndOnlyWhenAlreadyThere() async throws {
         let message = incoming(String(repeating: "Long message\n", count: 50))
-        let host = NSHostingView(rootView: RoomChatTranscript(messages: [message], localIdentity: "me"))
+        let host = NSHostingView(rootView: chatTranscriptForTesting([message]))
         let window = showWindow(host, size: CGSize(width: 420, height: 460))
         defer { window.orderOut(nil) }
         let scroll = try #require(scrollView(in: host))
@@ -1187,7 +1187,7 @@ import Testing
     @Test func seeingOnlyTheStartOfALongMessageKeepsItUnread() async throws {
         let message = incoming(String(repeating: "Long message\n", count: 80))
         var readID: String?
-        let transcript = RoomChatTranscript(messages: [message], localIdentity: "me", markRead: { readID = $0 })
+        let transcript = chatTranscriptForTesting([message], markRead: { readID = $0 })
             .frame(width: 360, height: 280)
         let host = NSHostingView(rootView: transcript.environment(\.appearsActive, false))
         let window = showWindow(host)
@@ -1209,7 +1209,7 @@ import Testing
         #expect(readID == nil)
         #expect(document.visibleRect.maxY < document.bounds.maxY)
         let next = incoming("Still here?")
-        host.rootView = RoomChatTranscript(messages: [message, next], localIdentity: "me", markRead: { readID = $0 })
+        host.rootView = chatTranscriptForTesting([message, next], markRead: { readID = $0 })
             .frame(width: 360, height: 280).environment(\.appearsActive, true)
         try await Task.sleep(for: .milliseconds(150))
         #expect(document.visibleRect.minY == 0)

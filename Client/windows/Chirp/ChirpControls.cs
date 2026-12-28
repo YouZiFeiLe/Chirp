@@ -38,6 +38,14 @@ public sealed partial class MainPage
         AutomationProperties.SetHeadingLevel(result, size >= 26 ? AutomationHeadingLevel.Level1 : AutomationHeadingLevel.Level2);
         return result;
     }
+    private static TextBlock NameHeading(string value, double size)
+    {
+        var name = Heading(value, size);
+        name.MaxLines = 2;
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        ToolTipService.SetToolTip(name, value);
+        return name;
+    }
     private static TextBlock Mono(string value)
     {
         var text = Text(value, 13);
@@ -51,17 +59,6 @@ public sealed partial class MainPage
         var icon = new FontIcon { Glyph = glyph, FontSize = size };
         AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
         return icon;
-    }
-    private static Image DocumentIcon(bool backup)
-    {
-        var image = new Image
-        {
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(backup
-                ? "ms-appx:///Assets/ChirpKey.png" : "ms-appx:///Assets/ChirpLog.png")),
-            Width = 48, Height = 48, Stretch = Stretch.Uniform
-        };
-        AutomationProperties.SetAccessibilityView(image, AccessibilityView.Raw);
-        return image;
     }
     private static StackPanel Stack(params UIElement[] children)
     {
@@ -187,7 +184,7 @@ public sealed partial class MainPage
         {
             var width = layout.ActualWidth;
             var wide = width >= breakpoint * systemUI.TextScaleFactor;
-            toolbar.Spacing = page.ActualHeight < 470 ? 8 : 18;
+            toolbar.Spacing = page.ActualHeight < 470 ? 8 : 12;
             var move = (wide ? (Control)choices : tabs).FocusState == FocusState.Keyboard;
             choices.Visibility = Visible(!wide);
             tabs.Visibility = Visible(wide);
@@ -245,12 +242,12 @@ public sealed partial class MainPage
     {
         var layout = Stack(children);
         layout.Spacing = 18;
-        layout.MaxWidth = 1040;
-        layout.Padding = new Thickness(28, 24, 28, 36);
+        layout.MaxWidth = 1100;
+        layout.Padding = new Thickness(26, 22, 26, 36);
         layout.SizeChanged += (_, args) =>
         {
             var compact = args.NewSize.Width < 660;
-            layout.Padding = compact ? new Thickness(16, 14, 16, 24) : new Thickness(28, 24, 28, 36);
+            layout.Padding = compact ? new Thickness(16, 14, 16, 24) : new Thickness(26, 22, 26, 36);
             layout.Spacing = compact ? 14 : 18;
         };
         // Keep the extent equal to the viewport. A MaxWidth directly on a
@@ -372,6 +369,12 @@ public sealed partial class MainPage
         button.Style = Design("ChirpQuietButton");
         return button;
     }
+    private Button ConfirmButton(string label, Func<Task> action, string? glyph)
+    {
+        var button = ActionButton(label, action, glyph: glyph);
+        button.Style = Design("ChirpConfirmButton");
+        return button;
+    }
     private Button DestructiveButton(string label, Func<Task> action, string? glyph = null)
     {
         var button = ActionButton(label, action, glyph: glyph);
@@ -450,8 +453,9 @@ public sealed partial class MainPage
         {
             var width = args.NewSize.Width;
             double scale = systemUI.TextScaleFactor;
-            var inline = width >= 530 * scale;
-            titleColumn.Width = new GridLength(inline ? 144 * scale : 0);
+            var shortField = !centerContent && value.Length <= 16 && title.Length <= 16;
+            var inline = width >= (shortField ? 325 : 530) * scale;
+            titleColumn.Width = new GridLength(inline ? (shortField && !english ? 88 : 144) * scale : 0);
             Grid.SetColumnSpan(caption, inline ? 1 : 2);
             Grid.SetColumn(code, inline ? 1 : 0);
             Grid.SetColumnSpan(code, inline ? 1 : 3);
@@ -469,14 +473,13 @@ public sealed partial class MainPage
     }
     // The deadline stays in view while the user scrolls through identities
     // or fingerprints. Its changes shouldn't replace the accessible title.
-    private static void TimedTitle(ContentDialog dialog, string title, TextBlock time)
+    private static void TimedTitle(ActionDialog dialog, string title, TextBlock time, Coast scene)
     {
         var timer = Line(time, Glyph("\uE823", 14));
         timer.ColumnSpacing = 7;
         var caption = Stack(Heading(title, 20), timer);
         caption.Spacing = 4;
-        dialog.Title = caption;
-        AutomationProperties.SetName(dialog, title);
+        ShoreTitle(dialog, caption, title, scene);
     }
     private async Task<bool> Ask(string title, FrameworkElement panel, string action, bool preferCancel = false, bool danger = false)
     {
@@ -632,6 +635,11 @@ public sealed partial class MainPage
 public sealed partial class ActionPalette : DependencyObject
 {
     private static readonly Uri dangerColors = new("ms-appx:///Danger.xaml");
+    private static readonly Uri confirmColors = new("ms-appx:///Confirm.xaml");
+    public static readonly DependencyProperty IsAffirmativeProperty = DependencyProperty.RegisterAttached(
+        "IsAffirmative", typeof(bool), typeof(ActionPalette), new PropertyMetadata(false, OnChanged));
+    public static bool GetIsAffirmative(DependencyObject target) => (bool)target.GetValue(IsAffirmativeProperty);
+    public static void SetIsAffirmative(DependencyObject target, bool value) => target.SetValue(IsAffirmativeProperty, value);
     public static readonly DependencyProperty IsDestructiveProperty = DependencyProperty.RegisterAttached(
         "IsDestructive", typeof(bool), typeof(ActionPalette), new PropertyMetadata(false, OnChanged));
 
@@ -641,8 +649,9 @@ public sealed partial class ActionPalette : DependencyObject
     private static void OnChanged(DependencyObject target, DependencyPropertyChangedEventArgs args)
     {
         var local = ((FrameworkElement)target).Resources.MergedDictionaries;
-        if ((bool)args.NewValue) local.Add(new ResourceDictionary { Source = dangerColors });
-        else if (local.FirstOrDefault(d => d.Source == dangerColors) is { } colors) local.Remove(colors);
+        var source = args.Property == IsAffirmativeProperty ? confirmColors : dangerColors;
+        if ((bool)args.NewValue) local.Add(new ResourceDictionary { Source = source });
+        else if (local.FirstOrDefault(d => d.Source == source) is { } colors) local.Remove(colors);
     }
 }
 

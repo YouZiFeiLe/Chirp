@@ -65,11 +65,8 @@ private final class TestRoomAudioPlayer: RoomAudioPlaying {
     let player = TestRoomAudioPlayer(), playback = RoomAudioPlayback(makePlayer: { player })
     var releases = 0
     try await playback.start { { releases += 1 } }
-    try playback.ensurePlaying(otherAudioHasPriority: true)
+    try playback.ensurePlaying()
     #expect(player.isPlaying && player.starts == 1)
-    player.isPlaying = false
-    #expect(throws: ClientFailure(.audioTakenOver)) { try playback.ensurePlaying(otherAudioHasPriority: true) }
-    #expect(player.starts == 1)
     playback.suspend()
     try playback.ensurePlaying()
     #expect(!player.isPlaying && player.starts == 1 && releases == 0)

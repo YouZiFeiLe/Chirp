@@ -80,7 +80,8 @@ internal fun LicensesScreen(back: () -> Unit) {
     }
 
     SettingsPage(stringResource(R.string.open_source_licenses), back) {
-        SettingsCard(title = stringResource(R.string.license_components)) {
+        ItemHeading(stringResource(R.string.license_components), stringResource(R.string.licenses_caption), GullPose.License)
+        SettingsCard {
             val colors = MaterialTheme.colorScheme
             val highContrast = LocalChirpPalette.current.highContrast
             FlowRow(

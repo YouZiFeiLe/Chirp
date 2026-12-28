@@ -104,7 +104,7 @@ C19A01A2C73754583C2830DB = { isa = PBXBuildFile; fileRef = 1F436C729B325AFA7B2B0
 2AE817A59009509BE3FDAC6C = { isa = PBXBuildFile; fileRef = 417EA676226857001484AC8B; };
 5EF780AA7FF3C591A8874D21 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Shared/Views/LoginConfirmation.swift"; sourceTree = "<group>"; };
 3A4DB4F8E03D4C5CAF07BCF4 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Shared/Views/ApplicationProgress.swift"; sourceTree = "<group>"; };
-A7BFA031144AEF4D2F611F00 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Shared/Views/MacAccountDeletion.swift"; sourceTree = "<group>"; };
+A7BFA031144AEF4D2F611F00 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Shared/Views/AccountDeletion.swift"; sourceTree = "<group>"; };
 82FE8EF9BB2240EE8F16803C = { isa = PBXBuildFile; fileRef = 5EF780AA7FF3C591A8874D21; };
 1F3F5E0E586F4CB2A17D0E08 = { isa = PBXBuildFile; fileRef = 3A4DB4F8E03D4C5CAF07BCF4; };
 A7BFA031144AEF4D2F611F01 = { isa = PBXBuildFile; fileRef = A7BFA031144AEF4D2F611F00; };

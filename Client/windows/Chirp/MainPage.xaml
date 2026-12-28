@@ -111,22 +111,10 @@
             </Grid>
           </Grid>
         </Border>
-        <Grid x:Name="PagePanel" Grid.Column="1" Grid.ColumnSpan="2" RowDefinitions="Auto,Auto,*">
+        <Grid x:Name="PagePanel" Grid.Column="1" Grid.ColumnSpan="2" RowDefinitions="Auto,*">
           <Grid x:Name="InlineCallHost"/>
-          <ScrollViewer x:Name="NoticeList" Grid.Row="1" MaxHeight="168" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-            <StackPanel>
-              <InfoBar x:Name="Invitation" AutomationProperties.AutomationId="Invitation" AutomationProperties.LiveSetting="Assertive"
-                       IsOpen="False" IsClosable="True"/>
-              <InfoBar x:Name="Banner" AutomationProperties.AutomationId="Banner" IsOpen="False" IsClosable="True"/>
-              <InfoBar x:Name="VerificationNotice" AutomationProperties.AutomationId="VerificationNotice" IsOpen="False" IsClosable="False"/>
-              <InfoBar x:Name="LinkNotice" AutomationProperties.AutomationId="LinkNotice" IsOpen="False" IsClosable="True"/>
-              <InfoBar x:Name="ClockNotice" AutomationProperties.AutomationId="ClockNotice" IsOpen="False" IsClosable="False"/>
-              <InfoBar x:Name="ServiceNotice" AutomationProperties.AutomationId="ServiceNotice" IsOpen="False" IsClosable="False" Severity="Warning"/>
-              <InfoBar x:Name="EntryNotice" AutomationProperties.AutomationId="EntryNotice" IsOpen="False" IsClosable="False"/>
-            </StackPanel>
-          </ScrollViewer>
-          <ContentControl x:Name="Surface" Grid.Row="2" Visibility="Collapsed" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
-          <ScrollViewer Grid.Row="2" x:Name="WelcomeScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+          <ContentControl x:Name="Surface" Grid.Row="1" Visibility="Collapsed" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+          <ScrollViewer Grid.Row="1" x:Name="WelcomeScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
             <Grid>
               <StackPanel x:Name="WelcomeBody" VerticalAlignment="Center" MaxWidth="468" Spacing="26" Padding="24,26,24,32">
                 <ContentControl x:Name="SmallArt" HorizontalContentAlignment="Stretch" IsTabStop="False" Visibility="Collapsed"/>
@@ -153,11 +141,39 @@
               </StackPanel>
             </Grid>
           </ScrollViewer>
+          <!-- Share the content row. Even several notices must not move the form, room or chat. -->
+          <Border x:Name="NoticeCard" Grid.Row="1" Visibility="Collapsed" VerticalAlignment="Bottom"
+                  HorizontalAlignment="Center" MaxWidth="424" Margin="16" CornerRadius="12"
+                  Background="{ThemeResource ChirpSurfaceBrush}" BorderBrush="{ThemeResource ChirpRuleBrush}" BorderThickness="1">
+            <Border.Shadow><ThemeShadow/></Border.Shadow>
+            <ScrollViewer x:Name="NoticeList" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="Notices" Spacing="1" Background="{ThemeResource ChirpRuleBrush}">
+                <StackPanel.Resources>
+                  <Style TargetType="InfoBar">
+                    <Setter Property="CornerRadius" Value="0"/>
+                    <Setter Property="BorderThickness" Value="0"/>
+                  </Style>
+                </StackPanel.Resources>
+                <InfoBar x:Name="EntryNotice" AutomationProperties.AutomationId="EntryNotice" IsClosable="False"/>
+                <InfoBar x:Name="Banner" AutomationProperties.AutomationId="Banner"/>
+                <InfoBar x:Name="LinkNotice" AutomationProperties.AutomationId="LinkNotice"/>
+                <InfoBar x:Name="ClockNotice" AutomationProperties.AutomationId="ClockNotice"/>
+                <Button x:Name="ClockSummary" AutomationProperties.AutomationId="ClockSummary" Visibility="Collapsed"
+                        Style="{StaticResource ChirpQuietButton}" HorizontalAlignment="Stretch" Background="{ThemeResource ChirpSurfaceBrush}">
+                  <StackPanel Orientation="Horizontal" Spacing="7">
+                    <FontIcon Glyph="&#xE823;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
+                    <TextBlock x:Name="ClockLabel"/>
+                  </StackPanel>
+                </Button>
+                <InfoBar x:Name="ServiceNotice" AutomationProperties.AutomationId="ServiceNotice" Severity="Warning"/>
+              </StackPanel>
+            </ScrollViewer>
+          </Border>
         </Grid>
       </Grid>
     </NavigationView>
 
-    <ProgressBar x:Name="Working" Height="3" IsIndeterminate="True" Visibility="Collapsed" VerticalAlignment="Top"/>
+    <ProgressBar x:Name="Working" Height="3" IsIndeterminate="True" Visibility="Collapsed" VerticalAlignment="Bottom" IsHitTestVisible="False"/>
     </Grid>
     <Border x:Name="Shield" Background="{ThemeResource ChirpPaperBrush}" Visibility="Collapsed"
             AutomationProperties.AutomationId="PrivacyShield">

@@ -14,21 +14,45 @@ extension CallController {
 }
 
 struct RoomStageView: View {
+    let call: CallController
+    let title: String
+    let app: ApplicationSession
+    #if os(macOS)
+    var sidebarHidden = false
+
+    var body: some View {
+        RoomStagePage(call: call, title: title, app: app, sidebarHidden: sidebarHidden)
+    }
+    #else
+    @State var showingChat = false
+
+    var body: some View {
+        RoomStagePage(call: call, title: title, app: app, chatDestination: $showingChat)
+            .navigationDestination(isPresented: $showingChat) {
+                RoomStagePage(call: call, title: title, app: app, chatDestination: nil)
+            }
+    }
+    #endif
+}
+
+// Each page owns its focus and sheets. The draft and the call live across pushes and pops.
+private struct RoomStagePage: View {
     @ObservedObject var call: CallController
     let title: String
     let app: ApplicationSession
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
     @State private var waitingExpanded = false
-    @State private var showingChat = false
+    @State private var wideChat = true
     @State private var showingInfo = false
     @FocusState private var composing: Bool
     #if os(macOS)
     var sidebarHidden = false
-    @State private var wideChat = true
+    @State private var showingChat = false
     #else
-    @State private var audioSettings = false
+    // Only the voice page can push chat. A wide voice page can show it inline instead.
+    let chatDestination: Binding<Bool>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSize
     @Environment(\.openURL) private var openURL
     @Environment(\.phoneChatVisible) private var visible
@@ -70,15 +94,10 @@ struct RoomStageView: View {
             let layout = MacRoomLayout(width: geometry.size.width, accessible: typeSize.isAccessibilitySize)
             macStage(layout, height: geometry.size.height, chat: layout.wide ? $wideChat : $showingChat)
             #else
-            // In landscape the two columns give both the roster and transcript
-            // the full height. Let the editor use both columns above the keyboard.
-            let split = geometry.size.width >= (typeSize.isAccessibilitySize ? 920 : 640)
-            let wide = split && !(composing && verticalSize == .compact)
-            let chatVisible = split || showingChat
-            layout(geometry, wide: wide, chatVisible: chatVisible)
-                .environment(\.phoneChatVisible, visible && !audioSettings && !showingInfo && panel == nil && !chatCovered)
+            layout(geometry)
+                .environment(\.phoneChatVisible, visible && chatDestination?.wrappedValue != true
+                             && !showingInfo && panel == nil && !chatCovered)
                 .onPreferenceChange(PhoneChatCover.self) { chatCovered = $0 }
-                .onChange(of: composing) { if composing { showingChat = true } }
             #endif
         }
         .onChange(of: waitingSummary, initial: true) { _, summary in
@@ -88,12 +107,10 @@ struct RoomStageView: View {
         .background(ChirpTheme.canvas)
         #if os(iOS)
         .sensoryFeedback(.warning, trigger: call.security.level) { $0 == .verified && $1 == .limited }
-        .navigationTitle(Text(verbatim: title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .sheet(isPresented: $showingInfo) {
-            PhoneCallInfo(call: call, title: title, server: app.api?.site.authority,
-                          room: app.rooms.first { $0.id == call.chat.admission?.roomID })
+            PhoneRotationSheet(call: call)
         }
         #endif
         .sheet(item: $panel, onDismiss: afterDismiss) { detail in
@@ -103,9 +120,6 @@ struct RoomStageView: View {
             }
             .chirpSheet()
         }
-        #if os(iOS)
-        .sheet(isPresented: $audioSettings) { AudioPresetSettingsView(call: call).chirpSheet() }
-        #endif
     }
 
     #if os(macOS)
@@ -212,46 +226,80 @@ struct RoomStageView: View {
         }
     }
     #else
-    @ViewBuilder private func layout(_ geometry: GeometryProxy, wide: Bool, chatVisible: Bool) -> some View {
-        let short = geometry.size.height < 420
-        let tight = composing && chatVisible && !wide
-        HStack(spacing: 0) {
-            if wide {
+    private func layout(_ geometry: GeometryProxy) -> some View {
+        let size = geometry.size
+        let short = size.height < 420
+        let canSplit = size.width >= (typeSize.isAccessibilitySize ? 920 : 640)
+        let showChat = chatDestination == nil || (canSplit && wideChat)
+        // Keep the same editor mounted when a landscape keyboard takes over the voice pane.
+        let expandEditor = showChat && composing && verticalSize == .compact
+        let split = chatDestination != nil && showChat && !expandEditor
+        let tight = composing && !split
+        return HStack(spacing: 0) {
+            if let chatDestination, !expandEditor {
                 VStack(spacing: 0) {
-                    header(height: geometry.size.height)
-                    waiting(height: geometry.size.height)
+                    header(height: size.height)
+                    waiting(height: size.height)
                     roster
-                    controls(compact: false)
+                    controls(compact: short, chat: canSplit ? $wideChat : chatDestination)
                 }
-                Divider()
+                if split { Divider() }
             }
-            VStack(spacing: 0) {
-                if !wide {
-                    if !tight || call.showsConnectionWarning || call.error != nil || call.audioInterruption != nil || (!call.listening && !call.isMuted) {
-                        header(height: geometry.size.height)
+            if showChat {
+                VStack(spacing: 0) {
+                    if !split {
+                        if !tight || call.showsConnectionWarning || hasAdditionalNotice {
+                            header(height: size.height)
+                        }
+                        if !tight { waiting(height: size.height) }
                     }
-                    if !tight {
-                        waiting(height: geometry.size.height)
-                        picker
-                    }
+                    RoomChatPanel(call: call, showsTitle: split && !short, compact: tight, draftFocused: $composing)
                 }
-                if chatVisible {
-                    RoomChatPanel(call: call, showsTitle: wide && !short, compact: tight, draftFocused: $composing)
-                } else {
-                    roster
-                }
-                if !wide && !chatVisible { controls(compact: short) }
+                .frame(width: split ? min(500, size.width * 0.46) : size.width)
+                .frame(maxHeight: .infinity)
             }
-            .frame(width: wide ? min(500, geometry.size.width * 0.46) : geometry.size.width)
-            .frame(maxHeight: .infinity)
         }
+        .navigationTitle(Text(verbatim: title))
         .toolbar {
+            if !short && !composing {
+                ToolbarItem(placement: .principal) {
+                    if chatDestination == nil {
+                        HStack(spacing: 8) {
+                            RoomArtwork(roomID: call.chat.admission?.roomID ?? title, thumbnail: true)
+                                .frame(width: 32, height: 32)
+                                .clipShape(.rect(cornerRadius: 9))
+                            Text(verbatim: title)
+                                .font(.headline).lineLimit(1)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                    } else {
+                        VStack(spacing: 2) {
+                            Text(verbatim: title).font(.headline).lineLimit(1)
+                                .accessibilityAddTraits(.isHeader)
+                            if !call.showsConnectionWarning {
+                                HStack(spacing: 4) {
+                                    Image(systemName: call.isMuted ? "mic.slash.fill" : "mic.fill")
+                                        .imageScale(.small).accessibilityHidden(true)
+                                    MessageText(call.microphoneDescription).lineLimit(1)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(call.isMuted ? ChirpTheme.secondary : ChirpTheme.accent)
+                            }
+                        }
+                    }
+                }
+            }
             if composing {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: openSecurity) {
-                        MessageLabel(resuming ? "继续核验" : invited ? "查看邀请" : call.security.title,
-                                     systemImage: invited ? "envelope.fill" : call.security.symbol)
-                            .foregroundStyle(invited ? ChirpTheme.warning.foreground : call.security.tone.foreground)
+                        if resuming || invited {
+                            Text(resuming ? "继续核验" : "查看邀请")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(invited ? ChirpTheme.warning.foreground : ChirpTheme.link)
+                        } else {
+                            MessageLabel(call.security.title, systemImage: call.security.symbol)
+                                .foregroundStyle(call.security.tone.foreground)
+                        }
                     }
                     .accessibilityIdentifier("chat-security")
                 }
@@ -261,7 +309,7 @@ struct RoomStageView: View {
                     Button { showingInfo = true } label: {
                         MiniRotationRing(call: call, size: 22)
                     }
-                    .accessibilityLabel("房间详情")
+                    .accessibilityLabel("加密与换钥详情")
                     .accessibilityIdentifier("room-info")
                 }
             }
@@ -280,46 +328,7 @@ struct RoomStageView: View {
                     .accessibilityIdentifier("chat-waiting")
                 }
             }
-            // Keep a way to mute a live microphone while the chat occupies
-            // the screen, including when the keyboard is hidden.
-            if !wide && chatVisible && (composing || call.wantsMicrophone) {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if call.isMuted {
-                        Image(systemName: "mic.slash.fill")
-                            .foregroundStyle(ChirpTheme.secondary)
-                            .accessibilityLabel("麦克风已静音")
-                    } else {
-                        CallMuteButton(call: call)
-                            .accessibilityIdentifier("room-microphone")
-                    }
-                }
-            }
         }
-    }
-
-    private var picker: some View {
-        // Both destinations and the unread count stay visible at large sizes.
-        segmentedPicker
-            .controlSize(.large)
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-            .accessibilityShowsLargeContentViewer()
-            .padding(.horizontal, 16)
-            .padding(.top, 8).padding(.bottom, 2)
-    }
-
-    private var segmentedPicker: some View {
-        Picker("房间内容", selection: $showingChat) {
-            Text("成员 · \(call.members.count)").tag(false)
-            if call.chat.unreadCount > 0 {
-                Text("聊天 · \(call.chat.unreadCount)").tag(true)
-                    .messageAccessibilityLabel("\(call.chat.unreadCount) 条新消息")
-            } else {
-                Text("聊天").tag(true)
-            }
-        }
-        .pickerStyle(.segmented)
-        .tint(ChirpTheme.accent)
-        .accessibilityIdentifier("room-content-picker")
     }
     #endif
 
@@ -329,7 +338,12 @@ struct RoomStageView: View {
             heading.fixedSize(horizontal: false, vertical: true)
             ScrollView { heading }
         }
+        #if os(iOS)
+        .frame(maxHeight: height * (chatDestination != nil && hasAdditionalNotice ? 0.46 : 0.36),
+               alignment: .top)
+        #else
         .frame(maxHeight: height * 0.36, alignment: .top)
+        #endif
         .fixedSize(horizontal: false, vertical: true)
         #if os(macOS)
         .background(ChirpTheme.surface)
@@ -341,17 +355,22 @@ struct RoomStageView: View {
     private var heading: some View {
         VStack(alignment: .leading, spacing: 8) {
             #if os(iOS)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) { connectionStatus }.fixedSize(horizontal: true, vertical: false)
-                VStack(spacing: 5) { connectionStatus }
+            if chatDestination != nil, verticalSize != .compact {
+                phoneStatus
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { connectionStatus }.fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: 5) { connectionStatus }
+                }
+                .font(.footnote.weight(.semibold))
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .frame(maxWidth: .infinity)
+                securityBar.clipShape(.rect(cornerRadius: 14))
             }
-            .font(.footnote.weight(.semibold))
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-            .frame(maxWidth: .infinity)
             #else
             MacSessionNotices(app: app)
+            securityBar
             #endif
-            RoomSecurityBar(security: call.security, invitation: invited, resume: resuming, open: openSecurity)
             callNotices
                 #if os(macOS)
                 .padding(.horizontal, 20)
@@ -366,6 +385,10 @@ struct RoomStageView: View {
         #endif
     }
 
+    private var securityBar: some View {
+        RoomSecurityBar(security: call.security, invitation: invited, resume: resuming, open: openSecurity)
+    }
+
     @ViewBuilder private var callNotices: some View {
         if !call.isMuted && call.showsConnectionWarning {
             Label("麦克风开关保持开启，语音恢复后才会发送。现在可以静音。", systemImage: "mic.fill")
@@ -375,8 +398,19 @@ struct RoomStageView: View {
                 .padding(8).chirpNotice(ChirpTheme.warning)
         }
         if let interruption = call.audioInterruption {
+            #if os(iOS)
+            let detail: LocalizedMessage = call.canResumeAudio && call.isMuted
+                ? "音频已中断。恢复后麦克风仍将保持静音。" : interruption.status
+            MessageLabel(detail, systemImage: "pause.circle.fill")
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .chirpNotice(ChirpTheme.warning, radius: 14)
+            #else
             MessageLabel(interruption.status, systemImage: "pause.circle")
                 .padding(8).chirpNotice(ChirpTheme.warning)
+            #endif
             if call.canResumeAudio {
                 Button("恢复音频", action: call.resumeAudio).chirpPrimaryAction().controlSize(.large)
             }
@@ -388,20 +422,21 @@ struct RoomStageView: View {
                 Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 } label: {
-                    Label("打开系统设置", systemImage: "gear").roomActionTarget()
+                    Label("打开系统设置", systemImage: "gear")
                 }
+                .phoneAction(.secondary, expand: true)
                 .accessibilityIdentifier("room-microphone-settings")
             }
             #endif
         }
     }
 
-    #if os(macOS)
     private var hasAdditionalNotice: Bool {
         (!call.isMuted && (call.showsConnectionWarning || !call.listening)) ||
             call.audioInterruption != nil || call.error != nil
     }
 
+    #if os(macOS)
     private func macBanner(width: CGFloat, height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(verbatim: title)
@@ -410,8 +445,8 @@ struct RoomStageView: View {
                 .help(Text(verbatim: title))
                 .accessibilityAddTraits(.isHeader)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) { macBannerStatus }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 5) { macBannerStatus }
+                HStack(spacing: 16) { bannerStatus }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 5) { bannerStatus }
             }
             .font(.callout.weight(.medium))
         }
@@ -420,12 +455,12 @@ struct RoomStageView: View {
         .padding(.top, sidebarHidden ? 40 : 0)
         .frame(maxWidth: width * 0.65, alignment: .leading)
         .frame(maxWidth: .infinity, minHeight: min(142, max(98, height * 0.17)), alignment: .leading)
-        .background { MacRoomCover(roomID: call.chat.admission?.roomID ?? title) }
+        .background { RoomCallCover(roomID: call.chat.admission?.roomID ?? title) }
         .contentShape(.rect)
         .gesture(WindowDragGesture())
     }
 
-    @ViewBuilder private var macBannerStatus: some View {
+    @ViewBuilder private var bannerStatus: some View {
         MessageLabel(call.status, systemImage: call.isConnected ? "lock.shield.fill" : "lock.rotation")
         if !call.showsConnectionWarning {
             MessageLabel(call.microphoneDescription, systemImage: call.isMuted ? "mic.slash.fill" : "mic.fill")
@@ -459,6 +494,54 @@ struct RoomStageView: View {
         }
     }
 
+    #if os(iOS)
+    /// Show transport and peer verification separately, even when both are ready.
+    private var phoneStatus: some View {
+        let security = call.security
+        return Button(action: openSecurity) {
+            PhoneCoastalHeading(scene: CoastScene(roomID: call.chat.admission?.roomID ?? title)) {
+                HStack(spacing: 12) {
+                    Image(systemName: security.symbol)
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundStyle(security.tone.foreground)
+                        .frame(width: 44, height: 44)
+                        .background(ChirpTheme.surface, in: .circle)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        MessageText(!call.requests.isEmpty && security.level == .verified
+                                    ? "房内成员均已核验" : security.title)
+                            .font(.system(.headline, design: .rounded, weight: .bold))
+                            .foregroundStyle(security.tone.foreground)
+                        MessageLabel(call.status, systemImage: call.encryptedHere ? "lock.fill" : "lock.rotation")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(ChirpTheme.secondary)
+                            .contentTransition(.opacity)
+                        if resuming || invited {
+                            MessageLabel(resuming ? "继续核验" : "查看邀请", systemImage: "envelope.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ChirpTheme.invitationInk)
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(ChirpTheme.invitationFill, in: .capsule)
+                        }
+                    }
+                    .multilineTextAlignment(.leading)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(ChirpTheme.ink)
+                    .frame(width: 28, height: 28)
+                    .background(ChirpTheme.surface.opacity(0.92), in: .circle)
+                    .padding(.trailing, 14).accessibilityHidden(true)
+            }
+            .contentShape(.rect(cornerRadius: 20))
+        }
+        .buttonStyle(ChirpInteractiveCardStyle(radius: 20))
+        .messageAccessibilityHint(resuming ? "继续核验" : invited ? "查看邀请" : "查看安全状态")
+        .accessibilityIdentifier("room-security")
+    }
+
     @ViewBuilder private var connectionStatus: some View {
         ZStack(alignment: .leading) {
             if call.isSwitchingKeys {
@@ -469,13 +552,13 @@ struct RoomStageView: View {
                 .contentTransition(.opacity)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: call.isSwitchingKeys)
-        if !call.showsConnectionWarning {
+        if !call.showsConnectionWarning && (chatDestination == nil || verticalSize == .compact || composing) {
             MessageLabel(call.microphoneDescription, systemImage: call.isMuted ? "mic.slash.fill" : "mic.fill")
                 .foregroundStyle(call.isMuted ? ChirpTheme.secondary : ChirpTheme.accent)
         }
     }
 
-    #if os(macOS)
+    #else
     private var columns: [GridItem] {
         if typeSize.isAccessibilitySize { return [GridItem(.flexible())] }
         return [GridItem(.adaptive(minimum: 156, maximum: 250), spacing: 12)]
@@ -503,16 +586,30 @@ struct RoomStageView: View {
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 20).padding(.vertical, 12)
             #else
-            PhoneGridLayout(columns: .adaptive(minimum: 152, limit: typeSize >= .xxLarge ? 1 : 3), spacing: 12) {
-                ForEach(call.members) { member in participant(member, duplicateName: isDuplicate(member, in: duplicates)) }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("房间成员").font(.system(.headline, design: .rounded, weight: .bold))
+                    Text(verbatim: call.members.count.formatted())
+                        .font(.subheadline.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(ChirpTheme.secondary)
+                        .padding(.horizontal, 8).frame(minHeight: 23)
+                        .background(ChirpTheme.surfaceSubtle, in: .capsule)
+                }
+                .foregroundStyle(ChirpTheme.ink)
+                .padding(.leading, 2)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                PhoneGridLayout(columns: .adaptive(minimum: 152, limit: typeSize >= .xxLarge ? 1 : 3), spacing: 12) {
+                    ForEach(call.members) { member in participant(member, duplicateName: isDuplicate(member, in: duplicates)) }
+                }
             }
-            .padding(.horizontal, 16).padding(.vertical, 14)
+            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 14)
             #endif
         }
         #if os(macOS)
         .defaultScrollAnchor(.center, for: .alignment)
-        #endif
         .accessibilityLabel("成员 · \(call.members.count)")
+        #endif
         .overlay {
             if call.members.isEmpty { ProgressView("正在同步房间成员") }
         }
@@ -530,7 +627,7 @@ struct RoomStageView: View {
         #if os(iOS)
         PhoneParticipantTile(identity: member.identity, speaking: speaking, audio: member.audio,
                              audioDelayed: delayed, platform: member.platform, volume: volume,
-                             duplicateName: duplicateName) {
+                             duplicateName: duplicateName, compact: call.members.count > 4 || verticalSize == .compact) {
             panel = .member(member.id)
         }
         #else
@@ -543,11 +640,10 @@ struct RoomStageView: View {
     }
 
     #if os(iOS)
-    private func controls(compact: Bool) -> some View {
-        RoomCallControls(call: call, audio: call.audio, attachments: call.attachments, compact: compact) { audioSettings = true }
-            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
+    private func controls(compact: Bool, chat: Binding<Bool>) -> some View {
+        RoomCallControls(call: call, audio: call.audio, attachments: call.attachments, compact: compact, chat: chat)
+            .padding(.horizontal, 16).padding(.vertical, compact ? 4 : 8)
             .frame(maxWidth: .infinity)
-            .background(ChirpTheme.canvas)
     }
     #endif
 }
@@ -703,26 +799,26 @@ private struct RoomCallControls: View {
     @ObservedObject var audio: CallAudioController
     @ObservedObject var attachments: RoomAttachmentController
     let compact: Bool
-    #if os(macOS)
     @Binding var chat: Bool
     @Environment(\.colorSchemeContrast) private var contrast
-    #else
-    let settings: () -> Void
-    #endif
     @State private var confirmLeave = false
 
     var body: some View {
         #if os(iOS)
-        GlassEffectContainer(spacing: 10) {
-            PhoneGridLayout(columns: .singleRow, spacing: 8) {
-                microphoneButton
-                outputButton
-                settingsButton
-                leaveButton
-            }
+        PhoneGridLayout(columns: .singleRow, spacing: 6) {
+            microphoneButton
+            outputButton
+            chatButton
+            leaveButton
         }
-        .buttonStyle(CallDockGlassStyle(shape: controlShape))
-        .frame(maxWidth: 440)
+        .padding(6)
+        .background {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(ChirpTheme.raised)
+                .strokeBorder(contrast == .increased ? ChirpTheme.border : ChirpTheme.separator,
+                              lineWidth: contrast == .increased ? 1 : 0.5)
+                .shadow(color: ChirpTheme.shadow, radius: 8, y: 3)
+        }
         .preference(key: PhoneChatCover.self, value: confirmLeave)
         #else
         VStack(spacing: 8) {
@@ -790,6 +886,30 @@ private struct RoomCallControls: View {
         .messageHelp(title)
         .accessibilityIdentifier("toggle-room-chat")
     }
+    #else
+    private var chatButton: some View {
+        let unreadCount = call.chat.unreadCount
+        let title: LocalizedMessage = chat ? "收起聊天" : "聊天"
+        return Button { chat.toggle() } label: {
+            control(title, symbol: chat ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                .overlay(alignment: .topTrailing) {
+                    if unreadCount > 0 && !chat {
+                        Text(unreadCount, format: .number)
+                            .font(.caption2.bold().monospacedDigit())
+                            .dynamicTypeSize(...DynamicTypeSize.large)
+                            .foregroundStyle(ChirpTheme.onAccent)
+                            .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                            .background(ChirpTheme.accent, in: .capsule)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(chat ? ChirpTheme.accent : ChirpTheme.ink)
+        .messageAccessibilityLabel(title)
+        .accessibilityValue(unreadCount > 0 ? Text("\(unreadCount) 条新消息") : Text(""))
+        .accessibilityIdentifier("room-chat")
+    }
     #endif
 
     private var microphoneButton: some View {
@@ -800,19 +920,17 @@ private struct RoomCallControls: View {
         } label: {
             let caption: LocalizedMessage = call.openingOnEntry ? "取消开麦" : (call.isMuted ? "开麦" : "静音")
             #if os(macOS)
-            let shortTitle: LocalizedMessage? = call.openingOnEntry ? "取消" : nil
+            let symbol = call.wantsMicrophone ? "mic.slash.fill" : "mic.fill"
             #else
-            let shortTitle: LocalizedMessage? = nil
+            let symbol = call.wantsMicrophone ? "mic.fill" : "mic.slash.fill"
             #endif
-            control(caption, symbol: !call.wantsMicrophone ? "mic.fill" : "mic.slash.fill",
-                    busy: call.isChangingMicrophone, shortTitle: shortTitle)
+            control(caption, symbol: symbol, busy: call.isChangingMicrophone,
+                    shortTitle: call.openingOnEntry ? "取消" : nil)
         }
         #if os(macOS)
         .buttonStyle(MacCallActionStyle(foreground: call.wantsMicrophone ? ChirpTheme.accent : ChirpTheme.ink))
         #else
-        .buttonStyle(CallDockGlassStyle(shape: controlShape,
-                                        tint: call.isMuted ? nil : ChirpTheme.accent,
-                                        foreground: call.isMuted ? ChirpTheme.ink : ChirpTheme.onAccent))
+        .buttonStyle(ChirpButtonStyle(shape: controlShape, tone: call.wantsMicrophone ? .primary : .neutral))
         #endif
         .disabled(!call.canToggleMicrophone)
         .messageAccessibilityLabel(call.openingOnEntry ? "取消开麦" : (call.isMuted ? "开启麦克风" : "关闭麦克风"))
@@ -834,9 +952,7 @@ private struct RoomCallControls: View {
         #if os(macOS)
         .buttonStyle(MacCallActionStyle(foreground: ChirpTheme.danger.foreground))
         #else
-        .buttonStyle(CallDockGlassStyle(shape: controlShape,
-                                        tint: ChirpTheme.danger.background.opacity(0.92),
-                                        foreground: ChirpTheme.danger.foreground))
+        .buttonStyle(ChirpButtonStyle(shape: controlShape, tone: .quietDanger))
         #endif
         .accessibilityLabel("离开房间")
         .messageHelp("离开房间")
@@ -845,44 +961,44 @@ private struct RoomCallControls: View {
             Button("离开房间", role: .destructive) { call.leave() }
             Button("取消", role: .cancel) {}
         } message: {
+            #if os(iOS)
+            Text("离开会停止传输，清空本机的聊天记录、草稿和附件缓存。\n已另存的文件会保留。")
+            #else
             Text("离开会清空本机的聊天记录、草稿和附件缓存，并停止传输。已另存的文件会保留。")
+            #endif
         }
     }
 
     #if os(iOS)
+    private var controlShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+    }
+
     private var outputButton: some View {
-        let next = audio.devices.alternateBuiltInOutput
-        let action: LocalizedMessage = switch next {
-        case .speaker: "切到扬声器"
-        case .receiver: "切到听筒"
-        default: "输出设备"
+        Group {
+            if let next = audio.devices.alternateBuiltInOutput {
+                let action: LocalizedMessage = next == .speaker ? "切到扬声器" : "切到听筒"
+                Button {
+                    Task { await call.switchOutput(to: next) }
+                } label: {
+                    control(action, symbol: next == .speaker ? "speaker.wave.2.fill" : "iphone",
+                            busy: audio.isChangingDevice, shortTitle: next == .speaker ? "扬声器" : "听筒")
+                }
+                .buttonStyle(.plain)
+                .messageAccessibilityLabel(action)
+            } else {
+                // Give the native picker the whole dock target, using the same
+                // icon size and caption as the other controls.
+                control("输出设备", symbol: "airplayaudio", shortTitle: "输出")
+                    .accessibilityHidden(true)
+                    .overlay { CallAudioRoutePicker(showsSystemIcon: false).accessibilityLabel("输出设备") }
+            }
         }
-        let symbol = next == .speaker ? "speaker.wave.2.fill" : next == .receiver ? "iphone" : "airplayaudio"
-        return Button {
-            if let next { Task { await call.switchOutput(to: next) } }
-            else { settings() }
-        } label: {
-            control(action, symbol: symbol, busy: audio.isChangingDevice, shortTitle: next == nil ? "输出" : nil)
-        }
+        .foregroundStyle(ChirpTheme.ink)
         .disabled(!audio.isAvailable || audio.hasPendingWork || call.isChangingAudioPreset || call.isChangingMicrophone)
-        .messageAccessibilityLabel(action)
         .messageAccessibilityValue(audio.devices.outputTitle)
         .accessibilityIdentifier("room-audio-output")
-        .contextMenu { Button("输出设备", action: settings) }
         .task { await audio.refresh() }
-    }
-
-    private var controlShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-    }
-
-    private var settingsButton: some View {
-        Button(action: settings) {
-            control("音频设置", symbol: "slider.horizontal.3", shortTitle: "声音")
-        }
-        .accessibilityLabel("音频设置")
-        .accessibilityIdentifier("room-audio-settings")
-        .messageHelp("音频设置")
     }
     #endif
 
@@ -903,20 +1019,20 @@ private struct RoomCallControls: View {
         .padding(.horizontal, compact ? 0 : 9)
         .frame(maxWidth: .infinity, minHeight: 44)
         #else
-        let layout = compact ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 5))
-        return layout {
+        VStack(spacing: compact ? 1 : 3) {
             Group {
                 if busy { ProgressView().controlSize(.small) }
                 else { Image(systemName: symbol) }
             }
-            .font(.title3.weight(.semibold))
-            .frame(height: 26)
-            MessageText(shortTitle ?? caption).font(.footnote.weight(.semibold))
-                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            .font(.body.weight(.medium))
+            .frame(height: compact ? 20 : 22)
+            MessageText(shortTitle ?? caption)
+                .font(.caption.weight(.medium))
+                .lineLimit(1).minimumScaleFactor(0.85)
         }
-        .padding(.horizontal, 4).padding(.vertical, compact ? 4 : 9)
-        .frame(maxWidth: .infinity, minHeight: compact ? 46 : 66, maxHeight: .infinity)
-        .contentShape(.rect)
+        .padding(4)
+        .frame(maxWidth: .infinity, minHeight: compact ? 44 : 52, maxHeight: .infinity)
+        .contentShape(controlShape)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .accessibilityShowsLargeContentViewer { MessageLabel(caption, systemImage: symbol) }
         #endif
@@ -936,30 +1052,6 @@ private struct MacCallActionStyle: ButtonStyle {
             .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
             .background { shape.fill(foreground.opacity(enabled ? opacity : 0)).padding(3) }
             .contentShape([.interaction, .focusEffect], shape)
-            .onHover { hovered = $0 }
-    }
-}
-#else
-private struct CallDockGlassStyle<S: InsettableShape>: ButtonStyle {
-    let shape: S
-    var tint: Color? = nil
-    var foreground: Color = ChirpTheme.ink
-    @Environment(\.isEnabled) private var enabled
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let highlight = enabled && (hovered || configuration.isPressed)
-        let activeTint = tint ?? (highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil)
-        configuration.label
-            .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
-            .glassEffect(.regular.tint(activeTint), in: shape)
-            .overlay {
-                shape.strokeBorder(contrast == .increased ? ChirpTheme.border : ChirpTheme.separator.opacity(0.55),
-                                   lineWidth: contrast == .increased ? 1 : 0.6)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(shape)
             .onHover { hovered = $0 }
     }
 }

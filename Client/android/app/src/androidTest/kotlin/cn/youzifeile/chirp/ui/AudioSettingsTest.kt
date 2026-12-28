@@ -187,7 +187,7 @@ class AudioSettingsTest {
         }
         compose.onNodeWithText(label(R.string.audio_output)).performClick()
         compose.onAllNodes(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo))
-            .assertCountEquals(1)
+            .assertCountEquals(if (audio.activation) 1 else 0)
         for (id in listOf(R.string.membership_sounds, R.string.audio_presets, R.string.preset_echo)) {
             compose.onNodeWithText(label(id)).performScrollTo().assertIsDisplayed()
         }

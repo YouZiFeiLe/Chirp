@@ -34,6 +34,23 @@ struct MemberAudioIndicators: View {
     }
 }
 
+#if os(iOS)
+struct PhoneMemberAudioStatus: View {
+    let audio: RoomAudioStatus?
+
+    var body: some View {
+        if let audio {
+            MemberAudioIndicators(audio: audio)
+        } else {
+            Label("音频状态未知", systemImage: "questionmark.circle")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+#endif
+
 struct MemberAudioDelay: View {
     var body: some View {
         Label("语音未就绪", systemImage: "speaker.badge.exclamationmark")
@@ -92,7 +109,8 @@ struct MemberVolumeControls: View {
             slider
             #else
             HStack {
-                Text("本机收听音量").font(.headline)
+                Label("本机收听音量", systemImage: "headphones")
+                    .font(.headline).labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
                 Spacer()
                 Text(volume.gain, format: .percent)
                     .font(.title3.weight(.semibold)).monospacedDigit()
@@ -131,7 +149,7 @@ struct MemberVolumeControls: View {
             MessageLabel(volume.isMuted ? "恢复声音（\(percent)）" : "静音此成员",
                          systemImage: volume.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill")
         }
-        .phoneAction(expand: true)
+        .phoneAction(.violet, expand: true)
         .accessibilityIdentifier("member-local-mute")
         if volume.lastAudiblePercent != 100 {
             Button("恢复 100%") { setVolume(100) }
@@ -192,7 +210,21 @@ struct MemberPlaybackPanel: View {
                     Label("本机语音接收", systemImage: "waveform")
                         .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
                     #else
-                    Text("本机语音接收")
+                    HStack(spacing: 8) {
+                        Label("本机语音接收", systemImage: "waveform")
+                            .labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
+                        Spacer(minLength: 0)
+                        let tracks = call.receivedTracks(for: entryID)
+                        if tracks.isEmpty {
+                            #if os(iOS)
+                            Text("暂无接收数据").font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                            #else
+                            Text("暂无观测").font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                            #endif
+                        } else if tracks.count == 1, let track = tracks.first {
+                            MessageText(track.quality.title).font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                        }
+                    }
                     #endif
                 }
                 #if os(macOS)
@@ -202,7 +234,7 @@ struct MemberPlaybackPanel: View {
                 #endif
             }
             #if os(iOS)
-            .padding(16).phonePanel()
+            .padding(.vertical, 6)
             #endif
         }
     }
@@ -241,32 +273,6 @@ private struct MemberTrackDetails: View {
     }
 }
 
-#if os(iOS)
-struct CallMuteButton: View {
-    @ObservedObject var call: CallController
-
-    var body: some View {
-        if call.wantsMicrophone {
-            Button(action: call.muteIfNeeded) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "mic.slash.fill")
-                        Text(call.openingOnEntry ? "取消开麦" : "静音").font(.subheadline.weight(.semibold))
-                    }.fixedSize()
-                    Image(systemName: "mic.slash.fill")
-                }
-                .dynamicTypeSize(...DynamicTypeSize.xLarge)
-                .foregroundStyle(ChirpTheme.accent)
-                .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-            }
-            .disabled(!call.canToggleMicrophone)
-            .messageHelp(call.openingOnEntry ? "取消开麦" : "关闭麦克风")
-            .messageAccessibilityLabel(call.openingOnEntry ? "取消开麦" : "关闭麦克风")
-        }
-    }
-}
-#endif
-
 private extension RoomIdentity {
     /// The fingerprint is already printed beside or below this title. Never
     /// present an old private label as the name of an unverified device.
@@ -289,7 +295,6 @@ private extension RoomIdentity {
 struct RoomIdentityLabel: View {
     let identity: RoomIdentity
     var alignment: HorizontalAlignment = .leading
-    var inlineFingerprint = false
     @State private var showFingerprint = false
 
     var body: some View {
@@ -309,15 +314,9 @@ struct RoomIdentityLabel: View {
         case .friend, .guest:
             let fingerprint = identity.fingerprint ?? Data()
             Button { showFingerprint = true } label: {
-                ViewThatFits(in: .horizontal) {
-                    if inlineFingerprint {
-                        HStack(spacing: 8) { identityDetails(fingerprint) }
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    VStack(alignment: alignment, spacing: 4) { identityDetails(fingerprint) }
-                }
+                VStack(alignment: alignment, spacing: 4) { identityDetails(fingerprint) }
                 #if os(macOS)
-                .frame(minHeight: inlineFingerprint ? 26 : 30)
+                .frame(minHeight: 30)
                 #else
                 .frame(minHeight: 44)
                 #endif
@@ -369,6 +368,9 @@ struct RoomIdentityLabel: View {
                 .fixedSize(horizontal: false, vertical: true)
             #endif
             Image(systemName: "info.circle")
+                #if os(iOS)
+                .foregroundStyle(ChirpTheme.link)
+                #endif
         }
         #if os(iOS)
         .font(.footnote.monospaced())
@@ -470,8 +472,8 @@ private extension View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             HStack(spacing: 12) {
-                                IdentityAvatar(identity: identity, size: 48)
-                                identity.peerTitle().font(.title3.bold())
+                                IdentityAvatar(identity: identity, size: 50, showVerifiedBadge: true)
+                                identity.peerTitle().font(.system(.title3, design: .rounded, weight: .bold))
                             }
                             PhoneReferenceValue(title: "完整指纹", value: fingerprint.hexString)
                                 .padding(16).phonePanel()
@@ -481,14 +483,13 @@ private extension View {
                     .background(ChirpTheme.canvas).privacySensitive()
                     .navigationTitle("设备信息").navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        ToolbarItem(placement: .topBarLeading) { PhoneSheetMute() }
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { isPresented.wrappedValue = false }
                         }
                     }
                 }
                 .chirpSheet()
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.height(370), .large])
                 .presentationDragIndicator(.visible)
             }
     }
@@ -502,11 +503,11 @@ struct PhoneParticipantTile: View {
     var platform = ""
     var volume: MemberVolume?
     var duplicateName = false
-    var details: (() -> Void)?
+    var compact = false
+    let details: () -> Void
     @Environment(ApplicationSession.self) private var app: ApplicationSession?
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showFingerprint = false
 
     private var resolvedPlatform: String {
         if !platform.isEmpty { return platform }
@@ -515,9 +516,7 @@ struct PhoneParticipantTile: View {
 
     var body: some View {
         if let fingerprint = identity.fingerprint {
-            Button {
-                if let details { details() } else { showFingerprint = true }
-            } label: {
+            Button(action: details) {
                 tile(showsInfo: true) {
                     identity.peerTitle(alignment: .center).font(.system(.headline, design: .rounded))
                     if duplicateName || identity.label == nil {
@@ -534,7 +533,6 @@ struct PhoneParticipantTile: View {
             .buttonStyle(ChirpInteractiveCardStyle(radius: 20))
             .accessibilityValue(speaking ? Text("正在说话") : Text(verbatim: ""))
             .messageAccessibilityHint("查看成员详情、调整音量或发起核验")
-            .phoneFingerprint(isPresented: $showFingerprint, identity: identity, fingerprint: fingerprint)
         } else {
             tile(showsInfo: false) {
                 if identity == .own {
@@ -555,11 +553,11 @@ struct PhoneParticipantTile: View {
     }
 
     private func tile(showsInfo: Bool, @ViewBuilder details: () -> some View) -> some View {
-        VStack(spacing: 10) {
-            IdentityAvatar(identity: identity, size: 60, isSpeaking: speaking, showVerifiedBadge: true)
+        VStack(spacing: compact ? 5 : 10) {
+            IdentityAvatar(identity: identity, size: compact ? 44 : 76, isSpeaking: speaking, showVerifiedBadge: true)
             VStack(spacing: 3, content: details)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: 36)
+                .frame(minHeight: compact ? 22 : 39, alignment: .top)
             if audioDelayed { MemberAudioDelay() }
             Spacer(minLength: 0)
             ViewThatFits(in: .horizontal) {
@@ -569,7 +567,7 @@ struct PhoneParticipantTile: View {
         }
         .foregroundStyle(ChirpTheme.ink)
         .multilineTextAlignment(.center)
-        .padding(.horizontal, 12).padding(.top, 22).padding(.bottom, 16)
+        .padding(.horizontal, 12).padding(.top, compact ? 12 : 26).padding(.bottom, compact ? 10 : 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(speaking ? ChirpTheme.hero : ChirpTheme.surface, in: .rect(cornerRadius: 20))
         .overlay {
@@ -597,7 +595,7 @@ struct PhoneParticipantTile: View {
 
     @ViewBuilder private var audioStatus: some View {
         HStack(spacing: 6) {
-            MemberAudioIndicators(audio: audio)
+            PhoneMemberAudioStatus(audio: audio)
             if speaking {
                 Image(systemName: "waveform")
                     .font(.footnote.weight(.semibold))

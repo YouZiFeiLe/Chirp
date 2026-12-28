@@ -2,29 +2,33 @@
 
 package cn.youzifeile.chirp.ui
 
+import android.content.res.Resources
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +38,14 @@ import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 
+internal fun Resources.friendSummary(friends: Int, devices: Int): String =
+    getQuantityString(R.plurals.friend_count, friends, friends,
+        getQuantityString(R.plurals.registered_device_count, devices, devices))
+
+internal fun Resources.blacklistSummary(accounts: Int, devices: Int): String =
+    getQuantityString(R.plurals.blacklist_description, accounts, accounts,
+        getQuantityString(R.plurals.restricted_device_count, devices, devices))
+
 @Composable
 internal fun Friends(
     state: MainState, model: MainViewModel, inCall: Boolean = false,
@@ -42,7 +54,10 @@ internal fun Friends(
     val signed = state.signed ?: return
     LogScreen(LogEvent.friends)
     var blacklist by remember(state.sessionId) { mutableStateOf(false) }
-    var expanded by remember(state.sessionId, blacklist) { mutableStateOf(emptySet<String>()) }
+    // The blacklist uses a different atlas from the one preloaded on sign-in.
+    val privacy = LocalCoastalArt.current.gulls.getValue(GullPose.Privacy.sheet)
+    val assets = LocalContext.current.assets
+    LaunchedEffect(privacy, assets) { privacy.load(assets) }
     var editing by remember(state.sessionId) { mutableStateOf<Friend?>(null) }
     var removing by remember(state.sessionId) { mutableStateOf<Friend?>(null) }
     var usage by remember(state.sessionId) { mutableStateOf<TrustUsage?>(null) }
@@ -51,7 +66,6 @@ internal fun Friends(
         signed.blocked.values.sortedWith(compareByDescending<BlockedDevice> { it.banned }
             .thenBy { it.ref.account }.thenBy { it.ref.id }).groupBy { it.ref.account }
     }
-    fun toggle(id: String) { expanded = if (id in expanded) expanded - id else expanded + id }
     val current = usage
     if (current != null && current.devices.isNotEmpty()) {
         ManageSeen(state, current, model::previewForget, model::forgetSeen) { usage = null }
@@ -83,61 +97,64 @@ internal fun Friends(
     }
     fun freeSpace() = loadUsage { usage = it }
     val nearTrustLimit = signed.trustUsed >= (TRUST_LIMIT * 3L) / 4L
-    val bottomPad = floatingBottomPadding(24.dp)
+    val bottomPadding = floatingBottomPadding() + 24.dp
+    val resources = LocalResources.current
     FormPane {
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
             topBar = {
                 Column {
                     ScreenBar(stringResource(R.string.friends_tab), largeTitle = true, actions = {
-                        if (!blacklist) {
-                            TextButton(::freeSpace, enabled = !state.blocking) {
-                                Text(stringResource(R.string.manage_seen))
-                            }
-                        }
+                        ManageSeenAction(visible = !blacklist, enabled = !state.blocking, onClick = ::freeSpace)
                     })
                     FriendsSegmentBar(blacklist = blacklist, onSelect = { blacklist = it })
                 }
             },
         ) { inner ->
-            AnimatedContent(
+            TabContent(
                 targetState = blacklist,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                modifier = Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
                 label = "Friends tab",
             ) { showingBlacklist ->
+                // Keep the outgoing list expanded until its last frame.
+                var expanded by remember(state.sessionId) { mutableStateOf(emptySet<String>()) }
+                fun toggle(id: String) { expanded = if (id in expanded) expanded - id else expanded + id }
                 LazyColumn(
-                    Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, bottomPad),
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
+                    if (state.maintenance.active) item("maintenance", contentType = "maintenance") { MaintenanceNotice(state.maintenance) }
                     if (showingBlacklist) {
-                        if (blocked.isNotEmpty()) item("blocked-summary") {
-                            Detail(stringResource(R.string.blacklist_description, blocked.size, signed.blocked.size))
+                        if (blocked.isNotEmpty()) item("blocked-summary", contentType = "summary") {
+                            ItemHeading(resources.blacklistSummary(blocked.size, signed.blocked.size),
+                                stringResource(R.string.blacklist_source), GullPose.Privacy)
                         }
-                        if (blocked.isEmpty()) item("blocked-empty") {
-                            EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.blacklist_empty),
-                                stringResource(R.string.no_denials), gull = GullPose.Friends)
+                        if (blocked.isEmpty()) item("blocked-empty", contentType = "empty") {
+                            EmptyState(stringResource(R.string.blacklist_empty),
+                                stringResource(R.string.no_denials), gull = GullPose.Privacy)
                         }
                         for ((id, rows) in blocked) {
-                            item("blocked-head-$id") {
+                            item("blocked-head-$id", contentType = "account") {
                                 val reasons = rows.flatMap { it.reasons() }.distinct().joinToString(" · ")
-                                AccountHeader(state, id, signed.name(id), reasons, rows.size, id in expanded, isBlocked = true) { toggle(id) }
+                                AccountHeader(state, id, signed.name(id), reasons, rows.size, id in expanded,
+                                    isBlocked = true, modifier = accountItemMotion()) { toggle(id) }
                             }
-                            if (id in expanded) items(rows, key = { "blocked-${it.ref.id}" }) { row ->
-                                SettingsCard {
+                            if (id in expanded) items(rows, key = { "blocked-${it.ref.id}" }, contentType = { "blocked" }) { row ->
+                                SettingsCard(modifier = accountItemMotion()) {
                                     StatusPill(row.reasons().joinToString(" · "), ChirpTone.Rose, icon = R.drawable.ic_notice)
                                     CopyValue(stringResource(R.string.device_fingerprint), row.ref.fingerprint)
                                 }
                             }
                         }
                     } else {
-                        if (accounts.isNotEmpty()) item("friend-summary") {
-                            Detail(stringResource(R.string.friend_count, accounts.size, signed.friends.entries.size))
+                        if (accounts.isNotEmpty()) item("friend-summary", contentType = "summary") {
+                            ItemHeading(resources.friendSummary(accounts.size, signed.friends.entries.size),
+                                stringResource(R.string.friend_verification_hint), GullPose.Friends)
                         }
-                        if (accounts.isEmpty()) item("friends-empty") {
+                        if (accounts.isEmpty()) item("friends-empty", contentType = "empty") {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.no_friends),
+                                EmptyState(stringResource(R.string.no_friends),
                                     stringResource(if (inCall) R.string.trust_in_room else R.string.trust_explanation),
                                     gull = GullPose.Friends)
                                 if (!inCall) ChirpSoftButton(rooms, Modifier.fillMaxWidth()) {
@@ -145,7 +162,7 @@ internal fun Friends(
                                 }
                             }
                         }
-                        if (nearTrustLimit) item("trust-usage") {
+                        if (nearTrustLimit) item("trust-usage", contentType = "usage") {
                             Banner(
                                 stringResource(R.string.manage_seen),
                                 stringResource(R.string.trust_usage, signed.trustUsed, TRUST_LIMIT),
@@ -158,14 +175,15 @@ internal fun Friends(
                         }
                         for (account in accounts) {
                             val id = account.account
-                            item("friend-head-$id") {
+                            item("friend-head-$id", contentType = "account") {
                                 AccountHeader(state, id, account.label,
                                     stringResource(R.string.site_nickname, signed.name(id)), account.devices.size,
-                                    id in expanded, isBlocked = false) { toggle(id) }
+                                    id in expanded, isBlocked = false, modifier = accountItemMotion(),
+                                    inactive = account.devices.count { signed.allowed[it.ref.id] != it.ref }) { toggle(id) }
                             }
                             if (id in expanded) {
-                                item("edit-$id") {
-                                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
+                                item("edit-$id", contentType = "edit") {
+                                    Row(accountItemMotion().fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                                         ChirpSoftButton(
                                             onClick = { editing = account.devices.first() },
                                             enabled = !state.blocking,
@@ -175,8 +193,8 @@ internal fun Friends(
                                         }
                                     }
                                 }
-                                items(account.devices, key = { "device-${it.ref.id}" }) { friend ->
-                                    SettingsCard {
+                                items(account.devices, key = { "device-${it.ref.id}" }, contentType = { "device" }) { friend ->
+                                    SettingsCard(modifier = accountItemMotion()) {
                                         val valid = signed.allowed[friend.ref.id] == friend.ref
                                         Row(
                                             Modifier.fillMaxWidth(),
@@ -242,11 +260,27 @@ internal fun Friends(
 }
 
 @Composable
+private fun ManageSeenAction(visible: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    // Measure the same action in both tabs, including when large text wraps on a narrow screen.
+    val opacity by animateFloatAsState(if (visible) 1f else 0f, tween(150), label = "Manage seen")
+    TextButton(
+        onClick = onClick,
+        enabled = visible && enabled,
+        modifier = Modifier.graphicsLayer { alpha = opacity }
+            .then(if (visible) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
+    ) {
+        Text(stringResource(R.string.manage_seen),
+            color = if (enabled) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+    }
+}
+
+@Composable
 private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val palette = LocalChirpPalette.current
     val view = LocalView.current
     val trackColor = if (palette.dark) colors.surfaceContainerLow else colors.surfaceContainer
+    val activeFill = if (palette.dark) colors.surfaceContainerHighest else colors.surfaceContainerLow
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
         Surface(
             Modifier.fillMaxWidth(),
@@ -255,7 +289,14 @@ private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
             border = if (palette.highContrast) BorderStroke(1.dp, colors.outlineVariant)
                 else if (palette.dark) palette.cardBorder else null,
         ) {
-            Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SlidingTabRow(
+                selectedIndex = if (blacklist) 1 else 0,
+                tabCount = 2,
+                modifier = Modifier.padding(4.dp),
+                indicator = Modifier.padding(vertical = 4.dp)
+                    .chirpShadow(CircleShape, elevation = if (palette.dark) 0.dp else 2.dp)
+                    .background(activeFill, CircleShape),
+            ) {
                 SegmentTab(
                     label = stringResource(R.string.verified_devices),
                     selected = !blacklist,
@@ -276,27 +317,23 @@ private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
 @Composable
 private fun SegmentTab(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val palette = LocalChirpPalette.current
-    val activeFill = if (palette.dark) colors.surfaceContainerHighest else colors.surfaceContainerLow
-    Surface(
-        onClick = onClick,
-        modifier = modifier
-            .heightIn(min = 40.dp)
-            .then(if (selected) Modifier.chirpShadow(CircleShape, elevation = if (palette.dark) 0.dp else 2.dp) else Modifier)
-            .semantics { this.selected = selected },
-        shape = CircleShape,
-        color = if (selected) activeFill else androidx.compose.ui.graphics.Color.Transparent,
-        contentColor = if (selected) colors.primary else colors.onSurfaceVariant,
+    val tint by animateColorAsState(
+        if (selected) colors.primary else colors.onSurfaceVariant, tween(180), label = "Friends tab tint",
+    )
+    Box(
+        modifier.heightIn(min = 48.dp).clip(CircleShape)
+            .selectable(selected, interactionSource = null, indication = null, role = Role.Tab, onClick = onClick)
+            .padding(12.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-            Text(
-                label,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = { tint },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -304,6 +341,10 @@ private fun SegmentTab(label: String, selected: Boolean, modifier: Modifier, onC
 private fun BlockedDevice.reasons() = listOfNotNull(
     if (banned) stringResource(R.string.banned) else null,
     if (revoked) stringResource(R.string.revoked) else null,
+)
+
+private fun LazyItemScope.accountItemMotion() = Modifier.animateItem(
+    fadeInSpec = tween(150, delayMillis = 60), placementSpec = tween(220), fadeOutSpec = tween(90),
 )
 
 @Composable
@@ -315,16 +356,17 @@ private fun AccountHeader(
     devices: Int,
     expanded: Boolean,
     isBlocked: Boolean,
+    modifier: Modifier,
+    inactive: Int = 0,
     toggle: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val palette = LocalChirpPalette.current
     val shape = MaterialTheme.shapes.large
     val description = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(200), label = "Friend arrow")
     Surface(
         onClick = toggle,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .chirpShadow(shape)
             .semantics { stateDescription = description },
@@ -344,11 +386,15 @@ private fun AccountHeader(
                 Detail(subtitle)
             }
             StatusPill(
-                text = devices.toString(),
-                tone = if (isBlocked) ChirpTone.Rose else ChirpTone.Mint,
-                icon = if (isBlocked) R.drawable.ic_notice else R.drawable.ic_shield,
+                text = if (inactive > 0) stringResource(R.string.inactive_friend_devices, inactive, devices) else devices.toString(),
+                tone = when {
+                    isBlocked -> ChirpTone.Rose
+                    inactive > 0 -> ChirpTone.Amber
+                    else -> ChirpTone.Mint
+                },
+                icon = if (isBlocked || inactive > 0) R.drawable.ic_notice else R.drawable.ic_shield,
             )
-            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.onSurfaceVariant.copy(alpha = .55f))
+            DisclosureArrow(expanded, tint = colors.onSurfaceVariant.copy(alpha = .72f))
         }
     }
 }
@@ -449,7 +495,7 @@ internal fun ManageSeen(
                         }
                         else -> {
                             item {
-                                Text(stringResource(R.string.released_bytes, review.released),
+                                Text(pluralStringResource(R.plurals.released_bytes, review.released, review.released),
                                     style = MaterialTheme.typography.titleMedium)
                                 Text(stringResource(R.string.forget_effect))
                                 if (review.lostRoots.isNotEmpty()) Notice(stringResource(R.string.forget_root,

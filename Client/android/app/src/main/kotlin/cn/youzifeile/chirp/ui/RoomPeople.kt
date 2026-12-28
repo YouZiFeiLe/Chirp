@@ -1,18 +1,10 @@
 package cn.youzifeile.chirp.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -98,18 +90,13 @@ internal fun RoomAuthor.IdentityDisclosure() {
     val hash = fingerprint ?: return
     var expanded by remember(entry, hash) { mutableStateOf(false) }
     val status = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(180), label = "Identity arrow")
     TextButton({ expanded = !expanded }, Modifier.fillMaxWidth().semantics { stateDescription = status }) {
         Glyph(R.drawable.ic_info, Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
         Text(stringResource(R.string.fingerprint_prefix, hash.take(12)), Modifier.weight(1f))
-        Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation))
+        DisclosureArrow(expanded)
     }
-    AnimatedVisibility(
-        visible = expanded,
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
-    ) {
+    DisclosureContent(expanded) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Identifiers()
         }

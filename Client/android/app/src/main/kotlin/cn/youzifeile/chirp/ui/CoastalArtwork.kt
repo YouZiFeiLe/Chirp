@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -45,12 +47,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Shared coastal paintings and watercolor gull atlases, aligned with the Windows client. */
 internal enum class CoastScene { Beacon, Sail, Moon, Tide }
 
-internal enum class GullPose { Search, Mail, Friends, Music }
+internal enum class GullSheet(val file: String) {
+    Scenes("Gulls.png"), Tools("SettingsGulls.png"), Preferences("ChirpPreferences.png"),
+    Sound("ChirpSoundAndSafety.png"), Account("ChirpAccountGulls.png"),
+}
 
-internal enum class SettingsGullPose { Microphone, Key, Folder, Journal }
+// Each Apple atlas contains four transparent cells in reading order.
+internal enum class GullPose(val sheet: GullSheet, val cell: Int) {
+    Search(GullSheet.Scenes, 0), Mail(GullSheet.Scenes, 1), Friends(GullSheet.Scenes, 2), Music(GullSheet.Scenes, 3),
+    Microphone(GullSheet.Tools, 0), Key(GullSheet.Tools, 1), Folder(GullSheet.Tools, 2), Journal(GullSheet.Tools, 3),
+    Language(GullSheet.Preferences, 0), Palette(GullSheet.Preferences, 1),
+    Laptop(GullSheet.Preferences, 2), Speaker(GullSheet.Preferences, 3),
+    Identity(GullSheet.Sound, 0), License(GullSheet.Sound, 1), Mixer(GullSheet.Sound, 2), Chime(GullSheet.Sound, 3),
+    Privacy(GullSheet.Account, 0), DeleteAccount(GullSheet.Account, 1),
+    SignOut(GullSheet.Account, 2), Backup(GullSheet.Account, 3),
+}
 
 /** Deterministic room-to-scene mapping matching Windows Illustrations.SceneFor. */
 internal fun coastSceneFor(roomId: String): CoastScene {
@@ -59,61 +72,105 @@ internal fun coastSceneFor(roomId: String): CoastScene {
     return CoastScene.entries[((seed + 3u) % 4u).toInt()]
 }
 
+/** One decode per painting across pages and dialogs. Only allocate sheets that are visible. */
 internal class CoastalArtStore {
-    private val coastLock = Mutex()
-    private val gullsLock = Mutex()
-    private val settingsLock = Mutex()
+    val coast = Painting("Coast.jpg")
+    val welcome = Painting("Welcome.png")
+    val gulls = GullSheet.entries.associateWith { Painting(it.file, maxSide = 896) }
 
-    var coast by mutableStateOf<ImageBitmap?>(null)
-        private set
-    var gulls by mutableStateOf<ImageBitmap?>(null)
-        private set
-    var settingsGulls by mutableStateOf<ImageBitmap?>(null)
-        private set
+    val isLoading: Boolean get() = coast.isLoading || welcome.isLoading || gulls.values.any { it.isLoading }
 
-    suspend fun loadCoast(assets: AssetManager) = coastLock.withLock {
-        if (coast != null) return@withLock
-        coast = decodeAsset(assets, "artwork/Coast.jpg")
-    }
+    class Painting(private val file: String, private val maxSide: Int? = null) {
+        private val lock = Mutex()
+        val isLoading: Boolean get() = lock.isLocked
+        var image by mutableStateOf<ImageBitmap?>(null)
+            private set
 
-    suspend fun loadGulls(assets: AssetManager) = gullsLock.withLock {
-        if (gulls != null) return@withLock
-        gulls = decodeAsset(assets, "artwork/Gulls.png")
-    }
-
-    suspend fun loadSettingsGulls(assets: AssetManager) = settingsLock.withLock {
-        if (settingsGulls != null) return@withLock
-        settingsGulls = decodeAsset(assets, "artwork/SettingsGulls.png")
-    }
-
-    private suspend fun decodeAsset(assets: AssetManager, path: String): ImageBitmap? =
-        withContext(Dispatchers.IO) {
-            try {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(assets, path)) { decoder, _, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                }.asImageBitmap()
-            } catch (_: IOException) {
-                null
+        suspend fun load(assets: AssetManager) = lock.withLock {
+            if (image != null) return@withLock
+            image = withContext(Dispatchers.IO) {
+                try {
+                    val source = ImageDecoder.createSource(assets, "artwork/$file")
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        // Square atlases never need panorama resolution, even in large empty states.
+                        if (maxSide != null && info.size.width > maxSide) decoder.setTargetSize(maxSide, maxSide)
+                    }.asImageBitmap()
+                } catch (_: IOException) {
+                    null
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun CoastalArtStore.Painting.bitmap(): ImageBitmap? {
+    val assets = LocalContext.current.assets
+    LaunchedEffect(this, assets) { load(assets) }
+    return image
 }
 
 internal val LocalCoastalArt = staticCompositionLocalOf { CoastalArtStore() }
 
-/** Paints one of the four coastal scenes, cropped either as a room cover or a square thumbnail. */
+/** The square painting fits a tall phone cover. Short covers use the wider, two-theme panorama. */
+@Composable
+internal fun WelcomeArtwork(modifier: Modifier) {
+    if (LocalChirpPalette.current.dark) {
+        TideArtwork(TidePlacement.Welcome, modifier)
+        return
+    }
+    val image = LocalCoastalArt.current.welcome.bitmap()
+    val sky = LocalTidePainting.current.sky
+    Spacer(modifier.clearAndSetSemantics {}.background(sky).drawWithCache {
+        // Wing tips span x=210..847 and y=325..723 in the 1254px painting.
+        val side = maxOf(size.width * 1.16f, size.height)
+        val x = (size.width * .5f - side * .421f).coerceIn(size.width - side, 0f)
+        val y = (size.height * .46f - side * .419f).coerceIn(size.height - side, 0f)
+        val fade = Brush.verticalGradient(0f to sky, .12f to sky.copy(alpha = .55f), .33f to Color.Transparent)
+        onDrawBehind {
+            if (image != null) clipRect {
+                drawImage(image, dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
+                    dstSize = IntSize(side.roundToInt(), side.roundToInt()), filterQuality = FilterQuality.Medium)
+                drawRect(fade)
+            }
+        }
+    })
+}
+
+/** Keep the title on a solid surface and the focal point in the trailing third. */
+@Composable
+internal fun CoastalHeading(
+    scene: CoastScene,
+    minHeight: Dp = 100.dp,
+    night: CoastScene = CoastScene.Moon,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = LocalChirpPalette.current
+    val backdrop = palette.heroStart.compositeOver(palette.heroEnd)
+    Box(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large), contentAlignment = Alignment.CenterStart) {
+        CoastalPanorama(if (palette.dark) night else scene, Modifier.matchParentSize(), CoastCrop.Heading, backdrop)
+        Column(Modifier.fillMaxWidth(.71f).heightIn(min = minHeight)
+            .padding(start = 18.dp, end = 8.dp, top = 16.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically), content = content)
+    }
+}
+
+internal enum class CoastCrop { Cover, Thumbnail, Portrait, Heading }
+
 @Composable
 internal fun CoastalPanorama(
     scene: CoastScene,
-    modifier: Modifier = Modifier,
-    thumbnail: Boolean = false,
+    modifier: Modifier,
+    crop: CoastCrop = CoastCrop.Cover,
+    paper: Color = Color.Unspecified,
 ) {
-    val assets = LocalContext.current.assets
     val tide = LocalTidePainting.current
-    val art = LocalCoastalArt.current
-    LaunchedEffect(scene, tide, art, assets) {
-        if (scene == CoastScene.Tide) tide.load(assets) else art.loadCoast(assets)
-    }
-    val bitmap = if (scene == CoastScene.Tide) tide.image else art.coast
+    val bitmap = if (scene == CoastScene.Tide) {
+        val assets = LocalContext.current.assets
+        LaunchedEffect(tide, assets) { tide.load(assets) }
+        tide.image
+    } else LocalCoastalArt.current.coast.bitmap()
     val backdrop = when (scene) {
         CoastScene.Beacon -> Color(0xFF17456E)
         CoastScene.Sail -> Color(0xFF3E4B72)
@@ -123,11 +180,13 @@ internal fun CoastalPanorama(
     Spacer(
         modifier
             .clearAndSetSemantics {}
-            .background(backdrop)
+            .background(if (crop == CoastCrop.Heading) paper else backdrop)
             .drawWithCache {
                 val width = size.width
                 val height = size.height
-                val w = maxOf(width, height * 3.06f)
+                // Move the night gull clear of the login text and the sail clear of the profile photo.
+                val minWidth = if (scene == CoastScene.Tide && crop == CoastCrop.Heading) width * 1.23f else width
+                val w = maxOf(minWidth, height * 3.06f)
                 val h = if (scene == CoastScene.Tide) w / 3f else w
                 val focusX = when (scene) {
                     CoastScene.Tide -> .68f
@@ -135,7 +194,8 @@ internal fun CoastalPanorama(
                     else -> .79f
                 }
                 val focusY = when (scene) {
-                    CoastScene.Beacon, CoastScene.Moon -> .35f
+                    CoastScene.Beacon -> .40f
+                    CoastScene.Moon -> .35f
                     CoastScene.Sail -> .50f
                     CoastScene.Tide -> .47f
                 }
@@ -144,16 +204,25 @@ internal fun CoastalPanorama(
                 val minTop = bandHeight * .008f
                 val maxTop = (bandHeight * .992f - height).coerceAtLeast(minTop)
                 val top = (bandHeight * focusY - height * .5f).coerceIn(minTop, maxTop)
-                val anchor = if (thumbnail) .50f else .77f
+                val anchor = when (crop) {
+                    CoastCrop.Thumbnail -> .50f
+                    CoastCrop.Portrait, CoastCrop.Heading -> .84f
+                    CoastCrop.Cover -> .79f
+                }
                 val left = (width * anchor - w * focusX).coerceIn(minOf(0f, width - w), 0f)
                 val dstOffset = IntOffset(left.roundToInt(), (-bandHeight * band - top).roundToInt())
                 val dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1))
-                val coverShade = if (thumbnail) null else Brush.horizontalGradient(
-                    0f to Color(0xEC081E3E),
-                    .48f to Color(0xBC092449),
-                    .74f to Color(0x280B2340),
-                    1f to Color.Transparent,
-                )
+                val coverShade = when (crop) {
+                    CoastCrop.Thumbnail, CoastCrop.Portrait -> null
+                    CoastCrop.Heading -> Brush.horizontalGradient(
+                        .37f to paper, .64f to paper.copy(alpha = .94f),
+                        .78f to paper.copy(alpha = .32f), .91f to Color.Transparent,
+                    )
+                    CoastCrop.Cover -> Brush.horizontalGradient(
+                        0f to Color(0xF0092545), .52f to Color(0xCA092449),
+                        .61f to Color(0xAD092449), .78f to Color(0x130B2340), 1f to Color.Transparent,
+                    )
+                }
                 onDrawBehind {
                     bitmap?.let { image ->
                         clipRect {
@@ -175,7 +244,7 @@ internal fun CoastalPanorama(
 @Composable
 internal fun CoastalRoomBanner(
     scene: CoastScene,
-    minHeight: Dp = 148.dp,
+    minHeight: Dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Box(
@@ -199,48 +268,27 @@ internal fun CoastalRoomBanner(
 
 /** Rounded coastal thumbnail for room rows, matching Windows LobbyPage aesthetics. */
 @Composable
-internal fun RoomThumbnail(
-    scene: CoastScene,
-    size: Dp = 50.dp,
-    modifier: Modifier = Modifier,
-) {
+internal fun RoomThumbnail(scene: CoastScene, size: Dp) {
     val shape = RoundedCornerShape(13.dp)
     Box(
-        modifier
+        Modifier
             .size(size)
             .clip(shape)
             .border(.5.dp, Color.White.copy(alpha = .24f), shape),
     ) {
-        CoastalPanorama(scene, Modifier.matchParentSize(), thumbnail = true)
+        CoastalPanorama(scene, Modifier.matchParentSize(), CoastCrop.Thumbnail)
     }
 }
 
-/** Watercolor gull spot illustration from the 2x2 Gulls.png atlas. */
+/** Decorative only. The host reserves the same space while a sheet is decoding. */
 @Composable
 internal fun GullIllustration(
     pose: GullPose,
-    size: Dp = 112.dp,
+    size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val assets = LocalContext.current.assets
-    val art = LocalCoastalArt.current
-    LaunchedEffect(art, assets) { art.loadGulls(assets) }
-    val sheet = art.gulls
-    AtlasCell(sheet, pose.ordinal, modifier.size(size))
-}
-
-/** Watercolor settings gull icon from the 2x2 SettingsGulls.png atlas. */
-@Composable
-internal fun SettingsGullIcon(
-    pose: SettingsGullPose,
-    size: Dp = 40.dp,
-    modifier: Modifier = Modifier,
-) {
-    val assets = LocalContext.current.assets
-    val art = LocalCoastalArt.current
-    LaunchedEffect(art, assets) { art.loadSettingsGulls(assets) }
-    val sheet = art.settingsGulls
-    AtlasCell(sheet, pose.ordinal, modifier.size(size))
+    val sheet = LocalCoastalArt.current.gulls.getValue(pose.sheet).bitmap()
+    AtlasCell(sheet, pose.cell, modifier.size(size))
 }
 
 @Composable

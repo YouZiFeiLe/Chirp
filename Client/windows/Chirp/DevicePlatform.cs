@@ -10,7 +10,7 @@ public sealed partial class MainPage
 {
     // Keep the corner of a seat clear of the avatar even at its minimum width.
     // Full labels and compact marks have the same accessible name and tooltip.
-    private Border PlatformBadge(JsonNode? person, bool compact = false)
+    private Border PlatformBadge(JsonNode? person, bool compact = false, bool subtle = false)
     {
         var (name, path) = person.Str("platform") switch
         {
@@ -26,10 +26,10 @@ public sealed partial class MainPage
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         if (path != "")
         {
-            var size = compact ? 15 : 14 * systemUI.TextScaleFactor;
+            var size = subtle ? 14 : compact ? 15 : 14 * systemUI.TextScaleFactor;
             content.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
             {
-                Style = Design("ChirpPlatformMark"), Width = size, Height = size,
+                Style = Design(subtle ? "ChirpCallPlatform" : "ChirpPlatformMark"), Width = size, Height = size,
                 Data = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), path)
             });
         }
@@ -37,8 +37,9 @@ public sealed partial class MainPage
         var badge = new Border
         {
             Style = Design("ChirpPill"), Child = content,
-            Padding = compact ? new Thickness(6) : new Thickness(9, 5, 9, 5)
+            Padding = subtle ? new Thickness(3) : compact ? new Thickness(6) : new Thickness(9, 5, 9, 5)
         };
+        if (subtle) badge.Background = null;
         Label(badge, T($"设备自报平台 · {name}", $"Reported platform · {name}"));
         return badge;
     }

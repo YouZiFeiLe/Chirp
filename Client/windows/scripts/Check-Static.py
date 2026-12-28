@@ -159,6 +159,12 @@ def room_sounds():
 
 
 def check_assets():
+    def check_atlas(name, data):
+        require(data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 26, f"Invalid PNG: {name}")
+        width, height = struct.unpack_from(">II", data, 16)
+        require(width == height and width > 0 and width % 2 == 0 and data[25] == 6,
+                f"Expected a square 2×2 RGBA atlas: {name}")
+
     locked = [row.split("  ") for row in read(WINDOWS / "tests/assets.sha256").splitlines()]
     unique((item[1] for item in locked), "asset names")
     files = {p.relative_to(ASSETS).as_posix(): p for p in ASSETS.rglob("*")
@@ -183,11 +189,11 @@ def check_assets():
                 size, offset = struct.unpack_from("<II", data, 14 + 16 * i)
                 require(0 < size and offset + size <= len(data), f"Truncated icon: {name}")
             continue
+        if name in ("Art/Gulls.png", "Art/SettingsGulls.png"):
+            check_atlas(name, data)
+            continue
         require(data[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG: {name}")
         width, height = struct.unpack_from(">II", data, 16)
-        if name in ("Art/Gulls.png", "Art/SettingsGulls.png"):
-            require(width == height and width % 2 == 0 and data[25] == 6, "Expected a square 2×2 RGBA atlas")
-            continue
         if name == "Art/Welcome.png":
             require(width == height and height >= 1080, "Expected a high-resolution square welcome illustration")
             continue
@@ -197,6 +203,13 @@ def check_assets():
         require((APPLE / "Shared/Brand.xcassets/ChirpTidePanorama.imageset" / name).is_file()
                 and "Brand\\" + name in publish and "Brand/" + name in read(APP / "App.xaml"),
                 f"Missing welcome artwork: {name}")
+    for sheet in ("ChirpAccountGulls", "ChirpPreferences", "ChirpSoundAndSafety"):
+        name = sheet + ".png"
+        artwork = APPLE / "Shared/Brand.xcassets" / (sheet + ".imageset") / name
+        require(artwork.is_file() and "Brand\\" + name in publish
+                and "Brand/" + name in read(APP / "Illustrations.cs")
+                and name in read(APP / "Chirp.csproj"), f"Missing shared artwork: {name}")
+        check_atlas(name, artwork.read_bytes())
     mark = XML.parse(APP / "Chirp.csproj").find(".//EmbeddedResource[@LogicalName='Chirp.GitHubMark.svg']")
     require(mark is not None, "Missing embedded GitHub mark")
     outline = XML.parse(APP / mark.get("Include").replace("\\", "/")).findall(".//{*}path")
@@ -282,8 +295,8 @@ def check_palette():
             require(not themes["HighContrast"], f"{filename}: retain native high contrast colors")
         return themes
 
-    app, controls, danger, attention = (
-        palettes(file) for file in ("App.xaml", "Fluent.xaml", "Danger.xaml", "AttentionButton.xaml"))
+    app, controls, danger, attention, confirm = (
+        palettes(file) for file in ("App.xaml", "Fluent.xaml", "Danger.xaml", "AttentionButton.xaml", "Confirm.xaml"))
     ratios = []
     for mode in ("Light", "Dark"):
         def compare(palette, fg, bg):
@@ -304,12 +317,14 @@ def check_palette():
         compare(app, "ChirpQuietBrush", "ChirpRecheckBrush")
         compare(app, "ChirpBrandInkBrush", "ChirpOwnChatBrush")
         for state in ("", "PointerOver", "Pressed"):
+            compare(controls, "ToggleButtonForegroundChecked" + state, "ToggleButtonBackgroundChecked" + state)
             compare(attention, "ButtonForeground" + state, "ButtonBackground" + state)
             for control in ("Button", "AccentButton", "NavigationViewItem"):
                 suffix = "Selected" + state if control == "NavigationViewItem" else state
                 compare(controls, control + "Foreground" + suffix, control + "Background" + suffix)
             if state:
                 compare(danger, "ButtonForeground" + state, "ButtonBackground" + state)
+                compare(confirm, "ButtonForeground" + state, "ButtonBackground" + state)
     print(f"PASS {len(ratios)} text/background contrast checks across light and dark (minimum {min(ratios):.2f}:1)")
 
 
@@ -365,7 +380,7 @@ def check_protocol(source):
                  "VerificationSecurity", "VerificationStep", "OtherPairsSummary", "PairState_", "VerificationAdvice",
                  "VerificationCount", "VerifiedMembers",
                  "CheckDevice_", "ProgressCheck_", "ResumeVerification", "JoinInstruction",
-                 "JoinRoom", "EnterRoom_", "CancelEntry", "MicButton", "ListenButton", "TrayOpen", "TrayExit",
+                 "JoinRoom", "EnterRoom_", "CancelEntry", "MicButton", "ListenButton", "TrayOpen", "TrayReturnCall", "TrayExit",
                  "ReviewInvitation", "PrivateLabel", "MismatchVerification", "MessageDevices", "AttachmentRecipients"):
         require(f'"{name}"' in desktop, f"Missing room automation ID {name}")
     require("miconjoin" not in (desktop + engine).lower() and '"JoinMic"' not in desktop and '"ConfirmJoinMic"' not in desktop,

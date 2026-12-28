@@ -542,7 +542,9 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusInternalServerError
 		out = "INTERNAL"
 	}
-	if out == nil {
+	// A deletion receipt must be CBOR null. An empty map is the normal
+	// acknowledgement for other operations, but cannot confirm deletion.
+	if out == nil && r.URL.Path != "/account/delete" {
 		out = struct{}{}
 	}
 	data, err := httprequest.Encode(out)

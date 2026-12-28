@@ -2,14 +2,6 @@
 
 package cn.youzifeile.chirp.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,7 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,11 +31,10 @@ internal enum class AdminPage(val label: Int) {
 @Composable
 internal fun AdministrationScreen(state: MainState, model: MainViewModel, selected: AdminPage, choose: (AdminPage) -> Unit) {
     val user = state.signed?.takeIf { it.admin } ?: return
-    var filter by remember(selected) { mutableStateOf("") }
     val data = state.adminData
     val refresh = PageRefresh(state, !state.blocking && state.failure == null, model::loadAdmin)
     RefreshOnEntry(state.sessionId, refresh)
-    val bottomPad = floatingBottomPadding(28.dp)
+    val bottomPadding = floatingBottomPadding() + 20.dp
     FormPane {
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
@@ -65,9 +57,10 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                 Column(Modifier.widthIn(max = 800.dp).fillMaxHeight().fillMaxWidth()) {
                     SecondaryScrollableTabRow(
                         selectedTabIndex = selected.ordinal,
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        edgePadding = 12.dp,
-                        divider = { HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clip(MaterialTheme.shapes.medium),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        edgePadding = 0.dp,
+                        divider = {},
                     ) {
                         AdminPage.entries.forEach { page ->
                             val count = when (page) {
@@ -88,17 +81,22 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                         }
                     }
                     if (data == null) {
-                        if (state.idle) EmptyState(R.drawable.ic_notice, stringResource(R.string.refresh_required), stringResource(R.string.refresh_detail))
+                        if (state.idle) EmptyState(stringResource(R.string.refresh_required),
+                            stringResource(R.string.refresh_detail), gull = GullPose.Search)
                         return@Column
                     }
-                    AnimatedContent(
+                    TabContent(
                         targetState = selected,
-                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                        modifier = Modifier.fillMaxSize(),
                         label = "Admin tab",
                     ) { activeAdminTab ->
-                        // Keep partially scrolled rows and their touch targets below the fixed tabs.
-                        LazyColumn(Modifier.fillMaxWidth().clipToBounds(), contentPadding = PaddingValues(18.dp, 10.dp, 18.dp, bottomPad),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        var filter by remember(activeAdminTab) { mutableStateOf("") }
+                        val searching = filter.isNotBlank()
+                        LazyColumn(
+                            Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, bottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             val staleWindow = data.maintenance != state.maintenance
                             if (state.adminNeedsRefresh || activeAdminTab == AdminPage.Site && staleWindow) item("stale") {
                                 Banner(stringResource(R.string.refresh_required), stringResource(R.string.refresh_detail), warning = true) {
@@ -112,11 +110,12 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                             if (activeAdminTab != AdminPage.Site) item("site-notices") { CertificateNotice(user) }
                             when (activeAdminTab) {
                                 AdminPage.Requests -> {
-                                    item("gate") {
+                                    // While filtering, leave space for results even with a certificate warning.
+                                    if (!searching || data.requests.isEmpty()) item("gate") {
                                         SettingsCard {
                                             ItemHeading(
                                                 if (data.open) stringResource(R.string.registration_open) else stringResource(R.string.registration_closed),
-                                                stringResource(R.string.registration_effect),
+                                                stringResource(R.string.registration_effect), GullPose.Identity,
                                             )
                                             ChirpSoftButton(
                                                 { model.prepareAdmin(AdminAction.Registration(!data.open)) },
@@ -127,7 +126,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                         }
                                     }
                                     if (data.requests.isEmpty()) item("empty") {
-                                        EmptyState(R.drawable.ic_check, stringResource(R.string.no_requests),
+                                        EmptyState(stringResource(R.string.no_requests),
                                             stringResource(R.string.approval_hint), gull = GullPose.Mail)
                                     } else {
                                         item("search") { SearchField(filter, stringResource(R.string.search_admin_requests)) { filter = it } }
@@ -138,7 +137,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                         }
                                         if (matches.isEmpty()) item("no-match") {
                                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
+                                                EmptyState(stringResource(R.string.no_match),
                                                     stringResource(R.string.change_search), gull = GullPose.Search)
                                                 if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                     Text(stringResource(R.string.clear_search))
@@ -151,8 +150,17 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                 AdminPage.Members -> {
                                     item("search") { SearchField(filter, stringResource(R.string.search_devices)) { filter = it } }
                                     item("ban-note") {
-                                        Note(R.drawable.ic_notice, stringResource(R.string.admin_bans_permanent),
-                                            color = MaterialTheme.colorScheme.tertiary)
+                                        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                if (filter.isBlank()) SectionHeading(
+                                                    pluralStringResource(R.plurals.registered_device_count, data.devices.size, data.devices.size),
+                                                )
+                                                Note(R.drawable.ic_notice, stringResource(R.string.admin_bans_permanent),
+                                                    color = MaterialTheme.colorScheme.tertiary)
+                                            }
+                                            if (filter.isBlank()) GullIllustration(GullPose.Laptop, size = 68.dp)
+                                        }
                                     }
                                     val query = DirectorySearch(filter)
                                     val matches = data.devices.filter { row ->
@@ -161,7 +169,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     }
                                     if (matches.isEmpty()) item("empty") {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
+                                            EmptyState(stringResource(R.string.no_match),
                                                 stringResource(R.string.change_search), gull = GullPose.Search)
                                             if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                 Text(stringResource(R.string.clear_search))
@@ -171,7 +179,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     items(matches, key = { it.id }) { row -> AdminDevice(row, state, model) }
                                 }
                                 AdminPage.Rooms -> {
-                                    item("create") { RoomEditor(null, state, model) }
+                                    if (!searching || data.rooms.isEmpty()) item("create") { RoomEditor(null, state, model) }
                                     if (data.rooms.isNotEmpty()) {
                                         item("search") { SearchField(filter, stringResource(R.string.search_admin_rooms)) { filter = it } }
                                     }
@@ -181,7 +189,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     }
                                     if (data.rooms.isNotEmpty() && matches.isEmpty()) item("no-match") {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
+                                            EmptyState(stringResource(R.string.no_match),
                                                 stringResource(R.string.change_search), gull = GullPose.Search)
                                             if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                 Text(stringResource(R.string.clear_search))
@@ -198,8 +206,13 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                             val formatted = DateFormat.getDateTimeInstance(DateFormat.LONG, DateFormat.FULL)
                                                 .format(Date(expiry * 1000))
                                             SettingsCard(title = stringResource(R.string.admin_certificate)) {
-                                                Note(R.drawable.ic_key, stringResource(R.string.admin_certificate_valid_until, formatted))
-                                                Detail(stringResource(R.string.admin_certificate_operator))
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                    GullIllustration(GullPose.License, size = 56.dp)
+                                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        Text(stringResource(R.string.admin_certificate_valid_until, formatted))
+                                                        Detail(stringResource(R.string.admin_certificate_operator))
+                                                    }
+                                                }
                                             }
                                         }
                                         SettingsCard(title = stringResource(R.string.server_details)) { state.site?.let { SiteDetails(it) } }
@@ -256,7 +269,7 @@ private fun AdminDevice(row: RegisteredDevice, state: MainState, model: MainView
     SettingsGroup {
         SettingRow(R.drawable.ic_account, row.name, listOfNotNull(owner, status, row.fingerprint.shortID()).joinToString(" · "),
             onClick = { expanded = !expanded }, expanded = expanded, avatar = { UserAvatar(state, row.account) })
-        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        DisclosureContent(expanded) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
@@ -302,8 +315,7 @@ private fun WindowEditor(window: Maintenance, state: MainState, model: MainViewM
     val minutes = input.toIntOrNull()
     SettingsCard(title = stringResource(R.string.maintenance_control)) {
         if (window.active) MaintenanceNotice(window) else {
-            Detail(stringResource(R.string.maintenance_inactive))
-            Detail(stringResource(R.string.maintenance_effect))
+            ItemHeading(stringResource(R.string.maintenance_inactive), stringResource(R.string.maintenance_effect), GullPose.Chime)
         }
         FieldsWithActions {
             OutlinedTextField(input, { if (it.length <= 4 && it.all(Char::isDigit)) input = it }, Modifier.fillMaxWidth(),

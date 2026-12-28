@@ -31,7 +31,7 @@ abstract class PrepareLiveKit @Inject constructor(
         val source = sources.singleFile
         val sha = MessageDigest.getInstance("SHA-256").digest(source.readBytes())
             .joinToString("") { "%02x".format(it) }
-        check(sha == "d13f645c7de86cfd6cb8531cc56de10f4e35629e5abe2e2a4be77a6229f86ced") {
+        check(sha == "5a22fc78d4e9dbf4a39cc42c7f31f30d4a0c13014c818337a33428af98e1f3ce") {
             "Unexpected LiveKit sources archive"
         }
         files.sync {
@@ -86,6 +86,9 @@ androidComponents.onVariants { variant ->
 kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_17
+        // The sources JAR includes Dagger Java factories calling Kotlin internal methods
+        // with the upstream module suffix, including RTCModule.frameTransformerFactory.
+        moduleName.set("livekit_android_sdk_release")
         optIn.add("io.livekit.android.annotations.Beta")
     }
 }

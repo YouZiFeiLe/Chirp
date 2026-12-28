@@ -358,13 +358,18 @@ internal class TunnelHttp2 private constructor(
                 writeTimeout().timeout(15, TimeUnit.SECONDS)
             }
     }
-    private fun Http2Stream.status(expected: String): Int {
+    private fun Http2Stream.status(expected: String, deletion: Boolean = false): Int {
         val h = takeHeaders(callerIsIdle = true)
         val code = h.values(":status").singleOrNull()?.toIntOrNull() ?: invalid()
         verify(code in 200..599)
         if (h.values("content-type").singleOrNull() != expected) {
             if (code != 200) throw ChirpException("CLIENT_HTTP_FAILURE", code)
             invalid()
+        }
+        if (deletion && code == 200) {
+            verify(h[":status"] == "200")
+            val lengths = h.values("content-length")
+            verify(lengths.isEmpty() || lengths.singleOrNull() == "1")
         }
         return code
     }
@@ -429,8 +434,12 @@ internal class TunnelHttp2 private constructor(
             try {
                 stream.submit(wire)
                 receipt?.submitted(path, wire)
-                val status = stream.status("application/cbor")
-                val body = stream.source.buffer().use { it.limited(Cbor.LIMIT) }
+                val deletion = path == "/account/delete"
+                val status = stream.status("application/cbor", deletion)
+                val body = stream.source.buffer().use {
+                    if (deletion && status == 200) it.limited(1).also { verify(stream.peekTrailers()?.size == 0) }
+                    else it.limited(Cbor.LIMIT)
+                }
                 try { Reply(status, Cbor.decode(body)) } finally { body.fill(0) }
             } finally { stream.closeLater(ErrorCode.CANCEL) }
         }
@@ -523,7 +532,7 @@ internal class TunnelHttp2 private constructor(
         val type = "application/vnd.chirp.signal"
         slots.withPermit {
             withContext(Dispatchers.IO) {
-                val stream = open("/room/signal", listOf(Header("content-type", type),
+                val stream = open("/room/signal", listOf(Header("content-type", type), Header("chirp-media-sdk", "android"),
                     Header("chirp-room", room), Header("chirp-entry", entry)))
                 val writer = stream.sink.buffer()
                 val reader = stream.source.buffer()

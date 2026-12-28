@@ -539,7 +539,7 @@ func (f *gatewayFixture) selfDeletion(t *testing.T, a *nativeTunnel, admin nativ
 	b.post("/me", fieldsMap{}, 200)
 	valid := proof(b, owner)
 	a.post("/account/delete", valid, 403)
-	b.post("/account/delete", valid, 200)
+	equal(t, b.post("/account/delete", valid, 200), []byte{0xf6})
 	b.post("/account/delete", valid, 403)
 	b.post("/me", fieldsMap{}, 403)
 	b.post("/login/challenge", owner.ids(), 403)

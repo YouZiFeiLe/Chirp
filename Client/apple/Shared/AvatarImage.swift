@@ -9,17 +9,13 @@ struct PreparedAvatar: Sendable {
     let image: CGImage
 }
 
-// New sign-ins reference the normalized PNG by its revision. Keep accepting
-// inline JPEGs until the next verified download replaces the old preview.
+// The sign-in record references the separate PNG by its SHA-384 digest.
 struct SignInPortrait: Equatable, Sendable {
     let revision: Data
-    let legacyJPEG: Data?
 
-    init?(revision: Data, legacyJPEG: Data? = nil) {
+    init?(revision: Data) {
         guard revision.count == 48 else { return nil }
-        if let legacyJPEG, !(1...3_072).contains(legacyJPEG.count) { return nil }
         self.revision = revision
-        self.legacyJPEG = legacyJPEG
     }
 }
 
@@ -108,11 +104,6 @@ enum AvatarImage {
     }
 
     @concurrent static func openPortrait(_ portrait: SignInPortrait, png: Data?) async throws -> CGImage {
-        if let jpeg = portrait.legacyJPEG {
-            let (source, width, height) = try inspect(jpeg, allowed: [.jpeg])
-            guard width == height, [48, 64, 96].contains(width) else { throw ClientFailure(.avatarInvalid) }
-            return try thumbnail(source, limit: width)
-        }
         guard let png else { throw ClientFailure(.avatarInvalid) }
         return try await downloaded(png, revision: portrait.revision, limit: size)
     }

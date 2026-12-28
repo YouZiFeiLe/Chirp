@@ -21,6 +21,7 @@ import cn.youzifeile.chirp.ui.ChirpApp
 import cn.youzifeile.chirp.ui.AppLanguage
 import cn.youzifeile.chirp.ui.ChirpTheme
 import cn.youzifeile.chirp.ui.MainViewModel
+import cn.youzifeile.chirp.ui.Operation
 import cn.youzifeile.chirp.ui.authenticateLogin
 import cn.youzifeile.chirp.ui.isDark
 import kotlinx.coroutines.delay
@@ -69,7 +70,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (model.state.value.checkingOnWake) taskPreview.checkingOnWake(true)
-        model.enterForeground { cipher -> authenticateLogin(this, cipher) }
+        model.enterForeground { cipher ->
+            authenticateLogin(this, cipher, deletingAccount = model.state.value.busy == Operation.DeletingAccount)
+        }
         model.calls.foreground(true)
         taskPreview.setActive(true)
     }

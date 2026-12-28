@@ -286,11 +286,14 @@ func (t *tunnel) proof(ctx context.Context, d *device, path string) ([]byte, err
 	if e != nil {
 		return nil, e
 	}
-	if len(ciphertext) != 1568 {
-		return nil, invalid
-	}
 	if e := t.clock.require(); e != nil {
 		return nil, e
+	}
+	return t.deviceProof(d, ciphertext)
+}
+func (t *tunnel) deviceProof(d *device, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) != 1568 {
+		return nil, invalid
 	}
 	return t.core.call(loginProof, d.bundle(), d.Secret[32:96], ciphertext)
 }

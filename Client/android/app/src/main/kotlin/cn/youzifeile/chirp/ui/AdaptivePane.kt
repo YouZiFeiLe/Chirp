@@ -1,13 +1,5 @@
 package cn.youzifeile.chirp.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -84,42 +76,22 @@ internal fun AdaptivePair(
     leading: @Composable (Boolean) -> Unit,
     detail: @Composable (Boolean) -> Unit,
 ) {
+    val fold = hinges.singleOrNull()?.takeIf { it.isVertical }
     var x by remember { mutableFloatStateOf(0f) }
+    val framePosition = if (fold == null) Modifier else Modifier.onGloballyPositioned { x = it.positionInWindow().x }
     val density = androidx.compose.ui.platform.LocalDensity.current
-    androidx.compose.foundation.layout.BoxWithConstraints(
-        Modifier.fillMaxSize().onGloballyPositioned { x = it.positionInWindow().x },
-    ) {
-        val fold = hinges.singleOrNull()?.takeIf { it.isVertical }
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().then(framePosition)) {
         val first = if (fold == null) maxWidth * fraction else with(density) { (fold.bounds.left - x).toDp() } - 8.dp
         val gap = if (fold == null) 12.dp else with(density) { fold.bounds.width.toDp() } + 16.dp
         val threshold = if (density.fontScale > 1.4f) 420.dp else 320.dp
         val split = allowSplit && maxHeight >= minSplitHeight && (hinges.isEmpty() || fold != null) &&
             (maxWidth >= 800.dp || fold != null) && first >= threshold && maxWidth - first - gap >= threshold
         if (!split) {
-            val motionEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
             FormPane(hinges) {
                 frame(false, null) {
-                    AnimatedContent(
+                    DetailContent(
                         targetState = showDetail,
-                        transitionSpec = {
-                            if (targetState) {
-                                ContentTransform(
-                                    targetContentEnter = slideInHorizontally(tween(260, easing = motionEasing)) { it / 4 } +
-                                        fadeIn(tween(220, easing = motionEasing)),
-                                    initialContentExit = slideOutHorizontally(tween(260, easing = motionEasing)) { -it / 10 } +
-                                        fadeOut(tween(160)),
-                                    targetContentZIndex = 1f,
-                                )
-                            } else {
-                                ContentTransform(
-                                    targetContentEnter = slideInHorizontally(tween(240, easing = motionEasing)) { -it / 10 } +
-                                        fadeIn(tween(200, easing = motionEasing)),
-                                    initialContentExit = slideOutHorizontally(tween(240, easing = motionEasing)) { it / 4 } +
-                                        fadeOut(tween(180)),
-                                    targetContentZIndex = 0f,
-                                )
-                            }
-                        },
+                        depth = { if (it) 1 else 0 },
                         label = "Adaptive pair",
                     ) { showingDetail ->
                         if (showingDetail) detail(false) else leading(false)

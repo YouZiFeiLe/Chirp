@@ -168,11 +168,14 @@ internal suspend fun Gateway.completeLogin(expected: DeviceRef, mode: LoginMode,
     } catch (e: Throwable) { marker.fill(0); throw e }
 }
 
+internal fun Gateway.deviceProof(device: LocalDevice, challenge: Any?): ByteArray =
+    device.keys.login().using { core.call(Op.LOGIN, device.bundle.wire, it, challenge.bytes(1568)).bytes(48) }
+
 internal suspend fun Gateway.login(device: LocalDevice, mode: LoginMode = LoginMode.Manual,
                                    clockCheck: () -> Unit, receipt: (Receipt) -> Unit = {}): Login {
     fun proof(challenge: Any?): ByteArray {
         clockCheck()
-        return device.keys.login().using { core.call(Op.LOGIN, device.bundle.wire, it, challenge.bytes(1568)).bytes(48) }
+        return deviceProof(device, challenge)
     }
     clockCheck()
     val pending = device.application

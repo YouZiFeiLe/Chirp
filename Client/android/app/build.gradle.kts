@@ -1,10 +1,11 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
 import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.kotlin.serialization)
 }
 
 // Never pick up signing credentials from the checkout by convention.
@@ -12,21 +13,24 @@ val signingProperties = providers.gradleProperty("chirpSigningProperties")
     .orElse(providers.environmentVariable("CHIRP_SIGNING_PROPERTIES"))
     .orNull?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
 
-// Keep the day and night paintings identical on both platforms. Package only the
-// two current panoramas, never the rest of the asset catalog or its metadata.
+// Apple references the shared Windows paintings through symlinks. Read the real
+// files on Windows too, where Git may check out a symlink as a text file.
 val tideAssets = layout.buildDirectory.dir("generated/tide-assets")
 val prepareTide = tasks.register<Sync>("prepareTide") {
-    val source = rootProject.file("../apple/Shared/Brand.xcassets/ChirpTidePanorama.imageset")
+    fun painting(file: File) {
+        inputs.file(file)
+        from(file) { into("artwork") }
+    }
+    val catalog = rootProject.file("../apple/Shared/Brand.xcassets")
     for (name in listOf("ChirpTidePanorama.jpg", "ChirpTidePanorama-dark.jpg")) {
-        val painting = source.resolve(name)
-        inputs.file(painting)
-        from(painting) { into("artwork") }
+        painting(catalog.resolve("ChirpTidePanorama.imageset/$name"))
+    }
+    for (name in listOf("ChirpPreferences", "ChirpSoundAndSafety", "ChirpAccountGulls")) {
+        painting(catalog.resolve("$name.imageset/$name.png"))
     }
     val windowsArt = rootProject.file("../windows/Chirp/Assets/Art")
-    for (name in listOf("Coast.jpg", "Gulls.png", "SettingsGulls.png")) {
-        val painting = windowsArt.resolve(name)
-        inputs.file(painting)
-        from(painting) { into("artwork") }
+    for (name in listOf("Coast.jpg", "Welcome.png", "Gulls.png", "SettingsGulls.png")) {
+        painting(windowsArt.resolve(name))
     }
     into(tideAssets)
 }
@@ -95,9 +99,9 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 51
-        versionName = "2026.12.22"
-        buildConfigField("int", "CLIENT_BUILD", "11")
+        versionCode = 1
+        versionName = "2026.12.27"
+        buildConfigField("int", "CLIENT_BUILD", "6")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }
@@ -120,8 +124,21 @@ android {
             fun required(name: String) = requireNotNull(props.getProperty(name)?.takeIf { it.isNotEmpty() }) {
                 "Missing Android signing property $name"
             }
+            val releaseStore = config.parentFile.resolve(required("storeFile"))
+            // Both distribution branches carry the same public certificate. GitHub snapshots omit signing/.
+            val certificate = rootProject.file("signing/chirp-release.pem")
+            if (certificate.isFile) {
+                val expected = certificate.inputStream().use {
+                    CertificateFactory.getInstance("X.509").generateCertificate(it)
+                }
+                val store = KeyStore.getInstance(required("storeType"))
+                releaseStore.inputStream().use { store.load(it, required("storePassword").toCharArray()) }
+                check(store.getCertificate(required("keyAlias")) == expected) {
+                    "Android release signing certificate does not match signing/chirp-release.pem"
+                }
+            }
             create("release") {
-                storeFile = config.parentFile.resolve(required("storeFile"))
+                storeFile = releaseStore
                 storeType = required("storeType")
                 storePassword = required("storePassword")
                 keyAlias = required("keyAlias")
@@ -161,7 +178,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "4.1.2"
+            version = "4.4.5"
         }
     }
 }

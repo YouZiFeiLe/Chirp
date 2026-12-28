@@ -6,23 +6,18 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import androidx.activity.ComponentActivity
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
@@ -35,6 +30,17 @@ import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 
 private const val PROJECT_REPOSITORY_URL = "https://github.com/YouZiFeiLe/Chirp"
+private const val PRIVACY_URL = "$PROJECT_REPOSITORY_URL/blob/main/PRIVACY.md"
+
+private fun ComponentActivity.openProjectPage(url: String, model: MainViewModel) {
+    try {
+        startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE))
+    } catch (_: ActivityNotFoundException) {
+        model.report("BROWSER_MISSING")
+    } catch (_: SecurityException) {
+        model.report("BROWSER_MISSING")
+    }
+}
 
 @Composable
 internal fun Account(
@@ -59,48 +65,41 @@ internal fun Account(
             contentColor = colors.onSurface,
             border = palette.cardBorder,
         ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(Brush.linearGradient(listOf(palette.heroStart, palette.heroEnd)))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    UserAvatar(state, user.ref.account, size = 64)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(user.me.name, style = MaterialTheme.typography.headlineSmall,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (user.admin) StatusPill(stringResource(R.string.account_admin_badge),
-                                ChirpTone.Blue, icon = R.drawable.ic_shield)
-                        }
-                        SensitiveSelection {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Column {
+                CoastalHeading(CoastScene.Sail) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        UserAvatar(state, user.ref.account, size = 58)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Glyph(R.drawable.ic_lock, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
-                                Text(
-                                    site.authority,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Text(user.me.name, style = MaterialTheme.typography.headlineSmall,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (user.admin) StatusPill(stringResource(R.string.account_admin_badge),
+                                    ChirpTone.Blue, icon = R.drawable.ic_shield)
+                            }
+                            SensitiveSelection {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Glyph(R.drawable.ic_lock, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                                    Text(
+                                        site.authority,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth().padding(14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Button(
@@ -143,19 +142,86 @@ internal fun Account(
         }
         SettingsGroup(stringResource(R.string.account_security)) {
             SettingRow(R.drawable.ic_account, stringResource(R.string.my_devices), stringResource(R.string.devices_caption),
-                onClick = { open(Page.Devices) }, tone = ChirpTone.Blue, gull = SettingsGullPose.Key)
+                onClick = { open(Page.Devices) }, tone = ChirpTone.Blue, gull = GullPose.Laptop)
         }
         PreferenceGroups(activity, state, model, open, inCall = inCall, closingAudio = closingAudio)
         SettingsGroup {
             SettingRow(R.drawable.ic_logout, stringResource(R.string.logout), stringResource(R.string.logout_info),
-                { logout = true }, enabled = state.idle, destructive = true)
+                { logout = true }, enabled = state.idle, gull = GullPose.SignOut)
+            SettingsDivider()
+            DeleteAccountSetting(state, inCall, model::deleteAccount)
         }
     }
     if (logout) Decision(stringResource(R.string.logout), stringResource(R.string.logout), { logout = false }, {
         logout = false
         model.logout()
-    }, danger = true, icon = R.drawable.ic_logout) {
+    }, danger = true, icon = R.drawable.ic_logout, gull = GullPose.SignOut) {
         Text(stringResource(if (inCall) R.string.logout_confirm else R.string.logout_confirm_idle))
+    }
+}
+
+@Composable
+private fun DeleteAccountSetting(state: MainState, inCall: Boolean, submit: (AccountDeletionTarget) -> Unit) {
+    // Never carry acknowledgement over to a resumed login or a different selection.
+    val target = state.deletionTarget
+    var reviewing by remember(target) { mutableStateOf(false) }
+    val available = state.canChangeDevices && target != null
+    SettingRow(
+        R.drawable.ic_delete, stringResource(R.string.delete_account),
+        stringResource(if (state.comparison != null) R.string.delete_account_busy else R.string.delete_account_hint),
+        { reviewing = true }, enabled = available, destructive = true, gull = GullPose.DeleteAccount,
+    )
+    if (reviewing && target != null) {
+        var acknowledged by remember(target) { mutableStateOf(false) }
+        Decision(
+            stringResource(R.string.delete_account_title), stringResource(R.string.delete_account_permanently),
+            dismiss = { reviewing = false },
+            confirm = {
+                reviewing = false
+                submit(target)
+            },
+            enabled = available && acknowledged, danger = true, icon = R.drawable.ic_delete, gull = GullPose.DeleteAccount,
+        ) {
+            SensitiveSelection {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(target.name, style = MaterialTheme.typography.titleLarge)
+                    Note(R.drawable.ic_link, target.site.origin)
+                }
+            }
+            CopyValue(stringResource(R.string.account_id), target.ref.account)
+            Text(stringResource(R.string.delete_account_effect))
+            if (inCall) Notice(stringResource(R.string.delete_account_call))
+            if (state.signed?.admin == true) Detail(stringResource(R.string.delete_account_admin))
+            Detail(stringResource(R.string.delete_account_retention))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GullIllustration(GullPose.Backup, size = 48.dp)
+                Text(stringResource(R.string.delete_account_backup), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .toggleable(acknowledged, enabled = available, role = Role.Checkbox) { acknowledged = it },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Checkbox(acknowledged, null, enabled = available)
+                Text(stringResource(R.string.delete_account_ack), fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AccountDeletionFeedback(notice: AccountDeletionNotice, dismiss: () -> Unit) {
+    val uncertain = notice == AccountDeletionNotice.Uncertain
+    ReadOnlyDialog(
+        stringResource(if (uncertain) R.string.delete_account_uncertain else R.string.account_deleted),
+        dismiss, icon = if (notice == AccountDeletionNotice.Deleted) R.drawable.ic_check else R.drawable.ic_notice,
+    ) {
+        Text(stringResource(when (notice) {
+            AccountDeletionNotice.Deleted -> R.string.account_deleted_detail
+            AccountDeletionNotice.LocalCleanupIncomplete -> R.string.account_deleted_cleanup_incomplete
+            AccountDeletionNotice.Uncertain -> R.string.delete_account_uncertain_detail
+        }))
+        if (!uncertain) Note(R.drawable.ic_key, stringResource(R.string.delete_account_backup))
     }
 }
 
@@ -173,13 +239,13 @@ private fun ClearLocalDataSetting(state: MainState, model: MainViewModel) {
     var clear by remember { mutableStateOf(false) }
     val canClear = !state.blocking && state.signed == null && state.setup == null
     SettingRow(R.drawable.ic_delete, stringResource(R.string.erase_all), stringResource(R.string.erase_all_note),
-        { clear = true }, enabled = canClear, destructive = true)
+        { clear = true }, enabled = canClear, destructive = true, gull = GullPose.Laptop)
     if (clear) {
         var understood by remember { mutableStateOf(false) }
         Decision(stringResource(R.string.erase_all), stringResource(R.string.unlock_erase), { clear = false }, {
             clear = false
             model.clearAll()
-        }, enabled = canClear && understood, danger = true, icon = R.drawable.ic_delete) {
+        }, enabled = canClear && understood, danger = true, icon = R.drawable.ic_delete, gull = GullPose.Backup) {
             Text(stringResource(R.string.erase_all_detail))
             SettingsToggle(stringResource(R.string.backup_safe), understood, enabled = canClear) { understood = it }
         }
@@ -199,9 +265,10 @@ private fun ThemeSetting(current: ThemeMode, choose: (ThemeMode) -> Unit) {
         stringResource(R.string.theme),
         supporting = choices.first { it.first == current }.second,
         onClick = { open = true },
-        tone = ChirpTone.Iris,
+        avatar = { RoomThumbnail(if (LocalChirpPalette.current.dark) CoastScene.Moon else CoastScene.Sail, size = 42.dp) },
     )
     if (open) ChirpDialog(
+        gull = GullPose.Palette,
         icon = R.drawable.ic_palette,
         onDismissRequest = { open = false },
         title = { Text(stringResource(R.string.theme)) },
@@ -235,22 +302,19 @@ private fun PreferenceGroups(
         if (user != null) {
             SettingsDivider()
             SettingSwitchRow(
-                R.drawable.ic_palette,
                 stringResource(R.string.dynamic_color),
-                state.dynamicColor,
-                model::dynamicColor,
+                state.dynamicColor, model::dynamicColor,
                 supporting = stringResource(R.string.dynamic_color_hint),
-                tone = ChirpTone.Iris,
+                tone = ChirpTone.Iris, gull = GullPose.Palette,
             )
             SettingsDivider()
             SettingSwitchRow(
-                R.drawable.ic_lock,
                 stringResource(R.string.auto_sign_in_next_time),
                 state.autoSignIn,
                 model::setAutoSignIn,
                 supporting = stringResource(R.string.auto_sign_in_hint),
                 enabled = state.idle,
-                tone = ChirpTone.Mint,
+                tone = ChirpTone.Mint, gull = GullPose.Key,
             )
         }
         if (Build.VERSION.SDK_INT >= 37) {
@@ -268,7 +332,7 @@ private fun PreferenceGroups(
                 onClick = { open(Page.Audio) },
                 enabled = closingAudio == null,
                 tone = ChirpTone.Mint,
-                gull = SettingsGullPose.Microphone,
+                gull = GullPose.Music,
             )
             SettingsDivider()
             SettingRow(
@@ -277,7 +341,7 @@ private fun PreferenceGroups(
                 stringResource(R.string.cache_auto_clear),
                 onClick = { open(Page.Storage) },
                 tone = ChirpTone.Amber,
-                gull = SettingsGullPose.Folder,
+                gull = GullPose.Folder,
             )
         }
     }
@@ -285,7 +349,7 @@ private fun PreferenceGroups(
         if (user != null && site != null) {
             SettingRow(R.drawable.ic_fingerprint, stringResource(R.string.identity_details),
                 supporting = stringResource(R.string.identity_details_hint),
-                onClick = { identity = true }, tone = ChirpTone.Blue)
+                onClick = { identity = true }, tone = ChirpTone.Mint, gull = GullPose.Identity)
             SettingsDivider()
         }
         LogSettingsRow { open(Page.Logs) }
@@ -295,11 +359,11 @@ private fun PreferenceGroups(
             stringResource(R.string.open_source_licenses),
             stringResource(R.string.licenses_caption),
             onClick = { open(Page.Licenses) },
-            tone = ChirpTone.Neutral,
+            tone = ChirpTone.Iris, gull = GullPose.License,
         )
     }
     if (identity && user != null && site != null) {
-        ReadOnlyDialog(stringResource(R.string.identity_details), { identity = false }, icon = R.drawable.ic_fingerprint) {
+        ReadOnlyDialog(stringResource(R.string.identity_details), { identity = false }, icon = R.drawable.ic_fingerprint, gull = GullPose.Identity) {
             IdentityDetails(user.ref)
             HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             SiteDetails(site)
@@ -319,22 +383,20 @@ private fun PreferenceGroups(
             R.drawable.ic_github,
             stringResource(R.string.project_link),
             PROJECT_REPOSITORY_URL,
-            onClick = {
-                try {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, PROJECT_REPOSITORY_URL.toUri())
-                        .addCategory(Intent.CATEGORY_BROWSABLE))
-                } catch (_: ActivityNotFoundException) {
-                    model.report("BROWSER_MISSING")
-                } catch (_: SecurityException) {
-                    model.report("BROWSER_MISSING")
-                }
-            },
+            onClick = { activity.openProjectPage(PROJECT_REPOSITORY_URL, model) },
             supportingColor = MaterialTheme.colorScheme.primary,
             supportingStyle = detail.copy(
                 fontSize = 13.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.sp, lineBreak = LineBreak.Heading,
             ),
             onClickLabel = stringResource(R.string.view_project_on_github),
             tone = ChirpTone.Neutral,
+        )
+        SettingsDivider()
+        SettingRow(
+            R.drawable.ic_shield, stringResource(R.string.privacy_policy),
+            stringResource(R.string.privacy_policy_hint),
+            onClick = { activity.openProjectPage(PRIVACY_URL, model) },
+            tone = ChirpTone.Mint, gull = GullPose.Privacy,
         )
     }
 }
@@ -346,7 +408,7 @@ internal fun LocalNetworkRow(activity: ComponentActivity) {
         lan.granted -> R.string.permission_granted
         lan.denied -> R.string.lan_retry
         else -> R.string.lan_explain
-    }), onClick = if (lan.granted) null else lan.ask, tone = ChirpTone.Blue)
+    }), onClick = if (lan.granted) null else lan.ask, tone = ChirpTone.Blue, gull = GullPose.Laptop)
 }
 
 @Composable
@@ -380,9 +442,9 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
     }, refresh = refresh) {
         ClockNotice(state.clock, model::retryClock)
         if (state.comparison != null) Notice(stringResource(R.string.device_verification_pending), icon = R.drawable.ic_info)
-        SettingsCard(title = stringResource(R.string.authorize_device)) {
+        SettingsCard {
+            ItemHeading(stringResource(R.string.authorize_device), stringResource(R.string.issuer_help), GullPose.Key)
             Note(R.drawable.ic_lock, stringResource(R.string.authorize_own_device), color = MaterialTheme.colorScheme.tertiary)
-            Detail(stringResource(R.string.issuer_help))
             ScanButtons(activity, stringResource(R.string.scan_device), state.canChangeDevices && state.clock.ready,
                 model::authorizeDevice, checkingOnWake = state.checkingOnWake)
         }
@@ -473,7 +535,7 @@ private fun RegisteredDeviceRow(device: RegisteredDevice, state: MainState, onRe
             Text(stringResource(if (show) R.string.collapse else R.string.details))
         }
     }
-    AnimatedVisibility(visible = show, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+    DisclosureContent(show) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             CopyValue(stringResource(R.string.device_id), device.id)
             CopyValue(stringResource(if (review) R.string.issued_fingerprint else R.string.device_fingerprint), device.fingerprint)

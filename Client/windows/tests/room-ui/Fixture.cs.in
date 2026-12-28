@@ -34,6 +34,22 @@ public sealed partial class MainPage
         {"source":"room","id":"invite","room":"test","session":"session","entry":"A","peerEntry":"C",
          "verification":"ac","account":"demo-c","device":"device-c","fingerprint":"C-DEMO","name":"Robin","platform":"android"}
         """)!;
+    private (double Top, double Height, double RingX, double RingY) StageGeometry()
+    {
+        var top = stagePage!.TransformToVisual(this).TransformPoint(default).Y;
+        var ring = stageCountdown!.TransformToVisual(this).TransformPoint(default);
+        return (top, stagePage.ActualHeight, ring.X, ring.Y);
+    }
+    private void CheckShortcut()
+    {
+        if (verificationShortcut?.Content is not Button { Content: Grid face } button ||
+            !face.Children.OfType<FontIcon>().Any(icon => icon.Glyph == (exchange == null ? "\uE715" : "\uE823")) ||
+            shortcutCaption is not { Visibility: Visibility.Visible, ActualWidth: > 0 })
+            throw new Exception("Missing verification shortcut, caption or icon");
+        var edge = button.TransformToVisual(stageCountdown).TransformPoint(new(button.ActualWidth, button.ActualHeight / 2));
+        if (edge.X is > 0 or < -26 || Math.Abs(edge.Y - stageCountdown!.ActualHeight / 2) > 1)
+            throw new Exception("Verification shortcut must sit immediately left of the keys ring");
+    }
     private void CheckButtonColor(string id, string expected)
     {
         static Button? Find(DependencyObject root, string id)
@@ -49,6 +65,7 @@ public sealed partial class MainPage
         {
             "Yellow" => fill is { R: > 220, G: > 160, B: < 150 },
             "Blue" => fill.B - fill.R > 50,
+            "Mint" => fill is { R: 217, G: 245, B: 235 } or { R: 20, G: 59, B: 56 },
             "Gray" => Math.Abs(fill.B - fill.R) < 15,
             _ => false
         };
@@ -74,6 +91,7 @@ public sealed partial class MainPage
         audio.CaptureInitialized += _ => { captureStarts++; TraceMic("capture"); };
         UpdateShell();
         Navigate("rooms");
+        var beforeNotice = default((double, double, double, double));
         void Resize(int w, int h)
         {
             var scale = XamlRoot.RasterizationScale;
@@ -120,6 +138,28 @@ public sealed partial class MainPage
                         lobby["maintenance"] = FixtureRow(new {active=cmd=="maintenance"});
                         LobbyUpdated(); break;
                     case "lobby": Navigate("rooms"); break;
+                    case "account":
+                        state = FixtureRow(new { scope="test", loginSession="local", site=new {origin="https://example.org"} });
+                        me = FixtureRow(new {name="Demo", account=new string('a',64), id="device-a", fingerprint=new string('b',96)});
+                        ShowClock(FixtureRow(new {status="ready"}));
+                        Navigate("profile"); break;
+                    case "settings": Navigate("settings"); break;
+                    case "endOfPage":
+                        var page = roomPanes!.Page.Children.OfType<ScrollViewer>().Single();
+                        page.ChangeView(null, page.ScrollableHeight, null, true);
+                        break;
+                    case "deletionResult":
+                        if (Online || !Banner.IsOpen || !Banner.Message.Contains("本站账号和本机身份已删除") ||
+                            Banner.Severity != InfoBarSeverity.Success)
+                            throw new Exception("Missing confirmed deletion notice");
+                        break;
+                    case "register": case "recover":
+                        var applicant = new {kind=cmd, pending=true,
+                            name=cmd=="register" ? "Finch" : "沿着灯塔和白色风帆一路向南的海岸旅行者", account="demo", id="A",
+                            fingerprint=new string('c',96), request=cmd+"-request"};
+                        AcceptState(FixtureRow(new {sequence=cmd=="register"?2L:3L, scope="test",
+                            site=new {origin="https://example.org"}, accounts=new[] {applicant}}));
+                        break;
                     case "trayMenu": Owner.FixtureTrayMenu(); break;
                     case "returnYellow": case "returnBlue":
                         var caption = T("返回房间", "Return to room");
@@ -193,6 +233,14 @@ public sealed partial class MainPage
                         contacts!.Items.OfType<Expander>().First().IsExpanded = true;
                         break;
                     case "stage": Navigate("stage"); break;
+                    case "rememberStage": beforeNotice = StageGeometry(); break;
+                    case "stableStage":
+                        if (beforeNotice != StageGeometry()) throw new Exception("Notice shifted the stage or key ring");
+                        break;
+                    case "checkShortcut": CheckShortcut(); break;
+                    case "fixtureWarning": MicrophoneIssue(); break;
+                    case "clockBehind": ShowClock(FixtureRow(new {status="offset", offsetTenths=-44L, retry=true})); break;
+                    case "clockOK": ShowClock(FixtureRow(new {status="ready"})); break;
                     case "invite": case "both":
                         var incoming = new JsonArray(FixtureInvite());
                         if (cmd == "both")
@@ -233,7 +281,8 @@ public sealed partial class MainPage
                         // Replace test glyphs before capture, including spoken labels.
                         var digits = exchange!.Body!.Children.OfType<Grid>().Single(g =>
                             Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(g) == "VerificationDigits");
-                        var groups = digits.Children.OfType<Border>().Select(b => (TextBlock)((StackPanel)b.Child).Children[0]).ToArray();
+                        var groups = digits.Children.OfType<Border>().Select(b =>
+                            ((StackPanel)b.Child).Children.OfType<TextBlock>().Single(t => t.IsTextSelectionEnabled)).ToArray();
                         if (groups.Length != 3 || groups.Any(t => t.Text.Length != 4 || t.Text[0] != '0'))
                             throw new InvalidDataException();
                         foreach (var label in groups)
@@ -399,6 +448,19 @@ public sealed partial class MainPage
         switch (op)
         {
             case "refresh": return null;
+            case "deleteAccount":
+                var deletion = FixtureRow(args!);
+                if (deletion.Str("action") != "delete-my-site-account" || !deletion.Bool("confirmed") ||
+                    deletion.Str("scope") != "test" || deletion.Str("session") != "local" ||
+                    deletion.Str("account") != CurrentUser || deletion.Str("device") != me.Str("id") ||
+                    deletion.Str("fingerprint") != me.Str("fingerprint")) throw new IOException("IDENTITY_CHANGED");
+                return FixtureRow(new {sequence=1L, accountDeletion="deleted", clock=new {status="ready"}});
+            case "devices":
+                return FixtureRow(new {me, items=new[] {new {self=true, id=me.Str("id"), fingerprint=me.Str("fingerprint")}}});
+            case "requestStatus":
+                var receipt = state!["accounts"]![0]!.DeepClone();
+                receipt["state"]="approved";
+                return receipt;
             case "preflight": return FixtureRow(new {id="test-plan", room="test", entry="", switching=false, deadline=AudioService.Now+60000});
             case "enter": fixtureOpens++; FixtureRoom("checking"); return FixtureRow(new {room="test",entry="A"});
             case "leave": EndCall(); return null;

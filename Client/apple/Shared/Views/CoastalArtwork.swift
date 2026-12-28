@@ -55,9 +55,9 @@ struct RoomArtwork: View {
 }
 
 #if os(macOS)
-/// Fit the subject to the height of the banner even on an ultrawide window.
+/// Fit the subject to the height of a shallow call banner.
 /// Only the sky and water on the left fade into the title background.
-struct MacRoomCover: View {
+struct RoomCallCover: View {
     let roomID: String
 
     static func artworkSize(for scene: CoastScene, in size: CGSize) -> CGSize {
@@ -79,8 +79,7 @@ struct MacRoomCover: View {
         GeometryReader { proxy in
             let scene = CoastScene(roomID: roomID)
             let size = Self.artworkSize(for: scene, in: proxy.size)
-            // The text extends to 65% of the window minus its inset. On narrow
-            // windows hold the dark scrim behind it before revealing the subject.
+            // Hold the dark scrim behind the title before revealing the subject.
             let textEdge = max(0.33, 1 - 0.39 * proxy.size.width / max(1, size.width))
             scene.image(in: Self.imageFrame(for: scene, in: size))
                 .frame(width: size.width, height: size.height)
@@ -99,7 +98,6 @@ struct MacRoomCover: View {
         .allowsHitTesting(false)
     }
 }
-
 #endif
 
 struct CoastalCover: View {
@@ -131,8 +129,7 @@ struct CoastalCover: View {
     }
 }
 
-#if os(macOS)
-private struct SidebarSpeechBadge: View {
+struct RoomSpeechBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -148,39 +145,32 @@ private struct SidebarSpeechBadge: View {
             .accessibilityLabel("正在说话")
     }
 }
-#endif
 
 struct RoomThumbnail: View {
     let room: RoomConfiguration
     let active: Bool
     var size: CGFloat = 44
-    #if os(macOS)
     var speaking = false
-    #endif
 
     var body: some View {
         RoomArtwork(roomID: room.id, thumbnail: true)
             .frame(width: size, height: size)
             .clipShape(.rect(cornerRadius: size * 0.28))
             .overlay(alignment: .bottomTrailing) {
-                #if os(macOS)
                 if active {
-                    if speaking { SidebarSpeechBadge() }
-                } else if room.hasPassword { badge }
-                #else
-                if active || room.hasPassword { badge }
-                #endif
+                    if speaking { RoomSpeechBadge() }
+                } else if room.hasPassword { passwordBadge }
             }
     }
 
-    private var badge: some View {
-        Image(systemName: active ? "waveform" : "lock.fill")
+    private var passwordBadge: some View {
+        Image(systemName: "lock.fill")
             .font(.system(size: size * 0.29, weight: .semibold)).foregroundStyle(.white)
             .frame(width: size * 0.54, height: size * 0.54)
             .background(ChirpTheme.sea, in: .circle)
             .overlay { Circle().stroke(ChirpTheme.surface, lineWidth: 1.5) }
             .offset(x: 3, y: 3)
-            .accessibilityLabel(active ? "当前通话" : "需要密码")
+            .accessibilityLabel("需要密码")
     }
 }
 
@@ -217,9 +207,9 @@ struct GullArtwork: View {
     }
 }
 
+#if os(macOS)
 /// Leave the central bird clear of the welcome text on the side panel.
 struct WelcomePainting: View {
-    #if os(macOS)
     static func panelWidth(in window: CGSize) -> CGFloat {
         // Leave room for the form at the split breakpoint and the slogan in short windows.
         min(window.width / 2, window.width - 460, window.height * 1.25)
@@ -263,7 +253,6 @@ struct WelcomePainting: View {
                 .position(x: frame.midX, y: frame.midY)
         }
     }
-    #endif
 
     private var image: some View {
         Image(.chirpWelcome).resizable().interpolation(.high)
@@ -271,13 +260,7 @@ struct WelcomePainting: View {
 
     var body: some View {
         GeometryReader { proxy in
-            #if os(macOS)
             painting(in: proxy.size)
-            #else
-            let side = max(proxy.size.width, proxy.size.height)
-            image.frame(width: side, height: side)
-                .position(x: proxy.size.width * 0.56, y: proxy.size.height * 0.49)
-            #endif
         }
         .overlay {
             LinearGradient(stops: [
@@ -290,13 +273,14 @@ struct WelcomePainting: View {
         .clipped().accessibilityHidden(true).allowsHitTesting(false)
     }
 }
+#endif
 
+#if os(iOS)
 /// Overlapping circular member avatars with a crisp cutout border and overflow pill.
 struct AvatarStack: View {
     let members: [LobbyRoom.Member]
-    var cutout: Color = ChirpTheme.surface
-    var avatarSize: CGFloat = 26
-    var limit = 4
+    let avatarSize: CGFloat
+    let limit: Int
 
     var body: some View {
         if !members.isEmpty {
@@ -306,7 +290,7 @@ struct AvatarStack: View {
                 ForEach(visible) { member in
                     ProfileAvatar(name: member.name, account: member.account, size: avatarSize)
                         .padding(1.75)
-                        .background(cutout, in: .circle)
+                        .background(ChirpTheme.surface, in: .circle)
                 }
                 if overflow > 0 {
                     Text(verbatim: "+\(overflow)")
@@ -316,13 +300,14 @@ struct AvatarStack: View {
                         .frame(minWidth: avatarSize, minHeight: avatarSize)
                         .background(ChirpTheme.accentSubtle, in: .capsule)
                         .padding(1.75)
-                        .background(cutout, in: .capsule)
+                        .background(ChirpTheme.surface, in: .capsule)
                 }
             }
             .accessibilityHidden(true)
         }
     }
 }
+#endif
 
 /// 10-seat visual occupancy meter matching Windows SeatMeter & Android RoomOccupancy.
 struct RoomOccupancyBar: View {

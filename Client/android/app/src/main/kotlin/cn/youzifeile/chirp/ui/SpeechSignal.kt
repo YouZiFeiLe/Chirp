@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.StrokeCap
 private val speechPeaks = floatArrayOf(.72f, 1f, .61f, .32f, .48f)
 
 @Composable
-internal fun SpeechSignal(ink: Color, modifier: Modifier = Modifier) {
+internal fun SpeechSignal(ink: Color, modifier: Modifier) {
     val amplitude = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
         amplitude.animateTo(1f, spring(dampingRatio = .55f, stiffness = Spring.StiffnessMediumLow))

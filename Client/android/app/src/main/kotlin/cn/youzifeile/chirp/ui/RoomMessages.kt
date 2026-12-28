@@ -25,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -85,8 +84,9 @@ internal fun ChatPanel(
         visible = true
         onPauseOrDispose { visible = false }
     }
+    val pending = call.selecting?.takeIf { call.selectedFiles.isNotEmpty() }
     val blocked = !state.canUseChat(call, obscured) || preview != null || transfers ||
-        call.selecting != null || call.exportTarget != null
+        (call.selecting != null && call.selectedFiles.isEmpty()) || call.exportTarget != null
     val covered = blocked || attach || warning != null
     val canSend = call.canSendChat && visible && !covered && !composing
     fun send() {
@@ -108,16 +108,20 @@ internal fun ChatPanel(
                     }
                 }
                 val upload = call.files.upload
-                if (!compact && (exporting || call.files.senderBusy)) Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                if (!compact && (exporting || pending != null || call.files.senderBusy)) Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     val status = when {
                         exporting -> stringResource(R.string.saving)
+                        pending != null && !call.canSendFile -> stringResource(R.string.file_queued)
+                        pending != null -> stringResource(R.string.file_reading)
                         upload == null -> stringResource(R.string.preparing_file)
                         upload.phase == TransferPhase.Sending -> "${upload.label()} · ${upload.progress}%"
                         else -> upload.label()
                     }
                     Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                    if (!exporting && call.files.preparing) {
+                    if (!exporting && pending != null) {
+                        TextButton({ controller.discardSelection(pending.id) }) { Text(stringResource(R.string.cancel)) }
+                    } else if (!exporting && call.files.preparing) {
                         TextButton({ controller.cancelPreparation(call.files) }) { Text(stringResource(R.string.cancel)) }
                     }
                 }
@@ -198,13 +202,13 @@ internal fun ChatPanel(
             SensitiveSelection { Text(draft) }
         }
     }
-    if (attach) ReadOnlyDialog(stringResource(R.string.attach), { attach = false }, R.drawable.ic_attach) {
+    if (attach) ReadOnlyDialog(stringResource(R.string.attach), { attach = false }, R.drawable.ic_attach, gull = GullPose.Folder) {
         if (targets?.isEmpty() == true) {
             Detail(stringResource(R.string.attachment_needs_member))
         } else {
             val canPick = visible && !blocked && call.canSelectFile && !targets.isNullOrEmpty()
             SettingRow(R.drawable.ic_image, stringResource(R.string.pick_photos), onClick = { pick(true) }, enabled = canPick, tone = ChirpTone.Mint)
-            SettingsDivider(inset = 66.dp)
+            SettingsDivider()
             SettingRow(R.drawable.ic_attach, stringResource(R.string.choose_file), onClick = { pick(false) }, enabled = canPick, tone = ChirpTone.Blue)
         }
     }
@@ -248,7 +252,7 @@ internal fun AudienceList(call: CallState) {
         return
     }
     if (recipients.isEmpty()) {
-        Text(stringResource(if (call.selecting == null) R.string.chat_solo_visibility else R.string.solo_files))
+        Text(stringResource(R.string.chat_solo_visibility))
         return
     }
     Text(pluralStringResource(R.plurals.send_to_devices, recipients.size, recipients.size), style = MaterialTheme.typography.titleSmall)
@@ -300,7 +304,9 @@ internal fun ChatEditor(
         isError = chat.rejected || invalid)
 }
 
-private class TranscriptPosition(var lastId: String, var followPending: Boolean = false)
+private class TranscriptPosition(var lastId: String) {
+    var followPending = false
+}
 
 @Composable
 internal fun MessageTranscript(
@@ -313,8 +319,8 @@ internal fun MessageTranscript(
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (maxHeight < 200.dp) Text(stringResource(R.string.first_message),
                 style = MaterialTheme.typography.titleSmall)
-            else EmptyState(R.drawable.ic_chat, stringResource(R.string.first_message), stringResource(R.string.ephemeral),
-                gull = GullPose.Music)
+            else EmptyState(stringResource(R.string.first_message), stringResource(R.string.ephemeral),
+                gull = GullPose.Mail)
         }
         return
     }
@@ -462,7 +468,7 @@ private fun MessageBubble(
                     }
                     Text(stamp, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                     Glyph(R.drawable.ic_info, Modifier.size(14.dp), label = detailsLabel,
-                        tint = colors.onSurfaceVariant.copy(alpha = .5f))
+                        tint = colors.onSurfaceVariant.copy(alpha = .72f))
                 }
             }
             Surface(

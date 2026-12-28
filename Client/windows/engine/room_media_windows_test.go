@@ -29,7 +29,7 @@ import (
 
 // Test-RoomMedia.ps1 compiles the gateway with just its two Compose
 // addresses pointing at this disposable loopback SFU.
-func localSFU(t *testing.T, f *fixture) {
+func localSFU(t *testing.T, f *fixture) func() {
 	t.Helper()
 	port, err := strconv.ParseUint(os.Getenv("CHIRP_TEST_PORT"), 10, 16)
 	check(t, err)
@@ -79,13 +79,14 @@ turn:
 	check(t, cmd.Start())
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		_ = cmd.Process.Kill()
 		<-done
 		if t.Name() == "TestLiveKitSoak" {
 			t.Log("local SFU reaped")
 		}
 	})
+	t.Cleanup(stop)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
 	for limit := time.Now().Add(10 * time.Second); time.Now().Before(limit); {
 		select {
@@ -96,10 +97,11 @@ turn:
 		c, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond)
 		if err == nil {
 			_ = c.Close()
-			return
+			return stop
 		}
 	}
 	t.Fatal("LiveKit not listening on loopback")
+	return nil
 }
 
 type mediaPath struct{ group, from, to string }
@@ -177,6 +179,7 @@ type mediaStats struct {
 type mediaRoom struct {
 	t                    *testing.T
 	f                    *fixture
+	stopSFU              func()
 	clients              []*roomProcess
 	room, name, password string
 	codec                *exec.Cmd
@@ -203,8 +206,8 @@ type gradeKey struct {
 func newMediaRoom(t *testing.T, n int, password bool) *mediaRoom {
 	t.Helper()
 	f := gateway(t)
-	localSFU(t, f)
 	m := &mediaRoom{t: t, f: f, room: "friends", paths: map[mediaPath]*mediaStats{}, send: make([]string, n), changes: map[gradeKey]int64{}}
+	m.stopSFU = localSFU(t, f)
 	m.firstSend = map[string]int64{}
 	m.permits = map[string]int{}
 	m.views = map[string]map[string]int64{}
@@ -801,6 +804,49 @@ func liveLoss(entry, peer string) func() bool {
 		}
 		return false
 	}
+}
+
+// Test-RoomMedia -Case DTLS checks the negotiated group on each SRTP start.
+func TestLiveKitDTLS(t *testing.T) {
+	m := newMediaRoom(t, 2, false)
+	call := func() {
+		m.join(0)
+		m.ready(1, 0)
+		m.join(1)
+		group := m.ready(2, 0)
+		m.mic(0, true)
+		m.mic(1, true)
+		stop := m.play(2, false)
+		time.Sleep(time.Second)
+		stop()
+		m.decode(2, group, false)
+	}
+	call()
+	// The client must retire the admission on SFU failure. Re-enter through
+	// the gateway, without restarting either client or reusing the old seats.
+	m.stopSFU()
+	var previous []string
+	for _, p := range m.clients {
+		previous = append(previous, p.entry)
+		p.onLeave = func(v obj) {
+			if v["entry"] != p.entry || v["reason"] != string(mediaFailure) {
+				t.Fatal("unexpected departure after SFU interruption", v["reason"])
+			}
+			p.entry = ""
+		}
+		p.await(func() bool { return p.entry == "" })
+		p.onLeave = nil
+	}
+	localSFU(t, m.f)
+	call()
+	for _, p := range m.clients {
+		if slices.Contains(previous, p.entry) {
+			t.Fatal("reused an admission after SFU interruption")
+		}
+	}
+	m.leave(1)
+	m.ready(1, 0)
+	m.end()
 }
 
 func TestLiveKitLoss(t *testing.T) {

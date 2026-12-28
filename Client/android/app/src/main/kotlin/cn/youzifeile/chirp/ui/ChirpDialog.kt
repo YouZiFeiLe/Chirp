@@ -2,7 +2,6 @@ package cn.youzifeile.chirp.ui
 
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -89,6 +88,7 @@ internal fun ChirpDialog(
     @DrawableRes icon: Int,
     destructive: Boolean = false,
     status: (@Composable () -> Unit)? = null,
+    gull: GullPose? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val tones = LocalChirpTones.current
@@ -110,7 +110,9 @@ internal fun ChirpDialog(
             // row with the icon so the checks below the code stay in view.
             val inlineTitle = status != null
             val symbol: @Composable (Modifier) -> Unit = { modifier ->
-                Surface(
+                if (gull != null) {
+                    GullIllustration(gull, size = if (inlineTitle) 46.dp else 72.dp, modifier = modifier)
+                } else Surface(
                     modifier = modifier,
                     shape = RoundedCornerShape(14.dp),
                     color = iconSwatch.container,
@@ -241,7 +243,6 @@ internal fun ConfirmDestructiveAction(
 internal fun PasswordField(
     state: TextFieldState,
     @StringRes label: Int,
-    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     isError: Boolean,
     onDone: (() -> Unit)? = null,
@@ -253,7 +254,7 @@ internal fun PasswordField(
         onPauseOrDispose { visible = false }
     }
     OutlinedSecureTextField(
-        state, modifier.fillMaxWidth(),
+        state, Modifier.fillMaxWidth(),
         enabled = enabled, isError = isError,
         shape = MaterialTheme.shapes.medium,
         colors = chirpInputColors(),

@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -72,7 +71,22 @@ func (e *application) state() obj {
 	}
 	if db.Launch != nil {
 		out["restore"] = db.Launch.Enabled
-		if d := db.lastIdentity(); d != nil && e.site == nil && e.l == nil {
+	}
+	if e.site != nil {
+		s := *e.site
+		scope := s.scope()
+		out["site"] = s.view()
+		out["scope"] = scope
+		if e.l == nil && e.resume == nil {
+			out["accounts"] = db.accountChoices(scope)
+			out["pickup"] = db.Pickup[scope] != nil
+		}
+		if attempt, ok := db.Attempts[scope]; ok {
+			out["pairAttempt"] = attempt.view(db.Accounts[s.slot(attempt.Account)])
+		}
+	} else if e.l == nil {
+		out["sites"] = db.siteChoices()
+		if d := db.lastIdentity(); d != nil {
 			row := d.summary()
 			db.Launch.showAvatar(row)
 			row["scope"] = db.Last.scope()
@@ -80,31 +94,8 @@ func (e *application) state() obj {
 			out["lastLogin"] = row
 		}
 	}
-	sites := []obj{}
-	for scope, s := range db.Sites {
-		row := s.view()
-		row["scope"] = scope
-		row["last"] = db.Last != nil && db.Last.same(s)
-		sites = append(sites, row)
-	}
-	sort.Slice(sites, func(i, j int) bool {
-		if sites[i]["last"] != sites[j]["last"] {
-			return sites[i]["last"] == true
-		}
-		return sites[i]["origin"].(string) < sites[j]["origin"].(string)
-	})
-	out["sites"] = sites
-	if e.site != nil {
-		s := *e.site
-		out["site"] = s.view()
-		out["scope"] = s.scope()
-		out["accounts"] = db.choices(s, e.l == nil)
-		out["pickup"] = db.Pickup[s.scope()] != nil
-		if attempt, ok := db.Attempts[s.scope()]; ok {
-			out["pairAttempt"] = attempt.view(db.Accounts[s.slot(attempt.Account)])
-		}
-	}
 	if e.l != nil {
+		out["loginSession"] = e.l.sessionID
 		out["me"] = e.l.identityView()
 		out["lobby"] = e.l.lobbyView()
 		out["directory"] = e.l.friendsView()
@@ -186,6 +177,9 @@ func (e *application) disconnect(ctx context.Context, logout bool) {
 func (e *application) lock(ctx context.Context) error {
 	e.dropContinuity()
 	e.disconnect(ctx, true)
+	return e.reloadVault()
+}
+func (e *application) reloadVault() error {
 	e.site = nil
 	e.proposal = nil
 	if e.v != nil {
@@ -275,7 +269,7 @@ func (e *application) applicationStatus(ctx context.Context, op string, a argume
 	if err != nil {
 		return nil, err
 	}
-	if d.Request == "" || a.Request != d.Request {
+	if d.Request == "" {
 		return nil, invalid
 	}
 	if err = e.open(ctx, *e.site); err != nil {

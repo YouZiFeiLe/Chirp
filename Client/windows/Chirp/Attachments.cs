@@ -65,14 +65,16 @@ public sealed partial class MainPage
         var audience = access.Audience;
         var maintenance = (lobby?["maintenance"]).Num("revision");
         int version = cacheGeneration;
-        bool Current() => version == cacheGeneration && call.Str("audience") == audience &&
-            maintenance == (lobby?["maintenance"]).Num("revision") && !(lobby?["maintenance"]).Bool("active");
-        void Check(bool sending = false)
+        void Check()
         {
             RequireEntry(entry, owner);
-            if ((lobby?["maintenance"]).Bool("active")) throw new IOException("MAINTENANCE");
-            if (!Current()) throw new IOException("RECIPIENTS_CHANGED");
-            if (sending && !ChatAccessNow.CanSend) throw new IOException("CONTENT_PAUSED");
+            var status = lobby?["maintenance"];
+            if (status.Bool("active") || maintenance != status.Num("revision")) throw new IOException("MAINTENANCE");
+            if (version != cacheGeneration) throw new IOException("ATTACHMENT_UNAVAILABLE");
+            var current = ChatAccessNow;
+            if (call.Str("audience") != audience || !current.HasRecipients) throw new IOException("RECIPIENTS_CHANGED");
+            if (!current.CanSend) throw new IOException("CONTENT_PAUSED");
+            if (chat.SendingFile || chat.Pending != null) throw new IOException("ATTACHMENT_BUSY");
         }
         pickingFile = true;
         UpdateComposer();
@@ -82,14 +84,14 @@ public sealed partial class MainPage
             var cache = await Rpc("cache", new { entry });
             Check();
             var epoch = cache.Num("epoch");
-            var path = photos
-                ? await Dialogs.Open(Owner, ".jpg", ".jpeg", ".png", ".heif", ".heic", ".webp", ".gif", ".jpe", ".jfif", ".hif", ".pjp", ".pjpeg")
-                : await Dialogs.Open(Owner, "*");
+            var path = await Dialogs.Open(Owner, photos
+                ? [".jpg", ".jpeg", ".png", ".heif", ".heic", ".webp", ".gif", ".jpe", ".jfif", ".hif", ".pjp", ".pjpeg"]
+                : ["*"], commitButtonText: T("发送", "Send"));
             if (path == null) return;
             Check();
             protocol?.Notify("logs", new { action = photos ? "selectPhoto" : "selectFile" });
             if (!LocalSelection(path)) throw new IOException("ATTACHMENT_INVALID");
-            // Hold a read-only share through consent and the engine's own open.
+            // Hold a read-only share until the engine opens the selected file.
             // The thumbnail and the encrypted stream must refer to the same file.
             using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             long size = source.Length;
@@ -104,24 +106,6 @@ public sealed partial class MainPage
                     catch (Exception e) when (e is not OperationCanceledException) { mime = "application/octet-stream"; }
                 }
                 Check();
-                var details = Stack(Line(Caption(Path.GetFileName(path), Bytes(size)), Tile(data != null ? "\uEB9F" : "\uE8A5")));
-                if (data is { Length: > 0 }) details.Children.Add(await Dialogs.Image(data, 132));
-                Check();
-                var imageSource = photos || MimeType(path).StartsWith("image/", StringComparison.Ordinal);
-                if (imageSource && data == null) details.Children.Add(Secondary(T("无法生成预览，将按普通文件发送原件。", "No preview is available. The original will be sent as a file.")));
-                if (imageSource) details.Children.Add(Secondary(T("原件可能包含位置、作者和拍摄时间等信息。", "The original may contain location, author or time metadata.")));
-                details.Children.Add(Disclosure(Text(T("查看接收设备", "Review recipient devices")),
-                    RecipientPanel(ChatAccess.Recipients(call)), T("查看接收设备", "Review recipient devices")));
-                var note = Secondary("");
-                details.Children.Add(note);
-                if (!await InCallDialog(T("确认发送附件", "Send attachment"), details, T("发送", "Send"), () =>
-                {
-                    var current = ChatAccessNow;
-                    note.Text = !current.CanSend && !current.Switching ? T("正在等待安全连接恢复。", "Waiting for the secure connection to resume.") :
-                        chat.SendingFile || chat.Pending != null ? T("正在发送其他内容", "Another submission is in progress") : "";
-                    note.Visibility = Visible(note.Text != "");
-                }, () => ChatAccessNow.CanSend && !chat.SendingFile && chat.Pending == null, Current)) return;
-                Check(true);
                 await Rpc("sendFile", new { entry, audience, epoch, maintenance, path, mime, data });
             }
             finally { if (data != null) CryptographicOperations.ZeroMemory(data); }
@@ -235,7 +219,7 @@ public sealed partial class MainPage
         };
     }
     private string ReceiptSummary(JsonNode? counts) => counts == null ? "" :
-        T($"已报接收 {counts.Num("Received")}  ·  等待 {counts.Num("Pending")}  ·  跳过 {counts.Num("Skipped")}",
+        T($"已报告接收 {counts.Num("Received")}  ·  等待 {counts.Num("Pending")}  ·  跳过 {counts.Num("Skipped")}",
             $"Reported {counts.Num("Received")}  ·  Pending {counts.Num("Pending")}  ·  Skipped {counts.Num("Skipped")}");
     private void RefreshFileExpiry()
     {
@@ -518,7 +502,7 @@ public sealed partial class MainPage
         var usage = T($"磁盘已用 {Bytes(info.Num("written"))}  ·  传输中 {info.Num("active")} 项",
             $"{Bytes(info.Num("written"))} on disk  ·  {info.Num("active")} active");
         if (!await InCallDialog(T("附件缓存", "Attachment cache"), Stack(
-            Line(Caption(RoomName(call.Str("room")), usage), Thumbnail(SceneFor(call.Str("room")), 48)),
+            Line(Caption(RoomName(call.Str("room")), usage), Illustration(Gull.Folder, 64)),
             Inset(Text(summary, 14, "ChirpHeading"), bar), Text(warning)),
             T("清空缓存", "Clear cache"), danger: true)) return;
         RequireEntry(entry, owner);

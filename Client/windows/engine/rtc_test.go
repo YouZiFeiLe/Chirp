@@ -112,6 +112,9 @@ func published(id string, muted bool) *livekit.TrackInfo {
 		Type: livekit.TrackType_AUDIO, Encryption: livekit.Encryption_GCM, MimeType: webrtc.MimeTypeOpus, Muted: muted}
 }
 func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request) error {
+	if sdk := req.Header.Values("Chirp-Media-SDK"); len(sdk) != 1 || sdk[0] != "windows" {
+		return fmt.Errorf("expected the Windows media SDK header")
+	}
 	if req.URL.Path != "/room/signal" || req.Method != "POST" || req.Header.Get("Content-Type") != signalType ||
 		req.Header.Get("Chirp-Entry") != r.entry || req.Header.Get("Chirp-Room") != r.room || req.Header.Get("Authorization") != "" {
 		return fmt.Errorf("wrong admission headers")
@@ -144,6 +147,13 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 	var settings webrtc.SettingEngine
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
+	// Match LiveKit's answering role for the Go SDK. TestLiveKitDTLS covers
+	// hybrid negotiation, while this peer offers only X25519.
+	if err := settings.SetAnsweringDTLSRole(webrtc.DTLSRoleServer); err != nil {
+		return err
+	}
+	const x25519 = 0x001d // IANA supported group, shared by Pion DTLS v3 and v4.
+	settings.SetDTLSEllipticCurves(x25519)
 	// Match deploy/livekit.yaml. Pion defaults would accept video and mask
 	// a rejected m-section when we negotiate the microphone after joining.
 	var mediaEngine webrtc.MediaEngine
@@ -451,6 +461,15 @@ func TestAdmittedWebRTC(t *testing.T) {
 		case <-timeout:
 			t.Fatal("unverified diagnostic")
 		}
+	}
+	var transport webrtc.TransportStats
+	for _, stat := range m.room.LocalParticipant.GetPublisherPeerConnection().GetStats() {
+		if s, ok := stat.(webrtc.TransportStats); ok {
+			transport = s
+		}
+	}
+	if transport.TLSVersion != "FEFC" || transport.SRTPCipher == "" {
+		t.Fatalf("expected DTLS 1.3 and SRTP with an X25519-only peer, got %q, %q", transport.TLSVersion, transport.SRTPCipher)
 	}
 	track := m.diagnostic(other.entry, group)["track"].(string)
 	if m.diagnostic(other.entry, "retired") != nil || m.retry(other.entry, group, track) == nil {

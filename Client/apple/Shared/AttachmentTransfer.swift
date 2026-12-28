@@ -116,7 +116,6 @@ struct AttachmentTransferState: Equatable {
     var cached = false
     var remoteState: RemoteAttachmentState?
     var remoteRevision: UInt64 = 0
-    var completedAt: Int64 = 0
     var expiresAt: Int64?
     var delivery: AttachmentDelivery?
     var outgoing = false

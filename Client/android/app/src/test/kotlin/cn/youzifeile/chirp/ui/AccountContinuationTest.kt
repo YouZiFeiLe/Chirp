@@ -19,6 +19,36 @@ class AccountContinuationTest {
     private val request = ApplicationRecord(hexId(7), "Alice")
     private val pending = IdentitySlot(alice.account, alice.id, alice.fingerprint, request, true)
 
+    @Test fun deletionConfirmationBelongsToOneSignedInDeviceAndSession() {
+        val slot = pending.copy(pending = false)
+        val choice = AccountChoice(alice.account, slot, null)
+        val ready = active.copy(accounts = listOf(choice), selected = alice.account)
+        val target = checkNotNull(ready.deletionTarget)
+        assertEquals(target, ready.copy(busy = Operation.DeletingAccount).deletionTarget)
+        for (changed in listOf(
+            ready.copy(signed = null), ready.copy(connected = false), ready.copy(site = site.copy(pin = hexId(5, 48))),
+            ready.copy(sessionId = 11), ready.copy(selected = null), ready.copy(accountsUnavailable = true),
+            ready.copy(comparison = Comparison("verify", ComparisonKind.Authorize, 10L)),
+            ready.copy(accounts = listOf(choice.copy(active = slot.copy(fingerprint = bob.fingerprint)))),
+            ready.copy(signed = signed.copy(ref = alice.copy(id = bob.id))),
+        )) assertNotEquals(target, changed.deletionTarget)
+    }
+
+    @Test fun approvalOffersOnlyTheMatchingPendingIdentityWhileTheClockIsReady() {
+        val receipt = Receipt(request.id, alice.account, me.name, alice.fingerprint, request.kind, "approved")
+        val notice = ReceiptNotice(site, receipt, pending, checked = true)
+        val ready = active.copy(signed = null, clock = ClockReading(ClockStatus.Ready),
+            accounts = listOf(AccountChoice(alice.account, null, pending)), receiptNotice = notice,
+            receipts = mapOf(ReceiptKey.forReceipt(site, receipt) to receipt))
+        assertEquals(pending, ready.approvedSignInTarget)
+        for (changed in listOf(ready.copy(clock = ClockReading()), ready.copy(receiptNotice = null),
+            ready.copy(connected = false), ready.copy(missing = pending), ready.copy(site = fixture),
+            ready.copy(receiptNotice = notice.copy(receipt = receipt.copy(state = "pending"))),
+            ready.copy(receiptNotice = notice.copy(slot = pending.copy(device = bob.id))),
+            ready.copy(receiptNotice = notice.copy(receipt = receipt.copy(kind = "recover"))),
+            ready.copy(accounts = emptyList()), ready.copy(receipts = emptyMap()))) assertNull(changed.approvedSignInTarget)
+    }
+
     @Test fun onlyTheDeniedSavedIdentityCanOfferManualSignInOnTheOpenSite() {
         val slot = pending.copy(pending = false)
         val saved = SavedLogin(site, slot, autoSignIn = true)

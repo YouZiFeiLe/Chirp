@@ -97,7 +97,10 @@ internal data class TrustBook(val accounts: Map<String, TrustAccount> = emptyMap
 
     // Bind every row, including bans and revocations. An explicit cleanup
     // elsewhere may remove idle seen rows, never a verified row or its pin.
-    fun bind(previous: TrustBook, identities: Map<String, DeviceRef>, conflict: (String, String?) -> Unit) {
+    fun bind(
+        previous: TrustBook, identities: Map<String, DeviceRef>, unlistedAccounts: Set<String> = emptySet(),
+        conflict: (String, String?) -> Unit,
+    ) {
         var changed = false
         fun reject(account: String, id: String?) {
             changed = true
@@ -115,6 +118,10 @@ internal data class TrustBook(val accounts: Map<String, TrustAccount> = emptyMap
         for ((account, row) in accounts) {
             var root: String? = null
             for ((id, dev) in row.devices) {
+                // A dormant pin stays in the encrypted book, outside the current
+                // directory. A returning ID must pass the usual binding checks.
+                if (account in unlistedAccounts && id !in identities &&
+                    previous.accounts[account]?.devices?.get(id) == dev) continue
                 val ref = identities[id] ?: invalid("DIRECTORY_INVALID")
                 if (ref.account != account || ref.fingerprint != dev.certHash) reject(ref.account, id)
                 if (ref.account == account && root != ref.root) {

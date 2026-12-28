@@ -50,6 +50,7 @@ type lobbySnapshot struct {
 type login struct {
 	active       atomic.Pointer[admission]
 	automatic    bool
+	sessionID    string // Local UI confirmation scope, fresh even on reconnect.
 	t            *tunnel
 	v            *vault
 	own          *device
@@ -77,7 +78,7 @@ func (t *tunnel) signIn(ctx context.Context, v *vault, d *device, cond loginCond
 	if e != nil {
 		return nil, e
 	}
-	l := &login{t: t, v: v, own: d, user: m, marker: marker, trustChanged: make(chan struct{}, 1)}
+	l := &login{t: t, v: v, own: d, user: m, marker: marker, sessionID: hx(id()), trustChanged: make(chan struct{}, 1)}
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	success := false
 	defer func() {

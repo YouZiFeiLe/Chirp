@@ -11,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
@@ -246,9 +245,10 @@ internal fun Setup(
         }
         if (draft == null) {
             if (registering) {
+                ItemHeading(stringResource(R.string.pick_nickname), stringResource(R.string.nickname_visibility), GullPose.Identity)
                 FieldsWithActions(14.dp) {
                     SettingsCard {
-                        NicknameField(name, visibilityHint = true) { name = it }
+                        NicknameField(name) { name = it }
                         Note(R.drawable.ic_shield, stringResource(R.string.registration_two_file_hint))
                     }
                     WideButton(stringResource(R.string.make_backup), R.drawable.ic_key, enabled = state.idle && validName(name.trim())) {
@@ -256,7 +256,7 @@ internal fun Setup(
                     }
                 }
             } else {
-                Notice(stringResource(R.string.recovery_prefer_pairing), icon = R.drawable.ic_qr)
+                ItemHeading(stringResource(R.string.recover_hint), stringResource(R.string.recovery_prefer_pairing), GullPose.Backup)
                 FieldsWithActions(14.dp) {
                     SettingsCard {
                         BackupChoice(recoveryFile) { pickFile("recover") }
@@ -272,7 +272,7 @@ internal fun Setup(
             }
         } else if (registering && !draft.checked) {
             if (!draft.exported) {
-                ItemHeading(stringResource(R.string.save_two_backups_title), stringResource(R.string.save_two_backups_help))
+                ItemHeading(stringResource(R.string.save_two_backups_title), stringResource(R.string.save_two_backups_help), GullPose.Backup)
                 val lostTempPassword = draft.passwordFile == null && !recheck.matches(draft)
                 if (lostTempPassword) {
                     Banner(
@@ -334,6 +334,7 @@ internal fun Setup(
                 ItemHeading(
                     stringResource(R.string.read_again),
                     stringResource(if (needManual) R.string.verify_manual_detail else R.string.verify_saved_file_detail),
+                    GullPose.Folder,
                 )
                 SettingsCard {
                     BackupFileRow(R.drawable.ic_key, stringResource(R.string.recovery_key_file_label),
@@ -409,6 +410,7 @@ internal fun Setup(
             ItemHeading(
                 if (registering) stringResource(R.string.backup_ready_title) else stringResource(R.string.recovery_verified),
                 if (registering) stringResource(R.string.backup_ready_verified) else stringResource(R.string.before_submit),
+                GullPose.Key,
             )
             if (registering) {
                 SettingsCard {
@@ -450,7 +452,7 @@ internal fun Setup(
             launchSavePassword()
         },
         enabled = state.idle && !busyPicker,
-        icon = R.drawable.ic_shield,
+        icon = R.drawable.ic_shield, gull = GullPose.Privacy,
     ) {
         Notice(stringResource(R.string.password_export_warning_detail))
         Detail(stringResource(R.string.password_export_no_overwrite_hint))
@@ -529,7 +531,7 @@ private fun BackupFileRow(
     title: String,
     filename: String,
     saved: Boolean,
-    tone: ChirpTone = ChirpTone.Blue,
+    tone: ChirpTone,
 ) {
     Row(
         Modifier.fillMaxWidth(),
@@ -549,8 +551,7 @@ private fun BackupFileRow(
 
 @Composable
 internal fun NicknameField(
-    name: String, enabled: Boolean = true, visibilityHint: Boolean = false,
-    requireName: Boolean = false, change: (String) -> Unit,
+    name: String, enabled: Boolean = true, requireName: Boolean = false, change: (String) -> Unit,
 ) {
     val invalid = (requireName || name.isNotEmpty()) && !validName(name.trim())
     OutlinedTextField(name, { if (it.length <= 320) change(it) }, Modifier.fillMaxWidth(),
@@ -560,7 +561,6 @@ internal fun NicknameField(
         label = { Text(stringResource(R.string.nickname)) }, isError = invalid,
         supportingText = {
             if (invalid) Text(stringResource(R.string.nickname_invalid))
-            else if (visibilityHint) Text(stringResource(R.string.nickname_visibility))
         })
 }
 

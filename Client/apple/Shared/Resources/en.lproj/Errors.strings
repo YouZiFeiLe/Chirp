@@ -41,7 +41,6 @@
 "CLIENT_ADMIN_TARGET_CHANGED" = "The item you reviewed changed. Refresh and check it again.";
 "CLIENT_ADMIN_RESULT_UNCERTAIN" = "The result is uncertain. Refresh and check before trying again.";
 "CLIENT_ADMIN_BAN_DENIED" = "The server declined the ban. Check your permissions and make sure an administrator will still have access.";
-"CLIENT_ACCOUNT_DELETION_UNAVAILABLE" = "This server does not support account deletion yet. Contact its administrator.";
 "LAST_ADMIN" = "The server must keep at least one active administrator account.";
 "CLIENT_ACCOUNT_DELETION_UNCERTAIN" = "Deletion was not confirmed. Check your account status before trying again.";
 "CLIENT_INVALID_RESPONSE" = "The server returned an invalid response.";
@@ -63,7 +62,7 @@
 "CLIENT_AUDIO_CONTROL_BUSY" = "Wait for the current audio operation to finish.";
 "CLIENT_AUDIO_DEVICE_CHANGE_FAILED" = "Could not change the audio device. Check its connection.";
 "CLIENT_MICROPHONE_TEST_FAILED" = "The microphone test could not finish. Stop it and try again.";
-"CLIENT_AUDIO_TAKEN_OVER" = "Another app took over audio, so you left the room. Rejoin when you're ready.";
+"CLIENT_AUDIO_TAKEN_OVER" = "You left the room because of another call or a microphone conflict. Rejoin when you're ready.";
 "CLIENT_MICROPHONE_ENCRYPTOR_NOT_READY" = "The microphone encryptor is not ready.";
 "CLIENT_REMOTE_TRACK_UNENCRYPTED" = "An audio track without end-to-end encryption was rejected.";
 "CLIENT_VOICE_DISCONNECTED" = "The voice connection was lost. Please rejoin.";

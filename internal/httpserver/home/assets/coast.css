@@ -374,6 +374,32 @@ figcaption span {
 .layers > div:nth-child(n+4):not(:nth-child(3n+1))::before {
   top: calc(var(--row-gap) + .25rem);
 }
+.layer-link {
+  display: block;
+  margin: -.75rem;
+  padding: .75rem;
+  border-radius: .75rem;
+}
+.layer-link:hover {
+  background: var(--tint);
+}
+.layer-link:hover h3 {
+  color: var(--blue);
+}
+.layer-link:focus-visible {
+  outline-color: var(--blue);
+  outline-offset: 2px;
+}
+.layer-link h3 .external {
+  margin-left: auto;
+  width: 1rem;
+  color: var(--text);
+  opacity: .42;
+}
+.layer-link:hover h3 .external {
+  opacity: 1;
+  color: var(--blue);
+}
 
 h3 {
   gap: .65rem;
@@ -449,9 +475,10 @@ footer .github { width: 1.25rem; fill: light-dark(#121519, white); }
 
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
-  .project-links a, label, .down { transition: background-color 180ms; }
-  .external, .down .icon { transition: transform 180ms ease-out; }
-  .project-links a:hover .external { transform: translate(2px, -2px); }
+  .project-links a, label, .down, .layer-link { transition: background-color 180ms; }
+  .layer-link h3 { transition: color 180ms; }
+  .external, .down .icon { transition: transform 180ms ease-out, opacity 180ms, color 180ms; }
+  .project-links a:hover .external, .layer-link:hover .external { transform: translate(2px, -2px); }
   .down:hover .icon { transform: translateY(3px); }
   .architecture:not(:has(#ratchet:checked)):not(:has(#control:checked)) figure .stream { animation: flow 1s linear infinite; }
 }

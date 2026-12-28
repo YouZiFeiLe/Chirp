@@ -30,7 +30,7 @@ private struct LoginReviewHeader: View {
 
 private struct LoginReviewScroll<Details: View, Actions: View>: View {
     let header: LoginReviewHeader
-    var allowsPartialHeight = false
+    let preferredHeight: CGFloat
     @ViewBuilder let details: () -> Details
     @ViewBuilder let actions: () -> Actions
     #if os(iOS)
@@ -70,8 +70,8 @@ private struct LoginReviewScroll<Details: View, Actions: View>: View {
         #if os(iOS)
         .scrollBounceBehavior(.basedOnSize)
         .presentationDragIndicator(.visible)
-        .presentationDetents(allowsPartialHeight && typeSize < .xxLarge && !scrollEverything
-                             ? [.fraction(0.72), .large] : [.large])
+        .presentationDetents(typeSize < .xxLarge && !scrollEverything
+                             ? [.height(preferredHeight), .large] : [.large])
         #endif
         .safeAreaInset(edge: .top, spacing: 0) {
             if !scrollEverything { header }
@@ -86,7 +86,20 @@ struct LoginIdentitySummary: View {
     let identity: LoginIdentity
     let recent: SavedSignIn?
     var size: CGFloat = 48
-    var showFingerprint = false
+    var showsPendingAccount = false
+    var previous: LoginIdentity? = nil
+
+    private var name: String? {
+        #if os(iOS)
+        // Recovery carries no nickname. Reuse the previous local name only
+        // for the same account in this server's list of sign-in choices.
+        if identity.pending, !identity.registering, !identity.pairing,
+           let previous, !previous.pending, previous.pin.account == identity.pin.account {
+            return previous.name
+        }
+        #endif
+        return identity.name ?? saved?.name
+    }
 
     private var saved: SavedSignIn? {
         guard !identity.pending, recent?.pin == identity.pin else { return nil }
@@ -94,7 +107,7 @@ struct LoginIdentitySummary: View {
     }
 
     @ViewBuilder private var label: some View {
-        if let name = identity.name ?? saved?.name {
+        if let name {
             Text(verbatim: name)
         } else if identity.pairing {
             Text("已配对的设备")
@@ -109,7 +122,7 @@ struct LoginIdentitySummary: View {
         HStack(spacing: 12) {
             if let saved {
                 SavedLoginPortrait(choice: saved, size: size)
-            } else if let name = identity.name {
+            } else if let name {
                 ChirpInitial(name: name, key: identity.pin.account.hexString, size: size)
             } else {
                 GullArtwork(pose: identity.pending ? .mail : .key, size: size)
@@ -120,11 +133,12 @@ struct LoginIdentitySummary: View {
                 if saved != nil {
                     ChirpStatusPill("上次登录", symbol: "checkmark.circle.fill", tone: ChirpTheme.success)
                 }
-                if showFingerprint {
-                    MessageText("设备指纹 \(identity.pin.fingerprint.prefix(6).hexString)")
-                        .font(.footnote.monospaced()).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                #if os(iOS)
+                if saved == nil && name == nil && (!identity.pending || showsPendingAccount) {
+                    PhoneAccountPrefix(value: String(identity.pin.account.hexString.prefix(12)) + "…")
+                        .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
                 }
+                #endif
             }
         }
         .accessibilityElement(children: .combine)
@@ -163,6 +177,94 @@ struct LoginConfirmation: View {
         else { Text("已保存的身份") }
     }
 
+    private var reviewsReplacement: Bool {
+        #if os(iOS)
+        target.replacing != nil
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder private var identitySummary: some View {
+        if reviewsReplacement {
+            VStack(alignment: .leading, spacing: 10) {
+                LoginIdentitySummary(identity: target.identity, recent: recent, size: 54, showsPendingAccount: true)
+                Label {
+                    Text(verbatim: target.site.authority).textSelection(.enabled)
+                } icon: { Image(systemName: "lock.shield.fill") }
+                .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+            }
+        } else {
+            VStack(spacing: 10) {
+                ZStack(alignment: .bottomTrailing) {
+                    Group {
+                        if let savedMatch {
+                            SavedLoginPortrait(choice: savedMatch, size: 72)
+                        } else if let name = target.identity.name {
+                            ChirpInitial(name: name, key: target.id.account.hexString, size: 72)
+                        } else {
+                            GullArtwork(pose: target.identity.pending ? .mail : .key, size: 72)
+                        }
+                    }
+                    .padding(4)
+                    .background(ChirpTheme.accentSubtle, in: .circle)
+                    if target.identity.registering {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(ChirpTheme.success.foreground)
+                            .frame(width: 24, height: 24)
+                            .background(ChirpTheme.success.background, in: .circle)
+                            .overlay { Circle().stroke(ChirpTheme.raised, lineWidth: 2) }
+                    }
+                }
+                displayName
+                    .font(.system(.title2, design: .rounded, weight: .bold))
+                    .foregroundStyle(ChirpTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                #if os(iOS)
+                if target.identity.name == nil && savedMatch == nil {
+                    PhoneAccountPrefix(value: String(target.id.account.hexString.prefix(12)) + "…", alignment: .center)
+                        .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                }
+                #endif
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.fill").font(.caption2).accessibilityHidden(true)
+                    Text(verbatim: target.site.authority).textSelection(.enabled)
+                }
+                .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+        }
+    }
+
+    private var identityDetails: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                if reviewsReplacement {
+                    DeviceReference(title: "新设备指纹", value: target.id.fingerprint.hexString)
+                }
+                if let request = target.identity.request {
+                    DeviceReference(title: "申请编号", value: request)
+                }
+                DeviceReference(title: "账号编号", value: target.id.account.hexString)
+                DeviceReference(title: "设备编号", value: target.id.device.hexString)
+                if !reviewsReplacement {
+                    DeviceReference(title: "完整指纹", value: target.id.fingerprint.hexString)
+                }
+            }.padding(.top, 10)
+        } label: {
+            Text(reviewsReplacement ? "核对新设备指纹与编号" : "身份详情")
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #endif
+        }
+        #if os(macOS)
+        .disclosureGroupStyle(MacFormDisclosureStyle())
+        #endif
+    }
+
     private var login: some View {
         Button {
             let enabled = automatic
@@ -183,43 +285,9 @@ struct LoginConfirmation: View {
         NavigationStack {
             let approved = target.identity.request != nil
             let header = LoginReviewHeader(title: approved ? "申请已通过" : "确认登录", approved: approved)
-            LoginReviewScroll(header: header, allowsPartialHeight: true) {
+            LoginReviewScroll(header: header, preferredHeight: target.replacing == nil ? 538 : 728) {
                 VStack(alignment: .leading, spacing: 18) {
-                    VStack(spacing: 10) {
-                        ZStack(alignment: .bottomTrailing) {
-                            Group {
-                                if let savedMatch {
-                                    SavedLoginPortrait(choice: savedMatch, size: 72)
-                                } else if let name = target.identity.name {
-                                    ChirpInitial(name: name, key: target.id.account.hexString, size: 72)
-                                } else {
-                                    GullArtwork(pose: target.identity.pending ? .mail : .key, size: 72)
-                                }
-                            }
-                            .padding(4)
-                            .background(ChirpTheme.accentSubtle, in: .circle)
-                            if target.identity.registering {
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(ChirpTheme.success.foreground)
-                                    .frame(width: 24, height: 24)
-                                    .background(ChirpTheme.success.background, in: .circle)
-                                    .overlay { Circle().stroke(ChirpTheme.raised, lineWidth: 2) }
-                            }
-                        }
-                        displayName
-                            .font(.system(.title2, design: .rounded, weight: .bold))
-                            .foregroundStyle(ChirpTheme.ink)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                        HStack(spacing: 5) {
-                            Image(systemName: "lock.fill").font(.caption2).accessibilityHidden(true)
-                            Text(verbatim: target.site.authority).textSelection(.enabled)
-                        }
-                        .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 4)
+                    identitySummary
 
                     if target.identity.request != nil {
                         NetworkClockNotice(clock: app.networkClock)
@@ -238,6 +306,7 @@ struct LoginConfirmation: View {
                         }
                         .padding(14)
                         .background(ChirpTheme.warning.background, in: .rect(cornerRadius: 14))
+                        if reviewsReplacement { identityDetails }
                     }
                     if !target.identity.registering {
                         Text("主动登录会结束该账号在其他设备上的登录和通话。")
@@ -254,26 +323,18 @@ struct LoginConfirmation: View {
                     .accessibilityIdentifier("auto-sign-in")
                     .padding(.horizontal, 16).padding(.vertical, 13)
                     .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 14, style: .continuous))
-                    DisclosureGroup("身份详情") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            if let request = target.identity.request {
-                                DeviceReference(title: "申请编号", value: request)
-                            }
-                            DeviceReference(title: "账号编号", value: target.id.account.hexString)
-                            DeviceReference(title: "设备编号", value: target.id.device.hexString)
-                            DeviceReference(title: "完整指纹", value: target.id.fingerprint.hexString)
-                        }.padding(.top, 10)
-                    }
-                    #if os(macOS)
-                    .disclosureGroupStyle(MacFormDisclosureStyle())
-                    #endif
+                    if !reviewsReplacement { identityDetails }
                 }
             } actions: {
                 Button(approved ? "稍后登录" : "取消", role: .cancel) { dismiss() }
                     .accessibilityIdentifier("defer-login")
                     .loginAction(.neutral)
                     .keyboardShortcut(.cancelAction)
+                #if os(iOS)
+                login.chirpPrimaryAction()
+                #else
                 login.loginAction(.teal)
+                #endif
             }
         }
         #if os(macOS)
@@ -290,17 +351,33 @@ struct PendingRemovalConfirmation: View {
     @Environment(\.dismiss) private var dismiss
 
     private var title: LocalizedStringKey {
+        #if os(iOS)
+        if review.registration == .rejected { return "删除本机申请记录？" }
+        if review.target.identity.registering { return "放弃本机注册申请？" }
+        return review.target.identity.pairing ? "放弃暂存身份？" : "删除本机暂存身份？"
+        #else
         if review.target.identity.registering { return "取消注册申请？" }
         return review.target.identity.pairing ? "放弃暂存身份？" : "取消恢复申请？"
+        #endif
     }
 
     private var consequence: LocalizedStringKey {
         if !review.target.identity.registering {
+            #if os(iOS)
+            return review.target.identity.pairing
+                ? "本机将删除配对密钥，无法再用这次配对登录。服务器保留设备登记，已登录的设备不受影响。"
+                : "删除本机密钥后，无法再用这次申请恢复账号。服务器保留申请和设备记录，已登录的设备不受影响。"
+            #else
             return "这会删除本机暂存的设备密钥。服务器上的申请和设备登记会保留，已登录设备不受影响。"
+            #endif
         }
         switch review.registration {
         case .pending:
+            #if os(iOS)
+            return "服务器上的申请无法撤回。删除本机密钥后，即使申请获批，账号也无法激活，两份备份都将失效。"
+            #else
             return "服务器上的申请无法撤回。删除本机密钥后，即使管理员批准，也无法激活这个账号，备份文件也将无法使用。"
+            #endif
         case .rejected:
             return "管理员已拒绝这份申请。删除本机记录后，请自行清理这次注册生成的两份备份文件，它们无法用于恢复账号。"
         case nil:
@@ -315,10 +392,12 @@ struct PendingRemovalConfirmation: View {
             dismiss()
             confirm()
         } label: {
-            Label("删除本机暂存身份", systemImage: "trash")
-                #if os(iOS)
+            #if os(iOS)
+            Label(review.registration == .rejected ? "删除本机申请记录" : "删除本机暂存身份", systemImage: "trash")
                 .frame(maxWidth: .infinity)
-                #endif
+            #else
+            Label("删除本机暂存身份", systemImage: "trash")
+            #endif
         }
         .controlSize(.large)
         .disabled(review.registration == .approved)
@@ -326,23 +405,41 @@ struct PendingRemovalConfirmation: View {
 
     var body: some View {
         NavigationStack {
-            LoginReviewScroll(header: LoginReviewHeader(title: title)) {
+            LoginReviewScroll(header: LoginReviewHeader(title: title),
+                              preferredHeight: review.target.identity.request == nil ? 598 : 722) {
                 VStack(alignment: .leading, spacing: 18) {
-                    LoginIdentitySummary(identity: review.target.identity, recent: nil)
+                    LoginIdentitySummary(identity: review.target.identity, recent: nil, showsPendingAccount: true)
                     Label {
                         Text(verbatim: review.target.site.authority).textSelection(.enabled)
                     } icon: { Image(systemName: "lock.shield.fill") }
+                    #if os(iOS)
+                    .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                    #endif
                     Label(consequence, systemImage: "exclamationmark.triangle.fill")
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(ChirpTheme.danger.foreground)
                         .padding(14).background(ChirpTheme.danger.background, in: .rect(cornerRadius: 14))
+                    #if os(iOS)
+                    if let request = review.target.identity.request {
+                        PhoneReferenceValue(title: "申请编号", value: request, size: .compact)
+                    }
+                    PhoneReferenceValue(title: "设备指纹", value: review.id.fingerprint.hexString, size: .compact)
+                    #else
                     if let request = review.target.identity.request {
                         DeviceReference(title: "申请编号", value: request)
                     }
                     DeviceReference(title: "完整指纹", value: review.id.fingerprint.hexString)
+                    #endif
                 }
             } actions: {
-                Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请", role: .cancel) { dismiss() }
+                #if os(iOS)
+                let title: LocalizedStringKey = if review.registration == .rejected { "保留记录" }
+                    else if review.target.identity.registering { "保留申请" }
+                    else { "保留暂存身份" }
+                #else
+                let title: LocalizedStringKey = review.target.identity.pairing ? "保留暂存身份" : "保留申请"
+                #endif
+                Button(title, role: .cancel) { dismiss() }
                     .loginAction(.neutral)
                     .keyboardShortcut(.cancelAction)
                 remove.loginAction(.quietDanger)

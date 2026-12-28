@@ -209,7 +209,9 @@ internal fun RoomScreen(
                             }
                         }
                         if (ownRequest != null) item("own-request") {
-                            WaitingCard(ownRequest, call)
+                            Box(Modifier.fillParentMaxHeight(.78f), contentAlignment = Alignment.Center) {
+                                WaitingCard(ownRequest, call)
+                            }
                         }
                         if (ownRequest == null && call.members.isNotEmpty()) item("members") {
                             SectionHeading(stringResource(R.string.room_members), trailing = call.members.size.toString())
@@ -254,9 +256,8 @@ internal fun RoomScreen(
         member = null
         history = null
     }
-    if (call.selectedFiles.isNotEmpty()) call.selecting?.let { selection ->
-        key(selection.id) { FileSelection(activity, call, model.calls, selection, state.canUseChat(call, obscured)) }
-    }
+    SendPickedFiles(activity.contentResolver, call, state.canUseChat(call, obscured),
+        model.calls::discardSelection, model.calls::sendFiles)
     if (leave) Decision(stringResource(R.string.leave_room), stringResource(R.string.leave_now), { leave = false }, {
         leave = false
         model.leave(entry, confirmed = true)
@@ -311,6 +312,10 @@ private fun RoomHeader(
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = if (compact) 0.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         IconButton(back) { Glyph(R.drawable.ic_back, label = stringResource(R.string.back)) }
+        if (!compact && !WindowInsets.isImeVisible) {
+            RoomThumbnail(coastSceneFor(room.id), size = 38.dp)
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(room.title(), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -486,7 +491,7 @@ internal fun RowScope.DeckAction(
     Surface(
         Modifier
             .weight(1f)
-            .heightIn(min = if (compact) 48.dp else 60.dp)
+            .heightIn(min = if (compact) 48.dp else 56.dp)
             .clip(shape)
             .combinedClickable(
                 enabled = enabled,
@@ -601,7 +606,7 @@ private fun VoiceSeatCard(
         }
         val info: @Composable () -> Unit = {
             Glyph(R.drawable.ic_info, Modifier.size(17.dp), label = stringResource(R.string.member_details),
-                tint = colors.onSurfaceVariant.copy(alpha = .46f))
+                tint = colors.onSurfaceVariant.copy(alpha = .72f))
         }
         if (compactGrid) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally,

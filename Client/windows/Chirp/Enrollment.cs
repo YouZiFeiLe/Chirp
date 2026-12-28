@@ -19,7 +19,7 @@ public sealed partial class MainPage
         name.Spacing = 5;
         var form = Stack(Secondary((state?["site"]).Str("origin")), name,
             Line(Text(T("Chirp 会随机生成 20 位恢复密码，并将明文密码（.txt）和恢复文件（.chirpkey）保存到「文档」文件夹。",
-                "Chirp will generate a random 20-character recovery password and save it as plain text (.txt) alongside your recovery file (.chirpkey) in Documents.")), DocumentIcon(true)));
+                "Chirp will generate a random 20-character recovery password and save it as plain text (.txt) alongside your recovery file (.chirpkey) in Documents.")), Illustration(Gull.Backup, 64)));
         var input = Dialogs.Box(XamlRoot, title, form, T("取消", "Cancel"), T("生成离线备份", "Create offline backup"));
         void Check()
         {
@@ -42,7 +42,7 @@ public sealed partial class MainPage
         entry.Spacing = 5;
         var status = Secondary("");
         var form = Stack(Secondary((state?["site"]).Str("origin")),
-            Line(Text(T("如果还能使用已登录的设备，建议优先配对。恢复需要管理员审批，也不会撤销丢失的设备。", "Pair from a signed-in device if possible. Recovery requires approval and leaves lost devices registered.")), DocumentIcon(true)),
+            Line(Text(T("如果还能使用已登录的设备，建议优先配对。恢复需要管理员审批，也不会撤销丢失的设备。", "Pair from a signed-in device if possible. Recovery requires approval and leaves lost devices registered.")), Illustration(Gull.Key, 64)),
             entry, status);
         var input = Dialogs.Box(XamlRoot, title, form, T("取消", "Cancel"), T("选择恢复文件", "Open file"));
         input.IsPrimaryButtonEnabled = false;

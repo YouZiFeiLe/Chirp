@@ -32,6 +32,16 @@ import Observation
         if case let .candidate(_, device, _) = purpose { return device }
         return nil
     }
+    #if os(iOS)
+    /// Both phones show the same account prefix while comparing codes.
+    var pairingAccount: Data? {
+        switch purpose {
+        case let .issuer(local, _): local.bundle.account
+        case .candidate: certified?.account
+        case .friend: nil
+        }
+    }
+    #endif
     private let purpose: Purpose
     private let native: MLSClient
     let deadline: ContinuousClock.Instant

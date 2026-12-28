@@ -32,7 +32,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** One shared decode per appearance. The bitmap leaves composition with the theme. */
-internal class TidePainting(private val night: Boolean) {
+internal class TidePainting(night: Boolean) {
     val sky = Color(if (night) 0xFF102A3D else 0xFFD9EEFA)
     val sea = Color(if (night) 0xFF06253A else 0xFF0A4972)
     val ink = Color(if (night) 0xFFE8F4FC else 0xFF0A324D)
@@ -60,10 +60,10 @@ internal class TidePainting(private val night: Boolean) {
 internal val LocalTidePainting = staticCompositionLocalOf<TidePainting> { error("ChirpTheme required") }
 
 internal enum class TidePlacement {
-    Welcome, Room, Keys;
+    Welcome, Keys;
 
     // The gull is at (0.68, 0.46) in both 3:1 paintings. A centered crop would
-    // cut off a wing on the welcome screen and put room titles across the bird.
+    // cut off a wing on the welcome screen and put key titles across the bird.
     fun frame(width: Float, height: Float): IntRect {
         val welcome = this == Welcome
         val h = if (welcome) maxOf(height, width / 2f)
@@ -77,25 +77,23 @@ internal enum class TidePlacement {
 }
 
 @Composable
-internal fun TideArtwork(placement: TidePlacement, modifier: Modifier = Modifier) {
+internal fun TideArtwork(placement: TidePlacement, modifier: Modifier) {
     val painting = LocalTidePainting.current
     val assets = LocalContext.current.assets
     LaunchedEffect(painting, assets) { painting.load(assets) }
-    val base = if (placement == TidePlacement.Room) painting.sea else painting.sky
-    val settle = remember(placement) { Animatable(if (placement == TidePlacement.Welcome) 1.035f else 1f) }
-    LaunchedEffect(placement, painting.image != null) {
-        if (placement == TidePlacement.Welcome && painting.image != null) {
-            settle.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+    val base = painting.sky
+    val background = modifier.background(base)
+    val artwork = if (placement == TidePlacement.Welcome) {
+        val settle = remember { Animatable(1.035f) }
+        LaunchedEffect(painting.image != null) {
+            if (painting.image != null) settle.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
         }
-    }
-    Spacer(modifier
-        .background(base)
-        .graphicsLayer {
-            if (placement == TidePlacement.Welcome) {
-                scaleX = settle.value
-                scaleY = settle.value
-            }
+        background.graphicsLayer {
+            scaleX = settle.value
+            scaleY = settle.value
         }
+    } else background
+    Spacer(artwork
         .drawWithCache {
             val frame = placement.frame(size.width, size.height)
             val shade = when (placement) {
@@ -103,7 +101,7 @@ internal fun TideArtwork(placement: TidePlacement, modifier: Modifier = Modifier
                     0f to base, .08f to base.copy(alpha = .76f), .22f to base.copy(alpha = .22f),
                     .36f to base.copy(alpha = 0f),
                 )
-                TidePlacement.Room, TidePlacement.Keys -> Brush.horizontalGradient(
+                TidePlacement.Keys -> Brush.horizontalGradient(
                     0f to base.copy(alpha = .98f), .36f to base.copy(alpha = .91f),
                     .51f to base.copy(alpha = .85f), .58f to base.copy(alpha = .74f),
                     .68f to base.copy(alpha = .16f), .75f to base.copy(alpha = 0f),
@@ -121,17 +119,14 @@ internal fun TideArtwork(placement: TidePlacement, modifier: Modifier = Modifier
 }
 
 internal const val TideTextFraction = .58f
-internal val TideTextInset = 20.dp
 
 /** Reserve the leading part of the artwork for text. The painting never takes focus or taps. */
 @Composable
-internal fun TideBanner(placement: TidePlacement, content: @Composable ColumnScope.() -> Unit) {
-    val ink = if (placement == TidePlacement.Room) Color.White else LocalTidePainting.current.ink
-    Box(Modifier.fillMaxWidth().heightIn(min = if (placement == TidePlacement.Room) 132.dp else 108.dp),
-        contentAlignment = Alignment.CenterStart) {
-        TideArtwork(placement, Modifier.matchParentSize())
-        CompositionLocalProvider(LocalContentColor provides ink) {
-            Column(Modifier.fillMaxWidth(TideTextFraction).padding(start = TideTextInset, top = 16.dp, bottom = 16.dp),
+internal fun TideKeyBanner(content: @Composable ColumnScope.() -> Unit) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 108.dp), contentAlignment = Alignment.CenterStart) {
+        TideArtwork(TidePlacement.Keys, Modifier.matchParentSize())
+        CompositionLocalProvider(LocalContentColor provides LocalTidePainting.current.ink) {
+            Column(Modifier.fillMaxWidth(TideTextFraction).padding(start = 20.dp, top = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
         }
     }

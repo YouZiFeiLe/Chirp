@@ -2,9 +2,13 @@ package cn.youzifeile.chirp.data
 
 import android.app.KeyguardManager
 import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.ChirpApplication
+import java.security.KeyStore
 import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -140,6 +144,75 @@ class IdentityVaultTest {
             vault.withGrant({ Cipher.getInstance("AES/GCM/NoPadding") }) { error("A different cipher must be rejected") }
         }.exceptionOrNull()
         assertEquals("UNLOCK_CANCELLED", (error as? ChirpException)?.code)
+    }
+
+    @Test fun deletionDisarmsOnlyTheReviewedLoginAndRemovesItsTwoEnvelopesAfterConfirmation() = runBlocking {
+        val site = Site("https://fixture.test:443", "09".repeat(32), randomBytes(48).hex())
+        val before = vault.get("launch")
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val aliases = mutableListOf<String>()
+        // Independent fixture keys allow testing metadata and alias removal without a screen lock.
+        fun fixtureGrant(): IdentityVault.WriteGrant {
+            val name = randomBytes().hex()
+            val alias = LocalStorage.KEY_PREFIX + name
+            aliases += alias
+            val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+                init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build())
+            }.generateKey()
+            return IdentityVault.WriteGrant(name, Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) })
+        }
+        val backup = InstrumentationRegistry.getInstrumentation().context.assets.open("v6.cbor").use {
+            Cbor.decode(it.readBytes()).array(15)[9].bytes()
+        }
+        NativeCore(site).use { core ->
+            fun recovered() = "fixture password".utf8().using { Enrollment.recover(core, backup, it) }
+            recovered().use { first ->
+                val local = first.device
+                val owner = local.ref
+                val other = PairingAttempt(randomBytes().hex(), randomBytes().hex())
+                val marker = randomBytes()
+                try {
+                    val active = vault.stage(site, local, fixtureGrant())
+                    vault.promote(site, active, Authorized(owner, local.bundle))
+                    vault.recordLogin(site, owner, marker, rememberAutoSignIn = true)
+                    recovered().use { next -> vault.stage(site, next.device, fixtureGrant()) }
+                    vault.rememberPairing(site, other, null)
+                    vault.review(site, owner.account, owner.fingerprint, true)
+                    vault.review(site, other.account, owner.fingerprint, true)
+                    val wrong = owner.copy(id = randomBytes().hex())
+                    assertTrue(runCatching { vault.removeDeletedAccount(site, wrong) }.isFailure)
+                    assertTrue(runCatching { vault.disarmForDeletion(site, owner, randomBytes()) }.isFailure)
+                    assertTrue(vault.disarmForDeletion(site, owner, marker))
+                    val reopened = IdentityVault(context)
+                    LaunchRecord.decode(checkNotNull(reopened.get("launch"))).use {
+                        assertTrue(!it.choice.enabled)
+                        assertNull(it.previous)
+                    }
+                    assertTrue(reopened.accountIndex(site).choices.single().pending != null)
+                    assertTrue(aliases.all(store::containsAlias))
+                    reopened.restoreAfterRefusal(site, owner, marker, true)
+                    assertTrue(reopened.disarmForDeletion(site, owner, marker))
+                    reopened.removeDeletedAccount(site, owner)
+                    val after = vault.accountIndex(site)
+                    assertTrue(after.choices.isEmpty())
+                    assertNull(after.selected)
+                    assertEquals(other, after.attempt)
+                    assertNull(vault.get("launch"))
+                    assertTrue(vault.issued(site, owner.account).isEmpty())
+                    assertEquals(listOf(owner.fingerprint), vault.issued(site, other.account))
+                    assertTrue(aliases.none(store::containsAlias))
+                } finally {
+                    vault.set("launch", before)
+                    before?.fill(0)
+                    marker.fill(0)
+                    vault.set("attempt/${site.key}", null)
+                    vault.review(site, other.account, owner.fingerprint, false)
+                    for (alias in aliases) store.deleteEntry(alias)
+                }
+            }
+        }
     }
 
     @Test fun loginMarkerSurvivesTurningOffAutomaticSignInAndClearsOnSignOut() = runBlocking {

@@ -64,6 +64,23 @@ class V6FlowTest {
     private fun label(id: Int, vararg args: Any) = if (args.isEmpty()) compose.activity.getString(id) else compose.activity.getString(id, *args)
     private fun button(id: Int) = compose.onNode(hasText(label(id)) and hasClickAction())
 
+    // performScrollTo stops at the viewport edge, which extends behind the floating controls.
+    private fun scrollToSetting(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        val row = compose.onNode(matcher).performScrollTo()
+        val bounds = row.fetchSemanticsNode().boundsInRoot
+        val controls = isSelectable() or (hasText(label(R.string.back_to_room)) and hasClickAction())
+        val top = compose.onAllNodes(controls).fetchSemanticsNodes().map { it.boundsInRoot }
+            .filter { bounds.center.x in it.left..it.right }
+            .minOfOrNull { it.top } ?: return row
+        val distance = bounds.bottom + with(compose.density) { 8.dp.toPx() } - top
+        if (distance > 0f) {
+            compose.onNode(hasScrollAction() and hasAnyDescendant(matcher))
+                .performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, distance) }
+        }
+        assertTrue(row.fetchSemanticsNode().boundsInRoot.bottom <= top)
+        return row
+    }
+
     @Test fun roomInvitationNeedsBothStreamsAndASeparateAcceptance() {
         val (original, sample) = previewCall()
         val guest = sample.verificationTargets.last()
@@ -216,7 +233,16 @@ class V6FlowTest {
             action(R.string.leave_action).assertIsDisplayed()
         }
         fun openChat() {
-            action(R.string.room_chat).performClick()
+            val bar = button(R.string.security_limited)
+            val before = bar.fetchSemanticsNode().boundsInRoot
+            compose.mainClock.autoAdvance = false
+            try {
+                action(R.string.room_chat).performClick()
+                compose.mainClock.advanceTimeBy(96)
+                assertEquals(before, bar.fetchSemanticsNode().boundsInRoot)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
             compose.onNode(hasSetTextAction()).assertIsDisplayed().assertTextContains("先留着")
             for (id in listOf(R.string.mute, R.string.unmute, R.string.audio_output_device,
                 R.string.room_members, R.string.room_chat, R.string.leave_action)) {
@@ -359,14 +385,14 @@ class V6FlowTest {
                 return Instrumentation.ActivityResult(Activity.RESULT_OK, null)
             }
         }
-        fun checkAbout(title: String, version: String, link: String, action: String) {
+        fun checkAbout(title: String, version: String, link: String, action: String, privacy: String) {
             compose.onNodeWithText(title).performScrollTo().assertIsDisplayed()
             compose.onNodeWithText(version).performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})")
                 .performScrollTo().assertIsDisplayed()
             val url = "https://github.com/YouZiFeiLe/Chirp"
-            val row = compose.onNode(hasText(link) and hasText(url) and hasClickAction())
-                .performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            val row = scrollToSetting(hasText(link) and hasText(url) and hasClickAction())
+                .assertIsDisplayed().assertHeightIsAtLeast(48.dp)
             assertEquals(action, row.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
             val before = opened.size
             // Tap the empty space between the text and the chevron.
@@ -376,17 +402,25 @@ class V6FlowTest {
                 assertEquals(url, opened.last().dataString)
                 assertTrue(opened.last().hasCategory(Intent.CATEGORY_BROWSABLE))
             }
+            scrollToSetting(hasText(privacy) and hasClickAction()).assertIsDisplayed()
+                .assertHeightIsAtLeast(48.dp).performClick()
+            compose.runOnIdle {
+                assertEquals(before + 2, opened.size)
+                assertEquals("$url/blob/main/PRIVACY.md", opened.last().dataString)
+                assertTrue(opened.last().hasCategory(Intent.CATEGORY_BROWSABLE))
+            }
         }
         fun checkBothLanguages() {
             compose.runOnIdle { language.value = "zh-CN" }
-            checkAbout("关于 Chirp", "Chirp 版本", "项目地址", "在 GitHub 上查看 Chirp")
+            checkAbout("关于 Chirp", "Chirp 版本", "项目地址", "在 GitHub 上查看 Chirp", "隐私政策与联系方式")
             compose.runOnIdle { language.value = "en" }
-            checkAbout("About Chirp", "Chirp version", "Project link", "View Chirp on GitHub")
+            checkAbout("About Chirp", "Chirp version", "Project link", "View Chirp on GitHub", "Privacy policy and contact")
         }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.addMonitor(monitor)
         try {
             compose.onNodeWithContentDescription("设置").performClick()
+            compose.onNodeWithText("删除账号").assertDoesNotExist()
             checkBothLanguages()
             compose.runOnIdle {
                 val site = Site("https://example.test", "12".repeat(32), "13".repeat(48))
@@ -397,6 +431,30 @@ class V6FlowTest {
         } finally {
             instrumentation.removeMonitor(monitor)
         }
+    }
+
+    @Test fun deletionShowsTheExactAccountAndRequiresFreshAcknowledgement() {
+        val site = Site("https://example.test", "12".repeat(32), "13".repeat(48))
+        val slot = IdentitySlot(me.account, me.id, me.fingerprint, null, false)
+        val signed = state.copy(site = site, connected = true, selected = me.account,
+            accounts = listOf(AccountChoice(me.account, slot, null)))
+        val live = mutableStateOf(signed)
+        display { activity, model -> Account(activity, live.value, model, {}, inCall = true) }
+        button(R.string.delete_account).performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText(site.origin).assertExists()
+        compose.onNodeWithText(me.account.groupedID()).assertExists()
+        compose.onNodeWithText(label(R.string.delete_account_call)).assertExists()
+        compose.onNodeWithText(label(R.string.delete_account_backup)).assertExists()
+        button(R.string.delete_account_permanently).assertIsNotEnabled()
+        button(R.string.delete_account_ack).performScrollTo().assertIsOff().performClick()
+        button(R.string.delete_account_permanently).assertIsEnabled()
+        compose.runOnIdle { live.value = signed.copy(sessionId = 2) }
+        button(R.string.delete_account_permanently).assertDoesNotExist()
+        button(R.string.delete_account).performScrollTo().performClick()
+        button(R.string.delete_account_permanently).assertIsNotEnabled()
+        button(R.string.cancel).performClick()
+        compose.runOnIdle { live.value = signed.copy(comparison = Comparison("test", ComparisonKind.Authorize, 50)) }
+        button(R.string.delete_account).assertIsNotEnabled()
     }
 
     @Test fun anIncomingSiteFromSettingsOffersReviewWithoutConnectingOrDiscardingTheCurrentScreen() {
@@ -665,6 +723,9 @@ class V6FlowTest {
         val choosing = sample.copy(selecting = choice)
         val docs = listOf("file", "photo").map { android.net.Uri.parse("content://fixture.test/$it") }
         assertTrue(choosing.picked("earlier", docs, audience) === choosing)
+        val cancelled = choosing.picked(choice.id, emptyList(), audience)
+        assertTrue(cancelled.selecting == null && cancelled.selectedFiles.isEmpty() && cancelled.failure == null)
+        assertTrue(cancelled.picked(choice.id, docs, audience) === cancelled)
         val ready = choosing.copy(phase = CallPhase.Securing).picked(choice.id, docs, audience)
         assertEquals(docs, ready.selectedFiles)
         assertTrue(ready.picked(choice.id, docs.reversed(), audience) === ready)
@@ -683,27 +744,52 @@ class V6FlowTest {
         assertTrue(ready.leaving().selectedFiles.isEmpty())
     }
 
-    @Test fun fileReviewBindsTheSelectedUrisAndRecipientsUntilSend() {
-        val sample = previewCall().second
+    @Test fun pickedPhotosAndFilesSendOncePerSelectionWithoutConfirmation() {
+        val sample = previewCall().second.copy(files = FilePanel())
         val audience = checkNotNull(sample.audience)
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), audience, checkNotNull(sample.entryID))
-        val uri = android.net.Uri.parse("content://example.test/1")
-        val doc = SelectedDocument(uri, "sample.txt", 340, "text/plain")
-        val initial = sample.copy(files = FilePanel(), selecting = selection, selectedFiles = listOf(uri))
-        val live = mutableStateOf(initial)
-        var delivered = emptyList<SelectedDocument>()
-        display { _, _ -> FileReview(live.value, selection, Result.success(listOf(doc)), true, {}, { delivered = it }) }
-        val send = button(R.string.send)
-        send.assertIsEnabled()
-        for (invalid in listOf(initial.copy(audience = null), initial.copy(maintenance = true),
-            initial.copy(audience = audience.copy(roster = "ef".repeat(48))), initial.copy(selecting = null),
-            initial.copy(selectedFiles = listOf(android.net.Uri.parse("content://example.test/2"))))) {
-            compose.runOnIdle { live.value = invalid }
-            send.assertIsNotEnabled()
+        val photo = android.net.Uri.parse("content://fixture.test/photo")
+        val file = android.net.Uri.parse("content://fixture.test/file")
+        val provider = object : FixtureDocument(java.io.File(compose.activity.cacheDir, "sample")) {
+            override fun getType(uri: android.net.Uri) = if (uri == photo) "image/jpeg" else "text/plain"
         }
-        compose.runOnIdle { live.value = initial.copy(held = true) }
-        send.assertIsEnabled().performClick()
-        compose.runOnIdle { check(delivered == listOf(doc)) }
+        var live by mutableStateOf(sample)
+        var sent by mutableStateOf(emptyList<Pair<AttachmentSelection, List<SelectedDocument>>>())
+        display { _, _ ->
+            SendPickedFiles(provider.resolver, live, true, { _, code -> error(code) }) { choice, docs ->
+                sent = sent + (choice to docs)
+            }
+        }
+        for ((index, uris) in listOf(listOf(photo), listOf(file), listOf(file, photo, file)).withIndex()) {
+            val choice = AttachmentSelection(java.util.UUID.randomUUID(), audience, checkNotNull(sample.entryID))
+            compose.runOnIdle { live = sample.copy(selecting = choice).picked(choice.id, uris, audience) }
+            compose.waitUntil(5000) { sent.size > index }
+            compose.runOnIdle { live = live.copy(held = true) }
+            compose.onNode(isDialog()).assertDoesNotExist()
+            compose.runOnIdle {
+                assertEquals(index + 1, sent.size)
+                assertEquals(choice, sent.last().first)
+                assertEquals(uris.distinct(), sent.last().second.map { it.uri })
+                assertEquals(uris.distinct().map(provider::getType), sent.last().second.map { it.mime })
+                live = live.discardSelection(choice.id)
+            }
+        }
+    }
+
+    @Test fun oversizedPickReportsTheErrorAndAllowsAnotherSelection() {
+        val sample = previewCall().second.copy(files = FilePanel())
+        val audience = checkNotNull(sample.audience)
+        val choice = AttachmentSelection(java.util.UUID.randomUUID(), audience, checkNotNull(sample.entryID))
+        val uri = android.net.Uri.parse("content://fixture.test/large")
+        val provider = FixtureDocument(java.io.File(compose.activity.cacheDir, "large")).apply { size = FILE_LIMIT + 1 }
+        var live by mutableStateOf(sample.copy(selecting = choice).picked(choice.id, listOf(uri), audience))
+        display { _, _ ->
+            SendPickedFiles(provider.resolver, live, true, { id, code -> live = live.discardSelection(id, code) }) { _, _ ->
+                error("An oversized file must not be sent")
+            }
+        }
+        compose.waitUntil(5000) { live.failure != null }
+        assertEquals("ATTACHMENT_TOO_LARGE", live.failure?.code)
+        assertTrue(live.selectedFiles.isEmpty() && live.canSelectFile)
     }
 
     @Test fun pairingAgreementIsNotReusedForAnotherCode() {
@@ -725,7 +811,7 @@ class V6FlowTest {
         display { host, model -> RoomScreen(host, session, solo, model, true, {}, {}) }
         compose.onNodeWithText(label(R.string.first_message)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.chat_solo_visibility)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.recipient_list)).assertDoesNotExist()
+        compose.onNode(isDialog()).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.attachment_needs_member)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.attach)).performClick()
@@ -824,7 +910,6 @@ class V6FlowTest {
         compose.runOnIdle { current.value = current.value.copy(members = verified.members) }
         compose.onNodeWithText(label(R.string.current_playback)).assertExists()
         compose.onNode(hasText("阿青", substring = true) and hasAnyAncestor(isDialog())).assertDoesNotExist()
-        compose.onNode(hasText("阿青", substring = true) and hasContentDescription(label(R.string.recipient_list))).assertDoesNotExist()
         val changed = verified.members.map { view ->
             if (view.author.entry != sender.entry) view else {
                 val p = view.person.copy(entry = "45".repeat(32))
@@ -1256,6 +1341,51 @@ class V6FlowTest {
         compose.onNodeWithText(label(R.string.entry_joining)).assertDoesNotExist()
     }
 
+    @Test fun emptyFriendTabsKeepTheHeaderAndContentAnchored() {
+        display { activity, model -> ChirpApp(activity, state, CallState(), model) }
+        button(R.string.friends_tab).performClick()
+        val title = compose.onNode(hasText(label(R.string.friends_tab)) and !hasClickAction())
+        val verified = button(R.string.verified_devices)
+        val blocked = button(R.string.blacklist)
+        val header = listOf(title, verified, blocked)
+        fun bounds() = header.map { it.fetchSemanticsNode().boundsInRoot }
+        val friendsEmpty = hasText(label(R.string.no_friends))
+        val blockedEmpty = hasText(label(R.string.blacklist_empty))
+        val initial = bounds()
+        val top = compose.onNode(friendsEmpty).fetchSemanticsNode().positionInRoot.y
+
+        compose.mainClock.autoAdvance = false
+        fun switchTo(tab: SemanticsNodeInteraction) {
+            tab.performClick()
+            repeat(8) {
+                compose.mainClock.advanceTimeBy(32)
+                assertEquals(initial, bounds())
+                val headings = compose.onAllNodes(friendsEmpty or blockedEmpty).fetchSemanticsNodes()
+                // Clipped bounds are empty for the heading that is still beyond the side edge.
+                assertTrue(headings.any { !it.boundsInRoot.isEmpty })
+                headings.forEach { assertEquals(top, it.positionInRoot.y) }
+            }
+        }
+        try {
+            switchTo(blocked)
+            blocked.assertIsSelected()
+            compose.onNode(blockedEmpty).assertExists()
+            compose.onNode(friendsEmpty).assertDoesNotExist()
+            button(R.string.manage_seen).assertDoesNotExist()
+            switchTo(verified)
+            compose.onNode(friendsEmpty).assertExists()
+            button(R.string.manage_seen).assertIsEnabled()
+            blocked.performClick()
+            compose.mainClock.advanceTimeBy(80)
+            switchTo(verified)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        verified.assertIsSelected()
+        compose.onNode(blockedEmpty).assertDoesNotExist()
+        button(R.string.browse_rooms).performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun emptyFriendsDuringACallOnlyOffersAReturnToTheRoom() {
         val call = CallState(room, CallPhase.Connected, "21".repeat(32), chatVisible = true)
         display { activity, model -> ChirpApp(activity, state, call, model) }
@@ -1298,10 +1428,20 @@ class V6FlowTest {
         display { activity, model -> Welcome(activity, current.value, model) {} }
         button(R.string.check_status).performScrollTo().assertIsEnabled()
         button(R.string.use_active).performScrollTo().assertIsEnabled()
-        compose.runOnIdle { current.value = request.copy(receipts = mapOf(key to approvedReceipt)) }
-        button(R.string.unlock_sign_in).performScrollTo().performClick()
+        val approved = request.copy(receipts = mapOf(key to approvedReceipt))
+        compose.runOnIdle { current.value = approved.copy(receiptNotice = ReceiptNotice(site, approvedReceipt, slot, true)) }
+        compose.onNodeWithText(label(R.string.confirm_sign_in_title)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertExists()
-        button(R.string.cancel).performClick()
+        compose.onNodeWithText(me.fingerprint.groupedID()).assertExists()
+        compose.onNodeWithText(peer.fingerprint.groupedID()).assertDoesNotExist()
+        button(R.string.identity_details).performScrollTo().performClick()
+        compose.onNodeWithText(peer.fingerprint.groupedID()).assertExists()
+        button(R.string.sign_in_later).assertIsEnabled()
+        compose.runOnIdle { current.value = approved }
+        button(R.string.unlock_sign_in).performScrollTo().performClick()
+        button(R.string.identity_details).assert(hasStateDescription(label(R.string.settings_collapsed)))
+        compose.onNodeWithText(peer.fingerprint.groupedID()).assertDoesNotExist()
+        button(R.string.sign_in_later).performClick()
         compose.runOnIdle { current.value = request.copy(missing = slot) }
         button(R.string.retry_original).performScrollTo().assertIsEnabled()
         compose.runOnIdle { current.value = request.copy(accountsUnavailable = true, attempt = PairingAttempt(me.account, peer.id)) }
@@ -1310,7 +1450,7 @@ class V6FlowTest {
         button(R.string.account_actions).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.check_pairing)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.add_account_title)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.first_visit_help)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.already_have_account)).assertDoesNotExist()
         button(R.string.register_new_account).assertDoesNotExist()
     }
 
@@ -1437,7 +1577,7 @@ class V6FlowTest {
         confirm.assertDoesNotExist()
         compose.onNode(isToggleable()).assertIsOff().performScrollTo().performClick()
         review.assertIsEnabled().performClick()
-        compose.onNodeWithText(compose.activity.getString(R.string.released_bytes, 174)).assertIsDisplayed()
+        compose.onNodeWithText(compose.activity.resources.getQuantityString(R.plurals.released_bytes, 174, 174)).assertIsDisplayed()
         compose.onNodeWithText(compose.activity.getString(R.string.forget_root, 1)).assertExists()
         assertTrue(submitted == null)
         compose.runOnIdle { session.value = state.copy(failure = ClientFailure("TRUST_CHANGED")) }
@@ -1458,7 +1598,7 @@ class V6FlowTest {
             friends = FriendList(5, listOf(Friend(peer, note, "android"), Friend(other, note, "windows"))),
             blocked = mapOf(other.id to BlockedDevice(other, false, true))))
         display { _, model -> Friends(session, model) {} }
-        compose.onNodeWithText(compose.activity.getString(R.string.friend_count, 1, 2)).assertExists()
+        compose.onNodeWithText(compose.activity.resources.friendSummary(1, 2)).assertIsDisplayed()
         compose.onNodeWithText("Android").assertDoesNotExist()
         compose.onNodeWithText(compose.activity.getString(R.string.site_nickname, profile.name)).assertExists()
         compose.onNodeWithText(note).performClick()
@@ -1467,6 +1607,7 @@ class V6FlowTest {
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(other.fingerprint.groupedID()))
         compose.onNodeWithText(other.fingerprint.groupedID()).assertIsDisplayed()
         button(R.string.blacklist).performClick()
+        compose.onNodeWithText(compose.activity.resources.blacklistSummary(1, 1)).assertIsDisplayed()
         compose.onNodeWithText(profile.name).performClick()
         compose.onNodeWithText(note).assertDoesNotExist()
         button(R.string.remove_trust).assertDoesNotExist()
@@ -1474,34 +1615,36 @@ class V6FlowTest {
         compose.onNodeWithText(other.fingerprint.groupedID()).performScrollTo().assertIsDisplayed()
     }
 
-    @Test fun aReviewIsAllowedBehindAMinimizedComparisonButNeverBehindTheDialogOrWithoutAPermit() {
+    @Test fun pickedFilesWaitForChatAndPermitAndNeverFollowChangedRecipients() {
         val (session, sample) = previewCall()
-        val verification = Comparison("ca".repeat(32), ComparisonKind.Authorize, SystemClock.elapsedRealtime() + 120_000)
-        val home = mutableStateOf(session.copy(comparison = verification))
-        val activity = compose.activity
-        val directory = java.io.File(activity.cacheDir, "android-protocol").apply { mkdirs() }
-        val doc = java.io.File.createTempFile("review-", ".txt", directory)
-        try {
-            doc.writeText("Example")
-            val uri = androidx.core.content.FileProvider.getUriForFile(activity, "${activity.packageName}.test-files", doc)
-            val audience = checkNotNull(sample.audience)
-            val selection = AttachmentSelection(java.util.UUID.randomUUID(), audience, checkNotNull(sample.entryID))
-            val chosen = sample.copy(files = FilePanel(), selecting = selection, selectedFiles = listOf(uri))
-            val current = mutableStateOf(chosen)
-            val showing = mutableStateOf(false)
-            display { host, model -> RoomScreen(host, home.value, current.value, model, true, {}, {}, comparing = showing.value) }
-            val send = hasText(label(R.string.send)) and hasClickAction()
-            compose.waitUntil(5000) { compose.onAllNodes(send and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
-            compose.runOnIdle { showing.value = true }
-            compose.onNode(send).assertIsNotEnabled()
-            compose.runOnIdle { showing.value = false; current.value = chosen.copy(phase = CallPhase.Securing) }
-            compose.onNode(send).assertIsNotEnabled()
-            compose.onNode(hasText(label(R.string.paused_for_keys)) and hasAnyAncestor(isDialog())).assertExists()
-            compose.runOnIdle { current.value = chosen; home.value = session.copy(busy = Operation.Confirming) }
-            compose.onNode(send).assertIsNotEnabled()
-            compose.runOnIdle { home.value = session.copy(comparison = verification) }
-            compose.onNode(send).assertIsEnabled()
-        } finally { doc.delete() }
+        val audience = checkNotNull(sample.audience)
+        val choice = AttachmentSelection(java.util.UUID.randomUUID(), audience, checkNotNull(sample.entryID))
+        val uri = android.net.Uri.parse("content://fixture.test/file")
+        val provider = FixtureDocument(java.io.File(compose.activity.cacheDir, "file.txt"))
+        val chosen = sample.copy(selecting = choice).picked(choice.id, listOf(uri), audience)
+        val ready = chosen.copy(files = FilePanel())
+        var current by mutableStateOf(chosen)
+        var home by mutableStateOf(session)
+        var showing by mutableStateOf(false)
+        var sends by mutableStateOf(0)
+        display { _, _ ->
+            SendPickedFiles(provider.resolver, current, home.canUseChat(current, showing),
+                { _, code -> error(code) }) { _, _ -> sends++ }
+        }
+        compose.onNode(isDialog()).assertDoesNotExist()
+        for (blocked in listOf(chosen, ready.copy(phase = CallPhase.Securing), ready.copy(maintenance = true),
+            ready.copy(chat = ChatState(pending = true)), ready.copy(audience = null),
+            ready.copy(audience = audience.copy(roster = "ef".repeat(48))), ready.leaving())) {
+            compose.runOnIdle { current = blocked }
+            compose.runOnIdle { assertEquals(0, sends) }
+        }
+        compose.runOnIdle { current = ready; showing = true }
+        compose.runOnIdle { assertEquals(0, sends); showing = false; home = session.copy(busy = Operation.Confirming) }
+        compose.runOnIdle {
+            assertEquals(0, sends)
+            home = session.previewComparison(ready, minimized = true)
+        }
+        compose.waitUntil(5000) { sends == 1 }
     }
 
     @Test fun deviceAuthorizationAndRevocationShareTheSameGateWhenVerificationIsMinimized() {
@@ -1712,7 +1855,7 @@ class V6FlowTest {
         val connected = state.copy(site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48)), connected = true)
         display { activity, model -> ChirpApp(activity, connected, call.value, model) }
         compose.onNodeWithText(label(R.string.my_tab)).performClick()
-        compose.onNodeWithText(label(R.string.audio_settings)).performScrollTo().performClick()
+        scrollToSetting(hasText(label(R.string.audio_settings))).performClick()
         compose.onNodeWithText(label(R.string.audio_section_devices)).assertIsDisplayed()
         compose.runOnIdle { call.value = call.value.leaving() }
         compose.onNodeWithText(label(R.string.audio_section_devices)).assertDoesNotExist()
@@ -1872,22 +2015,31 @@ class V6FlowTest {
         val slot = IdentitySlot(me.account, me.id, me.fingerprint, null, false, name = "Nimbus")
         val otherSlot = IdentitySlot(peer.account, peer.id, peer.fingerprint, null, false, name = "Cirrus")
         val optedOut = SavedLogin(site, slot, autoSignIn = false)
-        val live = mutableStateOf(state.copy(site = site, connected = true, signed = null, accounts = emptyList()))
-        display { activity, model -> Welcome(activity, live.value, model) {} }
+        val firstAccount = state.copy(site = site, connected = true, signed = null, accounts = emptyList())
+        val live = mutableStateOf(firstAccount)
+        var opened: Page? = null
+        display { activity, model -> Welcome(activity, live.value, model) { opened = it } }
         compose.onNodeWithText(label(R.string.add_account_title)).assertExists()
-        button(R.string.register_new_account).assertIsEnabled()
+        val registration = button(R.string.register_new_account)
+        registration.assertTextContains(label(R.string.register_hint)).assertIsEnabled().performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(Page.Register, opened)
+            live.value = firstAccount.copy(busy = Operation.Loading)
+        }
+        registration.assertIsNotEnabled()
         compose.onNodeWithText(label(R.string.already_have_account)).assertExists()
         compose.onNodeWithText(label(R.string.pair_this)).assertExists()
         compose.onNodeWithText(label(R.string.recover)).assertExists()
 
         // Returning screen prioritizes last login, preserves opt-out for saved identity, and defaults ON for other identity.
         compose.runOnIdle {
-            live.value = live.value.copy(
+            live.value = firstAccount.copy(
                 lastLogin = optedOut,
                 accounts = listOf(AccountChoice(peer.account, otherSlot, null), AccountChoice(me.account, slot, null)),
                 selected = me.account,
             )
         }
+        registration.assertTextContains(label(R.string.register_hint)).assertIsEnabled()
         compose.onNodeWithText(label(R.string.last_sign_in_badge)).assertExists()
         // First unlock button belongs to Nimbus (prioritized as last login), whose opt-out is preserved.
         compose.onAllNodes(hasText(label(R.string.unlock_sign_in)) and hasClickAction()).onFirst().performScrollTo().performClick()

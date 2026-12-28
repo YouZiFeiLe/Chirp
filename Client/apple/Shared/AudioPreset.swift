@@ -19,6 +19,14 @@ enum AudioPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var summary: LocalizedMessage {
+        switch self {
+        case .apple: "在系统降噪的基础上，再用 RNNoise 过滤背景声。"
+        case .appleOnly: "由系统消除回声、降低噪声并自动调节音量。"
+        case .webRTC: "由 WebRTC 消除回声并调节音量，RNNoise 负责降噪。"
+        }
+    }
+
     var explanation: LocalizedMessage {
         switch self {
         case .apple: "Apple 提供回声消除、系统降噪和音量控制，再由 RNNoise 进一步降噪。Apple 回声消除与系统降噪一起启用。"

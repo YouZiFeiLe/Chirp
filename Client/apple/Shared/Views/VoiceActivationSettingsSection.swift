@@ -5,8 +5,14 @@ struct VoiceActivationSettingsSection: View {
     let capturing: Bool
     let muted: Bool
     var testing = false
+    #if os(iOS)
+    var startTest: (() -> Void)?
+    #endif
 
     private var status: LocalizedMessage {
+        #if os(iOS)
+        if testing && !capturing { return "未在录音" }
+        #endif
         if muted { return "麦克风已静音" }
         if !capturing || !activation.reading.isProcessing { return "等待麦克风输入" }
         if !activation.settings.enabled { return "语音激活已关闭" }
@@ -76,7 +82,7 @@ struct VoiceActivationSettingsSection: View {
                             .foregroundStyle(ChirpTheme.secondary)
                     }
                     Slider(value: Binding(get: { activation.settings.thresholdDBFS }, set: activation.setThreshold),
-                           in: VoiceActivationSettings.thresholdRange, step: 1) {
+                           in: -80.0...0, step: 1, enabledBounds: VoiceActivationSettings.thresholdRange) {
                         MessageText("激活阈值")
                     } onEditingChanged: { editing in
                         if !editing { ClientLog.shared.record(.audio, "changeActivationThreshold") }
@@ -92,23 +98,49 @@ struct VoiceActivationSettingsSection: View {
                     }
                     .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 }
-                Text("轻声说话时声音断续，就向左调。环境声容易触发时，向右调。调整会立即生效并保存在本机。")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
             }
-            if !testing {
-                VoiceInputMeter(activation: activation, capturing: capturing, identifier: "voice-activation-level")
+            let showsMeter = !testing && capturing && !muted
+            if showsMeter {
+                VoiceInputMeter(activation: activation, capturing: true, identifier: "voice-activation-level",
+                                belowThresholdSlider: activation.settings.enabled)
             }
-            if !testing || activation.settings.enabled {
-                let active = !muted && capturing && activation.settings.enabled
+            if activation.settings.enabled && !testing {
+                Text("轻声说话断续时向左调，环境声易触发时向右调。调整立即生效并保存在本机。")
+                    .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+            }
+            if activation.settings.enabled && !(showsMeter && activation.reading.isProcessing) {
+                let active = !muted && capturing
                     && activation.reading.isProcessing && activation.reading.isOpen
-                MessageLabel(status, systemImage: muted ? "mic.slash.fill" : active ? "waveform" : "mic")
+                let label = MessageLabel(status, systemImage: muted ? "mic.slash.fill" : active ? "waveform" : "mic")
+                    .labelStyle(.titleAndIcon)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(active ? ChirpTheme.success.foreground : ChirpTheme.secondary)
                     .accessibilityIdentifier("voice-activation-status")
+                if let startTest {
+                    Button("开始试音", action: startTest)
+                        .phoneAction(.secondary)
+                        .accessibilityIdentifier("start-microphone-test")
+                        .adaptiveActionRow { label }
+                } else {
+                    label
+                }
             }
         } footer: {
-            Text("声音超过阈值时才会激活。等待时麦克风仍在采集，如需静音，请手动关闭麦克风。")
-                .foregroundStyle(ChirpTheme.secondary)
+            Group {
+                if testing {
+                    if activation.settings.enabled {
+                        Text("轻声断续向左调，环境声易触发向右调。调整立即生效并保存在本机。试音仅在本机录音，最多 10 秒，超过阈值才会激活。")
+                    } else {
+                        Text("试音仅在本机录音，最多 10 秒。录音时，声音超过阈值才会激活。")
+                    }
+                } else if muted {
+                    Text("开麦后，声音超过阈值时才会激活。等待激活时，麦克风仍在采集声音。")
+                } else {
+                    Text("声音超过阈值时才会激活。等待时麦克风仍在采集，如需静音，请手动关闭麦克风。")
+                }
+            }
+            .foregroundStyle(ChirpTheme.secondary)
+            .lineSpacing(2)
         }
         #endif
     }
@@ -120,6 +152,8 @@ struct VoiceInputMeter: View {
     let identifier: String
     #if os(macOS)
     var compact = false
+    #else
+    var belowThresholdSlider = false
     #endif
 
     var body: some View {
@@ -144,20 +178,28 @@ struct VoiceInputMeter: View {
                     if hasInput && activation.settings.enabled {
                         ChirpStatusPill(reading.isOpen ? "已激活" : "未触发",
                                         tone: reading.isOpen ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
+                            .accessibilityIdentifier("voice-activation-status")
                     }
                     Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary)
                 }
                 AudioInputLevelMeter(level: hasInput ? reading.level : 0,
                                      isOpen: hasInput && activation.settings.enabled && reading.isOpen,
                                      thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
+                    // Match the thumb’s travel on the -80…0 dBFS slider directly above.
+                    .padding(.horizontal, belowThresholdSlider ? 18 : 0)
+                    .accessibilityHidden(true)
             }
             .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.ink)
             .padding(.vertical, 3)
             #endif
         }
+        #if os(iOS)
+        .accessibilityElement(children: .combine)
+        #else
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("输入音量")
         .accessibilityValue(Text(verbatim: value))
+        #endif
         .accessibilityIdentifier(identifier)
     }
 }
@@ -173,7 +215,11 @@ struct AudioInputLevelMeter: View {
         if thresholdDBFS != nil && !isOpen {
             return ChirpTheme.border
         }
-        return ChirpTheme.accent
+        #if os(macOS)
+        return ChirpTheme.success.border
+        #else
+        return isOpen && thresholdDBFS != nil ? ChirpTheme.success.foreground : ChirpTheme.accent
+        #endif
     }
 
     var body: some View {
@@ -184,7 +230,7 @@ struct AudioInputLevelMeter: View {
                 ZStack(alignment: .leading) {
                     Rectangle().fill(ChirpTheme.surfaceSubtle)
                     Rectangle()
-                        .fill(thresholdDBFS != nil && !isOpen ? ChirpTheme.border : ChirpTheme.success.border)
+                        .fill(fillStyle)
                         .frame(width: max(0, geometry.size.width * level))
                 }
                 .frame(height: 9)

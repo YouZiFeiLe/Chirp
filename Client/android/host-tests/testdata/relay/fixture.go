@@ -46,8 +46,9 @@ func startAndroidPeer() *httptest.Server {
 		var envelope livekit.WrappedJoinRequest
 		var join livekit.JoinRequest
 		if err != nil || r.URL.Path != "/rtc/v1" || proto.Unmarshal(encoded, &envelope) != nil ||
-			proto.Unmarshal(envelope.JoinRequest, &join) != nil || join.GetClientInfo().GetProtocol() != 16 ||
-			join.ConnectionSettings == nil || join.ConnectionSettings.AutoSubscribe {
+			proto.Unmarshal(envelope.JoinRequest, &join) != nil ||
+			!proto.Equal(join.ClientInfo, &livekit.ClientInfo{Protocol: 16, Sdk: livekit.ClientInfo_ANDROID}) ||
+			r.Header.Get("Chirp-Media-SDK") != "" || join.ConnectionSettings == nil || join.ConnectionSettings.AutoSubscribe {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

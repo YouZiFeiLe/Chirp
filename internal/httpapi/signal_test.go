@@ -74,7 +74,7 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 	handler.EnableHTTP2 = true
 	handler.StartTLS()
 	defer handler.Close()
-	open := func(contentType string, body io.Reader) *http.Response {
+	open := func(contentType string, body io.Reader, mediaSDK ...string) *http.Response {
 		req, err := http.NewRequestWithContext(ctx, "POST", handler.URL+"/room/signal", body)
 		if err != nil {
 			t.Fatal(err)
@@ -82,6 +82,9 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("Chirp-Room", "friends")
 		req.Header.Set("Chirp-Entry", entry)
+		for _, sdk := range mediaSDK {
+			req.Header.Add("Chirp-Media-SDK", sdk)
+		}
 		req.Header.Set("Authorization", "Bearer caller-token")
 		resp, err := handler.Client().Do(req)
 		if err != nil {
@@ -89,7 +92,7 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 		}
 		return resp
 	}
-	resp := open(signalType, nil)
+	resp := open(signalType, nil, "swift")
 	resp.Body.Close()
 	if resp.StatusCode != 403 {
 		t.Fatal("reservation could open signaling")
@@ -115,6 +118,17 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 			t.Fatalf("invalid opening frame returned %d", rejected.StatusCode)
 		}
 	}
+	for _, hints := range [][]string{
+		{""}, {"SWIFT"}, {"Android"}, {"other"}, {"swift,swift"}, {"swift", "swift"},
+		{"android,swift"}, {"android", "swift"}, {"android", "android"},
+		{"Windows"}, {"go"}, {"windows,swift"}, {"windows", "android"}, {"windows", "windows"},
+	} {
+		rejected := open(signalType, bytes.NewReader(make([]byte, 4)), hints...)
+		rejected.Body.Close()
+		if rejected.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid media SDK %q returned %d", hints, rejected.StatusCode)
+		}
+	}
 	offer := &livekit.SessionDescription{Type: "offer", Sdp: "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n", Id: 7}
 	first, err := proto.Marshal(offer)
 	if err != nil {
@@ -136,7 +150,8 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 			w.WriteHeader(403)
 			return
 		}
-		if r.URL.Path != "/rtc/v1" || r.URL.RawQuery != "join_request="+r.URL.Query().Get("join_request") || !validSignalJoin(r.URL.Query().Get("join_request"), offer) {
+		if r.URL.Path != "/rtc/v1" || r.URL.RawQuery != "join_request="+r.URL.Query().Get("join_request") ||
+			r.Header.Get("Chirp-Media-SDK") != "" || !validSignalJoin(r.URL.Query().Get("join_request"), offer, livekit.ClientInfo_SWIFT) {
 			t.Error("unexpected single-connection join")
 			w.WriteHeader(400)
 			return
@@ -179,7 +194,7 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 	go func() {
 		_, _ = writer.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(first))), first...))
 	}()
-	resp = open(signalType, reader)
+	resp = open(signalType, reader, "swift")
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != signalType {
 		t.Fatal(resp.Status)
@@ -239,21 +254,45 @@ func TestSignalProxyRestrictsClientMessages(t *testing.T) {
 
 // Compare the whole join so new fields cannot silently disclose device or
 // account metadata or turn on automatic subscriptions.
-func validSignalJoin(encoded string, offer *livekit.SessionDescription) bool {
+func validSignalJoin(encoded string, offer *livekit.SessionDescription, sdk livekit.ClientInfo_SDK) bool {
 	b, err := base64.URLEncoding.DecodeString(encoded)
 	var wrapped livekit.WrappedJoinRequest
 	var join livekit.JoinRequest
 	return err == nil && proto.Unmarshal(b, &wrapped) == nil && wrapped.Compression == livekit.WrappedJoinRequest_NONE &&
 		proto.Unmarshal(wrapped.JoinRequest, &join) == nil && proto.Equal(&join, &livekit.JoinRequest{
-		ClientInfo: &livekit.ClientInfo{Protocol: 16}, ConnectionSettings: &livekit.ConnectionSettings{}, PublisherOffer: offer,
+		ClientInfo: &livekit.ClientInfo{Protocol: 16, Sdk: sdk}, ConnectionSettings: &livekit.ConnectionSettings{}, PublisherOffer: offer,
 	})
 }
 
-func TestSignalJoinWithoutEarlyOfferAndRejectedFields(t *testing.T) {
-	encoded, err := signalJoin(nil)
-	if err != nil || !validSignalJoin(encoded, nil) {
-		t.Fatal("missing manual single-connection join without early offer")
+func TestSignalJoinMediaSDK(t *testing.T) {
+	offer := &livekit.SessionDescription{Type: "offer", Sdp: "v=0", Id: 7}
+	frame, err := proto.Marshal(offer)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		header []string
+		sdk    livekit.ClientInfo_SDK
+	}{
+		{nil, livekit.ClientInfo_UNKNOWN},
+		{[]string{"swift"}, livekit.ClientInfo_SWIFT},
+		{[]string{"android"}, livekit.ClientInfo_ANDROID},
+		{[]string{"windows"}, livekit.ClientInfo_GO},
+	} {
+		t.Run(tc.sdk.String(), func(t *testing.T) {
+			encoded, err := signalJoin(nil, tc.header)
+			if err != nil || !validSignalJoin(encoded, nil, tc.sdk) {
+				t.Error("unexpected join without early offer")
+			}
+			encoded, err = signalJoin(frame, tc.header)
+			if err != nil || !validSignalJoin(encoded, offer, tc.sdk) {
+				t.Error("unexpected join with early offer")
+			}
+		})
+	}
+}
+
+func TestSignalJoinRejectedFields(t *testing.T) {
 	for _, msg := range []proto.Message{
 		&livekit.SessionDescription{Type: "answer", Sdp: "v=0"},
 		&livekit.SessionDescription{Type: "offer"},
@@ -264,7 +303,7 @@ func TestSignalJoinWithoutEarlyOfferAndRejectedFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = signalJoin(b); err == nil {
+		if _, err = signalJoin(b, nil); err == nil {
 			t.Error("accepted unexpected initial fields")
 		}
 	}
@@ -272,7 +311,7 @@ func TestSignalJoinWithoutEarlyOfferAndRejectedFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = signalJoin(append(b, 0x78, 0x01)); err == nil {
+	if _, err = signalJoin(append(b, 0x78, 0x01), nil); err == nil {
 		t.Error("accepted unknown offer field")
 	}
 }

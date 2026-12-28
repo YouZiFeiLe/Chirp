@@ -145,18 +145,17 @@ final class ClientLog: @unchecked Sendable {
     }
 
     func finish(_ span: Span?, _ category: LogCategory, _ name: StaticString = #function,
-                error: (any Error)? = nil, status: Int? = nil) {
+                error: (any Error)? = nil) {
         guard let span else { return }
         let elapsed = (DispatchTime.now().uptimeNanoseconds - span.start) / 1_000
         let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
-        let failed = error != nil || status.map { !(200..<300).contains($0) } == true
-        record(category, name, outcome: cancelled ? .cancelled : (failed ? .failed : .succeeded),
+        record(category, name, outcome: cancelled ? .cancelled : (error == nil ? .succeeded : .failed),
                failure: cancelled ? nil : error.map { ClientFailure.capture($0) }, durationUS: Int64(clamping: elapsed),
-               status: status, generation: span.generation)
+               generation: span.generation)
     }
 
     func record(_ category: LogCategory, _ name: StaticString = #function, outcome: LogOutcome? = nil,
-                failure: ClientFailure? = nil, durationUS: Int64? = nil, status: Int? = nil,
+                failure: ClientFailure? = nil, durationUS: Int64? = nil,
                 details: LogDetails? = nil, generation expected: UInt64? = nil) {
         lock.withLock {
             guard !generation.isMultiple(of: 2), expected == nil || expected == generation else { return }
@@ -165,7 +164,7 @@ final class ClientLog: @unchecked Sendable {
             let entry = ClientLogEntry(timeMS: nowMS, segment: segment, sequence: sequence,
                 category: category, event: event, outcome: outcome,
                 failure: failure.map { ClientErrorCode(rawValue: $0.code) ?? .unknownServerError },
-                durationUS: durationUS, status: status ?? failure?.httpStatus, details: details)
+                durationUS: durationUS, status: failure?.httpStatus, details: details)
             queue.async { self.append(entry) }
         }
     }

@@ -4,28 +4,12 @@ package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -35,11 +19,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -60,40 +46,24 @@ private enum class Home(val label: Int, val outline: Int, val filled: Int) {
 
 internal enum class Page { Home, Register, Recover, Pair, LocalSettings, Profile, Audio, Logs, Storage, Licenses, Devices, Call, Chat }
 
+private val Page.isRoom get() = this == Page.Call || this == Page.Chat
+private val Page.requiresSite get() = this == Page.Register || this == Page.Recover || this == Page.Pair
+
 private fun pageDepth(page: Page): Int = when (page) {
     Page.Home -> 0
-    Page.Call -> 1
-    Page.Chat -> 2
     Page.Logs, Page.Storage, Page.Licenses -> 2
     else -> 1
-}
-
-private fun pageTransition(initial: Page, target: Page): ContentTransform {
-    val duration = 220
-    if (initial == Page.Home && target == Page.Call) {
-        return (slideInVertically(tween(duration, easing = FastOutSlowInEasing)) { it / 6 } +
-            fadeIn(tween(duration))) togetherWith fadeOut(tween(150))
-    }
-    if (initial == Page.Call && target == Page.Home) {
-        return fadeIn(tween(duration)) togetherWith
-            (slideOutVertically(tween(duration, easing = FastOutSlowInEasing)) { it / 6 } + fadeOut(tween(160)))
-    }
-    val forward = pageDepth(target) >= pageDepth(initial)
-    return if (forward) {
-        (slideInHorizontally(tween(duration, easing = FastOutSlowInEasing)) { it / 7 } +
-            fadeIn(tween(duration))) togetherWith
-            (slideOutHorizontally(tween(duration, easing = FastOutSlowInEasing)) { -it / 10 } + fadeOut(tween(150)))
-    } else {
-        (slideInHorizontally(tween(duration, easing = FastOutSlowInEasing)) { -it / 10 } +
-            fadeIn(tween(duration))) togetherWith
-            (slideOutHorizontally(tween(duration, easing = FastOutSlowInEasing)) { it / 7 } + fadeOut(tween(150)))
-    }
 }
 
 @Composable
 internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallState, model: MainViewModel) {
     val signed = state.signed
     val controller = model.calls
+    // The scenes sheet is shared by Friends, empty rooms, chat and the administration tabs.
+    if (signed != null) {
+        val scenes = LocalCoastalArt.current.gulls.getValue(GullSheet.Scenes)
+        LaunchedEffect(scenes) { scenes.load(activity.assets) }
+    }
     val continuing = signed != null || state.busy == Operation.Recovering
     var selected by rememberSaveable(continuing) { mutableStateOf(Home.Rooms) }
     val section = if (selected == Home.Admin && signed?.admin != true) Home.Rooms else selected
@@ -142,7 +112,7 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                 } else false
                 fun navigate(next: Page) {
                     if (page == next || changingPreset || next == Page.Audio && releasing) return
-                    if (next == Page.Call || next == Page.Chat) roomSelection.value = null
+                    if (next.isRoom) roomSelection.value = null
                     if (next == Page.Audio) {
                         previousAudio = page
                         audioEntry = call.entryID
@@ -178,13 +148,13 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                         page = Page.Call
                         model.entryShown()
                     } else if (expiredAudio && releasing && audioEntry != null && audioEntry == call.entryID &&
-                        previousAudio in setOf(Page.Call, Page.Chat)) {
+                        previousAudio.isRoom) {
                         // Keep the withdrawal page until the receipt selects the
                         // directory or the unfinished applicant's room preview.
                         page = Page.Call
-                    } else if (expiredAudio || call.entryID == null && page in setOf(Page.Call, Page.Chat)) {
+                    } else if (expiredAudio || call.entryID == null && page.isRoom) {
                         val source = if (expiredAudio) previousAudio else page
-                        if (source == Page.Call || source == Page.Chat) {
+                        if (source.isRoom) {
                             selected = Home.Rooms
                             roomSelection.value = call.leftRoom?.takeIf { id ->
                                 signed?.lobby?.rooms?.any { it.id == id } == true
@@ -193,9 +163,8 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                         page = Page.Home
                     }
                 }
-                val onboarding = page in setOf(Page.Register, Page.Recover, Page.Pair)
                 LaunchedEffect(page, state.siteReady, state.accountsUnavailable, state.setup == null) {
-                    if (onboarding && (!state.siteReady || state.accountsUnavailable && state.setup == null)) page = Page.Home
+                    if (page.requiresSite && (!state.siteReady || state.accountsUnavailable && state.setup == null)) page = Page.Home
                 }
                 LaunchedEffect(state.receiptNotice, state.notice) {
                     if (signed == null && (state.receiptNotice != null || state.notice == Success.Paired)) page = Page.Home
@@ -223,33 +192,44 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                 // Friend comparisons and invitations live exclusively on Call and Chat.
                 val comparison = state.comparison?.takeUnless { it.kind == ComparisonKind.Friend }
                 var minimized by remember(comparison?.id) { mutableStateOf(false) }
-                val main = page == Page.Home && signed != null
-                val showCall = call.room != null && signed != null && page !in setOf(Page.Call, Page.Chat)
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val rail = main && (maxWidth >= 680.dp || maxWidth >= 540.dp && maxHeight < 440.dp)
-                    Row(Modifier.fillMaxSize()) {
-                        if (rail) HomeNavigation(section, signed, rail = true) { selected = it }
-                        val navigation = main && !rail && !WindowInsets.isImeVisible
-                        val strip = comparison?.takeIf { minimized }
-                        val hasOverlay = strip != null || showCall || navigation
-                        val density = LocalDensity.current
-                        var overlayHeightPx by remember { mutableIntStateOf(0) }
-                        val floatingInset = if (hasOverlay) with(density) { overlayHeightPx.toDp() } else 0.dp
-                        Box(Modifier.weight(1f).fillMaxHeight()) {
-                            CompositionLocalProvider(LocalFloatingBottomInset provides floatingInset) {
-                                AnimatedContent(
-                                    targetState = page,
-                                    transitionSpec = { pageTransition(initialState, targetState) },
-                                    label = "Chirp page",
-                                ) { activePage ->
+                    val wide = maxWidth >= 680.dp || maxWidth >= 540.dp && maxHeight < 440.dp
+                    // Don't animate a surface whose contents have already been invalidated.
+                    fun unavailable(route: Page) = route.isRoom && call.room == null ||
+                        route.requiresSite && !state.siteReady
+                    val destination = when {
+                        unavailable(page) -> Page.Home
+                        // RoomScreen animates its own panes. Keep its header and document owner.
+                        page == Page.Chat -> Page.Call
+                        else -> page
+                    }
+                    DetailContent(
+                        targetState = destination, label = "Chirp page",
+                        depth = ::pageDepth, vertical = { it.isRoom },
+                    ) { activePage ->
+                        if (unavailable(activePage)) return@DetailContent
+                        // Keep each page's navigation and insets in place until it leaves the screen.
+                        val main = activePage == Page.Home && signed != null
+                        val rail = main && wide
+                        val showCall = call.room != null && signed != null && !activePage.isRoom
+                        Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                            if (rail) HomeNavigation(section, signed, rail = true) { selected = it }
+                            val navigation = main && !rail && !WindowInsets.isImeVisible
+                            val strip = comparison?.takeIf { minimized }
+                            val hasOverlay = strip != null || showCall || navigation
+                            val density = LocalDensity.current
+                            var overlayHeightPx by remember { mutableIntStateOf(0) }
+                            val overlay = BottomOverlay(
+                                height = if (hasOverlay) with(density) { overlayHeightPx.toDp() } else 0.dp,
+                                hasNavigation = navigation,
+                            )
+                            Box(Modifier.weight(1f).fillMaxHeight()) {
+                                CompositionLocalProvider(LocalBottomOverlay provides overlay) {
                                     when (activePage) {
                                         Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else {
-                                            AnimatedContent(
+                                            TabContent(
                                                 targetState = section,
-                                                transitionSpec = {
-                                                    (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = .985f)) togetherWith
-                                                        fadeOut(tween(130))
-                                                },
+                                                modifier = Modifier.fillMaxSize(),
                                                 label = "Home tab",
                                             ) { activeTab ->
                                                 when (activeTab) {
@@ -261,7 +241,7 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                                                 }
                                             }
                                         }
-                                        Page.Register, Page.Recover, Page.Pair -> if (state.siteReady) key(state.site?.key) {
+                                        Page.Register, Page.Recover, Page.Pair -> key(state.site?.key) {
                                             if (activePage == Page.Pair) NewDevice(state, model, ::back)
                                             else Setup(activity, activePage == Page.Register, state, model, back = ::back)
                                         }
@@ -272,55 +252,54 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                                         Page.Storage -> StorageSettings(model, ::back)
                                         Page.Licenses -> LicensesScreen(::back)
                                         Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
-                                        Page.Call, Page.Chat -> if (call.room != null && signed != null) key(call.entryID) {
-                                            RoomScreen(activity, state, call, model, activePage == Page.Chat, ::navigate, ::back,
+                                        Page.Call, Page.Chat -> if (signed != null) key(call.entryID) {
+                                            RoomScreen(activity, state, call, model, page == Page.Chat, ::navigate, ::back,
                                                 comparing = comparison != null && !minimized,
                                                 snackbars = host)
                                         }
                                     }
                                 }
-                            }
-                            // True floating overlay: only the capsules themselves occupy area; everything
-                            // around their rounded corners and margins reveals the live scrolling content underneath.
-                            Column(
-                                Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .then(if (showCall || strip != null || !navigation) Modifier.imePadding() else Modifier),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                if (page != Page.Call && page != Page.Chat) {
-                                    SnackbarHost(
-                                        hostState = host,
-                                        modifier = if (hasOverlay) Modifier.padding(bottom = 4.dp)
-                                            else Modifier.navigationBarsPadding().padding(bottom = 8.dp),
-                                    ) { data ->
-                                        Snackbar(data, shape = RoundedCornerShape(16.dp))
+                                // True floating overlay: only the capsules themselves occupy area; everything
+                                // around their rounded corners and margins reveals the live scrolling content underneath.
+                                Column(
+                                    Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .then(if (showCall || strip != null || !navigation) Modifier.imePadding() else Modifier),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    if (activePage == page && !activePage.isRoom) {
+                                        SnackbarHost(
+                                            hostState = host,
+                                            modifier = if (hasOverlay) Modifier.padding(bottom = 4.dp)
+                                                else Modifier.navigationBarsPadding().padding(bottom = 8.dp),
+                                        ) { data ->
+                                            Snackbar(data, shape = RoundedCornerShape(16.dp))
+                                        }
                                     }
-                                }
-                                if (hasOverlay) {
-                                    Column(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .onSizeChanged { overlayHeightPx = it.height },
-                                    ) {
-                                        if (strip != null) {
-                                            VerificationStrip(strip, bottom = !showCall && !navigation &&
-                                                page !in setOf(Page.Call, Page.Chat),
-                                                cancel = { model.cancelComparison(strip.id) }) { minimized = false }
+                                    if (hasOverlay) {
+                                        Column(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .onSizeChanged { overlayHeightPx = it.height },
+                                        ) {
+                                            if (strip != null) {
+                                                VerificationStrip(strip, bottom = !showCall && !navigation && !activePage.isRoom,
+                                                    cancel = { model.cancelComparison(strip.id) }) { minimized = false }
+                                            }
+                                            if (showCall) {
+                                                ReturnToCall(call, bottom = !navigation,
+                                                    navigationEnabled = !changingPreset) { navigate(Page.Call) }
+                                            }
+                                            if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
                                         }
-                                        if (showCall) {
-                                            ReturnToCall(call, bottom = !navigation,
-                                                navigationEnabled = !changingPreset) { navigate(Page.Call) }
-                                        }
-                                        if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                val showsRefresh = page == Page.Devices || main && section == Home.Admin
+                val showsRefresh = page == Page.Devices || page == Page.Home && signed != null && section == Home.Admin
                 if (state.busy == Operation.Loading && !state.checkingOnWake && !showsRefresh)
                     LinearProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
                 state.reviewTarget?.takeIf { state.idle }?.let { target ->
@@ -347,13 +326,15 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                 }
                 // A failed switch in the room opens the picker with a retry message.
                 // Only one surface should ask the user to deal with the route.
-                val retryInPicker = page in setOf(Page.Call, Page.Chat) && signed != null && call.room != null &&
+                val retryInPicker = page.isRoom && signed != null && call.room != null &&
                     call.entryID != null && call.chatVisible && call.phase != CallPhase.Leaving
                 val inlineError = page == Page.Home && section == Home.Rooms &&
                     state.entryDenialFor(roomSelection.value, call) != null
                 val failure = if (inlineError) null else state.failure ?:
                     call.failure?.takeUnless { retryInPicker && it.code == "AUDIO_ROUTE_UNAVAILABLE" }
-                if (failure != null && state.idle && state.reviewTarget == null) {
+                if (state.deletionNotice != null && state.idle) {
+                    AccountDeletionFeedback(state.deletionNotice, model::dismissDeletionNotice)
+                } else if (failure != null && state.idle && state.reviewTarget == null) {
                     val dismiss = { if (state.failure != null) model.clearFeedback() else controller.clearError() }
                     val saved = state.savedSignInTarget
                     if (saved != null) {
@@ -404,6 +385,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
         Operation.CheckingRoom -> R.string.check_destination
         Operation.Switching -> R.string.switching_rooms
         Operation.SigningOut -> R.string.signing_out
+        Operation.DeletingAccount -> R.string.deleting_account
         Operation.Preparing -> R.string.preparing
         Operation.Confirming -> R.string.confirming
         Operation.Clearing -> R.string.clearing
@@ -424,6 +406,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
             Operation.Submitting -> R.drawable.ic_send
             Operation.SigningOut -> R.drawable.ic_logout
             Operation.Clearing -> R.drawable.ic_account
+            Operation.DeletingAccount -> R.drawable.ic_delete
             Operation.Joining, Operation.CheckingRoom, Operation.Switching -> R.drawable.ic_waveform
             Operation.Loading, Operation.Preparing, Operation.Saving -> R.drawable.ic_tune
         },
@@ -431,11 +414,16 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
 }
 
 @Composable
-private fun HomeIcon(item: Home, selected: Boolean, renewal: Boolean, size: androidx.compose.ui.unit.Dp = 24.dp) {
+private fun HomeIcon(
+    item: Home, selected: Boolean, renewal: Boolean,
+    modifier: Modifier = Modifier.size(24.dp), tint: ColorProducer? = null,
+) {
     BadgedBox(badge = {
         if (item == Home.Admin && renewal) Badge()
     }) {
-        Glyph(if (selected) item.filled else item.outline, Modifier.size(size))
+        val icon = if (selected) item.filled else item.outline
+        if (tint == null) Glyph(icon, modifier)
+        else Icon(painterResource(icon), tint = tint, contentDescription = null, modifier = modifier)
     }
 }
 
@@ -469,7 +457,6 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
             chirpPalette.dark -> BorderStroke(0.5.dp, Color(0x24FFFFFF))
             else -> null
         }
-        val capsuleFill = if (chirpPalette.dark) Color(0xE0142233) else Color(0xEAFFFFFF)
         val capsuleBorder = when {
             chirpPalette.highContrast -> BorderStroke(1.dp, scheme.outlineVariant)
             chirpPalette.dark -> BorderStroke(0.75.dp, Color(0x32A9D0FF))
@@ -489,71 +476,57 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                     .fillMaxWidth()
                     .chirpShadow(CircleShape, elevation = 12.dp),
                 shape = CircleShape,
-                color = capsuleFill,
+                color = scheme.surfaceContainerLow,
                 border = capsuleBorder,
             ) {
-                BoxWithConstraints(Modifier.fillMaxWidth().padding(5.dp)) {
-                    val slotWidth = maxWidth / items.size
-                    val pillOffset by animateDpAsState(
-                        targetValue = slotWidth * selectedIndex,
-                        animationSpec = spring(dampingRatio = .78f, stiffness = 420f),
-                        label = "Home nav indicator",
-                    )
-                    // Sliding concentric glass pill wrapping both icon and label together.
-                    Box(
-                        Modifier
-                            .offset(x = pillOffset)
-                            .width(slotWidth)
-                            .height(54.dp)
-                            .clip(CircleShape)
-                            .background(activeFill)
-                            .then(if (activeBorder != null) Modifier.border(activeBorder, CircleShape) else Modifier)
-                            .clearAndSetSemantics {},
-                    )
-                    Row(Modifier.fillMaxWidth().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
-                        for (item in items) {
-                            val isSelected = section == item
-                            val tint by animateColorAsState(
-                                targetValue = if (isSelected) scheme.primary else scheme.onSurfaceVariant.copy(alpha = .78f),
-                                animationSpec = tween(180),
-                                label = "Home nav tint",
+                SlidingTabRow(
+                    selectedIndex = selectedIndex,
+                    tabCount = items.size,
+                    modifier = Modifier.padding(5.dp),
+                    indicator = Modifier.background(activeFill, CircleShape)
+                        .then(if (activeBorder != null) Modifier.border(activeBorder, CircleShape) else Modifier),
+                ) {
+                    for (item in items) {
+                        val isSelected = section == item
+                        val tint by animateColorAsState(
+                            targetValue = if (isSelected) scheme.primary else scheme.onSurfaceVariant,
+                            animationSpec = tween(180),
+                            label = "Home nav tint",
+                        )
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (isSelected) 1.05f else 1f,
+                            animationSpec = tween(180),
+                            label = "Home nav scale",
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp)
+                                .clip(CircleShape)
+                                .selectable(
+                                    selected = isSelected,
+                                    interactionSource = null,
+                                    indication = null,
+                                    role = Role.Tab,
+                                    onClick = { select(item) },
+                                )
+                                .then(badgeState(item))
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                        ) {
+                            HomeIcon(item, isSelected, renewal, Modifier.size(22.dp).graphicsLayer {
+                                scaleX = iconScale
+                                scaleY = iconScale
+                            }, tint = { tint })
+                            Text(
+                                stringResource(item.label),
+                                color = { tint },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            val iconScale by animateFloatAsState(
-                                targetValue = if (isSelected) 1.05f else 1f,
-                                animationSpec = spring(dampingRatio = .62f, stiffness = Spring.StiffnessMedium),
-                                label = "Home nav scale",
-                            )
-                            val interaction = remember(item) { MutableInteractionSource() }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(54.dp)
-                                    .clip(CircleShape)
-                                    .selectable(
-                                        selected = isSelected,
-                                        interactionSource = interaction,
-                                        indication = null,
-                                        role = Role.Tab,
-                                        onClick = { select(item) },
-                                    )
-                                    .then(badgeState(item))
-                                    .padding(horizontal = 4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                            ) {
-                                CompositionLocalProvider(LocalContentColor provides tint) {
-                                    Box(Modifier.scale(iconScale)) {
-                                        HomeIcon(item, isSelected, renewal, size = 22.dp)
-                                    }
-                                    Text(
-                                        stringResource(item.label),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -585,7 +558,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                     label = {
                         Text(
                             stringResource(item.label),
-                            fontWeight = if (section == item) FontWeight.SemiBold else FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     },
                     colors = colors,

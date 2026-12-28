@@ -25,6 +25,7 @@ public sealed partial class MainPage
         "CONNECTION_LOST" => T("与服务器的连接已中断，请检查网络、系统时间和服务器状态。", "Couldn't maintain a connection. Check the network, system time and server status."),
         "PROFILE_REQUIRED" or "PROFILE_MISMATCH" => T("应用与服务器的协议版本不匹配。请确认双方都已更新后再连接。", "The app and server use incompatible protocol versions. Make sure both are up to date before reconnecting."),
         "CONTENT_PAUSED" => T("房间许可暂不可用。请等待成员与密钥核验完成。", "Room permission is unavailable. Wait for membership and key checks."),
+        "DELETION_VERIFICATION_REQUIRED" => T("删除账号需要 Windows 身份验证。请检查 Windows 登录选项，或在 Chirp 系统设置中启用 Windows Hello 登录保护。", "Deleting an account requires Windows verification. Check your Windows sign-in options or enable Windows Hello sign-in protection in Chirp settings."),
         "DEVICE_CHAIN_LIMIT" => T("这台设备的授权链已达上限。请使用层级更短的设备或恢复文件。", "Device chain limit reached. Pair from a shorter chain or use your recovery file."),
         "DIRECTORY_INVALID" => T("设备授权目录不完整或格式有误。请重新连接，若仍失败请联系管理员。", "The device authorization directory is incomplete or invalid. Reconnect and contact the administrator if this persists."),
         "DIRECTORY_LIMIT" => T("设备授权目录超过容量限制。请联系站点管理员。", "The device authorization directory exceeds the size limit. Contact the site administrator."),

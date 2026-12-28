@@ -91,28 +91,81 @@ struct AudioPresetSettingsView: View {
     #else
     private var phoneSettings: some View {
         NavigationStack {
-            ChirpForm {
+            PhoneSoundSettings { processing in
                 if let failure = deviceError ?? audio.error { ChirpFailureNotice(failure) }
                 if let failure = call.error { ChirpFailureNotice(failure, dismiss: call.dismissError) }
-                CallAudioSettingsSections(call: call, audio: audio, deviceError: $deviceError)
-                presetSections
+                if let errorMessage { ChirpFailureNotice(errorMessage) }
+                if let interruption = call.audioInterruption {
+                    Section {
+                        VStack(alignment: .leading, spacing: 12) {
+                            MessageLabel(interruption.status, systemImage: "exclamationmark.circle.fill")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(ChirpTheme.warning.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if call.canResumeAudio {
+                                Button("恢复音频", action: call.resumeAudio)
+                                    .accessibilityIdentifier("resume-call-audio")
+                                    .chirpPrimaryAction()
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .listRowBackground(ChirpTheme.warning.background)
+                    }
+                }
+                if processing {
+                    presetSections
+                    VoiceActivationSettingsSection(activation: audio.voiceActivation,
+                                                   capturing: call.isConnected && call.isMicrophoneEnabled,
+                                                   muted: call.isMuted)
+                } else {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                SettingsArt(pose: .music, tint: ChirpTheme.hero)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    MessageText(call.microphoneDescription)
+                                        .font(.headline).foregroundStyle(ChirpTheme.ink)
+                                    MessageText(call.status)
+                                        .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            if call.isConnected && call.isMicrophoneEnabled {
+                                VoiceInputMeter(activation: audio.voiceActivation, capturing: true,
+                                                identifier: "voice-activation-level")
+                            }
+                        }
+                        .padding(.vertical, 5)
+                    }
+                    CallListeningSettingsSection(call: call)
+                    AudioDeviceSettingsSection(audio: audio,
+                                               disabled: call.isBusy || call.isChangingAudioPreset || call.isChangingMicrophone,
+                                               error: $deviceError)
+                    RoomCuesSettingsSection(audio: audio)
+                }
             }
             .messageNavigationTitle("声音设置")
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if canApplySelection {
-                    applyButton.phoneFooter()
+                if canApplySelection || call.isChangingAudioPreset {
+                    VStack(spacing: 8) {
+                        if call.isChangingAudioPreset {
+                            ProgressView("正在切换音频预设")
+                        } else {
+                            MessageText(selection.phoneTitle).font(.subheadline.bold())
+                            Text("切换时声音可能短暂中断。麦克风的静音状态不会改变。")
+                                .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                            applyButton
+                        }
+                    }
+                    .phoneFooter()
                 }
             }
             .onChange(of: selection) { errorMessage = nil }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }.disabled(call.isChangingAudioPreset)
-                }
-                if !call.isMuted {
-                    ToolbarItem(placement: .primaryAction) {
-                        CallMuteButton(call: call)
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(canApplySelection ? "关闭" : "完成") { dismiss() }
+                        .disabled(call.isChangingAudioPreset)
                 }
             }
             .interactiveDismissDisabled(call.isChangingAudioPreset)
@@ -127,7 +180,7 @@ struct AudioPresetSettingsView: View {
             #if os(macOS)
             Text(call.isChangingAudioPreset ? "正在切换音频预设" : "应用此预设")
             #else
-            Text("应用此预设")
+            Text(call.audioPresetNeedsRetry && selection == call.audioPreset ? "重新应用" : "应用此预设")
             #endif
         }
             .chirpPrimaryAction().controlSize(.large)
@@ -137,26 +190,25 @@ struct AudioPresetSettingsView: View {
 
     #if os(iOS)
     @ViewBuilder private var presetSections: some View {
-        Section(header: Text("音频预设").foregroundStyle(ChirpTheme.secondary)) {
-            AudioPresetPicker(selection: $selection).disabled(call.isChangingAudioPreset)
-            if canApplySelection {
-                Label("切换时声音可能短暂中断。麦克风的静音状态不会改变。", systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if call.isChangingAudioPreset {
-                ProgressView("正在切换音频预设")
-            }
-            if let errorMessage { ChirpFailureNotice(errorMessage) }
-        }
         Section {
-            LabeledContent("当前预设") { MessageText(call.audioPreset.title).foregroundStyle(ChirpTheme.secondary) }
-            MessageText(call.audioProcessingStatus).font(.callout)
-                .accessibilityIdentifier("audio-preset-status")
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                MessageText("所有预设都在本机处理音频后再加密发送。")
-            }.foregroundStyle(ChirpTheme.secondary)
+            AudioPresetPicker(selection: $selection).disabled(call.isChangingAudioPreset)
+            if !call.isChangingAudioPreset {
+                VStack(alignment: .leading, spacing: 7) {
+                    if call.isMuted || call.audioPresetNeedsRetry || selection != call.audioPreset {
+                        LabeledContent("当前预设") {
+                            MessageText(call.audioPreset.phoneTitle)
+                                .foregroundStyle(ChirpTheme.ink)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    MessageLabel(call.audioProcessingStatus, systemImage: call.audioPresetNeedsRetry ? "exclamationmark.circle" : "waveform")
+                        .font(.subheadline)
+                        .foregroundStyle(call.audioPresetNeedsRetry ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("audio-preset-status")
+                }
+                .padding(.vertical, 4)
+            }
         }
     }
     #endif
@@ -173,11 +225,29 @@ struct AudioPresetSettingsView: View {
 }
 
 #if os(iOS)
+private extension AudioPreset {
+    var phoneTitle: LocalizedMessage {
+        switch self {
+        case .apple: "加强降噪"
+        case .appleOnly: "Apple 系统处理"
+        case .webRTC: "WebRTC 回声消除"
+        }
+    }
+
+    var phoneSummary: LocalizedMessage {
+        switch self {
+        case .apple: "在 Apple 系统降噪后，再用 RNNoise 过滤背景声。"
+        case .appleOnly: summary
+        case .webRTC: summary
+        }
+    }
+}
+
 struct AudioPresetPicker: View {
     @Binding var selection: AudioPreset
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             ForEach(AudioPreset.allCases) { preset in
                 let chosen = selection == preset
                 Button {
@@ -189,18 +259,25 @@ struct AudioPresetPicker: View {
                             .foregroundStyle(chosen ? ChirpTheme.accent : ChirpTheme.border)
                             .padding(.top, 1)
                         VStack(alignment: .leading, spacing: 4) {
-                            MessageText(preset.title)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(ChirpTheme.ink)
-                            MessageText(preset.explanation)
+                            HStack(spacing: 8) {
+                                MessageText(preset.phoneTitle)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(chosen ? ChirpTheme.accent : ChirpTheme.ink)
+                                if preset == .defaultPreset {
+                                    Text("默认")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(ChirpTheme.secondary)
+                                }
+                            }
+                            MessageText(preset.phoneSummary)
                                 .font(.footnote)
                                 .foregroundStyle(ChirpTheme.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(14)
-                    .background(chosen ? ChirpTheme.accentSubtle : ChirpTheme.surfaceSubtle,
+                    .padding(11)
+                    .background(chosen ? ChirpTheme.accentSubtle : ChirpTheme.surface,
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -210,6 +287,8 @@ struct AudioPresetPicker: View {
                     .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .messageAccessibilityHint(preset.explanation)
+                .accessibilityIdentifier("audio-preset-" + preset.rawValue)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
             }
         }

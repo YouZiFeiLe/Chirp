@@ -4,6 +4,9 @@ import LiveKit
 import ChirpVoiceAdapter
 import ChirpMLS
 import Synchronization
+#if os(iOS)
+import CallKit
+#endif
 
 /// One decoded microphone track. Keep only the time of audible PCM, on the
 /// same clock as VoiceSession. Silence and packet loss must both clear the UI.
@@ -116,7 +119,9 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     private var stopping: Task<Void, Never>?
     private var playback: RoomAudioPlayback?
     private let makeOutputPlayer: (() throws -> any RoomAudioPlaying)?
-    #if os(macOS)
+    #if os(iOS)
+    private let systemCalls = CXCallObserver()
+    #elseif os(macOS)
     private var outputDeviceID: String?
 
     func setOutputDeviceID(_ id: String?) throws {
@@ -158,10 +163,19 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             encryptionOptions: EncryptionOptions(encodedAudio: adapter), reportRemoteTrackStatistics: true))
         super.init()
         room.add(delegate: self)
+        #if os(iOS)
+        systemCalls.setDelegate(self, queue: .main)
+        NotificationCenter.default.addObserver(self, selector: #selector(recordingFailed(_:)),
+                                               name: AudioSessionEngineObserver.chirpRecordingFailed, object: nil)
+        #endif
     }
 
     func connect(api: APIClient, admission: RoomAdmission) async throws {
         try check()
+        #if os(iOS)
+        // A call may already be ringing when this room obtains admission.
+        guard !systemCalls.calls.contains(where: { !$0.hasEnded }) else { throw ClientFailure(.audioTakenOver) }
+        #endif
         configureCaptureProcessing(preset)
         if !audioSuspended {
             #if os(iOS)
@@ -219,6 +233,10 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     func invalidate() {
         guard !closed else { return }
         closed = true
+        #if os(iOS)
+        systemCalls.setDelegate(nil, queue: nil)
+        NotificationCenter.default.removeObserver(self, name: AudioSessionEngineObserver.chirpRecordingFailed, object: nil)
+        #endif
         suspendSending()
         adapter.retire()
         if let signal { api?.closeSignal(signal.id) }
@@ -505,34 +523,46 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     }
 
     #if os(iOS)
-    static func audioInterruption(for error: Error,
-                                  otherAudioHasPriority: Bool = AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint) -> CallAudioSystemEvent? {
-        if (error as? ClientFailure) == ClientFailure(.audioTakenOver) { return .takenOverByAnotherApp }
-        let status = error as NSError
-        let underlying = status.userInfo[NSUnderlyingErrorKey] as? NSError
-        for candidate in [underlying, status].compactMap({ $0 }) where candidate.domain == NSOSStatusErrorDomain {
-            switch AVAudioSession.ErrorCode(rawValue: candidate.code) {
-            case .insufficientPriority, .siriIsRecording: return .takenOverByAnotherApp
-            case .cannotInterruptOthers: return otherAudioHasPriority ? .takenOverByAnotherApp : .interrupted
-            case .cannotStartRecording, .resourceNotAvailable, .isBusy: return .interrupted
-            default: break
+    // Called on WebRTC's engine thread. Do not block it on the UI or
+    // synchronously reenter the audio manager while configuring the session.
+    @objc private nonisolated func recordingFailed(_ notification: Notification) {
+        guard let error = notification.userInfo?[NSUnderlyingErrorKey] as? Error,
+              Self.audioInterruption(for: error) == .takenOverByAnotherApp else { return }
+        Task { @MainActor [weak self] in self?.emit(.audioSystem(.takenOverByAnotherApp)) }
+    }
+
+    nonisolated static func audioInterruption(for error: Error) -> CallAudioSystemEvent? {
+        var candidate = error as NSError
+        var fallback: CallAudioSystemEvent? = (error as? ClientFailure) == ClientFailure(.voiceConnectionFailed) ? .interrupted : nil
+        // LiveKit and AVFoundation can both wrap the original OSStatus.
+        for _ in 0..<8 {
+            if candidate.domain == AVFoundationErrorDomain && candidate.code == AVError.deviceInUseByAnotherApplication.rawValue {
+                return .takenOverByAnotherApp
             }
+            if candidate.domain == NSOSStatusErrorDomain {
+                switch AVAudioSession.ErrorCode(rawValue: candidate.code) {
+                case .insufficientPriority, .siriIsRecording: return .takenOverByAnotherApp
+                case .cannotInterruptOthers, .cannotStartRecording, .resourceNotAvailable, .isBusy: fallback = .interrupted
+                default: break
+                }
+            }
+            if (candidate as? LiveKitError)?.type == .audioSession { fallback = .interrupted }
+            guard let underlying = candidate.userInfo[NSUnderlyingErrorKey] as? NSError else { break }
+            candidate = underlying
         }
-        // LiveKit can report a session configuration failure without retaining the OSStatus.
-        if (error as? LiveKitError)?.type == .audioSession || (error as? ClientFailure) == ClientFailure(.voiceConnectionFailed) {
-            return otherAudioHasPriority ? .takenOverByAnotherApp : .interrupted
-        }
-        return nil
+        return fallback
     }
     #endif
 
     private func startPlaybackIfNeeded() async throws {
         guard playback == nil else { return }
         let playback = RoomAudioPlayback(makePlayer: makeOutputPlayer)
-        #if os(macOS)
+        #if os(iOS)
+        try await playback.start { try await CallAudioQueue.acquireSession(.chirpRoomPlayback) }
+        #else
         try playback.setOutputDeviceID(outputDeviceID)
-        #endif
         try await playback.start { try await CallAudioQueue.acquireSession(.playbackOnly) }
+        #endif
         try check()
         guard self.playback == nil else { return }
         if audioSuspended { playback.suspend() }
@@ -755,11 +785,7 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
                     emit(.microphonePermissionRevoked)
                 }
                 do {
-                    #if os(iOS)
-                    try playback?.ensurePlaying(otherAudioHasPriority: AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint)
-                    #else
                     try playback?.ensurePlaying()
-                    #endif
                 } catch {
                     #if os(iOS)
                     emit(.audioSystem(Self.audioInterruption(for: error) ?? .interrupted))
@@ -856,3 +882,14 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 }
+
+#if os(iOS)
+extension LiveKitCallMedia: CXCallObserverDelegate {
+    nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        // The delegate runs on .main. Ringing is enough, even before iOS
+        // interrupts audio. Hanging up must never reopen the old room.
+        guard !call.hasEnded else { return }
+        MainActor.assumeIsolated { emit(.audioSystem(.takenOverByAnotherApp)) }
+    }
+}
+#endif

@@ -108,6 +108,12 @@ extension NativeIdentityChecks {
     let returningAdmin = try await freshApp()
     try await returningAdmin.login()
     try #require(returningAdmin.signedIn && returningAdmin.isAdmin && returningAdmin.device?.bundle == old.bundle)
+    let adminAPI = try #require(returningAdmin.api)
+    let adminDevice = try #require(returningAdmin.ownDevice)
+    await #expect(throws: ClientFailure(.lastAdministrator)) {
+        try await returningAdmin.deleteAccount(adminDevice, on: adminAPI)
+    }
+    #expect(returningAdmin.signedIn && returningAdmin.accountDeletionNotice == nil)
     await returningAdmin.logout()
     print("First admin activated the staged identity on wake and signed in again")
     #else
@@ -126,6 +132,37 @@ extension NativeIdentityChecks {
     #expect(try await admin.listedDevices(own: bootstrapDevice, all: true).count == 1)
     #expect(try await admin.listedDevices(own: bootstrapDevice, all: false).count == 1)
     #expect(try await admin.listedRooms().contains { $0.isDefault })
+    print("Swift ⇄ Go: delete a disposable account and retain the administrator")
+    do {
+        #if os(iOS)
+        let app = try await freshApp()
+        let client = try #require(app.api)
+        #else
+        let app: ApplicationSession? = nil
+        let client = try await connect()
+        #endif
+        defer { client.close() }
+        let (disposable, _) = try await register(client, "Disposable", using: app)
+        try await decide(admin, old, disposable, true)
+        #if os(iOS)
+        try await app.login()
+        let own = try #require(app.ownDevice)
+        try #require(own.account == disposable.bundle.account)
+        try await app.deleteAccount(own, on: client)
+        #expect(app.accountDeletionNotice == .deleted)
+        #expect(!app.signedIn && !app.reconnecting && app.api == nil && app.invite.isEmpty)
+        let remaining = try DeviceIdentityStore.accountIndex(site)
+        #expect(remaining.account(own.account) == nil && remaining.account(old.bundle.account)?.saved != nil)
+        #expect(try DeviceIdentityStore.lastSignIn(for: site) == nil)
+        #else
+        _ = try await client.authenticate(disposable)
+        let challenge = try await client.accountDeletionChallenge()
+        let mac = try client.native.loginMAC(bundle: disposable.bundle, keys: disposable.keys, challenge: challenge)
+        try await client.submitAccountDeletion(mac: mac)
+        #expect(try await client.request("/me").0 == 403)
+        #endif
+        #expect(try await admin.post("/profiles").items.map(MemberChoice.init).map(\.id) == [old.bundle.account])
+    }
     print("Swift ⇄ Go: member approval and KEM login")
     let (pal, backup) = try await register(member, "Member")
     #if os(iOS)

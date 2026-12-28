@@ -17,6 +17,7 @@ shutil.copytree(windows / "Chirp", app, ignore=shutil.ignore_patterns("bin", "ob
 shutil.copy(windows / "Directory.Packages.props", work)
 shutil.copy(tests / "Fixture.cs.in", app / "Fixture.cs")
 shutil.copy(tests / "Microphone.cs.in", app / "Microphone.cs")
+shutil.copy(tests.parent / "AudioLeaseProbe.cs", app)
 shutil.copy(tests / "Sounds.cs.in", app / "Sounds.cs")
 
 
@@ -48,6 +49,14 @@ edit("MainPage.xaml.cs", [
     ("            await Run(Start);", None, "            FixtureStart();"),
     ('        var reply = await (protocol ??', '        RequireSession(owner);',
      '        var reply = await FixtureRpc(op, args);\n')
+])
+# The isolated app must never open a system credential prompt or contact a
+# server. Exercise the real confirmation, target checks and result handling.
+edit("LocalProtection.cs", [
+    ("await VerifyWindowsUser(hwnd, prompt);", None, "await Task.Yield();")
+])
+edit("AccountDeletion.cs", [
+    ("var client = protocol ??", '("deleteAccount", new', "var next = await FixtureRpc")
 ])
 edit("DesktopStorage.cs", [
     ("    private static object? GetValue", "    private static readonly Dictionary",

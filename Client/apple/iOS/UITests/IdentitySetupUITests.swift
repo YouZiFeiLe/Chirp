@@ -88,7 +88,18 @@ import XCTest
         XCTAssertFalse(app.buttons["submit-application"].exists)
         let name = app.textFields["register-name"]
         let nickname = "Native" + String(UUID().uuidString.prefix(6))
-        name.tap(); name.typeText(nickname)
+        name.tap()
+        let keyboard = app.keyboards.firstMatch
+        let typing = keyboard.exists && keyboard.frame.intersects(app.frame)
+        name.typeText(nickname)
+        XCTAssertTrue(folder.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        if typing {
+            let visible = NSPredicate { _, _ in
+                keyboard.exists && folder.isHittable && folder.frame.maxY <= keyboard.frame.minY + 1
+            }
+            let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+        }
         // An external invitation must not discard a form on an already connected site.
         let invite = try XCTUnwrap(ProcessInfo.processInfo.environment["CHIRP_TEST_INVITE"])
         // XCUIApplication.open launches a fresh process. Use the system to deliver to this one.
@@ -116,7 +127,7 @@ import XCTest
                 .matching(NSPredicate(format: "label IN %@", ["Browse", "浏览"])).firstMatch
             if browse.waitForExistence(timeout: 3) { browse.tap() }
             let device = app.descendants(matching: .any)
-                .matching(NSPredicate(format: "label IN %@", ["On My iPhone", "我的 iPhone", "On My iPad", "我的 iPad"])).firstMatch
+                .matching(NSPredicate(format: "label IN %@", ["On My iPhone", "我的 iPhone"])).firstMatch
             if device.waitForExistence(timeout: 4) && !select.isEnabled { device.tap() }
         }
         XCTAssertTrue(select.wait(for: \.isEnabled, toEqual: true, timeout: 8), app.debugDescription)
@@ -143,7 +154,7 @@ import XCTest
         let leave = app.buttons["cancel-account-setup"]
         reveal(leave, in: app)
         leave.tap()
-        let cancel = app.alerts.buttons["Cancel"]
+        let cancel = app.alerts.buttons["Continue Application"]
         XCTAssertTrue(cancel.waitForExistence(timeout: 3), app.debugDescription)
         cancel.tap()
         XCTAssertTrue(submit.waitForExistence(timeout: 3))
@@ -158,6 +169,7 @@ import XCTest
         XCTAssertTrue(check.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(app.buttons["login-pending"].exists)
         let details = app.buttons["application-details"]
+        XCTAssertTrue(details.wait(for: \.isEnabled, toEqual: true, timeout: 5), app.debugDescription)
         reveal(details, in: app)
         details.tap()
         func receiptField(_ identifier: String, length: Int) -> String {
@@ -245,6 +257,7 @@ import XCTest
     private func checkDirectories(in app: XCUIApplication) {
         let room = app.buttons["voice-room-friends"]
         XCTAssertTrue(room.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.navigationBars.firstMatch.exists)
         room.tap()
         // Opening a room must still stop at its preview, before joining.
         XCTAssertTrue(app.buttons["room-join"].waitForExistence(timeout: 5))
@@ -257,12 +270,21 @@ import XCTest
         let browse = app.buttons["friends-browse-rooms"]
         let manage = app.buttons["manage-unverified-devices"]
         XCTAssertTrue(browse.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.navigationBars.firstMatch.exists)
         XCTAssertTrue(manage.isHittable)
+        XCTAssertGreaterThanOrEqual(manage.frame.minY, browse.frame.maxY)
+        XCTAssertGreaterThanOrEqual(manage.frame.height, 44)
+        manage.tap()
+        let storage = app.alerts["Personal Trust Store"]
+        XCTAssertTrue(storage.waitForExistence(timeout: 5))
+        storage.buttons["OK"].tap()
         XCTAssertGreaterThanOrEqual(verified.frame.height, 44)
         XCTAssertEqual(verified.frame.width, blocked.frame.width, accuracy: 1)
         XCTAssertFalse(verified.frame.intersects(blocked.frame))
+        let categoryWidth = verified.frame.width
         blocked.tap()
         XCTAssertTrue(browse.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(verified.frame.width, categoryWidth, accuracy: 1)
         XCTAssertFalse(manage.exists)
         XCTAssertTrue(app.staticTexts["friends-empty-title"].exists)
         verified.tap()
@@ -272,10 +294,45 @@ import XCTest
         XCTAssertTrue(app.tabBars.buttons["Rooms"].isSelected)
     }
 
+    private func checkPasswordVisibility(_ id: String, in app: XCUIApplication) {
+        let secret = app.secureTextFields[id]
+        let plain = app.textFields[id]
+        let toggle = app.buttons[id + "-visibility"]
+        let example = "example-only-12345"
+        XCTAssertTrue(secret.waitForExistence(timeout: 5))
+        XCTAssertFalse(plain.exists)
+        secret.tap()
+        // XCTest can temporarily dismiss the software keyboard while typing
+        // into a secure field. Wait for its original viewport before tapping.
+        let keyboard = app.keyboards.firstMatch
+        let keyboardTop = keyboard.exists && keyboard.frame.intersects(app.frame) ? keyboard.frame.minY : nil
+        secret.typeText(example)
+        if let keyboardTop {
+            let restored = NSPredicate { _, _ in
+                keyboard.exists && abs(keyboard.frame.minY - keyboardTop) < 2 && toggle.isHittable
+            }
+            let settled = XCTNSPredicateExpectation(predicate: restored, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed)
+        }
+        XCTAssertTrue(toggle.isHittable)
+        // Accessibility subtracts converted screen coordinates. An exact 44 pt
+        // edge can come back a few floating point units short on compact phones.
+        let bounds = toggle.frame
+        XCTAssertGreaterThanOrEqual(bounds.width, 44 - 0.000001)
+        XCTAssertGreaterThanOrEqual(bounds.height, 44 - 0.000001)
+        toggle.tap()
+        XCTAssertTrue(plain.waitForExistence(timeout: 3))
+        XCTAssertEqual(plain.value as? String, example)
+        toggle.tap()
+        XCTAssertTrue(secret.waitForExistence(timeout: 3))
+        XCTAssertFalse(plain.exists)
+    }
+
     private func checkSpaceManagement(in app: XCUIApplication) {
         app.tabBars.buttons["Admin"].tap()
         let registration = app.buttons["admin-registration"]
         XCTAssertTrue(registration.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.navigationBars.firstMatch.exists)
         let title = registration.label
         let tabs = ["admin-requests", "admin-rooms", "admin-members", "admin-maintenance"].map { app.buttons[$0] }
         for tab in tabs {
@@ -293,6 +350,18 @@ import XCTest
         tabs[1].tap()
         XCTAssertTrue(app.textFields["admin-new-room-name"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(app.buttons["admin-create-room"].isEnabled)
+        let search = app.buttons["admin-search"]
+        let refresh = app.buttons["admin-refresh"]
+        XCTAssertTrue(search.isHittable && refresh.isHittable)
+        XCTAssertFalse(search.frame.intersects(refresh.frame))
+        search.tap()
+        let query = app.textFields["admin-search-field"]
+        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        query.typeText("friends")
+        XCTAssertTrue(app.buttons["admin-room-friends"].exists)
+        XCTAssertFalse(app.textFields["admin-new-room-name"].exists)
+        app.buttons["admin-cancel-search"].tap()
+        XCTAssertTrue(app.textFields["admin-new-room-name"].waitForExistence(timeout: 5))
         app.buttons["admin-room-friends"].tap()
         XCTAssertTrue(app.navigationBars["Edit Room"].waitForExistence(timeout: 5))
         let password = app.buttons["admin-room-password-controls"]
@@ -300,6 +369,10 @@ import XCTest
         XCTAssertFalse(app.secureTextFields.firstMatch.exists)
         password.tap()
         XCTAssertTrue(app.secureTextFields.firstMatch.waitForExistence(timeout: 5))
+        checkPasswordVisibility("admin-new-password", in: app)
+        XCTAssertTrue(app.secureTextFields["admin-repeat-password"].exists)
+        checkPasswordVisibility("admin-repeat-password", in: app)
+        XCTAssertTrue(app.secureTextFields["admin-new-password"].exists)
         app.navigationBars.buttons.firstMatch.tap()
 
         XCTAssertTrue(tabs[2].waitForExistence(timeout: 5))
@@ -310,6 +383,11 @@ import XCTest
         XCTAssertTrue(app.textFields["admin-maintenance-duration"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["admin-maintenance-schedule"].isEnabled)
         XCTAssertFalse(app.buttons["admin-maintenance-end"].exists)
+        let info = app.buttons["admin-server-info"]
+        XCTAssertTrue(info.waitForExistence(timeout: 3))
+        info.tap()
+        XCTAssertTrue(app.staticTexts["admin-server-address"].waitForExistence(timeout: 3), app.debugDescription)
+        info.tap()
         tabs[0].tap()
         XCTAssertTrue(registration.waitForExistence(timeout: 5))
     }
@@ -318,13 +396,38 @@ import XCTest
         let edit = app.buttons["edit-profile"]
         let authorize = app.buttons["authorize-new-device"]
         XCTAssertTrue(edit.isHittable && authorize.isHittable)
+        XCTAssertFalse(app.navigationBars.firstMatch.exists)
         XCTAssertFalse(edit.frame.intersects(authorize.frame))
         edit.tap()
         let name = app.textFields["nickname-input"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
         XCTAssertEqual(name.value as? String, nickname)
-        XCTAssertFalse(app.buttons["save-profile"].isEnabled)
-        app.buttons["cancel-profile-edits"].tap()
+        let save = app.buttons["save-profile"]
+        let close = app.buttons["cancel-profile-edits"]
+        XCTAssertFalse(save.isEnabled)
+        name.tap()
+        name.typeText("3")
+        let edited = name.value as? String
+        XCTAssertNotEqual(edited, nickname)
+        XCTAssertTrue(save.isEnabled)
+        close.tap()
+        let keep = app.buttons["Keep Editing"]
+        let discard = app.buttons["Discard Changes"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 5))
+        XCTAssertTrue(discard.isHittable)
+        XCTAssertFalse(keep.frame.intersects(discard.frame))
+        keep.tap()
+        XCTAssertTrue(keep.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, edited)
+        close.tap()
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        discard.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+        edit.tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, nickname)
+        XCTAssertFalse(save.isEnabled)
+        close.tap()
         XCTAssertTrue(name.waitForNonExistence(timeout: 5))
 
         // Each tile in the same form row must have an independent tap target.
@@ -350,6 +453,60 @@ import XCTest
         XCTAssertTrue(app.staticTexts["license-text"].waitForExistence(timeout: 5))
         app.buttons["close-licenses"].tap()
         XCTAssertTrue(app.staticTexts["license-text"].waitForNonExistence(timeout: 5))
+
+        let delete = app.buttons["delete-account"]
+        // A sliver above the floating tab bar can make a row hittable while
+        // the center of its button is still behind a tab.
+        let tabBar = app.tabBars.firstMatch
+        for _ in 0..<4 {
+            if delete.isHittable && delete.frame.maxY <= tabBar.frame.minY { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(delete.isHittable, app.debugDescription)
+        XCTAssertLessThanOrEqual(delete.frame.maxY, tabBar.frame.minY)
+        XCTAssertEqual(app.links["project-repository-link"].label, "View Chirp on GitHub")
+        XCTAssertEqual(app.links["privacy-policy-link"].label, "Privacy Policy & Contact")
+        let signOut = app.buttons["sign-out"]
+        XCTAssertEqual(signOut.label, "Sign out")
+        XCTAssertEqual(delete.label, "Delete Account")
+        XCTAssertTrue(signOut.isHittable)
+        XCTAssertGreaterThanOrEqual(signOut.frame.height, 52)
+        XCTAssertGreaterThanOrEqual(delete.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(delete.frame.width, 44)
+        XCTAssertLessThanOrEqual(signOut.frame.maxY, delete.frame.minY)
+        XCTAssertEqual(delete.frame.midX, signOut.frame.midX, accuracy: 1)
+        XCTAssertEqual(delete.frame.width, signOut.frame.width, accuracy: 1)
+        let confirm = app.buttons["confirm-delete-account"]
+        let cancel = app.buttons["cancel-delete-account"]
+        let acknowledgement = app.switches["acknowledge-delete-account"].firstMatch
+        signOut.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
+        let cancelSignOut = app.alerts.buttons["Cancel"]
+        XCTAssertTrue(cancelSignOut.waitForExistence(timeout: 5))
+        XCTAssertFalse(confirm.exists)
+        cancelSignOut.tap()
+        XCTAssertTrue(cancelSignOut.waitForNonExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(delete.frame.maxY, tabBar.frame.minY)
+        delete.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(confirm.isEnabled)
+        XCTAssertTrue(app.staticTexts[nickname].exists)
+        let review = app.scrollViews.firstMatch
+        for _ in 0..<3 where !acknowledgement.isHittable || confirm.frame.maxY > app.frame.maxY - 20 {
+            review.swipeUp()
+        }
+        XCTAssertLessThanOrEqual(confirm.frame.maxY, app.frame.maxY - 20)
+        XCTAssertTrue(acknowledgement.isHittable)
+        XCTAssertLessThanOrEqual(acknowledgement.frame.maxY + 8, confirm.frame.minY)
+        acknowledgement.tap()
+        XCTAssertTrue(confirm.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+        cancel.tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(delete.frame.maxY, tabBar.frame.minY)
+        delete.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertFalse(confirm.isEnabled)
+        cancel.tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 5))
     }
 
     func testRecoveryUsesOnlyTheExistingPasswordAndReturnsToSignIn() throws {
@@ -363,6 +520,8 @@ import XCTest
         XCTAssertFalse(app.buttons["read-recovery-file"].exists || app.buttons["generate-backup"].exists)
         XCTAssertFalse(app.textFields["register-name"].exists)
         XCTAssertFalse(app.secureTextFields["recovery-confirm-password"].exists)
+        checkPasswordVisibility("recovery-password", in: app)
+        XCTAssertTrue(choose.isEnabled)
         app.buttons["cancel-account-setup"].tap()
         XCTAssertTrue(recover.waitForExistence(timeout: 3))
     }

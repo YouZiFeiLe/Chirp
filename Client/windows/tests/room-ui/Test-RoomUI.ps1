@@ -1,5 +1,5 @@
 # Local, unlocked Windows desktop. Uses only a disposable test project.
-param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms)
+param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $before = $env:WINAPP_UI_WORKFLOW_ID
@@ -98,6 +98,10 @@ try {
     dotnet build $project -c Debug -p:Platform=x64
     if ($LASTEXITCODE) { throw 'Build failed' }
     Start-RoomFixture
+    if ($Account) {
+        . "$PSScriptRoot/Test-Account.ps1"
+        return
+    }
     if ($Platforms) {
         Invoke-Scenario wide
         Invoke-Scenario limited
@@ -119,19 +123,21 @@ try {
             Invoke-WinAppChecked ui screenshot -w $popup.hwnd --output "$evidence/member.png" | Out-Null
         } else { Save-Evidence member }
         Invoke-Ui set-value PeerVolume 65 | Out-Null
-        Wait-Element '65%'
+        Wait-Element PeerVolumeValue '65%'
+        Wait-Element SeatVolume_C '65%'
         Invoke-Control PeerMute
         Wait-Element PeerMute '65%'
         Invoke-Control PeerMute
-        Wait-Element '65%'
+        Wait-Element PeerVolumeValue '65%'
         Invoke-Control ResetPeerVolume
-        Wait-Element '100%'
+        Wait-Element PeerVolumeValue '100%'
         Invoke-Control PeerConnection
         Wait-Element PeerNetwork '1240'
         Invoke-Control MemberIdentity
         Wait-Element 'C-DEMO'
         Invoke-Control CheckDevice_C
         Wait-Element VerificationStep
+        Wait-Element Android
         Invoke-Scenario compare
         Wait-Element PrivateLabel Robin
         Wait-Element Android
@@ -145,6 +151,7 @@ try {
         Invoke-Ui wait-for ConfirmVerification -p IsEnabled --value True -t 2000 | Out-Null
         Invoke-Control MinimizeVerification
         Wait-Element ResumeVerification
+        Invoke-Scenario checkShortcut
         Invoke-Control ResumeVerification
         Wait-Element PrivateLabel '可修改'
         Invoke-Control CancelVerification
@@ -153,6 +160,7 @@ try {
         Wait-Element ReviewInvitation
         Invoke-Control ReviewInvitation
         Wait-Element InvitationReview
+        Wait-Element Android
         Save-Evidence invitation-review
         Invoke-Control VerificationDetails
         Wait-Element 'C-DEMO'
@@ -162,6 +170,7 @@ try {
         Wait-Element PrivateLabel Robin
         Invoke-Control ConfirmVerification
         Wait-Element VerificationStep '等待对方确认'
+        Wait-Element Android
         Invoke-Scenario saved
         Assert-Absent VerificationStep
         Invoke-Scenario dismiss
@@ -210,16 +219,17 @@ try {
         Invoke-Scenario allNew
         Test-RoomStatus '安全等级受限'
         Assert-Absent RoomSecurityAdvice
+        Invoke-Scenario rememberStage
         Invoke-Control VerificationProgress
         Wait-Element VerificationCount '0/3'
         Wait-Element VerificationAdvice '核对安全码'
-        Test-CheckButton B '发起核验' Blue
-        Test-CheckButton C '发起核验' Blue
+        Test-CheckButton B '发起核验' Mint
+        Test-CheckButton C '发起核验' Mint
         Save-Evidence checks-new
         Invoke-Scenario invite
         Invoke-Scenario invite
         Test-CheckButton C '接受邀请' Yellow
-        Test-CheckButton B '发起核验' Blue
+        Test-CheckButton B '发起核验' Mint
         Save-Evidence checks-incoming
         Invoke-Scenario awaitReports
         Wait-Element ProgressLevel '正在确认核验状态'
@@ -232,15 +242,29 @@ try {
         Invoke-Control VerificationDetails
         Wait-Element 'C-DEMO'
         Invoke-Control CloseButton
-        Wait-Element ReviewInvitation
+        Wait-Element ReviewInvitation '接受邀请'
         Invoke-Scenario color-ReviewInvitation-Yellow
+        Invoke-Scenario checkShortcut
+        Invoke-Scenario stableStage
         Save-Evidence invitation
+        Invoke-Scenario contacts
+        Assert-Absent ReviewInvitation
+        Invoke-Control ReturnCall
+        Wait-Element ReviewInvitation '接受邀请'
+        Invoke-Scenario invite
+        Invoke-Scenario stableStage
+        Invoke-Scenario fixtureWarning
+        Wait-Element OpenMicrophoneSettings
+        Invoke-Scenario stableStage
+        Invoke-Ui invoke CloseButton --root Banner | Out-Null
+        Assert-Absent Banner
+        Wait-Element ReviewInvitation
         Invoke-Scenario dismiss
         Assert-Absent ReviewInvitation
         Write-Output 'PASS three new members, live yellow invitation, review and dismissal'
         Invoke-Scenario limited
         Invoke-Control VerificationProgress
-        Test-CheckButton C '发起核验' Blue
+        Test-CheckButton C '发起核验' Mint
         Assert-Absent ProgressCheck_B
         Invoke-Scenario one
         Test-CheckButton C '重新发起核验' Gray
@@ -277,7 +301,7 @@ try {
         Invoke-Scenario allNew
         Test-RoomStatus 'Limited security'
         Invoke-Control VerificationProgress
-        Test-CheckButton C 'Verify' Blue
+        Test-CheckButton C 'Verify' Mint
         Invoke-Scenario invite
         Test-CheckButton C 'Accept invite' Yellow
         Save-Evidence checks-dark
@@ -285,6 +309,33 @@ try {
         Invoke-Scenario one
         Test-CheckButton C 'Verify again' Gray
         Invoke-Control CloseButton
+        Invoke-Scenario rememberStage
+        Invoke-Control ShowChat
+        Invoke-Scenario invite
+        Wait-Element ReviewInvitation 'Accept invite'
+        Invoke-Scenario checkShortcut
+        Invoke-Scenario stableStage
+        Invoke-Scenario dismiss
+        Invoke-Scenario lobby
+        Invoke-Scenario maintenance
+        Wait-Element ServiceNotice
+        Invoke-Ui invoke CloseButton --root ServiceNotice | Out-Null
+        Invoke-Scenario maintenance
+        Assert-Absent ServiceNotice
+        Invoke-Scenario available
+        Invoke-Scenario maintenance
+        Wait-Element ServiceNotice
+        Invoke-Scenario available
+        Invoke-Scenario account
+        Invoke-Scenario clockBehind
+        Wait-Element RetryNetworkClock
+        Invoke-Ui invoke CloseButton --root ClockNotice | Out-Null
+        Wait-Element ClockSummary
+        Invoke-Control ClockSummary
+        Wait-Element RetryNetworkClock
+        Invoke-Scenario clockOK
+        Assert-Absent ClockNotice
+        Assert-Absent ClockSummary
         Write-Output 'PASS narrow dark English verification actions'
         return
     }
@@ -344,6 +395,35 @@ try {
         Write-Output 'PASS simulated high contrast, English UIA labels and narrow chat'
         return
     }
+
+    Invoke-Scenario wide
+    Wait-Element LobbyFriends
+    Wait-Element LobbyProfile
+    Wait-Element LobbySettings
+    Assert-Absent LobbyAdmin
+    Wait-Element RoomDirectory
+    Assert-Absent RoomSearch
+    Assert-Absent RoomFilter
+    Wait-Element JoinRoom
+    Invoke-Scenario small
+    Wait-Element Room_test
+    Assert-Absent LobbyFriends
+    Invoke-Ui click Room_test | Out-Null
+    Wait-Element BackToRooms
+    Invoke-Control BackToRooms
+    Wait-Element RoomDirectory
+    Invoke-Scenario wide
+    Wait-Element JoinRoom
+    Invoke-Control LobbyFriends
+    Wait-Element ContactDirectory
+    Wait-Element RoomDirectory
+    Wait-Element LobbyProfile
+    Invoke-Control LobbySettings
+    Wait-Element LanguageChoice
+    Wait-Element RoomDirectory
+    Invoke-Ui click Room_test | Out-Null
+    Wait-Element JoinRoom
+    Write-Output 'PASS persistent sidebar, full room directory, narrow room details and return'
 
     Invoke-Scenario both
     Invoke-Scenario contacts
@@ -424,6 +504,11 @@ try {
     Write-Output 'PASS button, cancel, double-click, checking, queue, retry, expiry, group setup'
     Invoke-Scenario solo
     Wait-Element RoomSecurity '仅你一人'
+    Wait-Element LobbyFriends
+    Wait-Element RoomDirectory
+    Wait-Element StageLobby
+    Assert-Absent RoomSearch
+    Assert-Absent RoomFilter
     Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2500 | Out-Null
     if ($status.Contains('0/0 对')) { throw 'Solo fraction' }
     Invoke-Scenario checkSecurityStrip
@@ -443,6 +528,12 @@ try {
     Invoke-Scenario lobby
     Wait-Element Room_test
     Assert-Absent MicButton
+    Test-ReturnCall Blue
+    Invoke-Scenario small
+    Test-ReturnCall Blue
+    Invoke-Scenario wide
+    Wait-Element LobbyProfile
+    Test-ReturnCall Blue
     Invoke-Ui click Room_test --right | Out-Null
     Invoke-Ui wait-for EnterRoom_test -p Name --value 返回通话 -t 2000 | Out-Null
     Invoke-Control EnterRoom_test
@@ -473,7 +564,7 @@ try {
     Test-RoomStatus '安全等级受限'
     Invoke-Control VerificationProgress
     Wait-Element VerificationCount '0/1'
-    Test-CheckButton B '发起核验' Blue
+    Test-CheckButton B '发起核验' Mint
     Invoke-Control CloseButton
     Invoke-Control PeerDevice_B
     Wait-Element CheckDevice_B
@@ -494,7 +585,7 @@ try {
     Invoke-Scenario checkStatusIcons
     Assert-Absent CheckDevice_C
     Assert-Absent 'C-DEMO'
-    Assert-Absent '麦克风已开'
+    Wait-Element StageMicrophone '麦克风已开启'
     Invoke-Control PeerDevice_A
     Invoke-Control MemberIdentity
     Wait-Element 'A-DEMO'
@@ -513,9 +604,11 @@ try {
     Wait-Element PeerNetwork '1240'
     Save-Evidence member-details
     Invoke-Ui set-value PeerVolume 105 | Out-Null
-    Wait-Element '105%'
+    Wait-Element PeerVolumeValue '105%'
+    Wait-Element SeatVolume_C '105%'
     Invoke-Control PeerMute
     Wait-Element PeerMute '105%'
+    Wait-Element SeatVolume_C '本机静音'
     Invoke-Scenario checkStatusIcons
     Close-MemberDetails
     Invoke-Control ChatDevices1
@@ -525,9 +618,9 @@ try {
     Invoke-Ui wait-for MessageDevices -p Name --value '接收范围 · 2 人' -t 2500 | Out-Null
     Invoke-Control PeerMute
     Wait-Element PeerMute '仅将此人静音'
-    Wait-Element '105%'
+    Wait-Element PeerVolumeValue '105%'
     Invoke-Control ResetPeerVolume
-    Wait-Element '100%'
+    Wait-Element PeerVolumeValue '100%'
     Close-MemberDetails
     Write-Output 'PASS icon-only member states, right-click details, local volume shared with chat, reception statistics'
     Invoke-Ui send-keys enter --target VerificationProgress --via send-input | Out-Null
@@ -641,6 +734,7 @@ public static class RoomProbe {
     Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2000 | Out-Null
     Invoke-Control MicButton
     Invoke-Ui wait-for MicButton -p Name --value 开麦 -t 2000 | Out-Null
+    Wait-Element StageMicrophone '麦克风已静音'
     Invoke-Scenario contacts
     Assert-Absent ResumeVerification
     Invoke-Control ReturnCall

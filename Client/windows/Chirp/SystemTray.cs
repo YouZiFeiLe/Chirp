@@ -151,6 +151,13 @@ public sealed partial class MainWindow
         {
             UriSource = new Uri("ms-appx:///Assets/App.png"), ShowAsMonochrome = false
         }, BringToFront);
+        var entry = Page.TrayRoomEntry;
+        if (entry != "")
+            AddItem("TrayReturnCall", Page.TrayRoomLabel, new FontIcon { Glyph = "\uE717" }, () =>
+            {
+                BringToFront();
+                Page.ReturnFromTray(entry);
+            });
         menu.Items.Add(new MenuFlyoutSeparator());
         AddItem("TrayExit", Page.TrayExitLabel, new FontIcon
         {

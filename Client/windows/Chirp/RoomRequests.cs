@@ -216,9 +216,10 @@ public sealed partial class MainPage
         var othersTitle = Text("", 14, "ChirpHeading");
         var othersGroup = Identify(Disclosure(othersTitle, others, ""), "OtherPairsSummary");
         var panel = Stack(card, mine, verifiedGroup, othersGroup);
-        var box = Dialogs.Box(XamlRoot, T("房间安全状态", "Room security status"), panel, T("关闭", "Close"),
+        var caption = T("房间安全状态", "Room security status");
+        var box = Dialogs.Box(XamlRoot, caption, panel, T("关闭", "Close"),
             minWidth: 448, compactPadding: true);
-        box.StretchCloseButton = true;
+        ShoreTitle(box, Line(Heading(caption, 20), Illustration(Gull.Privacy, 60)), caption, Coast.Beacon);
         roomDialog = box;
         Func<Task>? selected = null;
         Task Select(Func<Task> command)

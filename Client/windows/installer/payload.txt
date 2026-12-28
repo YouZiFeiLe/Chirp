@@ -41,6 +41,9 @@ Assets\Sounds\EN\JoinEN.mp3
 Assets\Sounds\EN\LeftEN.mp3
 Assets\Sounds\EN\SecurityRestoredEN.mp3
 Assets\Sounds\EN\WarningEN.mp3
+Brand\ChirpAccountGulls.png
+Brand\ChirpPreferences.png
+Brand\ChirpSoundAndSafety.png
 Brand\ChirpTidePanorama.jpg
 Brand\ChirpTidePanorama-dark.jpg
 Licenses\Rust.txt

@@ -86,6 +86,11 @@ internal sealed class ApplicationReceipts
 
     internal string Status(string scope, JsonNode row) => results.GetValueOrDefault(KeyFor(scope, row), "");
     internal void Forget(string scope, JsonNode row) => results.Remove(KeyFor(scope, row));
+    internal void ForgetAccount(string scope, string account)
+    {
+        foreach (var key in results.Keys.Where(key => key.Scope == scope && key.Account == account).ToArray())
+            results.Remove(key);
+    }
     internal void Clear() => results.Clear();
 }
 

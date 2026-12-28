@@ -1,10 +1,5 @@
 package cn.youzifeile.chirp.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
@@ -39,10 +34,15 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
             expanded = expanded,
             avatar = { RoomThumbnail(coastSceneFor(room.id), size = 40.dp) },
         )
-        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        DisclosureContent(expanded) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!fresh) Detail(stringResource(R.string.refresh_required), error = true)
-            if (room == null) Detail(stringResource(R.string.room_create_help))
+            if (room == null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Detail(stringResource(R.string.room_create_help), Modifier.weight(1f))
+                    GullIllustration(GullPose.Music, size = 58.dp)
+                }
+            }
             val op = if (room == null) RoomOp.Create else RoomOp.Rename
             FieldsWithActions(12.dp) {
                 OutlinedTextField(name, { value ->

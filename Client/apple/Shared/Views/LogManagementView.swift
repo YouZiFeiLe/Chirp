@@ -14,6 +14,7 @@ private struct ChirpLogExport: Transferable {
 struct LogManagementView: View {
     var body: some View {
         ChirpForm {
+            #if os(macOS)
             Section {
                 HStack(spacing: 14) {
                     GullArtwork(pose: .journal, size: 60)
@@ -30,6 +31,7 @@ struct LogManagementView: View {
                 }
                 .padding(.vertical, 6)
             }
+            #endif
             LogManagementSections()
         }
         .messageNavigationTitle("日志管理")
@@ -57,14 +59,26 @@ struct LogManagementSections: View {
                 })) {
                     MessageLabel("记录客户端日志", systemImage: "doc.text")
                         #if os(iOS)
-                        .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
+                        .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal, artwork: .journal))
                         #else
                         .chirpSectionIcon()
                         #endif
                 }
                 .accessibilityIdentifier("log-recording")
+                #if os(iOS)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("在本机保留所有账号最近 24 小时的操作和通话性能记录。", systemImage: "clock")
+                    Label("日志不包含账号标识、消息、音频和密钥。", systemImage: "lock.shield")
+                }
+                .font(.subheadline).lineSpacing(2)
+                .foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+                #endif
             } footer: {
+                #if os(macOS)
                 MessageText("在本机记录所有账号的操作和通话性能，保留最近 24 小时。账号标识、消息、音频和密钥不会写入日志。").foregroundStyle(ChirpTheme.secondary)
+                #endif
             }
             Section {
                 #if os(macOS)
@@ -83,7 +97,9 @@ struct LogManagementSections: View {
                         .accessibilityIdentifier("log-status")
                 }
             } footer: {
+                #if os(macOS)
                 MessageText("导出的 .chirplog 文件可手动发送给支持人员。").foregroundStyle(ChirpTheme.secondary)
+                #endif
             }
             .fileExporter(isPresented: $exporting, item: document, contentTypes: [ChirpLogExport.contentType],
                           defaultFilename: document?.filename, onCompletion: finishExport) {
@@ -96,10 +112,20 @@ struct LogManagementSections: View {
 
     @ViewBuilder private var actions: some View {
         Button(action: prepareExport) {
+            #if os(iOS)
+            Label {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("导出日志").fontWeight(.medium)
+                    Text("导出的 .chirplog 文件可手动发送给支持人员。")
+                        .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                }
+                .multilineTextAlignment(.leading)
+                .padding(.vertical, 4)
+            } icon: { Image(systemName: "square.and.arrow.up") }
+            .labelStyle(PhoneSectionIcon(text: ChirpTheme.link))
+            #else
             MessageLabel("导出日志", systemImage: "square.and.arrow.up")
-                #if os(iOS)
-                .labelStyle(PhoneSectionIcon(text: ChirpTheme.link))
-                #endif
+            #endif
         }
             .controlSize(.large)
             #if os(macOS)

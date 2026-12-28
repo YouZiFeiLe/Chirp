@@ -61,7 +61,7 @@ internal class RoomAttachments(
     private val cache: AttachmentCache, private val group: AttachmentSession,
     private val parent: CoroutineScope, private val chat: RoomChat, private val policy: () -> AttachmentPolicy,
     private val publish: (FilePanel) -> Unit, private val failure: (String) -> Unit,
-    private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val dispatcher: CoroutineDispatcher,
 ) : Closeable {
     constructor(cache: AttachmentCache, group: GroupSession, parent: CoroutineScope, chat: RoomChat,
         policy: () -> AttachmentPolicy, publish: (FilePanel) -> Unit, failure: (String) -> Unit,

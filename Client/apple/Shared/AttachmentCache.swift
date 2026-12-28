@@ -73,6 +73,19 @@ final class AttachmentCache: @unchecked Sendable {
         } catch { startupError = error; throw ClientFailure(.attachmentCacheFailed) }
     }
 
+    struct Reservation: Equatable, Sendable {
+        let bytes: Int64
+        let count: Int
+    }
+
+    // Disk usage spans every lease. Only compare a single active room with
+    // its limit, and never include identifiers in this display snapshot.
+    var singleRoomReservation: Reservation? {
+        lock.lock(); defer { lock.unlock() }
+        guard leases.count == 1 else { return nil }
+        return leases.values.first?.reservation
+    }
+
     func size() -> Int64 {
         lock.lock(); defer { lock.unlock() }
         guard startupError == nil,
@@ -148,6 +161,12 @@ final class AttachmentLease: @unchecked Sendable {
     private func retainLocked(_ info: AttachmentInfo, key: SymmetricKey) {
         keys[info.id] = key
         reserved += info.ciphertextSize
+    }
+
+    fileprivate var reservation: AttachmentCache.Reservation? {
+        lock.lock(); defer { lock.unlock() }
+        guard active else { return nil }
+        return .init(bytes: reserved, count: keys.count)
     }
 
     func contains(_ id: String) -> Bool {

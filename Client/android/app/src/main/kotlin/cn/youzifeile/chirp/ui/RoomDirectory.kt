@@ -4,11 +4,6 @@ package cn.youzifeile.chirp.ui
 
 import android.icu.text.ListFormatter
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
@@ -69,20 +65,12 @@ internal fun Rooms(
         else listOf(featured) + rooms.filterNot { it.id == featured.id }
     }
     val selected = rooms.firstOrNull { it.id == id }
-    var lastSelected by remember(state.sessionId) { mutableStateOf<LobbyRoom?>(null) }
-    SideEffect { if (selected != null) lastSelected = selected }
-    LaunchedEffect(selected, id) {
-        if (selected == null) {
-            select(null)
-            kotlinx.coroutines.delay(320)
-            lastSelected = null
-        }
-    }
+    if (selected == null && id != null) SideEffect { select(null) }
     val listState = rememberLazyListState()
     val clear = { select(null) }
     BackHandler(id != null, clear)
     AdaptivePair(showDetail = selected != null, leading = { split ->
-        val bottomPad = floatingBottomPadding(24.dp)
+        val bottomPadding = floatingBottomPadding() + 24.dp
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
             topBar = {
@@ -110,20 +98,23 @@ internal fun Rooms(
             val featuredRoom = ordered.firstOrNull()
             val moreRooms = remember(ordered) { ordered.drop(1) }
             LazyColumn(
-                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding().clipToBounds(),
                 state = listState,
-                contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, bottomPad),
+                contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, bottomPadding),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
                 if (rooms.isEmpty()) item("empty") {
                     val create = manage?.takeIf { user.admin }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        Modifier.fillParentMaxHeight(.78f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
                         EmptyState(
-                            R.drawable.ic_waveform,
                             stringResource(R.string.rooms_empty),
                             stringResource(if (create != null) R.string.rooms_empty_admin else R.string.rooms_empty_member),
-                            gull = GullPose.Friends,
+                            gull = GullPose.Music,
                         )
                         if (create != null) Button(create, shape = RoundedCornerShape(14.dp)) {
                             Text(stringResource(R.string.manage_rooms))
@@ -163,6 +154,9 @@ internal fun Rooms(
         }
     }, detail = { split ->
         if (!split) {
+            // Keep the preview only for the lifetime of the exiting pane, at any animation scale.
+            var lastSelected by remember(state.sessionId) { mutableStateOf(selected) }
+            if (selected != null) SideEffect { lastSelected = selected }
             val current = selected ?: lastSelected
             if (current != null) key(current.id) {
                 RoomDetail(current, state, call, model, clear) {
@@ -171,19 +165,19 @@ internal fun Rooms(
                 }
             }
         } else {
-            AnimatedContent(
-                targetState = selected,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+            DetailContent(
+                targetState = selected?.id,
+                depth = { if (it == null) 0 else 1 },
                 label = "Room detail",
-            ) { current ->
+            ) { roomId ->
+                val current = rooms.firstOrNull { it.id == roomId }
                 if (current == null) Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
                     EmptyState(
-                        R.drawable.ic_waveform,
                         stringResource(R.string.select_room),
                         stringResource(R.string.room_preview_hint),
                         gull = GullPose.Friends,
                     )
-                } else key(current.id) {
+                } else {
                     RoomDetail(current, state, call, model, clear) {
                         clear()
                         returnToCall()
@@ -382,7 +376,19 @@ private fun CompactRoomRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        RoomThumbnail(coastSceneFor(room.id), size = 50.dp)
+        Box {
+            RoomThumbnail(coastSceneFor(room.id), size = 50.dp)
+            if (room.passwordRequired || active) {
+                Surface(
+                    Modifier.align(Alignment.BottomEnd).offset(3.dp, 3.dp),
+                    shape = CircleShape, color = LocalTidePainting.current.sea,
+                    contentColor = Color.White, border = BorderStroke(1.5.dp, cutout),
+                ) {
+                    Glyph(if (active) R.drawable.ic_waveform else R.drawable.ic_lock, Modifier.padding(5.dp).size(13.dp),
+                        label = stringResource(if (active) R.string.return_to_call else R.string.password_present))
+                }
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -396,9 +402,6 @@ private fun CompactRoomRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (room.passwordRequired) {
-                    Glyph(R.drawable.ic_lock, Modifier.size(14.dp), tint = tones.amber.ink)
-                }
                 if (room.isDefault) {
                     StatusPill(stringResource(R.string.default_room_label), ChirpTone.Neutral)
                 }
@@ -433,7 +436,7 @@ private fun CompactRoomRow(
                 else -> Text(
                     stringResource(R.string.empty_room_title),
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant.copy(alpha = .75f),
+                    color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -460,13 +463,13 @@ private fun CompactRoomRow(
                 room.full -> StatusPill(stringResource(R.string.room_full), ChirpTone.Amber)
                 room.occupied > 0 -> StatusPill("${room.occupied}/10", ChirpTone.Blue)
             }
-            Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = colors.onSurfaceVariant.copy(alpha = .5f))
+            Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = colors.onSurfaceVariant.copy(alpha = .72f))
         }
     }
 }
 
 @Composable
-internal fun RoomOccupancy(room: LobbyRoom, showDetails: Boolean = true) {
+private fun RoomOccupancy(room: LobbyRoom) {
     val tones = LocalChirpTones.current
     SectionHeading(
         stringResource(R.string.seats, room.occupied),
@@ -481,11 +484,6 @@ internal fun RoomOccupancy(room: LobbyRoom, showDetails: Boolean = true) {
             }
             Box(Modifier.weight(1f).height(6.dp).background(fill, CircleShape))
         }
-    }
-    if (showDetails) {
-        Detail(stringResource(R.string.people_waiting, room.members.size, room.waiting))
-        Note(if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform,
-            if (room.passwordRequired) stringResource(R.string.password_present) else stringResource(R.string.no_password))
     }
 }
 
@@ -517,19 +515,19 @@ private fun RoomDetail(
         onDispose { password.edit { replace(0, length, "") } }
     }
     val destination = room.title()
-    // Entering the password scrolls the illustrated cover out of view. Keep the
-    // destination distinct from the ongoing call shown just above the keyboard.
+    // Keep the destination distinct from the ongoing call shown just above the keyboard.
+    val enteringPassword = acceptsPassword && WindowInsets.isImeVisible
     SettingsPage(stringResource(R.string.room_details), close,
-        subtitle = if (acceptsPassword && WindowInsets.isImeVisible) destination else null) {
-        SelectionContainer {
+        subtitle = if (enteringPassword) destination else null) {
+        if (!enteringPassword || room.description.isNotBlank()) SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                RoomPreviewCover(room)
+                if (!enteringPassword) RoomPreviewCover(room)
                 if (room.description.isNotBlank()) Detail(room.description)
             }
         }
         if (state.maintenance.active) MaintenanceNotice(state.maintenance)
         SettingsCard {
-            RoomOccupancy(room, showDetails = false)
+            RoomOccupancy(room)
             when {
                 own -> WideButton(stringResource(call.returnLabel), R.drawable.ic_waveform, click = returnToCall)
                 // This card describes the destination. The ongoing call bar reports the source's status.
@@ -584,13 +582,14 @@ private fun RoomDetail(
                 }
             }
         }
-        if (room.members.isEmpty()) SettingsCard(title = stringResource(R.string.room_members)) {
+        // The occupancy meter already reports zero. Leave the keyboard clear of a half-visible empty state.
+        if (room.members.isEmpty() && !enteringPassword) SettingsCard(title = stringResource(R.string.room_members)) {
             Column(
-                Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                GullIllustration(GullPose.Friends, size = 100.dp)
+                GullIllustration(GullPose.Friends, size = 80.dp)
                 Text(stringResource(R.string.empty_room_title), style = MaterialTheme.typography.titleSmall)
                 if (available && room.waiting == 0) {
                     Text(

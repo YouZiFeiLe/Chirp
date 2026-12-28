@@ -104,9 +104,8 @@ internal class ClientLog(
         }
     }
 
-    fun screen(event: LogEvent, visible: Boolean) {
-        val gen = generation
-        if (gen != 0L) record(event, details = LogDetails.Screen(visible), expected = gen)
+    fun screen(event: LogEvent, visible: Boolean, expected: Long = generation) {
+        if (expected != 0L) record(event, details = LogDetails.Screen(visible), expected = expected)
     }
 
     override fun begin(operation: String): ((Throwable?, Int?) -> Unit)? {

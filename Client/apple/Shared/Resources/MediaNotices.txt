@@ -1,4 +1,4 @@
-livekit-ffi-xcframework 0.18.0
+livekit-ffi-xcframework 0.20.0
 https://github.com/livekit/livekit-ffi-xcframework.git
   [1] LICENSE
 

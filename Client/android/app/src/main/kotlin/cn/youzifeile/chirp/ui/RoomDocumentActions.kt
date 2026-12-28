@@ -1,5 +1,6 @@
 package cn.youzifeile.chirp.ui
 
+import android.content.ContentResolver
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -7,7 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import cn.youzifeile.chirp.data.*
-import cn.youzifeile.chirp.media.CallState
+import cn.youzifeile.chirp.media.*
+import kotlinx.coroutines.ensureActive
 
 internal class RoomDocumentActions(val pick: (Boolean) -> Unit, val save: (AttachmentInfo) -> Unit)
 
@@ -15,6 +17,27 @@ internal class RoomDocumentActions(val pick: (Boolean) -> Unit, val save: (Attac
 @Composable
 internal fun rememberRoomDocuments(model: MainViewModel, call: CallState): RoomDocumentActions =
     key(call.entryID, call.cacheRevision) { roomDocuments(model, call) }
+
+/** Both pickers submit one batch. A busy sender or a same-roster rekey only delays it. */
+@Composable
+internal fun SendPickedFiles(
+    resolver: ContentResolver, call: CallState, enabled: Boolean,
+    discard: (String, String) -> Unit, send: (AttachmentSelection, List<SelectedDocument>) -> Unit,
+) {
+    val selection = call.selecting ?: return
+    val uris = call.selectedFiles
+    if (uris.isEmpty() || !enabled || !call.canSendFile) return
+    LaunchedEffect(selection, uris) {
+        val documents = try {
+            resolver.reviewAttachments(uris)
+        } catch (e: Exception) {
+            ensureActive()
+            discard(selection.id, e.clientFailure("DOCUMENT_UNAVAILABLE").code)
+            return@LaunchedEffect
+        }
+        send(selection, documents)
+    }
+}
 
 @Composable
 private fun roomDocuments(model: MainViewModel, call: CallState): RoomDocumentActions {

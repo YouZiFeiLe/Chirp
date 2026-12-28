@@ -23,12 +23,17 @@ public sealed partial class MainPage
         }
         summaryHost = new ContentControl { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         devicesHost = new ContentControl { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        accountPage = Article(Line(Heading(T("我的账号", "My account"), 30),
+        accountPage = Article(Line(Heading(T("我的账号", "My account"), 28),
                 trailing: Identify(QuietButton(T("退出登录", "Sign out"), ConfirmLogout, "\uE8A7"), "SignOut")),
             summaryHost,
             Line(Caption(T("个人设备", "My devices"), T("展开核对完整指纹，或撤销其他设备的登录权限。", "Expand to check full fingerprints or revoke another device."), 19),
                 trailing: Identify(Tool("\uE72C", T("刷新设备列表", "Refresh devices"), LoadDevices), "RefreshDevices")),
-            devicesHost);
+            devicesHost,
+            new Border
+            {
+                Style = Design("ChirpCard"), Padding = new Thickness(16, 14, 20, 14),
+                Child = DeleteAccountRow("DeleteAccount")
+            });
         RefreshProfile();
         _ = Run(LoadDevices, false);
         return accountPage;
@@ -75,7 +80,7 @@ public sealed partial class MainPage
         var identity = DeviceFields(me);
         if (state?["site"] is { } site) identity.Children.Add(SiteIdentity(site));
         var title = T("本机身份与服务器信息", "Identity and server details");
-        var header = Line(Caption(title, Short(CurrentUser, 16), 16), Tile("\uE72E", Tone.Iris));
+        var header = Line(Caption(title, Short(CurrentUser, 16), 16), Illustration(Gull.Identity, SettingArtSize));
         var credentials = Identify(RecordDetails(title, header, identity, false), "AccountDetails");
         var name = Heading(MemberName(profile), 28);
         ToolTipService.SetToolTip(name, name.Text);
@@ -139,7 +144,7 @@ public sealed partial class MainPage
         ActionButton(T("仅移除本机提醒", "Dismiss reminder"), async () =>
         {
             if (!await Ask(T("已核对签发结果？", "Finished checking?"),
-                Stack(Mono(fingerprint), Secondary(T("请先在新设备上核对。移除提醒会保留这台设备的登录权限。",
+                Stack(CodeField(T("设备指纹", "Device fingerprint"), fingerprint), Secondary(T("请先在新设备上核对。移除提醒会保留这台设备的登录权限。",
                     "Check the new device first. Dismissing the reminder leaves its sign-in permissions unchanged."))),
                 T("移除提醒", "Dismiss"), true)) return;
             me = await Rpc("review", new { fingerprint });
@@ -184,8 +189,10 @@ public sealed partial class MainPage
             var tone = row.Bool("revoked") || row.Bool("banned") ? Tone.Rose : review ? Tone.Amber : row.Bool("self") ? Tone.Mint : Tone.Blue;
             var status = DeviceStatus(row);
             var reminder = T("待核对", "Review");
+            FrameworkElement icon = row.Bool("self") && tone == Tone.Mint
+                ? Illustration(Gull.Laptop, SettingArtSize) : Tile(row.Bool("self") ? "\uE7F8" : "\uE8CC", tone);
             list.Children.Add(RecordDetails($"{status}  {summary}" + (review ? "  " + reminder : ""),
-                Line(Caption(status, summary), Tile(row.Bool("self") ? "\uE7F8" : "\uE8CC", tone), review ? Pill(reminder, Tone.Amber) : null), details, review));
+                Line(Caption(status, summary), icon, review ? Pill(reminder, Tone.Amber) : null), details, review));
         }
         devicesHost.Content = list;
     }
@@ -195,7 +202,7 @@ public sealed partial class MainPage
         int request = deviceRequest;
         if (!await Ask(T("永久撤销这台设备？", "Permanently revoke this device?"),
             Stack(Secondary((state?["site"]).Str("origin")), DeviceIdentity(row),
-                Text(T("这台设备将失去登录权限，无法撤销此操作。请另外检查它授权过的其他设备。", "This device will lose access permanently. Check its child devices separately."))),
+                Text(T("这台设备将永久失去登录权限。请检查它授权过的其他设备。", "This device will lose access permanently. Check its child devices separately."))),
             T("永久撤销", "Revoke permanently"), danger: true)) return;
         await LocalPresence();
         RequireSession(owner);
