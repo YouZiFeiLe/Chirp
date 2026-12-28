@@ -4016,9 +4016,8 @@ func shortInterruptionPreservesRoundAndRequiresExplicitResume(_ event: CallAudio
 }
 #endif
 
-#if os(macOS)
 @MainActor @Test(arguments: [true, false])
-func macEntryCueStillPlaysWithoutCapture(openMicrophone: Bool) async throws {
+func entryCueStillPlaysWithoutCapture(openMicrophone: Bool) async throws {
     let relay = RoomRelay(), media = InterruptionMedia(), output = TestCueOutput()
     let call = output.call(media, microphoneAccess: false)
     defer { call.leave(); relay.close() }
@@ -4028,18 +4027,20 @@ func macEntryCueStillPlaysWithoutCapture(openMicrophone: Bool) async throws {
     #expect(call.error == (openMicrophone ? ClientFailure(.microphonePermissionRequired) : nil))
 }
 
-@MainActor @Test(.serialized, arguments: ["ready", "mute", "interruption", "leave"])
-func macEntryCueWaitsForAutomaticMicrophoneSetup(_ outcome: String) async throws {
+@MainActor @Test(.serialized, arguments: ["ready", "mute", "stopListening", "interruption", "leave"])
+func entryCueWaitsForAutomaticMicrophoneSetup(_ outcome: String) async throws {
     let relay = RoomRelay(), media = InterruptionMedia(), output = TestCueOutput(), opening = ReplyGate()
     let call = output.call(media)
     defer { opening.release(); call.leave(); relay.close() }
     media.beforeUnmute = { await opening.wait() }
     _ = try await relay.join(call: call, openMicrophone: true)
     try await wait { opening.count == 1 }
+    call.event(.audioSystem(.routeChanged))
     call.event(.audioReady)
     #expect(call.isConnected && call.chat.isReady && output.roster.isEmpty)
     switch outcome {
     case "mute": call.cancelPendingMicrophone()
+    case "stopListening": call.toggleListening()
     case "interruption": call.event(.audioSystem(.interrupted))
     case "leave": call.leave()
     default: break
@@ -4053,6 +4054,28 @@ func macEntryCueWaitsForAutomaticMicrophoneSetup(_ outcome: String) async throws
         await call.cleanup?.value
         #expect(output.roster.isEmpty)
     }
+}
+
+#if os(iOS)
+@MainActor @Test(arguments: [true, false])
+func entryCueSurvivesSlowMicrophonePermission(granted: Bool) async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), permission = ReplyGate()
+    var instant = ContinuousClock.now
+    let player = TestRoomSoundPlayer()
+    let sounds = RoomPresenceSounds(makePlayer: { sound in
+        #expect(sound == .joined)
+        return player
+    }, now: { instant })
+    let call = CallController(media: media, audio: CallAudioController(hardware: TestAudioHardware()),
+                              sounds: sounds, requestMicrophoneAccess: { await permission.wait(); return granted })
+    defer { permission.release(); call.leave(); relay.close() }
+    _ = try await relay.join(call: call, openMicrophone: true)
+    try await wait { permission.count == 1 }
+    #expect(call.isConnected && player.starts.isEmpty)
+    instant += .seconds(4)
+    permission.release()
+    try await wait { !call.isChangingMicrophone && player.isPlaying }
+    #expect(player.starts.count == 1 && media.microphoneRunning == granted)
 }
 #endif
 

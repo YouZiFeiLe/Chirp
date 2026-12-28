@@ -43,7 +43,15 @@ enum LicenseNotices: String, CaseIterable, Sendable {
                 break
             }
             let middle = text.index(start, offsetBy: max(1, size) / 2)
+            #if os(macOS)
+            // Keep short package entries with their source links. Fall back
+            // to the last line break for long, uninterrupted license text.
+            let tail = text[middle..<end]
+            let line = tail.range(of: "\n\n", options: .backwards).map { text.index(before: $0.upperBound) }
+                ?? tail.lastIndex(where: \.isNewline)
+            #else
             let line = text[middle..<end].lastIndex(where: \.isNewline)
+            #endif
             let next = line.map { text.index(after: $0) } ?? end
             result.append(String(text[start..<next]))
             start = next

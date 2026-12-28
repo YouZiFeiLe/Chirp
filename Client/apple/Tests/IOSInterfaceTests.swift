@@ -681,18 +681,27 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     }
     #endif
 
-    @Test func openingPopulatedChatFitsTheNewestMessageAfterFirstLayout() async throws {
+    @Test(arguments: [false, true])
+    func openingPopulatedChatFitsTheNewestMessageAfterFirstLayout(requiresScrolling: Bool) async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        let messages = ["周六去看海，几点集合？", "下午四点，在码头见吧。",
-                        "好呀。要不要顺着海边的步道走到灯塔？听说日落时那里特别漂亮。",
-                        "好，我来带相机！", "那就周六见 🌊"].enumerated().map { index, text in
-            index.isMultiple(of: 2) ? incoming(text) :
+        let texts = ["周六去看海，几点集合？", "下午四点，在码头见吧。",
+                     "好呀。要不要顺着海边的步道走到灯塔？听说日落时那里特别漂亮。",
+                     "好，我来带相机！", "那就周六见 🌊"]
+        let audience = RoomAudience(sid: Data(count: 32), session: Data(count: 32), members: [])
+        let messages = texts.prefix(requiresScrolling ? texts.count : 1).enumerated().map { index, text in
+            var message = index.isMultiple(of: 2) ? incoming(text) :
                 ChatMessage(messageID: UUID(), sender: "me", identity: .own, text: text, time: .now, delivery: .sent)
+            // Live messages include a details button that contributes to the author row's height.
+            let author = ChatParticipant(entry: Data(count: 32), account: Data(count: 32), device: Data(count: 32),
+                                         identity: message.identity, fingerprint: Data(count: 48), platform: "ios")
+            message.scope = ChatScope(audience: audience, author: author, recipients: [])
+            return message
         }
         var readID: String?
-        let view = chatTranscriptForTesting(messages, unreadCount: 3, markRead: { readID = $0 })
+        let view = chatTranscriptForTesting(messages, unreadCount: requiresScrolling ? 3 : 1, markRead: { readID = $0 })
             .frame(width: 375, height: 452)
+            .dynamicTypeSize(.large)
             .environment(\.phoneChatVisible, true)
             .environment(\.scenePhase, .active)
         let host = UIHostingController(rootView: view)
@@ -701,7 +710,7 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         defer { window.isHidden = true }
         try await wait { readID == messages.last?.id }
         let scroll = try #require(scrollView(in: host.view))
-        #expect(scroll.contentSize.height > scroll.bounds.height)
+        #expect((scroll.contentSize.height > scroll.bounds.height) == requiresScrolling)
         #expect(scroll.contentOffset.y + scroll.bounds.height >= scroll.contentSize.height - 18)
     }
 
@@ -751,10 +760,16 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         try await Task.sleep(for: .milliseconds(200))
         #expect(scroll.bounds.height == 148)
         #expect(scroll.contentOffset.y + scroll.bounds.height >= scroll.contentSize.height - 18)
+        // Dismissing the keyboard should leave neither a gap nor the jump-to-latest footer.
+        host.rootView = transcript([first, next])
+        try await wait {
+            scroll.bounds.height == 260 && scroll.adjustedContentInset.bottom < 1
+                && abs(scroll.contentOffset.y + scroll.bounds.height - scroll.contentSize.height) <= 18
+        }
         scroll.setContentOffset(.zero, animated: false)
         try await Task.sleep(for: .milliseconds(150))
         #expect(scroll.contentOffset.y < 20)
-        host.rootView = transcript([first, next, last])
+        host.rootView = transcript([first, next, last], height: 148)
         try await Task.sleep(for: .milliseconds(180))
         #expect(scroll.contentOffset.y < 20)
         #expect(readID == next.id)

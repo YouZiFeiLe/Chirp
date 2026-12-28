@@ -2,12 +2,46 @@
 import AppKit
 import let Carbon.HIToolbox.kVK_ANSI_KeypadEnter
 import let Carbon.HIToolbox.kVK_Return
+import ChirpMLS
 import SwiftUI
 import Testing
 @testable import Chirp
 
 /// These checks need the hosted application, which owns the SwiftUI views.
 @MainActor @Suite(.serialized) struct MacInterfaceTests {
+    @Test func confirmedDecisionOnlyRemovesTheReviewedApplication() throws {
+        func application(_ id: String) throws -> AdminApplication {
+            try AdminApplication(.map([
+                "state": .text("pending"), "kind": .text("recover"), "name": .text("江月"),
+                "request": .text(String(repeating: id, count: 64)),
+                "account": .bytes(Data(repeating: 1, count: 32)),
+                "fingerprint": .text(String(repeating: "a", count: 96))
+            ]))
+        }
+        let reviewed = try application("1")
+        let newer = try application("2")
+        var pending = [reviewed, newer]
+        AdminTarget.registration(open: false).removeConfirmedRequest(from: &pending)
+        #expect(pending == [reviewed, newer])
+        AdminTarget.application(reviewed).removeConfirmedRequest(from: &pending)
+        #expect(pending == [newer])
+    }
+
+    @Test func licenseFormattingPreservesTextAndCaseInsensitiveMatches() {
+        let text = "aead 1.0 — MIT\nSource: https://example.test/AEAD\n\n包名 2.0\nhttps://example.test/🌊"
+        let formatted = LicenseView.macNotice(text, query: "Aead")
+        #expect(String(formatted.characters).utf8.elementsEqual(text.utf8))
+        let hits = formatted.runs.compactMap { run -> String? in
+            guard run.backgroundColor != nil else { return nil }
+            return String(formatted[run.range].characters)
+        }
+        #expect(hits == ["aead", "AEAD"])
+        let heading = formatted.runs.first { String(formatted[$0.range].characters) == "包名 2.0" }
+        #expect(heading?.inlinePresentationIntent == .stronglyEmphasized)
+        let entry = "Package 1.0\nhttps://example.test\n\n"
+        #expect(LicenseNotices.pages(entry + entry, size: entry.count + 13) == [entry, entry])
+    }
+
     @Test(arguments: ["zh-Hans", "en"])
     func menuBarPanelRoutesItsFourActions(language: String) throws {
         let app = ApplicationSession(savedInvite: "")
@@ -62,6 +96,10 @@ import Testing
         }
     }
 
+    @Test func mainWindowDefaultSize() {
+        #expect(MacWorkspace.initial == CGSize(width: 1130, height: 750))
+    }
+
     @Test(arguments: [true, false])
     func quitCancelsPendingRoomWorkAndRepliesOnce(evenIfServerStalls: Bool) async throws {
         let delegate = ChirpAppDelegate()
@@ -93,12 +131,13 @@ import Testing
     }
 
     @Test(arguments: ["zh-Hans", "en"])
-    func lobbyOccupancyWrapsInTheRoomHeading(language: String) throws {
+    func roomCoverSummaryFitsBesideTheIllustration(language: String) throws {
         let room = try LobbyRoom(.map(lobbyRoomFields(admitted: 8, waiting: 2, mine: true)))
         let view = RoomOccupancy(room: room).environment(\.locale, Locale(identifier: language))
-        let wide = NSHostingView(rootView: view.frame(width: 700)).fittingSize
-        let narrow = NSHostingView(rootView: view.frame(width: 196)).fittingSize
-        #expect(wide.height > 0 && narrow.height > wide.height)
+        let minimumCover = MacWorkspace.minimum.width - MacWorkspace.sidebar.upperBound - 48
+        let column = (minimumCover * 0.61) - 48
+        let size = NSHostingView(rootView: view.fixedSize()).fittingSize
+        #expect(size.height > 0 && size.width <= column)
     }
 
     @Test(arguments: ["zh-Hans", "en"])
@@ -109,12 +148,12 @@ import Testing
             var changes = [Double]()
             let controls = MemberVolumeControls(volume: volume, listening: level > 0) { changes.append($0) }
                 .environment(\.locale, Locale(identifier: language))
-            let host = NSHostingView(rootView: controls.frame(width: 300))
+            let host = NSHostingView(rootView: controls.frame(width: 420))
             let window = showWindow(host, size: host.fittingSize)
             defer { window.orderOut(nil) }
-            // Mute sits beside the heading. Reset follows the slider's value.
-            try click(CGPoint(x: 260, y: host.bounds.height - 15), in: window)
-            try click(CGPoint(x: 288, y: host.bounds.height - 54), in: window)
+            // Mute sits beside the heading. Reset follows the slider.
+            try click(CGPoint(x: host.bounds.width - 40, y: host.bounds.height - 15), in: window)
+            try click(CGPoint(x: host.bounds.width - 36, y: host.bounds.height - 54), in: window)
             #expect(changes == [level == 0 ? 175 : 0, 100])
         }
     }
@@ -140,7 +179,9 @@ import Testing
             #expect(size.width == overview.width && size.width <= 540 && size.height < 500)
             let window = showWindow(member, size: size)
             defer { window.orderOut(nil) }
-            try click(CGPoint(x: size.width - 78, y: size.height - 153), in: window)
+            // Verified members have the playback controls above verification.
+            // Aim at the first row of the last card, above the device disclosure.
+            try click(CGPoint(x: size.width - 78, y: 106), in: window)
             try #require(actions.count == 1)
             guard case .start(let request) = actions[0] else { Issue.record("Expected verification"); return }
             #expect(request.room == target && request.invitationID == nil)
@@ -152,20 +193,40 @@ import Testing
         let info = try confirmingRotationFixture()
         let panel = RoomRotationDetails(status: .current(info, seconds: 0))
             .environment(\.locale, Locale(identifier: language))
-        let wide = NSHostingView(rootView: panel.frame(width: 384)).fittingSize
-        let narrow = NSHostingView(rootView: panel.frame(width: 196)).fittingSize
+        let changing = NSHostingView(rootView: panel.frame(width: MacRotationPopover.width)).fittingSize
         let scheduled = try scheduledRotationFixture()
         let next = RoomRotationDetails(status: .current(scheduled, seconds: 38))
             .environment(\.locale, Locale(identifier: language))
-        let resting = NSHostingView(rootView: next.frame(width: 384)).fittingSize
-        for (sample, expected) in [(scheduled, resting), (info, wide)] {
+        let resting = NSHostingView(rootView: next.frame(width: MacRotationPopover.width)).fittingSize
+        for (sample, expected) in [(scheduled, resting), (info, changing)] {
             for state in [RoomRotationStatus.updating(sample, seconds: 1), .updating(sample, seconds: nil)] {
                 let during = RoomRotationDetails(status: state).environment(\.locale, Locale(identifier: language))
-                #expect(NSHostingView(rootView: during.frame(width: 384)).fittingSize == expected)
+                #expect(NSHostingView(rootView: during.frame(width: MacRotationPopover.width)).fittingSize == expected)
             }
         }
-        #expect(resting.height > 0 && resting.height < wide.height)
-        #expect(wide.height <= 540 && narrow.height > wide.height)
+        #expect(resting.height > 0 && resting.height < changing.height)
+        #expect(changing.height <= MacRotationPopover.maxHeight && resting.height <= 310)
+    }
+
+    @Test(arguments: [ColorScheme.light, .dark])
+    func sidebarLabelKeepsItsColorsWhenSelectionGainsFocus(scheme: ColorScheme) throws {
+        let row = Label {
+            VStack {
+                Text(verbatim: "Chirp")
+                Text(verbatim: "2").foregroundStyle(.secondary)
+            }
+        } icon: { Image(systemName: "person.2") }
+        .labelStyle(MacSidebarLabel())
+        .background(ChirpTheme.selectedBackground)
+        .environment(\.colorScheme, scheme)
+
+        func rendered(_ prominence: BackgroundProminence) throws -> Data {
+            let renderer = ImageRenderer(content: row.environment(\.backgroundProminence, prominence))
+            return try #require(renderer.cgImage?.dataProvider?.data as Data?)
+        }
+        let unfocused = try rendered(.standard)
+        let focused = try rendered(.increased)
+        #expect(focused == unfocused)
     }
 
     @Test func callShortcutOnlyAppearsOutsideItsRoom() {
@@ -231,7 +292,7 @@ import Testing
 
     @Test(arguments: ["zh-Hans", "en"], [false, true])
     func adminCategoriesFitTheFormAndRespectBusyState(language: String, busy: Bool) throws {
-        for width in [432.0, 716.0] {
+        for width in [MacWorkspace.minimum.width - MacWorkspace.sidebar.upperBound - 80, 840] {
             var selection = AdminTab.requests
             let picker = AdminCategories(tab: Binding(get: { selection }, set: { selection = $0 }), pendingCount: 12)
                 .environment(\.locale, Locale(identifier: language))
@@ -372,8 +433,8 @@ import Testing
         #expect(submissions == 1)
     }
 
-    @Test(arguments: ["zh-Hans", "en"])
-    func projectAndPrivacyLinksOpenOnGitHub(language: String) throws {
+    @Test(arguments: ["zh-Hans", "en"], [400.0, 564.0, 760.0])
+    func projectAndPrivacyLinksOpenOnGitHub(language: String, width: CGFloat) throws {
         var opened = [URL]()
         let host = NSHostingView(rootView: ChirpForm { AboutChirpSection() }
             .environment(\.locale, Locale(identifier: language))
@@ -382,11 +443,11 @@ import Testing
                 opened.append(url)
                 return .handled
             }))
-        let window = showWindow(host, size: CGSize(width: 400, height: 260))
+        let window = showWindow(host, size: CGSize(width: width, height: 260))
         defer { window.orderOut(nil) }
         // Clicking the space between the label and the trailing icon should open each link.
-        try click(CGPoint(x: 200, y: 140), in: window)
-        try click(CGPoint(x: 260, y: 91), in: window)
+        try click(CGPoint(x: width / 2, y: 140), in: window)
+        try click(CGPoint(x: width - 100, y: 91), in: window)
         #expect(opened.map(\.absoluteString) == [
             "https://github.com/YouZiFeiLe/Chirp",
             "https://github.com/YouZiFeiLe/Chirp/blob/main/PRIVACY.md",
@@ -466,18 +527,21 @@ import Testing
     @Test(arguments: ["zh-Hans", "en"])
     func inviteActionsKeepTheirPositionWhileEditing(language: String) async throws {
         var invite = ""
-        var settingsHits = 0
+        var scanHits = 0
+        var imageHits = 0
         let view = MacConnectionEditor(invite: Binding(get: { invite }, set: { invite = $0 }),
-                                       scan: {}, chooseImage: {}, settings: { settingsHits += 1 })
+                                       scan: { scanHits += 1 }, chooseImage: { imageHits += 1 })
             .environment(\.locale, Locale(identifier: language))
             .frame(width: 380)
         let host = NSHostingView(rootView: view)
         let size = host.fittingSize
         let window = showWindow(host, size: size)
         defer { window.orderOut(nil) }
-        let gear = CGPoint(x: size.width / 2 + 20, y: 18)
-        try click(gear, in: window)
-        #expect(settingsHits == 1)
+        let scan = CGPoint(x: size.width / 4, y: 19)
+        let image = CGPoint(x: 3 * size.width / 4, y: 19)
+        try click(scan, in: window)
+        try click(image, in: window)
+        #expect(scanHits == 1 && imageHits == 1)
         let input = try #require(findEditor(in: host))
         try #require(window.makeFirstResponder(input))
         let editor = try #require(window.firstResponder as? NSTextView)
@@ -490,8 +554,9 @@ import Testing
             #expect(host.fittingSize == size)
             #expect(invite.isEmpty)
         }
-        try click(gear, in: window)
-        #expect(settingsHits == 2)
+        try click(scan, in: window)
+        try click(image, in: window)
+        #expect(scanHits == 2 && imageHits == 2)
         let field = input.convert(input.bounds, to: nil)
         try click(CGPoint(x: size.width - 21, y: field.midY), in: window)
         try await wait { invite == code }
@@ -577,7 +642,9 @@ import Testing
         let size = try #require(progress.contentView?.bounds.size)
         // An error must leave the query open, with a working Retry button.
         try await Task.sleep(for: .milliseconds(350))
-        try click(CGPoint(x: size.width * 0.7, y: 55), in: progress)
+        // The two localized buttons are centered as a group. The right
+        // edge of the shorter Retry title can end before 70% of the sheet.
+        try click(CGPoint(x: size.width / 2 + 44, y: 55), in: progress)
         try await wait { checks == 2 && !app.busy }
         if state == .approved {
             // The confirmation must have room for both the title and footer.
@@ -613,22 +680,56 @@ import Testing
         #expect(findEditor(in: host) == nil)
     }
 
-    @Test(arguments: [515.0, 920.0])
+    @Test func desktopLayoutKeepsBothPanesAndCentersTheLastRow() {
+        #expect(MacWorkspace.sidebarIdeal == MacWorkspace.sidebar.upperBound)
+        let detail = MacWorkspace.minimum.width - MacWorkspace.sidebar.upperBound - 1
+        let layout = MacRoomLayout(width: detail)
+        #expect(layout.chatWidth >= 320)
+        #expect(detail - layout.chatWidth - 2 * layout.inset >= 410)
+        #expect(MacRoomLayout(width: 1920).chatWidth <= 520)
+        let wide = MacRoomLayout(width: 1440 - MacWorkspace.sidebar.upperBound - 1)
+        let grid = wide.width - wide.chatWidth - wide.inset * 2 - 18
+        #expect(MacMemberLayout.Tracks(width: grid, count: 10, arrangement: .grid).rows == 3)
+        #expect(MacMemberLayout.Tracks(width: grid, count: 5, arrangement: .grid).columns == 3)
+        for count in 1...10 {
+            for width: CGFloat in [416, 500, 640, 770, 1120] {
+                let tracks = MacMemberLayout.Tracks(width: width, count: count, arrangement: count > 4 ? .grid : .portraits)
+                #expect(tracks.width >= (count > 4 ? 144 : 174) && tracks.width <= 236)
+                let first = (tracks.rows - 1) * tracks.columns
+                let start = tracks.position(first, rowHeight: 170)
+                let end = tracks.position(count - 1, rowHeight: 170)
+                #expect(start.x == -end.x && start.y == end.y)
+                #expect(end.x + tracks.width / 2 <= width / 2)
+            }
+        }
+    }
+
+    @Test func fullCallShowsTheLastParticipantAlongsideChat() {
+        for size in [CGSize(width: 454, height: 425), CGSize(width: 518, height: 459), CGSize(width: 690, height: 636)] {
+            for count in 1...10 {
+                let arrangement = MacMemberLayout.Arrangement.bestFit(in: size, count: count)
+                let tracks = MacMemberLayout.Tracks(width: size.width - 40, count: count, arrangement: arrangement)
+                #expect(tracks.height(rowHeight: arrangement.minimumHeight) + 24 <= size.height)
+                #expect(tracks.width >= arrangement.minimumWidth)
+                if count <= 4 { #expect(arrangement == .portraits) }
+                if count == 10 { #expect(arrangement == (size.height > 500 ? .grid : .rows)) }
+            }
+        }
+    }
+
+    @Test(arguments: [791.0, 920.0, 1190.0])
     func bottomChatTogglePreservesDraftAndKeepsEditorBesideControls(width: CGFloat) async throws {
         try await withSoloChatRoom { call, _ in
             let app = ApplicationSession(savedInvite: "")
             let host = NSHostingView(rootView: RoomStageView(call: call, title: "Room", app: app).environment(app))
             let window = showWindow(host, size: CGSize(width: width, height: 620))
             defer { window.orderOut(nil) }
-            let wide = width > 660
             let entry = try #require(call.chat.admission?.entryID)
             call.setChatDraft("未发送", entryID: entry)
-            let open = CGPoint(x: wide ? 545 : 340, y: 38)
-            let close = CGPoint(x: wide ? 332 : 127, y: 38)
-            if !wide {
-                #expect(findEditor(in: host) == nil)
-                try click(open, in: window)
-            }
+            let layout = MacRoomLayout(width: width)
+            let left = width - layout.chatWidth
+            let open = CGPoint(x: width / 2 + 84, y: 38)
+            let close = CGPoint(x: left / 2 + 76, y: 38)
             try await wait { self.findEditor(in: host) != nil }
             host.layoutSubtreeIfNeeded()
             let editor = try #require(findEditor(in: host))
@@ -721,7 +822,7 @@ import Testing
             let size = host.fittingSize
             let window = showWindow(host, size: size)
             defer { window.orderOut(nil) }
-            let listening = CGPoint(x: size.width - 62, y: size.height - 390)
+            let listening = CGPoint(x: size.width - 62, y: size.height - 376)
             try click(listening, in: window)
             try await wait { !call.listening }
             #expect(!call.isMuted && call.isMicrophoneEnabled)
@@ -761,7 +862,7 @@ import Testing
             let call: CallController
             @FocusState var focused: Bool
             var body: some View {
-                RoomChatComposer(call: call, compact: false, draftFocused: $focused)
+                RoomChatComposer(call: call, draftFocused: $focused)
             }
         }
         try await withSoloChatRoom { call, join in
@@ -850,22 +951,24 @@ import Testing
     }
 
     @Test func aLongRoomHeadingGetsTheEntireColumn() {
-        let text = Text(verbatim: String(repeating: "Reading group ", count: 8))
+        let text = Text(verbatim: String(repeating: "Reading group ", count: 15))
             .font(.system(size: 30, weight: .bold, design: .rounded))
             .fixedSize(horizontal: false, vertical: true).padding(24)
-        let full = NSHostingView(rootView: text.frame(width: 348))
+        let full = NSHostingView(rootView: text.frame(width: 744))
         let banner = NSHostingView(rootView: RoomHeadingLayout {
             text
             TidePanorama(placement: .roomCover)
-        }.frame(width: 348))
+        }.frame(width: 744))
         #expect(abs(full.fittingSize.height - banner.fittingSize.height) < 1)
     }
 
-    @Test func securityCodeGroupsStackWhenDigitsWouldBeSqueezed() {
-        let groups = SASDecimalGroups(decimals: ["00017", "23456", "78901"])
-        let wide = NSHostingView(rootView: groups.frame(width: 480))
-        let narrow = NSHostingView(rootView: groups.frame(width: 220))
-        #expect(narrow.fittingSize.height > 2 * wide.fittingSize.height)
+    @Test(arguments: [false, true])
+    func securityCodeFitsOnOneLineAtSheetWidth(roomStyle: Bool) {
+        let groups = SASDecimalGroups(decimals: ["00017", "23456", "78901"], roomStyle: roomStyle)
+        let ideal = NSHostingView(rootView: groups.fixedSize())
+        let sheet = NSHostingView(rootView: groups.frame(width: 392))
+        #expect(ideal.fittingSize.width <= 392)
+        #expect(ideal.fittingSize.height == sheet.fittingSize.height)
     }
 
     @Test(arguments: ["zh-Hans", "en"])
@@ -888,7 +991,7 @@ import Testing
         }
         let host = NSHostingView(rootView: panel(.waiting))
         let initial = host.fittingSize
-        let window = showWindow(NSView(), size: CGSize(width: 1120, height: 700))
+        let window = showWindow(NSView(), size: MacWorkspace.initial)
         let sheet = NSWindow(contentRect: CGRect(origin: .zero, size: initial),
                              styleMask: [.borderless], backing: .buffered, defer: false)
         sheet.contentView = host
@@ -1163,6 +1266,108 @@ import Testing
         #expect(abs(document.visibleRect.minY - 160) < 2)
         try click(CGPoint(x: 180, y: 21), in: window)
         try await wait { scroll.contentSize.height == fullHeight && document.bounds.maxY - document.visibleRect.maxY <= 18 }
+    }
+
+    @Test func longRunsRepeatTheSenderWithoutSplittingShortExchanges() {
+        var rows = (1...11).map { incoming("第 \($0) 条") }
+        let positions = rows.indices.map { ChatBubblePosition(in: rows, at: $0) }
+        #expect(rows.indices.filter { positions[$0].startsGroup } == [0, 5, 10])
+        #expect(rows.indices.dropLast().allSatisfy { positions[$0].joinsNext == positions[$0 + 1].joinsPrevious })
+        rows[3].delivery = .failed
+        #expect(ChatBubblePosition(in: rows, at: 4).startsGroup)
+        #expect(ChatBubblePosition(in: rows, at: 5).joinsPrevious)
+    }
+
+    @Test(arguments: [3, 22])
+    func incomingRunStaysUnreadWhileReviewingHistory(batchSize: Int) async throws {
+        let history = (0..<22).map { incoming("旧消息 \($0)") }
+        let newer = (1...batchSize).map { incoming("新消息 \($0)") }
+        var readID: String?
+        func transcript(_ rows: [ChatMessage], unread: Int) -> some View {
+            chatTranscriptForTesting(rows, unreadCount: unread, markRead: { readID = $0 })
+                .frame(width: 375, height: 453).environment(\.appearsActive, true)
+        }
+        let host = NSHostingView(rootView: transcript(history, unread: 0))
+        let window = showWindow(host, size: CGSize(width: 375, height: 453))
+        defer { window.orderOut(nil) }
+        let scroll = try #require(scrollView(in: host))
+        let document = try #require(scroll.documentView)
+        // The first layout can still have a pending scroll-to-end request.
+        try await Task.sleep(for: .milliseconds(200))
+        try await wait { readID == history.last?.id && document.bounds.height > 700
+            && document.bounds.maxY - document.visibleRect.maxY <= 18 }
+        let fullHeight = scroll.contentSize.height
+        let middle = (document.bounds.height - scroll.contentSize.height) / 2
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: middle))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await wait { scroll.contentSize.height < 430 && document.bounds.maxY - document.visibleRect.maxY > 100 }
+        try await Task.sleep(for: .milliseconds(150))
+        let reading = document.visibleRect.minY
+        host.rootView = transcript(history + newer, unread: batchSize)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(abs(document.visibleRect.minY - reading) < 3)
+        #expect(readID == history.last?.id)
+        #expect(scroll.contentSize.height + 36 < fullHeight)
+        try click(CGPoint(x: 188, y: 21), in: window)
+        try await wait {
+            readID == newer.last?.id && scroll.contentSize.height == fullHeight &&
+                document.bounds.maxY - document.visibleRect.maxY <= 18
+        }
+    }
+
+    @Test func chatWaitsForAVisibleLayoutBeforeReadingTheLastMessage() async throws {
+        let history = (1...22).map { incoming("第 \($0) 条消息，周六在白色灯塔下集合，一起去看海。") }
+        var readID: String?
+        func transcript(_ size: CGSize) -> some View {
+            chatTranscriptForTesting(history, unreadCount: history.count, markRead: { readID = $0 })
+                .frame(width: size.width, height: size.height).environment(\.appearsActive, true)
+        }
+        let size = CGSize(width: 375, height: 453)
+        let host = NSHostingView(rootView: transcript(.zero))
+        let window = showWindow(host, size: size)
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(readID == nil)
+        host.rootView = transcript(size)
+        try await wait { readID == history.last?.id }
+        let scroll = try #require(scrollView(in: host))
+        let document = try #require(scroll.documentView)
+        try await wait {
+            scroll.contentSize.height == size.height && document.bounds.height > size.height &&
+                document.bounds.maxY - document.visibleRect.maxY <= 18
+        }
+    }
+
+    @Test func longChatOpensAtLatestAndKeepsHistoryStillOnArrival() async throws {
+        let history = (1...300).map { index in
+            incoming("Message \(index)\n" + String(repeating: "海边的灯塔\n", count: index % 4))
+        }
+        var readID: String?
+        func transcript(_ messages: [ChatMessage]) -> some View {
+            chatTranscriptForTesting(messages, markRead: { readID = $0 })
+                .frame(width: 366, height: 420).environment(\.appearsActive, true)
+        }
+        let host = NSHostingView(rootView: transcript(history))
+        let window = showWindow(host, size: CGSize(width: 366, height: 420))
+        defer { window.orderOut(nil) }
+        let scroll = try #require(scrollView(in: host))
+        let document = try #require(scroll.documentView)
+        try await wait {
+            readID == history.last?.id && scroll.contentSize.height == 420 &&
+                document.bounds.height > 10000 && document.bounds.maxY - document.visibleRect.maxY <= 18
+        }
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: document.bounds.height * 0.6))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await wait { scroll.contentSize.height < 395 && document.bounds.maxY - document.visibleRect.maxY > 100 }
+        try await Task.sleep(for: .milliseconds(150))
+        let position = document.visibleRect.minY
+        let next = incoming("在吗？")
+        host.rootView = transcript(history + [next])
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(abs(document.visibleRect.minY - position) < 3)
+        #expect(readID == history.last?.id)
+        try click(CGPoint(x: 183, y: 21), in: window)
+        try await wait { readID == next.id && document.bounds.maxY - document.visibleRect.maxY <= 18 }
     }
 
     @Test func shrinkingChatFollowsTheEndOnlyWhenAlreadyThere() async throws {

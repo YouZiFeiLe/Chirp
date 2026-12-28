@@ -86,6 +86,15 @@ final class AttachmentCache: @unchecked Sendable {
         return leases.values.first?.reservation
     }
 
+    #if os(macOS)
+    // A transfer may start before it writes to disk. With multiple windows
+    // there is no single reservation to display, but clearing must still work.
+    var needsClearAction: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !leases.isEmpty || startupError != nil
+    }
+    #endif
+
     func size() -> Int64 {
         lock.lock(); defer { lock.unlock() }
         guard startupError == nil,

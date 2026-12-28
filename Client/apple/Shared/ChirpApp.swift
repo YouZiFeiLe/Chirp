@@ -15,6 +15,7 @@ enum MacDestination: Hashable { case room(String), friends, account, admin }
 extension FocusedValues {
     @Entry var chirpDestination: Binding<MacDestination?>?
     @Entry var chirpLoginSettings: Binding<Bool>?
+    @Entry var chirpFindRooms: Binding<Bool>?
     @Entry var chirpReturnRoomID: String?
     @Entry var chirpChatVisible: Binding<Bool>?
 }
@@ -23,6 +24,7 @@ private struct WorkspaceCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.chirpDestination) private var destination
     @FocusedValue(\.chirpLoginSettings) private var loginSettings
+    @FocusedValue(\.chirpFindRooms) private var findRooms
     @FocusedValue(\.chirpReturnRoomID) private var returnRoomID
     @FocusedValue(\.chirpChatVisible) private var chatVisible
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
@@ -40,20 +42,25 @@ private struct WorkspaceCommands: Commands {
                 if let destination { destination.wrappedValue = .account }
                 else { loginSettings?.wrappedValue = true }
             }
+            .keyboardShortcut(",", modifiers: .command)
             .disabled(destination == nil && loginSettings == nil)
         }
         CommandGroup(after: .sidebar) {
+            Button(title("查找房间")) { findRooms?.wrappedValue = true }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(findRooms == nil)
             Button(title("好友")) { destination?.wrappedValue = .friends }
                 .disabled(destination == nil)
         }
         CommandMenu(title("通话")) {
-            Button(title("返回通话")) {
+            Button(title("返回当前通话")) {
                 if let returnRoomID { destination?.wrappedValue = .room(returnRoomID) }
             }
             .disabled(returnRoomID == nil || destination == nil)
             Button(title(chatVisible?.wrappedValue == true ? "隐藏聊天" : "显示聊天")) {
                 chatVisible?.wrappedValue.toggle()
             }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
             .disabled(chatVisible == nil)
         }
         CommandGroup(replacing: .help) {
@@ -265,8 +272,9 @@ enum MacAppInstance {
                     delegate.connect(session: application, audio: audio, openWindow: openWindow)
                 }
         }
-            .defaultSize(width: 1120, height: 700)
-            .commands { WorkspaceCommands() }
+        .defaultSize(MacWorkspace.initial)
+        .windowResizability(.contentMinSize)
+        .commands { WorkspaceCommands() }
         Window("关于 Chirp", id: MacAppInstance.aboutID) {
             MacAboutView().withPresentationPreferences()
                 .windowMinimizeBehavior(.disabled)

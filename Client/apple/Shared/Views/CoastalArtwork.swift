@@ -59,6 +59,7 @@ struct RoomArtwork: View {
 /// Only the sky and water on the left fade into the title background.
 struct RoomCallCover: View {
     let roomID: String
+    @Environment(\.colorScheme) private var scheme
 
     static func artworkSize(for scene: CoastScene, in size: CGSize) -> CGSize {
         let ratio: CGFloat = switch scene {
@@ -80,10 +81,11 @@ struct RoomCallCover: View {
             let scene = CoastScene(roomID: roomID)
             let size = Self.artworkSize(for: scene, in: proxy.size)
             // Hold the dark scrim behind the title before revealing the subject.
-            let textEdge = max(0.33, 1 - 0.39 * proxy.size.width / max(1, size.width))
+            let textEdge = min(0.68, max(0.33, 1 - 0.39 * proxy.size.width / max(1, size.width)))
             scene.image(in: Self.imageFrame(for: scene, in: size))
                 .frame(width: size.width, height: size.height)
                 .clipped()
+                .opacity(scheme == .dark ? 0.74 : 1)
                 .mask {
                     LinearGradient(stops: [
                         .init(color: .clear, location: 0),
@@ -211,8 +213,8 @@ struct GullArtwork: View {
 /// Leave the central bird clear of the welcome text on the side panel.
 struct WelcomePainting: View {
     static func panelWidth(in window: CGSize) -> CGFloat {
-        // Leave room for the form at the split breakpoint and the slogan in short windows.
-        min(window.width / 2, window.width - 460, window.height * 1.25)
+        // Bound the crop on wide displays so neither wing meets the caption.
+        min(window.width / 2, window.height * 1.25)
     }
 
     static func imageFrame(in panel: CGSize) -> CGRect {

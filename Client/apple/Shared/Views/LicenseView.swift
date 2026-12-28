@@ -1,5 +1,23 @@
 import SwiftUI
 
+#if os(macOS)
+private struct PageArrowStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .labelStyle(.iconOnly)
+            .font(.body.weight(.semibold))
+            .foregroundStyle(enabled ? ChirpTheme.link : ChirpTheme.muted.opacity(0.52))
+            .frame(width: 36, height: 36)
+            .background(enabled ? ChirpTheme.accentSubtle : .clear, in: .circle)
+            .overlay { MacHoverHighlight(shape: Circle()) }
+            .overlay(Circle().fill(configuration.isPressed ? ChirpTheme.hover : .clear).allowsHitTesting(false))
+            .contentShape([.interaction, .focusEffect], Circle())
+    }
+}
+#endif
+
 struct LicenseView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection = LicenseNotices.core
@@ -15,9 +33,6 @@ struct LicenseView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 12) {
-                    #if os(macOS)
-                    MacPageHeading(title: "许可声明", symbol: "doc.text")
-                    #endif
                     #if os(iOS)
                     HStack(spacing: 10) {
                         SettingsArt(pose: .license, tint: ChirpTheme.danger.background, size: 40)
@@ -48,8 +63,11 @@ struct LicenseView: View {
                     }
                     .chirpInput(isFocused: searchFocused) { searchFocused = true }
                     #else
-                    componentPicker
-                    searchField.chirpInput(isFocused: searchFocused) { searchFocused = true }
+                    HStack(spacing: 18) {
+                        MacPageHeading(title: "许可声明", symbol: "doc.text")
+                        componentPicker.fixedSize()
+                    }
+                    MacSearchField(prompt: "筛选包含关键词的页面", text: $query, focused: $searchFocused, identifier: "license-search")
                     #endif
                 }
                 .padding().frame(maxWidth: .infinity, alignment: .leading)
@@ -72,24 +90,30 @@ struct LicenseView: View {
                             Button("清除搜索") { query = "" }.phoneAction(.neutral)
                         }
                         #else
-                        Label("未找到匹配的页面", systemImage: "magnifyingglass")
-                            .foregroundStyle(ChirpTheme.secondary)
+                        VStack(spacing: 13) {
+                            Image(systemName: "doc.text.magnifyingglass").font(.system(size: 32, weight: .light))
+                                .foregroundStyle(ChirpTheme.secondary).accessibilityHidden(true)
+                            Text("未找到匹配的页面").font(.title3.weight(.semibold))
+                            Button("清除搜索") {
+                                query = ""
+                                searchFocused = true
+                            }
+                            .macAction(.secondary)
+                        }
                         #endif
                     } else {
                         ScrollView {
                             noticeText(visible[index])
                                 .font(.callout)
-                                #if os(iOS)
                                 .lineSpacing(3)
-                                #endif
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding()
                                 .accessibilityIdentifier("license-text")
                         }
                         .id(visible[index])
-                        #if os(iOS)
                         .id(query)
+                        #if os(iOS)
                         .scrollDismissesKeyboard(.immediately)
                         #endif
                     }
@@ -97,9 +121,17 @@ struct LicenseView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if os(macOS)
                 HStack {
-                    navigation(index, count: visible.count)
+                    if visible.count > 1 {
+                        navigation(index, count: visible.count)
+                    } else if visible.count == 1 {
+                        MessageLabel(query.isEmpty ? "共 1 页" : "找到 1 页",
+                                     systemImage: query.isEmpty ? "doc.text" : "doc.text.magnifyingglass")
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
                     Spacer()
-                    Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+                    Button("完成") { dismiss() }
+                        .macAction(.primary).keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("close-licenses")
                 }
                 .macSheetFooter()
                 #else
@@ -125,7 +157,9 @@ struct LicenseView: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 480, idealWidth: 640, minHeight: 400, idealHeight: 600)
+        .frame(width: 674, height: 554)
+        .background(ChirpTheme.canvas)
+        .presentationSizing(.fitted)
         #endif
         .onChange(of: query) { page = 0 }
         .task(id: selection) {
@@ -148,11 +182,10 @@ struct LicenseView: View {
         guard !query.isEmpty else { return Text(verbatim: content) }
         return Text(Self.highlight(content, query: query))
         #else
-        return Text(verbatim: content)
+        return Text(Self.macNotice(content, query: query))
         #endif
     }
 
-    #if os(iOS)
     static func highlight(_ content: String, query: String) -> AttributedString {
         guard !query.isEmpty else { return AttributedString(content) }
         // Use the same locale-aware matching as the page filter. Only style
@@ -171,6 +204,22 @@ struct LicenseView: View {
         }
         return styled
     }
+
+    #if os(macOS)
+    static func macNotice(_ content: String, query: String) -> AttributedString {
+        var styled = highlight(content, query: query)
+        // Rust lists the license on the title line. Media and Swift list
+        // a repository directly below the package name and version.
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+        for (index, line) in lines.enumerated() where !line.isEmpty && line.first?.isWhitespace == false {
+            let hasRepository = index + 1 < lines.count && lines[index + 1].hasPrefix("https://")
+            if hasRepository || line.contains(" — "),
+               let range = Range(line.startIndex..<line.endIndex, in: styled) {
+                styled[range].inlinePresentationIntent = .stronglyEmphasized
+            }
+        }
+        return styled
+    }
     #endif
 
     private var componentPicker: some View {
@@ -183,36 +232,49 @@ struct LicenseView: View {
         .accessibilityIdentifier("license-component")
     }
 
+    #if os(iOS)
     private var searchField: some View {
         TextField("筛选包含关键词的页面", text: $query,
                   prompt: Text("筛选包含关键词的页面").foregroundColor(ChirpTheme.muted))
             .focused($searchFocused)
             .accessibilityIdentifier("license-search")
     }
+    #endif
 
     @ViewBuilder private func navigation(_ index: Int, count: Int) -> some View {
         if count > 0 {
             #if os(iOS)
             let target: CGFloat = 44
-            #else
-            let target: CGFloat = 36
             #endif
             GlassEffectContainer(spacing: 12) {
                 HStack(spacing: 14) {
                     Button("上一页", systemImage: "chevron.backward") { page = index - 1 }
-                        .buttonStyle(ChirpGlassCircleStyle(side: target))
                         #if os(iOS)
+                        .buttonStyle(ChirpGlassCircleStyle(side: target))
                         .opacity(index == 0 ? 0.5 : 1)
+                        #else
+                        .buttonStyle(PageArrowStyle())
+                        .keyboardShortcut("[", modifiers: .command)
+                        .help("上一页")
                         #endif
                         .disabled(index == 0).accessibilityIdentifier("license-previous")
+                    #if os(macOS)
+                    MessageText(query.isEmpty ? "第 \(index + 1) 页，共 \(count) 页" : "第 \(index + 1) 页，共匹配 \(count) 页")
+                        .font(.body.weight(.medium)).monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+                    #else
                     MessageText("第 \(index + 1) 页，共 \(count) 页")
                         .font(.subheadline.weight(.medium))
                         .monospacedDigit().multilineTextAlignment(.center)
                         .foregroundStyle(ChirpTheme.secondary)
+                    #endif
                     Button("下一页", systemImage: "chevron.forward") { page = index + 1 }
-                        .buttonStyle(ChirpGlassCircleStyle(side: target))
                         #if os(iOS)
+                        .buttonStyle(ChirpGlassCircleStyle(side: target))
                         .opacity(index + 1 == count ? 0.5 : 1)
+                        #else
+                        .buttonStyle(PageArrowStyle())
+                        .keyboardShortcut("]", modifiers: .command)
+                        .help("下一页")
                         #endif
                         .disabled(index + 1 == count).accessibilityIdentifier("license-next")
                 }

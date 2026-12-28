@@ -4,23 +4,31 @@ import SwiftUI
 struct SASDecimalGroups: View {
     let decimals: [String]
     var roomStyle = false
+    #if os(iOS)
     @ScaledMetric(relativeTo: .title) private var digitSize: CGFloat = 28
+    #endif
 
     private var codeSize: CGFloat {
         #if os(iOS)
         roomStyle ? digitSize * 0.94 : digitSize
         #else
-        roomStyle ? digitSize * 1.1 : digitSize
+        roomStyle ? 31 : 30
         #endif
     }
 
     var body: some View {
+        #if os(macOS)
+        HStack(spacing: 12) { groups(inRow: true) }
+            .environment(\.layoutDirection, .leftToRight)
+            .accessibilityIdentifier("sas-decimal-groups")
+        #else
         ViewThatFits(in: .horizontal) {
             HStack(spacing: roomStyle ? 12 : 8) { groups(inRow: true) }
             VStack(spacing: 12) { groups(inRow: false) }
         }
         .environment(\.layoutDirection, .leftToRight)
         .accessibilityIdentifier("sas-decimal-groups")
+        #endif
     }
 
     private func groups(inRow: Bool) -> some View {
@@ -32,9 +40,13 @@ struct SASDecimalGroups: View {
                 Text(verbatim: value)
                     .font(.system(size: codeSize, weight: .semibold, design: .monospaced))
                     .foregroundStyle(roomStyle ? ChirpTheme.teal.ink : ChirpTheme.accent).textSelection(.enabled)
+                    #if os(iOS)
                     .lineLimit(1).minimumScaleFactor(0.65)
                     // Stack the groups before reducing the size of a security code.
                     .fixedSize(horizontal: inRow, vertical: true)
+                    #else
+                    .fixedSize()
+                    #endif
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
@@ -74,30 +86,12 @@ extension DevicePairingSession.Phase {
 #if os(macOS)
 extension View {
     func macVerificationSheet() -> some View {
-        presentationSizing(.fitted)
-            .interactiveDismissDisabled()
-            .background { GeometryReader { MacVerificationSheetSize(size: $0.size) } }
-    }
-}
-
-/// A presented Mac sheet keeps the initial invitation's height. Fit the existing
-/// sheet to SwiftUI's new layout without dismissing the active verification.
-private struct MacVerificationSheetSize: NSViewRepresentable {
-    let size: CGSize
-
-    func makeNSView(context: Context) -> NSView { NSView() }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        Task { @MainActor [weak view] in
-            guard let sheet = view?.window, sheet.isSheet, sheet.isVisible,
-                  let content = sheet.contentView, size.width > 0, size.height > 0,
-                  content.bounds.size != size else { return }
-            sheet.setContentSize(size)
-        }
+        macFittedSheet().interactiveDismissDisabled()
     }
 }
 
 struct MacRoomVerification: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let phase: DevicePairingSession.Phase
     let incoming: Bool
     let invitationID: Data
@@ -114,7 +108,13 @@ struct MacRoomVerification: View {
     let cancel: () -> Void
     @Environment(\.locale) private var locale
 
-    private var title: LocalizedMessage { phase.roomTitle(incoming: incoming) }
+    @FocusState private var readingCode: Bool
+
+    private var title: LocalizedMessage {
+        if phase == .confirming { return "你已确认，等待对方确认" }
+        if phase == .waiting && !incoming { return "等待好友接受邀请" }
+        return phase.roomTitle(incoming: incoming)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -137,21 +137,23 @@ struct MacRoomVerification: View {
     }
 
     private var details: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             if phase == .comparing, let code {
                 SASDecimalGroups(decimals: code.split(separator: "-").map(String.init), roomStyle: true)
+                    .focusable().focusEffectDisabled().focused($readingCode)
+                    .onAppear { readingCode = true }
             }
             peerPanel
             if phase == .comparing, code != nil { decisions }
         }
-        .padding(22)
+        .padding(.horizontal, 22).padding(.vertical, 16)
         .frame(maxWidth: .infinity)
     }
 
     private var header: some View {
         HStack(spacing: 12) {
             if phase != .comparing {
-                GullArtwork(pose: phase == .waiting ? .mail : .friends, size: 78)
+                GullArtwork(pose: phase == .waiting ? .mail : .friends, size: 60)
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
@@ -159,23 +161,33 @@ struct MacRoomVerification: View {
                         .font(.system(size: 21, weight: .bold, design: .rounded))
                         .accessibilityAddTraits(.isHeader)
                     if phase != .comparing && phase != .cancelled {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Image(systemName: "progress.indicator")
+                            .font(.system(size: 15, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(ChirpTheme.link)
+                            .symbolEffect(.rotate, options: .repeat(.continuous), isActive: !reduceMotion)
+                            .frame(width: 26, height: 26)
+                            .background(ChirpTheme.surface.opacity(0.95), in: .circle)
+                            .accessibilityHidden(true)
                     }
                 }
                 if phase == .comparing {
-                    Text("请读出每一位数字，包括开头的 0。\n建议当面或通过其他可信渠道核对。")
-                        .font(.body).lineSpacing(3).foregroundStyle(ChirpTheme.secondary)
+                    Text("请读出每一位数字，包括开头的零。同房间的人也能听见。首次核验建议当面核对，或通过其他可信渠道核对。")
+                        .font(.body).lineSpacing(2).foregroundStyle(ChirpTheme.secondary)
+                } else if phase == .waiting && !incoming {
+                    Text("等待回应期间无法核验其他设备。")
+                        .font(.callout).lineSpacing(2).foregroundStyle(ChirpTheme.secondary)
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.leading, 22).padding(.trailing, 116).padding(.vertical, 18)
-        .frame(maxWidth: .infinity, minHeight: 110, alignment: .leading)
-        .background { CoastalCover(daylight: .sail, textWidth: 295) }
+        .padding(.leading, 22).padding(.trailing, 106).padding(.vertical, 14)
+        .frame(maxWidth: .infinity, minHeight: 104, alignment: .leading)
+        .background { CoastalCover(daylight: .sail, textWidth: 342) }
     }
 
     private var peerPanel: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             MacVerificationPeer(peer: peer, nickname: nickname, platform: platform)
             if phase == .waiting {
                 Divider()
@@ -207,7 +219,7 @@ struct MacRoomVerification: View {
             } label: {
                 Label("三组数字一致", systemImage: "checkmark").frame(maxWidth: .infinity, minHeight: 36)
             }
-            .macAction(.teal)
+            .macAction(.primary)
             .disabled(busy || name == nil)
             .accessibilityIdentifier("confirm-verification")
         }
@@ -216,12 +228,12 @@ struct MacRoomVerification: View {
     private var footer: some View {
         HStack(spacing: 14) {
             if phase.canCancelRoomVerification {
-                DeadlineLabel(deadline: deadline, purpose: .verification)
+                DeadlineLabel(deadline: deadline, purpose: .verification).fixedSize()
             }
             Spacer(minLength: 0)
             if phase.canCancelRoomVerification {
                 Button(action: cancel) {
-                    Text("取消核验").foregroundStyle(ChirpTheme.secondary)
+                    Text(phase == .waiting && !incoming ? "撤回邀请" : "取消核验").foregroundStyle(ChirpTheme.secondary)
                         .padding(.horizontal, 6).frame(minHeight: 30).contentShape(.rect)
                 }
                 .buttonStyle(.plain).chirpPlainHover()
@@ -263,20 +275,21 @@ private struct MacVerificationPeer: View {
                 }
                 .font(.system(size: 15, weight: .semibold))
                 if nickname != nil {
-                    MessageText("账号 \(account) · 昵称仅供参考")
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        MessageText("账号 \(account) · 昵称仅供参考").fixedSize()
+                        VStack(alignment: .leading, spacing: 3) {
+                            MessageText("账号 \(account)")
+                            Text("昵称仅供参考")
+                        }
+                    }
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 }
             }
             Spacer(minLength: 0)
             Button { showingDetails = true } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(ChirpTheme.secondary)
-                    .frame(width: 30, height: 30)
-                    .background { MacHoverHighlight(shape: Circle()) }
-                    .contentShape(.circle)
+                Label("设备信息", systemImage: "info.circle")
             }
-            .buttonStyle(.plain)
+            .macAction(.link, compact: true).fixedSize()
             .accessibilityLabel("设备信息与指纹").help("设备信息与指纹")
             .accessibilityIdentifier("verification-device-info")
             .popover(isPresented: $showingDetails, arrowEdge: .trailing) {
@@ -284,6 +297,7 @@ private struct MacVerificationPeer: View {
                     .padding(18).frame(width: 392)
                     .foregroundStyle(ChirpTheme.ink)
                     .background(ChirpTheme.raised)
+                    .withPresentationPreferences()
             }
         }
     }

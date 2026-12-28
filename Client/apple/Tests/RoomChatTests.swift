@@ -12,6 +12,70 @@ func chatTranscriptForTesting(_ messages: [ChatMessage], unreadCount: Int = 0,
     RoomChatTranscript(messages: messages, localIdentity: "me", attachments: .init(), draftIsEmpty: true,
                        unreadCount: unreadCount, markRead: markRead, restore: { _ in }, inspect: { _ in })
 }
+
+struct ChatBubbleTests {
+    private let time = Date(timeIntervalSince1970: 1000)
+
+    private func incoming(_ text: String) -> ChatMessage {
+        ChatMessage(messageID: UUID(), sender: "peer", identity: .friend(label: "Lin", fingerprint: Data(count: 48), account: Data(count: 32)),
+                    text: text, time: time, delivery: .received)
+    }
+
+    @Test func consecutiveBubblesUpdateBothEndsForEachSender() {
+        func outgoing(_ text: String) -> ChatMessage {
+            ChatMessage(messageID: UUID(), sender: "me", identity: .own, text: text, time: time, delivery: .sent)
+        }
+        let messages = [outgoing("1"), outgoing("2"), outgoing("3"), incoming("4"), incoming("5"), outgoing("6")]
+        let positions = messages.indices.map { ChatBubblePosition(in: messages, at: $0) }
+        #expect(positions.map(\.startsGroup) == [true, false, false, true, false, true])
+        #expect(positions.map(\.joinsPrevious) == [false, true, true, false, true, false])
+        #expect(positions.map(\.joinsNext) == [true, true, false, true, false, false])
+        #expect(ChatBubblePosition(in: [messages[0]], at: 0) != positions[0])
+
+        var sending = outgoing("…")
+        sending.delivery = .sending
+        #expect(ChatBubblePosition(in: [messages[0], sending], at: 1).joinsPrevious)
+        sending.delivery = .failed
+        let failed = [messages[0], sending, messages[1]]
+        #expect(!ChatBubblePosition(in: failed, at: 0).joinsNext)
+        #expect(!ChatBubblePosition(in: failed, at: 2).joinsPrevious)
+    }
+
+    @Test func chatGroupsRespectTimeAndCapturedIdentities() {
+        let first = incoming("Hello")
+        let id = Data(count: 32), fingerprint = Data(count: 48)
+        let guest = RoomIdentity.guest(name: "Lin", fingerprint: fingerprint, account: id, newDevice: false)
+        func next(after seconds: TimeInterval, identity: RoomIdentity? = nil) -> ChatMessage {
+            ChatMessage(messageID: UUID(), sender: first.sender, identity: identity ?? first.identity,
+                        text: "Next", time: first.time.addingTimeInterval(seconds), delivery: .received)
+        }
+        func joins(_ a: ChatMessage, _ b: ChatMessage) -> Bool {
+            ChatBubblePosition(in: [a, b], at: 1).joinsPrevious
+        }
+        #expect(joins(first, next(after: 119)))
+        #expect(!joins(first, next(after: 120)))
+        #expect(!joins(first, next(after: -1)))
+        #expect(!joins(first, next(after: 1, identity: guest)))
+        #expect(joins(next(after: 1, identity: guest), next(after: 2, identity: guest)))
+
+        let author = ChatParticipant(entry: id, account: id, device: id, identity: first.identity,
+                                     fingerprint: fingerprint, platform: "ios")
+        let audience = RoomAudience(sid: id, session: id, members: [])
+        var a = first, b = next(after: 1)
+        a.scope = ChatScope(audience: audience, author: author, recipients: [])
+        b.scope = a.scope
+        #expect(joins(a, b))
+        var file = b
+        file.attachment = AttachmentInfo(audience: audience, id: String(repeating: "1", count: 32),
+                                         roomID: "room", sender: b.sender, name: "map.pdf", mimeType: "application/pdf",
+                                         size: 100, digest: String(repeating: "0", count: 96), hasThumbnail: false)
+        #expect(!ChatBubblePosition(in: [a, file], at: 1).startsGroup)
+        #expect(!joins(a, file) && !joins(file, b))
+        let other = RoomAudience(sid: id, session: Data(repeating: 1, count: 32), members: [])
+        b.scope = ChatScope(audience: other, author: author, recipients: [])
+        #expect(!joins(a, b))
+    }
+}
 #endif
 
 @Test func chatLimitsUseUTF8AndRejectControls() {

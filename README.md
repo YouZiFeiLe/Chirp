@@ -75,7 +75,7 @@
 
 本地开发、测试与提交 PR 的步骤见[贡献指南](.github/CONTRIBUTING.md)。
 
-[Apple 客户端隐私政策与联系方式](PRIVACY.md) · [官方 Apple 客户端分发说明](APP_STORE_DISTRIBUTION.md)
+[客户端隐私政策与联系方式](PRIVACY.md) · [官方 Apple 客户端分发说明](APP_STORE_DISTRIBUTION.md)
 
 ---
 

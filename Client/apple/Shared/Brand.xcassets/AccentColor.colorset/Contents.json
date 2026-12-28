@@ -35,9 +35,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "red": "0x15",
-          "green": "0x59",
-          "blue": "0xAC"
+          "red": "0x0D",
+          "green": "0x5F",
+          "blue": "0xB9"
         }
       },
       "idiom": "mac"

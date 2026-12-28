@@ -21,14 +21,20 @@ struct AccountDeletionSheet: View {
     @State private var acknowledged = false
     @State private var submitting = false
     @State private var failure: ClientFailure?
+    #if os(macOS)
+    @State private var showingAccountID = false
+    #endif
 
     var body: some View {
         #if os(macOS)
         VStack(spacing: 0) {
-            ViewThatFits(in: .vertical) {
-                review().fixedSize(horizontal: false, vertical: true)
-                ScrollView { review() }
+            ScrollView { review(compact: true) }
+                .scrollBounceBehavior(.basedOnSize)
+            VStack(alignment: .leading, spacing: 8) {
+                failureMessage
+                acknowledgement
             }
+            .padding(.horizontal, 20).padding(.bottom, 12)
             HStack(spacing: 12) {
                 if submitting { ProgressView().controlSize(.small) }
                 Button("取消", role: .cancel) { dismiss() }
@@ -40,7 +46,8 @@ struct AccountDeletionSheet: View {
         .foregroundStyle(ChirpTheme.ink)
         .frame(width: 470)
         .frame(maxHeight: 560)
-        .presentationSizing(.fitted)
+        .fixedSize(horizontal: false, vertical: true)
+        .macFittedSheet()
         .interactiveDismissDisabled(submitting)
         #else
         NavigationStack {
@@ -88,7 +95,7 @@ struct AccountDeletionSheet: View {
         #endif
         return Toggle(explanation, isOn: $acknowledged)
             #if os(macOS)
-            .toggleStyle(.checkbox)
+            .toggleStyle(MacAcknowledgementStyle())
             #else
             .font(.callout.weight(.medium))
             .frame(minHeight: 48)
@@ -127,14 +134,29 @@ struct AccountDeletionSheet: View {
                     Text(verbatim: server).font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     #if os(macOS)
-                    Text(verbatim: String(account.prefix(12)) + "…" + String(account.suffix(8)))
-                        .font(.caption.monospaced()).foregroundStyle(ChirpTheme.secondary)
-                        .help(Text(verbatim: account))
+                    Button { showingAccountID.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text("账号编号")
+                            Text(verbatim: String(account.prefix(6)) + "…" + String(account.suffix(6)))
+                                .font(.callout.monospaced())
+                            Image(systemName: showingAccountID ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.semibold)).accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 24)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityValue(showingAccountID ? Text("已展开") : Text("已收起"))
+                    .help("查看和复制账号编号")
                     #endif
                 }.privacySensitive()
             }
             #if os(iOS)
             PhoneReferenceValue(title: "账号编号", value: account)
+            #else
+            if showingAccountID {
+                MacReferenceValue(title: "完整账号编号", value: account, compact: true)
+                    .privacySensitive()
+            }
             #endif
             Text("站点会删除你的账号、头像、设备登记、申请记录、同步数据和上传的附件。所有设备都会退出，其他站点的账号不受影响。")
                 .fixedSize(horizontal: false, vertical: true)
@@ -145,8 +167,8 @@ struct AccountDeletionSheet: View {
                     .foregroundStyle(ChirpTheme.warning.foreground)
                     .fixedSize(horizontal: false, vertical: true)
                 #else
-                Text("删除账号将结束当前通话并清空本次聊天记录。请先另存需要的文件。")
-                    .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+                Label("删除账号将结束当前通话并清空本次聊天记录。请先另存需要的文件。", systemImage: "phone.down.fill")
+                    .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.warning.foreground)
                     .fixedSize(horizontal: false, vertical: true)
                 #endif
             }
@@ -156,11 +178,7 @@ struct AccountDeletionSheet: View {
             HStack(spacing: 12) {
                 GullArtwork(pose: .backup, size: 54)
                 VStack(alignment: .leading, spacing: 4) {
-                    #if os(iOS)
                     Text("删除账号成功后再清理备份").font(.headline)
-                    #else
-                    Text("请手动删除离线备份").font(.headline)
-                    #endif
                     Text("请自行删除 .chirpkey、密码文件及云盘副本。已另存的文件和他人持有的副本会保留。")
                         .font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -168,16 +186,12 @@ struct AccountDeletionSheet: View {
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(ChirpTheme.warning.background, in: RoundedRectangle(cornerRadius: 14))
-            #if os(macOS)
-            acknowledgement
-            failureMessage
-            #endif
         }
         .lineSpacing(2)
         #if os(iOS)
         .padding(.horizontal, 22).padding(.vertical, compact ? 6 : 12)
         #else
-        .padding(24)
+        .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 12)
         #endif
         .frame(maxWidth: .infinity, alignment: .leading)
     }

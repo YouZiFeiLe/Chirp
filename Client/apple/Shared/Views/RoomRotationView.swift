@@ -47,13 +47,14 @@ struct RoomRotationDetails: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: seconds == nil)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: info.number)
                 RotationTimeline(info: info, seconds: seconds, progress: progress)
+                    #if os(macOS)
+                    .padding(.horizontal, 20).padding(.vertical, 14)
+                    #else
                     .padding(20)
+                    #endif
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: info.rotating)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: info.number)
             }
-            #if os(macOS)
-            coverage
-            #endif
         }
         .foregroundStyle(ChirpTheme.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -78,7 +79,11 @@ struct RoomRotationDetails: View {
                     .monospacedDigit()
                     .contentTransition(.numericText())
             }
+            #if os(macOS)
+            .padding(.leading, 20).padding(.vertical, 12)
+            #else
             .padding(.leading, 20).padding(.vertical, 20)
+            #endif
             .frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(maxWidth: .infinity)
         }
@@ -86,6 +91,9 @@ struct RoomRotationDetails: View {
         .background(ChirpTheme.hero, in: Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+        #if os(macOS)
+        .overlay(alignment: .topTrailing) { MacCloseButton().padding(12) }
+        #endif
     }
 
     private func notice(_ title: LocalizedMessage, symbol: String, detail: LocalizedMessage) -> some View {
@@ -95,32 +103,6 @@ struct RoomRotationDetails: View {
                 .padding(20)
         }
     }
-
-    #if os(macOS)
-    private var coverage: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "lock.shield")
-                .font(.title2).foregroundStyle(ChirpTheme.accent)
-                .frame(width: 36).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("端到端加密范围").font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Text(verbatim: "Chirp V6 · MLS")
-                        .font(.caption.weight(.medium)).foregroundStyle(ChirpTheme.secondary)
-                }
-                Text("语音、文字和附件内容").font(.footnote).foregroundStyle(ChirpTheme.secondary)
-                Text("语音通过组内认证。发言提示不能单独证明说话人的身份。").font(.footnote).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, 20).padding(.vertical, 15)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChirpTheme.roomDetailCanvas, in: Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("room-encryption-coverage")
-    }
-    #endif
 }
 
 private struct RotationTimeline: View {
@@ -165,9 +147,15 @@ private struct RotationTimeline: View {
                     }
                 }
                 .accessibilityHidden(true)
+            #if os(macOS)
+            VStack(alignment: .leading, spacing: 8, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, last ? 0 : 14)
+            #else
             VStack(alignment: .leading, spacing: 14, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, last ? 0 : 22)
+            #endif
         }
         .background(alignment: .topLeading) {
             if !last {
@@ -224,11 +212,25 @@ private struct RotationTimeline: View {
         // A change of verification phase can precede the next sample. Keep
         // both rows in place without claiming any stale ready/accepted counts.
         VStack(alignment: .leading, spacing: 10) {
+            #if os(macOS)
+            HStack(spacing: 8) {
+                ZStack(alignment: .leading) {
+                    if let detail = info.progress { MessageText(detail).hidden() }
+                    MessageText(progress ?? "正在同步换钥进度")
+                }
+                .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                MessageText("共 \(String(info.targetCount)) 台设备")
+                    .font(.callout.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                    .fixedSize()
+            }
+            #else
             ZStack(alignment: .leading) {
                 if let detail = info.progress { MessageText(detail).hidden() }
                 MessageText(progress ?? "正在同步换钥进度")
             }
             .font(.subheadline.weight(.semibold))
+            #endif
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 report("就绪报告", count: progress == nil ? nil : info.ready)
                 report("密钥确认", count: progress == nil ? nil : info.accepted)
@@ -299,6 +301,9 @@ private struct RotationTimeline: View {
 
 #if os(macOS)
 struct MacRotationPopover: View {
+    static let width: CGFloat = 392
+    static let maxHeight: CGFloat = 410
+
     let call: CallController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var height: CGFloat?
@@ -311,8 +316,13 @@ struct MacRotationPopover: View {
                 }
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 384, height: min(height ?? 340, 540))
+        .frame(width: Self.width, height: min(height ?? 340, Self.maxHeight))
         .background(ChirpTheme.surface)
+        .overlay {
+            RoundedRectangle(cornerRadius: 18)
+                .strokeBorder(ChirpTheme.separator)
+                .allowsHitTesting(false)
+        }
     }
 }
 #else

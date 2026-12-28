@@ -20,7 +20,7 @@ enum MacMenuAction: Int {
         switch self {
         case .open: "打开主窗口"
         case .call: "返回通话"
-        case .progress: "返回入房进度"
+        case .progress: "查看入房进度"
         case .settings: "设置"
         case .about: "关于 Chirp"
         case .quit: "退出 Chirp"
@@ -31,7 +31,7 @@ enum MacMenuAction: Int {
         switch self {
         case .open: "macwindow"
         case .call: "phone.fill"
-        case .progress: "arrow.uturn.backward"
+        case .progress: "hourglass"
         case .settings: "gearshape"
         case .about: "info.circle"
         case .quit: "power"
@@ -108,9 +108,9 @@ enum MacMenuAction: Int {
             entry.target = self
             entry.tag = action.rawValue
         }
-        add(.open)
         let primary = MacMenuAction.primary(in: app)
         if primary != .open { add(primary) }
+        add(.open)
         menu.addItem(.separator())
         add(.settings, key: ",")
         add(.about)

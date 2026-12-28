@@ -20,6 +20,9 @@ struct ProfileEditView: View {
     @State private var showFiles = false
     #if os(macOS)
     @State private var showingAvatarOptions = false
+    @FocusState private var avatarFocused: Bool
+    @FocusState private var retryFocused: Bool
+    private var photoRejected: Bool { saveError?.code == ClientErrorCode.avatarInvalid.rawValue }
     #endif
     @State private var preparing: Task<Void, Never>?
     @State private var discard = false
@@ -34,43 +37,80 @@ struct ProfileEditView: View {
 
     var body: some View {
         NavigationStack {
+            #if os(macOS)
+            MacDetailSheet(title: "修改头像与昵称", symbol: "person.crop.circle") {
+                Section {
+                    picker
+                    avatarStatus
+                    if let selectionError {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
+                            if selectionError.code == ClientErrorCode.avatarInvalid.rawValue {
+                                Text("无法读取这张图片，请重新选择一张静态图片。")
+                            } else {
+                                FailureText(selectionError)
+                            }
+                        }
+                        .foregroundStyle(ChirpTheme.danger.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("支持小于 5 MB 的 JPEG、PNG 或 HEIC 图片。")
+                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                } header: {
+                    Label("房间名片预览", systemImage: "person.text.rectangle")
+                }
+                Section {
+                    nicknameField
+                } footer: {
+                    Text("这台服务器上的成员可以看到你的头像和昵称。")
+                }
+            } actions: {
+                if let error = saveError {
+                    saveFailure(error)
+                } else if saved {
+                    Label("保存成功", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(ChirpTheme.success.foreground)
+                        .onAppear { AccessibilityNotification.Announcement(LocalizedMessage("保存成功").localized(in: locale)).post() }
+                    Spacer()
+                }
+                closeButton.keyboardShortcut(.cancelAction)
+                if photoRejected {
+                    Button("重新选择头像…") { showingAvatarOptions = true }
+                        .macAction(.primary)
+                        .accessibilityIdentifier("choose-another-avatar")
+                } else {
+                    saveButton.macAction(.primary)
+                        .focused($retryFocused)
+                        .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .defaultFocus($avatarFocused, selectionError != nil || photoRejected)
+            .onChange(of: selectionError, initial: true) { _, error in
+                if error != nil { avatarFocused = true }
+            }
+            .onChange(of: saveError, initial: true) { _, error in
+                guard error != nil else { return }
+                if photoRejected { avatarFocused = true }
+                else { retryFocused = true }
+            }
+            #else
             ChirpForm {
-                #if os(macOS)
-                MacPageHeading(title: "修改头像与昵称", symbol: "person.crop.circle")
-                #endif
                 Section {
                     picker
                     avatarStatus
                     if let selectionError {
                         FailureText(selectionError).foregroundStyle(ChirpTheme.danger.foreground)
                     }
-                    #if os(macOS)
-                    Text("请选择小于 5 MB 的 JPEG、PNG 或 HEIC 图片。")
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    #endif
                 } header: {
-                    #if os(macOS)
-                    Label("房间名片预览", systemImage: "person.text.rectangle")
-                    #endif
                 } footer: {
-                    #if os(iOS)
                     Text("支持小于 5 MB 的 JPEG、PNG 和 HEIC。上传的是居中裁剪的方图，包含圆形预览外的四角。")
                         .foregroundStyle(ChirpTheme.secondary)
-                    #endif
                 }
                 Section {
                     nicknameField
-                    #if os(macOS)
-                    Text("这台服务器上的成员可以看到你的头像和昵称。")
-                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    #endif
                 } footer: {
-                    #if os(iOS)
                     Text("空间成员可以看到你的头像和昵称。")
                         .foregroundStyle(ChirpTheme.secondary)
-                    #endif
                 }
                 if saved {
                     Section {
@@ -80,7 +120,6 @@ struct ProfileEditView: View {
                     }
                 }
             }
-            #if os(iOS)
             .navigationTitle("编辑资料")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -91,22 +130,18 @@ struct ProfileEditView: View {
                     }
                 }
             }
-            #else
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                HStack {
-                    closeButton
-                    saveButton.chirpPrimaryAction()
-                }.macSheetFooter()
-            }
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 500, minHeight: 460, idealHeight: 560)
+        .frame(width: 528)
+        .fixedSize(horizontal: false, vertical: true)
+        .presentationSizing(.fitted)
         #else
         .presentationDetents([.height(536), .large])
         .presentationDragIndicator(.visible)
         #endif
         .interactiveDismissDisabled(changed || busy)
+        #if os(iOS)
         .alert("保存失败", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } }),
                presenting: saveError) { _ in
             Button("好", role: .cancel) {}
@@ -114,16 +149,28 @@ struct ProfileEditView: View {
             let partial = LocalizedMessage("昵称已保存，头像更改仍待保存。").localized(in: locale)
             Text(verbatim: (draft.nicknameSaved ? partial + "\n" : "") + error.localized(in: locale))
         }
+        #endif
+        #if os(macOS)
+        .sheet(isPresented: $discard) {
+            MacDecisionSheet(title: "放弃未保存的更改？", symbol: "person.crop.circle.badge.xmark",
+                             tone: ChirpTheme.warning, cancelTitle: "继续编辑") {
+                Text("未保存的昵称或头像更改会丢失。已保存的内容不受影响。").lineSpacing(3)
+            } action: {
+                Button("放弃更改", role: .destructive) {
+                    discard = false
+                    dismiss()
+                }
+                .macAction(.danger)
+            }
+        }
+        #else
         .chirpConfirmation("放弃未保存的更改？", isPresented: $discard) {
             Button("放弃更改", role: .destructive) { dismiss() }
             Button("继续编辑", role: .cancel) {}
         } message: {
-            #if os(iOS)
             Text("未保存的昵称或头像更改会丢失。已保存的内容不受影响。")
-            #else
-            Text("已经保存的更改会保留。")
-            #endif
         }
+        #endif
         .photosPicker(isPresented: $showPhotos, selection: $photo, matching: .images, preferredItemEncoding: .current)
         .onChange(of: photo) { _, item in
             guard let item else { return }
@@ -148,6 +195,8 @@ struct ProfileEditView: View {
             #if os(macOS)
             Button { showingAvatarOptions = true } label: { profilePreview }
                 .buttonStyle(.plain)
+                .focusable()
+                .focused($avatarFocused)
                 .help("更换头像")
             #else
             Menu { avatarActions } label: { profilePreview }
@@ -196,13 +245,17 @@ struct ProfileEditView: View {
 
     private var profilePreview: some View {
         #if os(macOS)
-        HStack(spacing: 18) { preview; previewLabel }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background { TidePanorama(placement: .roomCover) }
-            .background(ChirpTheme.sea)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        HStack(spacing: 16) {
+            preview
+            previewLabel.frame(maxWidth: 158, alignment: .leading)
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { TidePanorama(placement: .roomCover) }
+        .background(ChirpTheme.sea)
+        .clipShape(.rect(cornerRadius: 18, style: .continuous))
+        .contentShape(.rect(cornerRadius: 18, style: .continuous))
         #else
         VStack(spacing: 8) {
             preview
@@ -228,7 +281,7 @@ struct ProfileEditView: View {
     @ViewBuilder private var preview: some View {
         let account = app.device?.bundle.account
         #if os(macOS)
-        let side: CGFloat = 78
+        let side: CGFloat = 96
         #else
         let side: CGFloat = 96
         #endif
@@ -254,13 +307,19 @@ struct ProfileEditView: View {
                 .font(.system(.title2, design: .rounded, weight: .bold))
                 .lineLimit(2).privacySensitive()
                 .foregroundStyle(.white)
-            ChirpCoverBadge("更换头像", symbol: "photo")
-                .popover(isPresented: $showingAvatarOptions, arrowEdge: .bottom) {
+            Label("更换头像", systemImage: "photo")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color(red: 0.06, green: 0.22, blue: 0.34))
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(.white.opacity(0.96), in: .capsule)
+                .popover(isPresented: $showingAvatarOptions, arrowEdge: .trailing) {
                     VStack(spacing: 1) { avatarActions }
                         .environment(\.locale, locale)
                         .buttonStyle(MacAvatarOptionStyle())
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(5)
+                        .padding(6)
+                        .background(ChirpTheme.raised, in: .rect(cornerRadius: 14))
+                        .presentationBackground(ChirpTheme.raised)
                         .onExitCommand { showingAvatarOptions = false }
                 }
         }
@@ -272,13 +331,22 @@ struct ProfileEditView: View {
             ProgressView("正在处理图片…")
         } else if draft.avatar.changed {
             HStack {
-                #if os(iOS)
+                #if os(macOS)
+                if photoRejected {
+                    Label("头像图片无效，请换一张静态图片", systemImage: "photo.badge.exclamationmark")
+                        .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.danger.foreground)
+                } else if saveError != nil {
+                    Label("头像更改尚未保存", systemImage: "photo")
+                        .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.secondary)
+                } else {
+                    Label(draft.avatar.removing ? "保存后将使用昵称首字" : "已选新头像，保存后生效",
+                          systemImage: draft.avatar.removing ? "person.crop.circle" : "photo.badge.checkmark")
+                        .font(.callout.weight(.medium)).foregroundStyle(ChirpTheme.accent)
+                }
+                #else
                 Label(draft.avatar.removing ? "保存后将使用昵称首字" : "已选择新头像",
                       systemImage: "checkmark.circle.fill")
                     .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.success.foreground)
-                #else
-                if draft.avatar.removing { Text("保存后将使用昵称首字") }
-                else { Text("已选择新头像") }
                 #endif
                 Spacer()
                 Button("撤销") { stage(.unchanged) }
@@ -304,7 +372,13 @@ struct ProfileEditView: View {
     @ViewBuilder private var nicknameField: some View {
         ChirpFormField(label: "昵称", invalid: name == nil) {
             TextField("昵称", text: Binding(get: { draft.nickname ?? app.name }, set: {
+                #if os(macOS)
+                guard $0 != (draft.nickname ?? app.name) else { return }
+                #endif
                 draft.nickname = $0 == app.name ? nil : $0
+                #if os(macOS)
+                if !photoRejected { saveError = nil }
+                #endif
                 saved = false
             }))
             .autocorrectionDisabled()
@@ -312,14 +386,46 @@ struct ProfileEditView: View {
             .textInputAutocapitalization(.never)
             .submitLabel(.done)
             #endif
+            #if os(macOS)
+            .focusEffectDisabled()
+            #endif
             .privacySensitive()
             .accessibilityIdentifier("nickname-input")
         }
         .disabled(busy)
         if name == nil {
+            #if os(macOS)
+            Label((draft.nickname ?? app.name).isEmpty ? "请输入昵称" : "请输入 1 至 80 个字符的单行昵称。",
+                  systemImage: "exclamationmark.circle.fill")
+                .foregroundStyle(ChirpTheme.danger.foreground)
+            #else
             Text("请输入 1 至 80 个字符的单行昵称。").foregroundStyle(ChirpTheme.danger.foreground)
+            #endif
         }
     }
+
+    #if os(macOS)
+    private func saveFailure(_ error: ClientFailure) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(draft.nicknameSaved ? "头像未保存" : "保存失败", systemImage: "exclamationmark.circle.fill")
+                .font(.body.weight(.semibold)).foregroundStyle(ChirpTheme.danger.foreground)
+            if draft.nicknameSaved {
+                Text("昵称已保存，无需再次修改。")
+            }
+            if photoRejected {
+                Text("请更换图片或撤销头像更改。")
+            } else {
+                FailureText(error)
+            }
+        }
+        .font(.callout).lineSpacing(2)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("profile-save-failure")
+        .onAppear { AccessibilityNotification.Announcement(error.localized(in: locale)).post() }
+    }
+    #endif
 
     private var closeButton: some View {
         Button {
@@ -334,6 +440,9 @@ struct ProfileEditView: View {
     private var saveButton: some View {
         Button {
             guard canSave else { return }
+            #if os(macOS)
+            saveError = nil
+            #endif
             app.run {
                 saved = false
                 do {
@@ -346,7 +455,7 @@ struct ProfileEditView: View {
             }
         } label: {
             #if os(macOS)
-            Text(app.busy ? "正在保存…" : "保存")
+            Text(app.busy ? "正在保存…" : saveError == nil ? "保存" : "重试")
             #else
             if app.busy { ProgressView().accessibilityLabel("正在保存…") }
             else { Text("保存") }
@@ -358,6 +467,9 @@ struct ProfileEditView: View {
 
     private func stage(_ change: ProfileDraft.Avatar) {
         draft.avatar = change
+        #if os(macOS)
+        saveError = nil
+        #endif
         saved = false
         selectionError = nil
     }
