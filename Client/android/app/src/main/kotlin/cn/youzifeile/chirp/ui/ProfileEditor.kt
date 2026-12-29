@@ -40,6 +40,17 @@ internal suspend fun StateFlow<MainState>.awaitAvatarEditor(
     return matches(first { it.idle || !matches(it) })
 }
 
+// Only handle image selection errors here. Session and call failures still belong to the app shell.
+internal fun ClientFailure.avatarErrorTitle(): Int? = if (leftRoom != null) null else when (code) {
+    "AVATAR_INVALID" -> R.string.avatar_unrecognized
+    "AVATAR_FILE_TOO_LARGE" -> R.string.avatar_file_large
+    "AVATAR_DIMENSIONS" -> R.string.avatar_dimensions_large
+    "AVATAR_TOO_LARGE" -> R.string.avatar_result_large
+    "DOCUMENT_UNAVAILABLE" -> R.string.avatar_cannot_open
+    else -> null
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun EditProfile(activity: ComponentActivity, state: MainState, model: MainViewModel, back: () -> Unit) {
     val user = state.signed ?: return
@@ -47,6 +58,7 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
     val draft = state.profileDraft
     val name = draft.name ?: user.me.name
     val changed = draft.changes(user.me.name)
+    val retryAvatar = draft.nameSaved && draft.changesAvatar && state.idle
     var discard by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -83,32 +95,74 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
         }
     }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia(), receive)
-    SettingsPage(stringResource(R.string.edit_profile), ::close) {
-        SettingsCard(title = stringResource(R.string.avatar)) {
-            ProfilePreview(user.me, name, draft, state.images)
-            if (reading) LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
-            ChirpSoftButton({
-                try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-            }, Modifier.align(Alignment.CenterHorizontally), enabled = idle) {
-                Glyph(R.drawable.ic_image, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.pick_photo))
+    fun choosePhoto() {
+        try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
+    }
+    val failure = state.failure
+    val title = failure?.avatarErrorTitle()
+    if (title != null && state.idle) {
+        Decision(stringResource(title), stringResource(R.string.choose_again), model::clearFeedback, {
+            model.clearFeedback()
+            choosePhoto()
+        }, enabled = idle, icon = R.drawable.ic_image, dismissLabel = stringResource(R.string.close)) {
+            Text(when (failure.code) {
+                "DOCUMENT_UNAVAILABLE" -> stringResource(R.string.avatar_cannot_open_detail)
+                "AVATAR_INVALID" -> stringResource(R.string.avatar_choose_static)
+                "AVATAR_DIMENSIONS" -> stringResource(R.string.avatar_dimension_help)
+                "AVATAR_FILE_TOO_LARGE" -> stringResource(R.string.avatar_smaller_photo)
+                "AVATAR_TOO_LARGE" -> stringResource(R.string.avatar_simpler_photo)
+                else -> errorMessage(failure)
+            })
+            if (!draft.changesAvatar) {
+                Detail(stringResource(R.string.old_avatar_kept))
             }
-            Text(stringResource(R.string.avatar_detail), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (draft.changesAvatar) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Detail(stringResource(if (draft.removing) R.string.remove_photo_detail else R.string.new_avatar),
-                        Modifier.weight(1f))
-                    TextButton({ edit(draft.stage()) }, Modifier.heightIn(min = 48.dp), enabled = idle) { Text(stringResource(R.string.undo)) }
+        }
+    }
+    SettingsPage(stringResource(R.string.edit_profile), ::close) {
+        val typing = WindowInsets.isImeVisible
+        val existing = user.me.avatarRevision != null && !draft.removing
+        SettingsCard {
+            val choose: @Composable () -> Unit = {
+                ChirpSoftButton(::choosePhoto, enabled = idle, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Glyph(R.drawable.ic_image, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(if (existing || draft.replacement != null) R.string.change_avatar else R.string.pick_avatar))
                 }
             }
-            if (user.me.avatarRevision != null && !draft.removing) {
-                TextButton({ edit(draft.stage(remove = true)) }, Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp), enabled = idle,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+            ProfilePreview(user.me, name, draft, state.images, typing, choose)
+            if (reading) ActivityTrack()
+            if (!typing) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) {
+                choose()
+                if (existing) TextButton({ edit(draft.stage(remove = true)) }, Modifier.heightIn(min = 48.dp), enabled = idle,
+                    colors = ButtonDefaults.textButtonColors(contentColor = LocalChirpTones.current.rose.ink)) {
+                    Glyph(R.drawable.ic_delete, Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.remove_photo))
                 }
+            }
+            if (draft.changesAvatar) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Note(when {
+                        retryAvatar -> R.drawable.ic_notice
+                        draft.removing -> R.drawable.ic_account
+                        else -> R.drawable.ic_clock
+                    }, stringResource(when {
+                        retryAvatar -> R.string.avatar_pending
+                        draft.removing -> R.string.remove_photo_detail
+                        else -> R.string.new_avatar
+                    }),
+                        Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                        color = if (retryAvatar || draft.removing) LocalChirpTones.current.amber.ink else MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton({ edit(draft.stage()) }, Modifier.heightIn(min = 48.dp), enabled = idle) {
+                        Text(stringResource(R.string.undo_avatar))
+                    }
+                }
+            }
+            if (!typing && !draft.changesAvatar) {
+                Text(stringResource(R.string.avatar_detail), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         FieldsWithActions(14.dp) {
@@ -116,21 +170,39 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
                 NicknameField(name, enabled = idle, requireName = true) { value ->
                     edit(draft.copy(name = value.takeUnless { it == user.me.name }, nameSaved = false))
                 }
-                Detail(stringResource(R.string.name_hint))
+                if (validName(name.trim())) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!draft.nameSaved && name.trim() != user.me.name) {
+                            Note(R.drawable.ic_clock, stringResource(R.string.nickname_unsaved),
+                                color = MaterialTheme.colorScheme.primary)
+                            Detail(stringResource(R.string.name_hint))
+                        } else {
+                            Detail(stringResource(R.string.profile_edit_hint))
+                            if (typing && !changed) Detail(stringResource(R.string.profile_unchanged))
+                        }
+                    }
+                }
             }
-            if (draft.nameSaved && state.idle) Notice(stringResource(R.string.avatar_pending))
-            WideButton(stringResource(R.string.save), R.drawable.ic_check,
+            WideButton(stringResource(if (retryAvatar) R.string.retry_avatar else R.string.save),
+                if (retryAvatar) R.drawable.ic_refresh else R.drawable.ic_check,
                 enabled = idle && changed && validName(name.trim())) { model.saveProfile(session, draft) }
         }
     }
-    if (discard) Decision(stringResource(R.string.discard_profile), stringResource(R.string.discard_changes),
-        { discard = false }, { discard = false; exit() }, danger = true) {
-        Text(stringResource(R.string.profile_changes_lost))
-    }
+    if (discard) ChirpDialog(
+        onDismissRequest = { discard = false },
+        title = { Text(stringResource(R.string.discard_profile)) },
+        text = { Text(stringResource(R.string.profile_changes_lost), Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
+        icon = R.drawable.ic_edit,
+        dismissButton = { TextButton({ discard = false }) { Text(stringResource(R.string.keep_editing)) } },
+        confirmButton = { ChirpSoftButton({ discard = false; exit() }, danger = true) { Text(stringResource(R.string.discard_changes)) } },
+    )
 }
 
 @Composable
-private fun ProfilePreview(profile: Profile, name: String, draft: ProfileDraft, images: ProfileImages?) {
+private fun ProfilePreview(
+    profile: Profile, name: String, draft: ProfileDraft, images: ProfileImages?,
+    compact: Boolean, choose: @Composable () -> Unit,
+) {
     var bitmap by remember(profile.id, profile.avatarRevision) { mutableStateOf<Bitmap?>(null) }
     var status by remember(profile.id, profile.avatarRevision) { mutableIntStateOf(0) }
     LaunchedEffect(profile.id, profile.avatarRevision, images) {
@@ -144,29 +216,58 @@ private fun ProfilePreview(profile: Profile, name: String, draft: ProfileDraft, 
         }
     }
     val shown = if (draft.removing) null else draft.replacement?.preview ?: bitmap
-    val previewName = name.trim().takeIf(::validName) ?: profile.name
+    val valid = name.trim().takeIf(::validName)
+    val previewName = valid ?: profile.name
+    val displayName = if (valid == null) stringResource(R.string.saved_nickname, profile.name) else previewName
+    val portrait: @Composable () -> Unit = {
+        val size = if (compact) 50.dp else 110.dp
+        // Keep both the placeholder and the photo inside the circular preview.
+        val rim = if (!compact && LocalChirpPalette.current.dark)
+            MaterialTheme.colorScheme.onSurface.copy(alpha = .76f) else MaterialTheme.colorScheme.surfaceContainerLow
+        Box(Modifier.clip(CircleShape).background(rim).padding(if (compact) 1.dp else 3.dp)) {
+            if (shown == null) Avatar(profile.id, previewName, null, null, size, padded = false)
+            else {
+                val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
+                Image(shown.asImageBitmap(), stringResource(description),
+                    Modifier.size(size).clip(CircleShape).border(.75.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), CircleShape))
+            }
+        }
+    }
+    if (compact) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            portrait()
+            Text(displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            choose()
+        }
+        return
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.fillMaxWidth().height(148.dp).clip(MaterialTheme.shapes.medium), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(160.dp).clip(MaterialTheme.shapes.large), contentAlignment = Alignment.Center) {
             CoastalPanorama(
                 if (LocalChirpPalette.current.dark) CoastScene.Moon else CoastScene.Sail,
                 Modifier.matchParentSize(), CoastCrop.Portrait,
             )
-            val size = 104.dp
-            Box(Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerLow).padding(4.dp)) {
-                if (shown == null) Avatar(profile.id, previewName, null, null, size, padded = false)
-                else {
-                    val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
-                    Image(shown.asImageBitmap(), stringResource(description),
-                        Modifier.size(size).clip(CircleShape).border(.75.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), CircleShape))
-                }
-            }
+            portrait()
         }
-        Text(previewName, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+        Text(displayName, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (status != 0 && !draft.changesAvatar) {
-            Detail(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                error = status == R.string.avatar_invalid)
+        if (profile.avatarRevision != null && !draft.changesAvatar && (status != 0 || shown != null)) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 20.dp), contentAlignment = Alignment.Center) {
+                if (status != 0) Row(Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    when (status) {
+                        R.string.loading_avatar -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.5.dp,
+                            trackColor = MaterialTheme.colorScheme.primary.copy(alpha = .22f))
+                        R.string.avatar_invalid -> Glyph(R.drawable.ic_notice, Modifier.size(18.dp),
+                            tint = LocalChirpTones.current.rose.ink)
+                        else -> Glyph(R.drawable.ic_refresh, Modifier.size(18.dp), tint = LocalChirpTones.current.amber.ink)
+                    }
+                    Detail(stringResource(status))
+                } else Note(R.drawable.ic_check, stringResource(R.string.avatar_saved), color = LocalChirpTones.current.mint.ink)
+            }
         }
     }
 }

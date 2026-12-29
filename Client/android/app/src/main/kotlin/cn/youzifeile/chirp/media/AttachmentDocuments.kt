@@ -19,6 +19,17 @@ private fun Uri.requireDocument() {
     verify(scheme == ContentResolver.SCHEME_CONTENT && !authority.isNullOrBlank(), "ATTACHMENT_INVALID")
 }
 
+/** A label only. Never open a queued document, use its path as a title, or reuse this for sending. */
+internal suspend fun ContentResolver.queuedAttachmentName(uri: Uri): String? = documentIO { access ->
+    uri.requireDocument()
+    val column = OpenableColumns.DISPLAY_NAME
+    query(uri, arrayOf(column), null, null, null, access.signal)?.use { cursor ->
+        val index = cursor.getColumnIndex(column)
+        if (index < 0 || !cursor.moveToFirst() || cursor.isNull(index)) null
+        else cursor.getString(index)?.takeIf(::validAttachmentName)?.let { visibleAttachmentName(it, "").ifEmpty { null } }
+    }
+}
+
 internal suspend fun ContentResolver.reviewAttachments(uris: List<Uri>): List<SelectedDocument> = documentIO { access ->
     verify(uris.size in 1..16 && uris.distinct().size == uris.size, "ATTACHMENT_LIMIT")
     uris.map { review(it, access.signal) }
@@ -50,11 +61,14 @@ private fun ContentResolver.review(uri: Uri, signal: CancellationSignal): Select
 }
 
 /** Unknown-length SAF streams are counted once, then reopened. Plaintext never goes to a temporary file. */
-internal fun ContentResolver.attachment(document: SelectedDocument) = AttachmentSource { id, audience, place, lease ->
-    val job = currentCoroutineContext()
-    documentIO { access ->
-        verify(review(document.uri, access.signal) == document, "ATTACHMENT_CHANGED")
-        sealDocument(access, document, id, audience, place, lease, job::ensureActive)
+internal fun ContentResolver.attachment(document: SelectedDocument) = object : AttachmentSource {
+    override val displayName get() = document.name
+    override suspend fun seal(id: String, audience: RoomAudience, place: Admission, lease: AttachmentLease): AttachmentInfo {
+        val job = currentCoroutineContext()
+        return documentIO { access ->
+            verify(review(document.uri, access.signal) == document, "ATTACHMENT_CHANGED")
+            sealDocument(access, document, id, audience, place, lease, job::ensureActive)
+        }
     }
 }
 

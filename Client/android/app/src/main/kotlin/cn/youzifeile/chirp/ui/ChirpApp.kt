@@ -6,6 +6,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -18,7 +22,12 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.graphicsLayer
@@ -219,53 +228,63 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                             val hasOverlay = strip != null || showCall || navigation
                             val density = LocalDensity.current
                             var overlayHeightPx by remember { mutableIntStateOf(0) }
+                            var noticeHeightPx by remember { mutableIntStateOf(0) }
+                            val noticeRoom = if (signed == null && page == activePage && host.currentSnackbarData != null) {
+                                with(density) { noticeHeightPx.toDp() }
+                            } else 0.dp
                             val overlay = BottomOverlay(
                                 height = if (hasOverlay) with(density) { overlayHeightPx.toDp() } else 0.dp,
                                 hasNavigation = navigation,
                             )
+                            // The room already consumes the IME and system insets. A minimized device
+                            // check is a separate row above them, never on top of the composer or call deck.
+                            val roomStrip = if (activePage.isRoom && strip != null) overlay.height else 0.dp
                             Box(Modifier.weight(1f).fillMaxHeight()) {
-                                CompositionLocalProvider(LocalBottomOverlay provides overlay) {
-                                    when (activePage) {
-                                        Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else {
-                                            TabContent(
-                                                targetState = section,
-                                                modifier = Modifier.fillMaxSize(),
-                                                label = "Home tab",
-                                            ) { activeTab ->
-                                                when (activeTab) {
-                                                    Home.Rooms -> Rooms(state, call, model, roomSelection, { manage(AdminPage.Rooms) }) { navigate(Page.Call) }
-                                                    Home.Friends -> Friends(state, model, inCall = call.room != null) { selected = Home.Rooms }
-                                                    Home.Account -> Account(activity, state, model, ::navigate, inCall = call.room != null,
-                                                        closingAudio = if (releasing) call.status() else null)
-                                                    Home.Admin -> AdministrationScreen(state, model, administration, ::manage)
+                                Box(Modifier.fillMaxSize().padding(bottom = noticeRoom + roomStrip)) {
+                                    CompositionLocalProvider(LocalBottomOverlay provides overlay) {
+                                        when (activePage) {
+                                            Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else {
+                                                TabContent(
+                                                    targetState = section,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    label = "Home tab",
+                                                ) { activeTab ->
+                                                    when (activeTab) {
+                                                        Home.Rooms -> Rooms(state, call, model, roomSelection, { manage(AdminPage.Rooms) }) { navigate(Page.Call) }
+                                                        Home.Friends -> Friends(state, model, inCall = call.room != null) { selected = Home.Rooms }
+                                                        Home.Account -> Account(activity, state, model, ::navigate, inCall = call.room != null,
+                                                            closingAudio = if (releasing) call.status() else null)
+                                                        Home.Admin -> AdministrationScreen(state, model, administration, ::manage)
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Page.Register, Page.Recover, Page.Pair -> key(state.site?.key) {
-                                            if (activePage == Page.Pair) NewDevice(state, model, ::back)
-                                            else Setup(activity, activePage == Page.Register, state, model, back = ::back)
-                                        }
-                                        Page.LocalSettings -> LocalPreferences(activity, state, model, ::navigate, ::back)
-                                        Page.Profile -> EditProfile(activity, state, model, ::back)
-                                        Page.Devices -> Devices(activity, state, model, ::back)
-                                        Page.Logs -> LogSettings(activity, back = ::back)
-                                        Page.Storage -> StorageSettings(model, ::back)
-                                        Page.Licenses -> LicensesScreen(::back)
-                                        Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
-                                        Page.Call, Page.Chat -> if (signed != null) key(call.entryID) {
-                                            RoomScreen(activity, state, call, model, page == Page.Chat, ::navigate, ::back,
-                                                comparing = comparison != null && !minimized,
-                                                snackbars = host)
+                                            Page.Register, Page.Recover, Page.Pair -> key(state.site?.key) {
+                                                if (activePage == Page.Pair) NewDevice(state, model, ::back)
+                                                else Setup(activity, activePage == Page.Register, state, model, back = ::back)
+                                            }
+                                            Page.LocalSettings -> LocalPreferences(activity, state, model, ::navigate, ::back)
+                                            Page.Profile -> EditProfile(activity, state, model, ::back)
+                                            Page.Devices -> Devices(activity, state, model, ::back)
+                                            Page.Logs -> LogSettings(activity, back = ::back)
+                                            Page.Storage -> StorageSettings(model, ::back)
+                                            Page.Licenses -> LicensesScreen(::back)
+                                            Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
+                                            Page.Call, Page.Chat -> if (signed != null) key(call.entryID) {
+                                                RoomScreen(activity, state, call, model, page == Page.Chat, ::navigate, ::back,
+                                                    comparing = comparison != null && !minimized,
+                                                    snackbars = host)
+                                            }
                                         }
                                     }
                                 }
-                                // True floating overlay: only the capsules themselves occupy area; everything
-                                // around their rounded corners and margins reveals the live scrolling content underneath.
+                                // Keep the list scrollable under the dock. Fade the text just above
+                                // the topmost control, including a return-to-call or verification bar.
                                 Column(
                                     Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .then(if (showCall || strip != null || !navigation) Modifier.imePadding() else Modifier),
+                                        .then(if (showCall || strip != null || !navigation) Modifier.imePadding() else Modifier)
+                                        .then(if (activePage.isRoom && strip != null) Modifier.navigationBarsPadding() else Modifier),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     if (activePage == page && !activePage.isRoom) {
@@ -274,14 +293,25 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                                             modifier = if (hasOverlay) Modifier.padding(bottom = 4.dp)
                                                 else Modifier.navigationBarsPadding().padding(bottom = 8.dp),
                                         ) { data ->
-                                            Snackbar(data, shape = RoundedCornerShape(16.dp))
+                                            Snackbar(data, modifier = Modifier.onSizeChanged { noticeHeightPx = it.height },
+                                                shape = RoundedCornerShape(16.dp))
                                         }
                                     }
                                     if (hasOverlay) {
+                                        val paper = MaterialTheme.colorScheme.surface
                                         Column(
                                             Modifier
                                                 .fillMaxWidth()
-                                                .onSizeChanged { overlayHeightPx = it.height },
+                                                .onSizeChanged { overlayHeightPx = it.height }
+                                                .drawBehind {
+                                                    if (!activePage.isRoom) {
+                                                        val fade = 12.dp.toPx()
+                                                        drawRect(Brush.verticalGradient(0f to paper.copy(alpha = 0f),
+                                                            1f to paper, startY = -fade, endY = 0f),
+                                                            topLeft = Offset(0f, -fade), size = Size(size.width, fade))
+                                                        drawRect(paper)
+                                                    }
+                                                },
                                         ) {
                                             if (strip != null) {
                                                 VerificationStrip(strip, bottom = !showCall && !navigation && !activePage.isRoom,
@@ -300,19 +330,23 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                     }
                 }
                 val showsRefresh = page == Page.Devices || page == Page.Home && signed != null && section == Home.Admin
-                if (state.busy == Operation.Loading && !state.checkingOnWake && !showsRefresh)
+                val refreshingOutsideDirectory = state.busy == Operation.RefreshingRooms &&
+                    (page != Page.Home || section != Home.Rooms || selectedRoom != null)
+                if (!state.checkingOnWake && (refreshingOutsideDirectory || state.busy == Operation.Loading && !showsRefresh))
                     LinearProgressIndicator(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth())
                 state.reviewTarget?.takeIf { state.idle }?.let { target ->
                     val site = checkNotNull(state.site)
                     val application = checkNotNull(target.application)
-                    val title = if (state.failure?.code == "STAGED_NOT_SELECTED") R.string.application_saved else R.string.pending_registration
+                    val localOnly = state.failure?.code == "STAGED_NOT_SELECTED"
+                    val title = if (localOnly) R.string.application_saved else R.string.pending_registration
                     Decision(stringResource(title), stringResource(R.string.show_registration),
                         model::clearFeedback, {
                             model.reviewApplication(site, target)
                             navigate(Page.Home)
                         }, enabled = !state.blocking, icon = R.drawable.ic_account) {
+                        if (localOnly) StatusPill(stringResource(R.string.application_unsent), ChirpTone.Amber, icon = R.drawable.ic_clock)
                         Note(R.drawable.ic_link, site.authority)
-                        Text(errorMessage(checkNotNull(state.failure)))
+                        Text(if (localOnly) stringResource(R.string.unsent_steps) else errorMessage(checkNotNull(state.failure)))
                         application.name?.let { name -> SensitiveSelection { Text(name, style = MaterialTheme.typography.titleMedium) } }
                         CopyValue(stringResource(R.string.account_id), target.account)
                         CopyValue(stringResource(R.string.request_id), application.id)
@@ -328,8 +362,9 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                 // Only one surface should ask the user to deal with the route.
                 val retryInPicker = page.isRoom && signed != null && call.room != null &&
                     call.entryID != null && call.chatVisible && call.phase != CallPhase.Leaving
-                val inlineError = page == Page.Home && section == Home.Rooms &&
-                    state.entryDenialFor(roomSelection.value, call) != null
+                val inlineError = (page == Page.Home && section == Home.Rooms &&
+                    state.entryDenialFor(roomSelection.value, call) != null) ||
+                    (page == Page.Profile && state.failure?.avatarErrorTitle() != null)
                 val failure = if (inlineError) null else state.failure ?:
                     call.failure?.takeUnless { retryInPicker && it.code == "AUDIO_ROUTE_UNAVAILABLE" }
                 if (state.deletionNotice != null && state.idle) {
@@ -340,26 +375,58 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                     if (saved != null) {
                         LoginConfirmDialog(saved.site, saved.slot, state, model, dismiss)
                     } else if (failure.code == "MICROPHONE_PERMISSION") {
-                        MicrophoneSettingsDialog(failure, dismiss)
-                    } else ReadOnlyDialog(stringResource(R.string.attention), dismiss, icon = R.drawable.ic_notice) {
-                        val clockIssue = failure.code == "CLOCK_OFFSET" || failure.code == "CLOCK_UNAVAILABLE"
-                        if (clockIssue && !state.clock.ready) {
-                            ClockNotice(state.clock, model::retryClock)
-                        } else {
-                            SelectionContainer {
-                                Text(if (clockIssue) stringResource(R.string.clock_recovered) else errorMessage(failure),
-                                    Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                            }
+                        MicrophoneSettingsDialog(dismiss)
+                    } else if (failure.code == "CLOCK_OFFSET" || failure.code == "CLOCK_UNAVAILABLE") {
+                        ClockFeedback(state.clock, model::retryClock, dismiss)
+                    } else if (failure.code == "AUDIO_ROUTE_UNAVAILABLE" && state.failure == null &&
+                        page == Page.Home && signed != null && !state.blocking && call.chatVisible &&
+                        call.room != null && call.canChangeOutput) {
+                        // Keep the route error until the room picker opens. Never guess a replacement device.
+                        Decision(stringResource(R.string.audio_route_failed), stringResource(R.string.audio_choose_again),
+                            dismiss, { navigate(Page.Call) }, icon = R.drawable.ic_waveform, compactHeader = true,
+                            dismissLabel = stringResource(R.string.close)) {
+                            Text(stringResource(R.string.audio_retry_help))
+                        }
+                    } else if (failure.code in setOf("ADMIN_UNKNOWN", "RESTORED_CHANGE_UNKNOWN") &&
+                        signed?.admin == true && page == Page.Home && !state.blocking) {
+                        val inAdmin = section == Home.Admin
+                        Decision(stringResource(R.string.admin_result_pending),
+                            stringResource(if (inAdmin) R.string.admin_refresh_data else R.string.review_in_admin),
+                            dismiss, {
+                                dismiss()
+                                if (inAdmin) model.loadAdmin() else manage(administration)
+                            }, icon = R.drawable.ic_refresh, compactHeader = true,
+                            dismissLabel = stringResource(R.string.close)) {
+                            Text(errorMessage(failure))
+                        }
+                    } else ReadOnlyDialog(stringResource(when (failure.code) {
+                        "ROOM_RELEASE_UNKNOWN" -> R.string.release_not_confirmed
+                        "LEAVE_FAILED" -> R.string.switch_stopped
+                        "RESERVATION_RELEASE_UNKNOWN" -> R.string.reservation_not_confirmed
+                        CAPTURE_SILENCED -> R.string.mic_paused_title
+                        "CLIENT_ADMIN_BAN_DENIED" -> R.string.admin_ban_failed
+                        "RESTORED_CHANGE_UNKNOWN", "ADMIN_UNKNOWN" -> R.string.admin_result_pending
+                        "AUDIO_ROUTE_UNAVAILABLE" -> R.string.audio_route_failed
+                        else -> R.string.attention
+                    }), dismiss, icon = if (failure.code == CAPTURE_SILENCED) R.drawable.ic_mic_off else R.drawable.ic_notice,
+                        compactHeader = true,
+                        dismissLabel = stringResource(if (failure.code == CAPTURE_SILENCED) R.string.ok else R.string.close)) {
+                        SelectionContainer {
+                            Text(errorMessage(failure), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
                     }
                 }
             }
 
             val restoring = state.busy == Operation.Recovering || state.busy == Operation.OpeningSavedSite
-            state.busy?.takeUnless { state.checkingOnWake || restoring || it == Operation.Loading }?.let { action ->
+            state.busy?.takeUnless {
+                state.checkingOnWake || restoring || it == Operation.Loading || it == Operation.RefreshingRooms
+            }?.let { action ->
                 if (action == Operation.Confirming && state.comparison != null) LinearProgressIndicator(Modifier.align(Alignment.TopCenter)
                     .statusBarsPadding().fillMaxWidth())
-                else key(state.ticket) { Progress(action, state.cancellingJoin) { model.cancelOperation(state.ticket) } }
+                else key(state.ticket) {
+                    Progress(action, state.cancellingJoin, state.ticket) { model.cancelOperation(state.ticket) }
+                }
             }
             if (state.checkingOnWake || restoring)
                 ResumeScreen(activity, state.busy == null || restoring, { model.signInManually(state.ticket) },
@@ -369,8 +436,11 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
 }
 
 @Composable
-private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit) {
-    val label = stringResource(if (cancelling) R.string.cancelling_join else when (action) {
+private fun Progress(action: Operation, cancelling: Boolean, ticket: OperationTicket, cancel: () -> Unit) {
+    val switching = action == Operation.CheckingRoom || action == Operation.Switching
+    val label = stringResource(if (cancelling) {
+        if (switching) R.string.cancelling_switch else R.string.cancelling_join
+    } else when (action) {
         Operation.Loading -> R.string.loading
         Operation.Connecting, Operation.OpeningSavedSite -> R.string.connecting_site
         Operation.Unlocking -> R.string.unlocking
@@ -378,6 +448,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
         Operation.Backup -> R.string.preparing_backup
         Operation.Reading -> R.string.checking_file
         Operation.Saving -> R.string.saving
+        Operation.SavingProfile -> R.string.saving_profile
         Operation.Submitting -> R.string.submitting
         Operation.Checking -> R.string.checking_original
         Operation.RefreshingRooms -> R.string.refreshing_rooms
@@ -386,7 +457,11 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
         Operation.Switching -> R.string.switching_rooms
         Operation.SigningOut -> R.string.signing_out
         Operation.DeletingAccount -> R.string.deleting_account
-        Operation.Preparing -> R.string.preparing
+        Operation.PreparingPairing -> R.string.preparing
+        Operation.CollectingDevice -> R.string.collecting_device
+        Operation.PreparingAdmin -> R.string.preparing_admin
+        Operation.ApplyingAdmin -> R.string.applying_admin
+        Operation.PreparingVerification -> R.string.preparing_verification
         Operation.Confirming -> R.string.confirming
         Operation.Clearing -> R.string.clearing
         Operation.ClearingFiles -> R.string.cache_clearing
@@ -395,9 +470,25 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
     ChirpDialog(
         onDismissRequest = { if (cancellable && !action.joining) cancel() },
         title = { Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) },
-        text = { LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape)) },
-        confirmButton = { if (cancellable) TextButton(cancel) { Text(stringResource(R.string.cancel)) } },
-        icon = when (action) {
+        text = {
+            if (action.joining && ticket.roomName != null) {
+                val room = if (ticket.defaultTitle) stringResource(R.string.default_room) else ticket.roomName
+                Text(room, Modifier.fillMaxWidth().padding(bottom = 12.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            ActivityTrack()
+        },
+        confirmButton = {
+            if (cancellable) TextButton(cancel) {
+                Text(stringResource(when {
+                    switching -> R.string.cancel_switch
+                    action == Operation.Joining -> R.string.cancel_request
+                    else -> R.string.cancel
+                }))
+            }
+        },
+        icon = if (cancelling) R.drawable.ic_stop else when (action) {
             Operation.Connecting, Operation.OpeningSavedSite -> R.drawable.ic_link
             Operation.Unlocking, Operation.Recovering, Operation.Confirming -> R.drawable.ic_lock
             Operation.Backup, Operation.Reading -> R.drawable.ic_key
@@ -408,21 +499,45 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
             Operation.Clearing -> R.drawable.ic_account
             Operation.DeletingAccount -> R.drawable.ic_delete
             Operation.Joining, Operation.CheckingRoom, Operation.Switching -> R.drawable.ic_waveform
-            Operation.Loading, Operation.Preparing, Operation.Saving -> R.drawable.ic_tune
+            Operation.Loading, Operation.Saving -> R.drawable.ic_clock
+            Operation.SavingProfile -> R.drawable.ic_account
+            Operation.PreparingPairing, Operation.CollectingDevice -> R.drawable.ic_qr
+            Operation.PreparingVerification -> R.drawable.ic_group_outlined
+            Operation.PreparingAdmin, Operation.ApplyingAdmin -> R.drawable.ic_shield
         },
     )
+}
+
+/** Keep a visible segment even on the first frame and with animations disabled. */
+@Composable
+internal fun ActivityTrack() {
+    val progress = rememberInfiniteTransition(label = "activity").animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1100), repeatMode = RepeatMode.Reverse),
+        label = "travel",
+    )
+    val blue = MaterialTheme.colorScheme.primary
+    Spacer(Modifier.fillMaxWidth().height(6.dp).progressSemantics().drawBehind {
+        val radius = CornerRadius(size.height / 2f)
+        drawRoundRect(blue.copy(alpha = .18f), cornerRadius = radius)
+        val length = size.width * .32f
+        drawRoundRect(blue, Offset((size.width - length) * progress.value, 0f), Size(length, size.height), radius)
+    })
 }
 
 @Composable
 private fun HomeIcon(
     item: Home, selected: Boolean, renewal: Boolean,
-    modifier: Modifier = Modifier.size(24.dp), tint: ColorProducer? = null,
+    modifier: Modifier = Modifier, tint: ColorProducer? = null,
 ) {
     BadgedBox(badge = {
-        if (item == Home.Admin && renewal) Badge()
+        if (item == Home.Admin && renewal) {
+            Badge(Modifier.offset(x = 7.dp, y = (-3).dp)
+                .border(1.dp, MaterialTheme.colorScheme.surfaceContainerLow, CircleShape).size(9.dp))
+        }
     }) {
         val icon = if (selected) item.filled else item.outline
-        if (tint == null) Glyph(icon, modifier)
+        if (tint == null) Glyph(icon, modifier.size(24.dp))
         else Icon(painterResource(icon), tint = tint, contentDescription = null, modifier = modifier)
     }
 }
@@ -446,7 +561,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
     }
     if (!rail) {
         val selectedIndex = items.indexOf(section).coerceAtLeast(0)
-        val dockInset = if (items.size >= 4) 14.dp else 20.dp
+        val dockInset = if (items.size >= 4) 16.dp else 22.dp
         val activeFill = if (chirpPalette.dark) {
             scheme.primary.copy(alpha = .18f)
         } else {
@@ -474,7 +589,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .chirpShadow(CircleShape, elevation = 12.dp),
+                    .chirpShadow(CircleShape, elevation = 7.dp),
                 shape = CircleShape,
                 color = scheme.surfaceContainerLow,
                 border = capsuleBorder,
@@ -506,7 +621,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                                 .selectable(
                                     selected = isSelected,
                                     interactionSource = null,
-                                    indication = null,
+                                    indication = ripple(),
                                     role = Role.Tab,
                                     onClick = { select(item) },
                                 )
@@ -515,7 +630,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                         ) {
-                            HomeIcon(item, isSelected, renewal, Modifier.size(22.dp).graphicsLayer {
+                            HomeIcon(item, isSelected, renewal, Modifier.size(23.dp).graphicsLayer {
                                 scaleX = iconScale
                                 scaleY = iconScale
                             }, tint = { tint })
@@ -580,6 +695,15 @@ internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: B
     val border = if (highlight) tones.amber.border else tones.mint.border
     val pillShape = CircleShape
     val actionLabel = stringResource(if (call.chatVisible) R.string.back_to_room else call.returnLabel)
+    val actionColor = if (navigationEnabled) fg else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
+    val status = when {
+        call.held && call.resumingAudio -> stringResource(R.string.resuming_audio)
+        call.held -> stringResource(R.string.return_to_resume)
+        call.live -> call.microphoneStatus()
+        call.switchingKeys && !call.wantsMic -> call.status() + " · " + stringResource(R.string.short_mic_off)
+        else -> call.status()
+    }
+    val subtitle = if (highlight && call.live) stringResource(R.string.return_unchecked, status) else status
     Box(
         Modifier
             .fillMaxWidth()
@@ -599,29 +723,38 @@ internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: B
             shape = pillShape,
             color = bg,
             contentColor = fg,
-            border = if (palette.highContrast) BorderStroke(1.dp, border) else null,
+            border = BorderStroke(if (palette.highContrast) 1.dp else .6.dp, border),
         ) {
             Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                Modifier.padding(horizontal = 15.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(Modifier.size(9.dp).clip(CircleShape).background(fg))
-                Glyph(R.drawable.ic_waveform, Modifier.size(18.dp), tint = fg)
-                Text(
-                    room.title(),
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(Modifier.size(34.dp).background(fg.copy(alpha = .10f), CircleShape), contentAlignment = Alignment.Center) {
+                    if (call.live && call.micRequested && !call.micOn && !call.systemMuted)
+                        CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp, color = fg,
+                            trackColor = fg.copy(alpha = .22f))
+                    else Glyph(when {
+                        call.held -> R.drawable.ic_speaker_off
+                        !call.live && call.chatVisible && !call.wantsMic -> R.drawable.ic_mic_off
+                        !call.live -> R.drawable.ic_waveform
+                        call.micOn && !call.systemMuted -> R.drawable.ic_mic
+                        else -> R.drawable.ic_mic_off
+                    }, Modifier.size(20.dp), tint = fg)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(room.title(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (subtitle != actionLabel) Text(subtitle, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
                 Text(
                     actionLabel,
+                    color = actionColor,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                 )
-                Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = fg)
+                Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = actionColor)
             }
         }
     }

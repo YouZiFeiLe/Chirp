@@ -7,6 +7,7 @@ import android.media.AudioDeviceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
@@ -54,6 +55,7 @@ class VisualReviewTest {
     private lateinit var activity: ComponentActivity
     private lateinit var art: CoastalArtStore
     private val labelIndex by lazy { VisualLabelIndex(activity) }
+    private val measureLines = InstrumentationRegistry.getArguments().getString("visualLines") == "true"
     private val ready = MainState(busy = null, clock = ClockReading(ClockStatus.Ready))
     private val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
     private val connected = ready.copy(site = site, connected = true)
@@ -174,7 +176,27 @@ class VisualReviewTest {
     private fun tap(id: Int) = tap(label(id))
     private fun tap(text: String) = compose.onAllNodes(hasText(text) and hasClickAction()).onFirst().performClick()
     private fun icon(id: Int) = compose.onAllNodesWithContentDescription(label(id)).onFirst().performClick()
-    private fun scroll(id: Int) = compose.onAllNodesWithText(label(id)).onFirst().performScrollTo()
+    // Scroll far enough to tap the entire row. The list deliberately extends behind the floating tabs.
+    private fun scroll(id: Int): SemanticsNodeInteraction {
+        val action = compose.onAllNodesWithText(label(id)).onFirst().performScrollTo()
+        val node = action.fetchSemanticsNode()
+        val viewport = generateSequence(node.parent) { it.parent }.firstOrNull {
+            SemanticsProperties.VerticalScrollAxisRange in it.config && SemanticsActions.ScrollBy in it.config
+        } ?: return action
+        val overlay = (isSelectable() and hasText(label(R.string.friends_tab))) or
+            (hasText(label(R.string.back_to_room)) and hasClickAction()) or
+            (hasText(label(R.string.entry_joining)) and hasClickAction() and !isSelectable())
+        val top = compose.onAllNodes(overlay).fetchSemanticsNodes()
+            .filter { it.root == node.root && it.boundsInRoot.height > 0f }
+            .minOfOrNull { it.boundsInRoot.top } ?: return action
+        if (viewport.boundsInRoot.bottom <= top) return action
+        val distance = node.boundsInRoot.bottom + with(compose.density) { 14.dp.toPx() } - top
+        if (distance > 0f) {
+            compose.runOnIdle { viewport.config[SemanticsActions.ScrollBy].action?.invoke(0f, distance) }
+            compose.waitForIdle()
+        }
+        return action
+    }
 
     // performScrollTo can stop with the label visible but the button at the edge of
     // the viewport. Leave some space around the action for the scrolled detail shot.
@@ -194,8 +216,8 @@ class VisualReviewTest {
         return action
     }
 
-    private fun assertPinnedDeadline() {
-        val prefix = activity.getString(R.string.expires_in, "")
+    private fun assertPinnedDeadline(label: Int) {
+        val prefix = activity.getString(label, "")
         compose.onNode(hasText(prefix, substring = true) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
     }
 
@@ -226,7 +248,7 @@ class VisualReviewTest {
     private fun back() = compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
 
     private fun capture(name: String) {
-        if (name in setOf("30-pair-qr", "332-pair-clock")) {
+        if (name == "30-pair-qr") {
             compose.waitUntil(5000) { compose.onAllNodesWithText(label(R.string.save_qr)).fetchSemanticsNodes().isNotEmpty() }
         }
         compose.waitForIdle()
@@ -248,6 +270,11 @@ class VisualReviewTest {
             automation.rootInActiveWindow?.packageName == activity.packageName
         }
         compose.waitForIdle()
+        saveWindow(name)
+    }
+
+    private fun saveWindow(name: String) {
+        val automation = instrument.uiAutomation
         val window = checkNotNull(automation.rootInActiveWindow)
         check(window.packageName == activity.packageName) { "Unexpected foreground in $name" }
         val bitmap = checkNotNull(automation.takeScreenshot())
@@ -264,6 +291,14 @@ class VisualReviewTest {
                     .firstOrNull { it.hasWindowFocus() }?.rootWindowInsets
             }
             labelIndex.write(dir, name, window, insets, width, height)
+            if (measureLines) {
+                val texts = compose.onAllNodes(
+                    SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult),
+                    useUnmergedTree = true,
+                ).fetchSemanticsNodes(atLeastOneRootRequired = false)
+                val measurements = compose.runOnUiThread { labelIndex.measureText(texts) }
+                File(File(dir, "layout").apply { mkdirs() }, "$name.tsv").writeText(measurements)
+            }
         }
     }
 
@@ -274,7 +309,8 @@ class VisualReviewTest {
         home("649-change-site", ready.copy(lastLogin = recent, site = site, choosingSite = true,
             sites = listOf(site, site.copy(origin = "https://studio.example.org"))))
         home("650-last-identity", saved.copy(lastLogin = recent))
-        icon(R.string.identity_details)
+        icon(R.string.login_identity_details)
+        compose.onNodeWithText(label(R.string.login_identity_details)).assertIsDisplayed()
         capture("651-identity")
         tap(R.string.close)
 
@@ -337,12 +373,17 @@ class VisualReviewTest {
         tap(site.authority)
         capture("07-site")
         home("08-account", saved)
+        scroll(R.string.account_actions).performClick()
+        scroll(R.string.recover)
+        capture("673-other-login-options")
+        scroll(R.string.account_actions).performClick()
         compose.onAllNodes(hasText(label(R.string.unlock_sign_in)) and hasClickAction()).onFirst().performScrollTo().performClick()
         capture("09-sign-in")
         home("10-interrupted", saved.copy(interrupted = true))
         show("11-resume") { ResumeContent(true, true, false) {} }
         home("12-busy", ready.copy(busy = Operation.Connecting))
         home("13-error", ready.copy(failure = ClientFailure("CLOCK_UNAVAILABLE"), clock = ClockReading(ClockStatus.Unavailable, canRetry = true)))
+        compose.onNode(hasText(label(R.string.clock_retry)) and hasAnyAncestor(isDialog())).assertIsEnabled()
     }
 
     @Test fun enrollment() {
@@ -368,7 +409,7 @@ class VisualReviewTest {
         compose.onNode(hasText(label(R.string.verify_saved_files)) and hasClickAction()).assertIsEnabled()
         compose.onNodeWithText(label(R.string.submit_review)).assertDoesNotExist()
         tap(R.string.choose_saved_files_manually)
-        tap(R.string.choose_file)
+        tap(R.string.choose_recovery_file)
         compose.runOnIdle { check(picks == 1 && recheck.matches(exported)) }
         setup("17-confirm", exported.copy(checked = true))
         compose.runOnIdle { check(!recheck.matches(exported)) }
@@ -380,10 +421,15 @@ class VisualReviewTest {
         setup("19-recover", null, false)
         val old = slot.copy(device = devices[1].id, fingerprint = devices[1].fingerprint)
         setup("20-replace", draft.copy(request = application.copy(name = null), checked = true, replacing = old), false)
-        tap(R.string.submit_review)
+        compose.onNodeWithText(label(R.string.replace_review_hint)).assertIsDisplayed()
+        tap(R.string.confirm_replacement)
         capture("21-compare-replacement")
         home("22-pending", pending)
         compose.onNodeWithText(label(R.string.check_status)).assertIsDisplayed()
+        tap(R.string.application_details)
+        compose.onNodeWithText(application.id.groupedID()).assertExists()
+        capture("672-application-details")
+        tap(R.string.close)
         home("23-approved", pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "approved"))))
         compose.onNodeWithText(label(R.string.activate)).assertIsDisplayed()
         home("24-rejected", pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "rejected"))))
@@ -406,7 +452,8 @@ class VisualReviewTest {
         tap(R.string.numbers_match)
         capture("36-matched")
         scroll(R.string.details).performClick()
-        compose.onAllNodesWithText(other.fingerprint.groupedID()).onLast().performScrollTo()
+        val reference = compose.onAllNodesWithText(other.fingerprint.groupedID()).onLast().performScrollTo().fetchSemanticsNode()
+        check(reference.boundsInWindow.height >= reference.size.height - 1)
         capture("37-peer-id")
         home("38-issue-device", active.copy(comparison = compare.copy(kind = ComparisonKind.Authorize, peer = null)))
         tap(R.string.minimize_verification)
@@ -435,6 +482,30 @@ class VisualReviewTest {
         home("50-active-call", active, call.copy(micRequested = true, micOn = true))
     }
 
+    @Test fun roomDirectorySearch() {
+        compose.runOnIdle { scene = { ChirpApp(activity, active, CallState(), it) } }
+        icon(R.string.search_rooms)
+        compose.onNode(hasSetTextAction()).performTextInput(studio.name.take(2))
+        compose.onNodeWithText(lobbyRoom.name).assertDoesNotExist()
+        compose.onNodeWithText(studio.name).assertIsDisplayed()
+        capture("665-found-room")
+        compose.onNode(hasSetTextAction()).performTextReplacement(lobbyRoom.members.first().name)
+        compose.onNodeWithText(lobbyRoom.name).assertIsDisplayed()
+        compose.onNodeWithText(studio.name).assertDoesNotExist()
+        capture("675-room-member-search")
+        compose.onNode(hasSetTextAction()).performTextReplacement("合奏")
+        compose.onNodeWithText(studio.description).assertIsDisplayed()
+        capture("676-room-description-search")
+        compose.onNode(hasSetTextAction()).performTextReplacement("404")
+        compose.onNodeWithText(label(R.string.no_rooms_found)).assertIsDisplayed()
+        capture("666-no-matching-room")
+        tap(R.string.clear_search)
+        compose.onNodeWithText(lobbyRoom.name).assertIsDisplayed()
+        tap(R.string.close_search)
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+        compose.onNodeWithText(studio.name).assertIsDisplayed()
+    }
+
     private fun friends(state: MainState = active) {
         compose.runOnIdle { scene = { ChirpApp(activity, state, CallState(), it) } }
         tap(R.string.friends_tab)
@@ -447,8 +518,11 @@ class VisualReviewTest {
         capture("53-friend-details")
         tap(R.string.edit_note)
         capture("54-rename")
-        friends()
-        tap("阿青")
+        val note = compose.onNode(hasText(label(R.string.private_label)) and hasSetTextAction())
+        note.performTextInput(" · 吉他手")
+        note.assertTextContains("阿青 · 吉他手")
+        tap(R.string.cancel)
+        compose.onNodeWithText(label(R.string.private_label)).assertDoesNotExist()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label(R.string.remove_trust)))
         tap(R.string.remove_trust)
         capture("55-remove")
@@ -463,10 +537,32 @@ class VisualReviewTest {
         val usage = TrustUsage(user.friends.version, TRUST_LIMIT, listOf(SeenDevice(guest.account, guest.id, guest.fingerprint)),
             reclaimable = 184)
         show("59-manage-seen") {
-            ManageSeen(active, usage, it::previewForget, it::forgetSeen) {}
+            ManageSeen(active, usage, { version, selection, display ->
+                display(ForgetPreview(version, selection, usage.reclaimable, setOf(guest.account)))
+            }, { error("This fixture never removes device records") }) {}
         }
+        compose.onNode(isToggleable()).performClick()
+        capture("677-cleanup-selected")
+        tap(label(R.string.review_seen, 1))
+        compose.onNodeWithText(label(R.string.confirm_forget, 1)).assertIsEnabled()
+        capture("678-cleanup-confirm")
+        tap(R.string.reselect_devices)
+        val second = SeenDevice(guest.account, "bd".repeat(32), "ce".repeat(48))
+        show("681-cleanup-multiple") {
+            ManageSeen(active, usage.copy(devices = usage.devices + second), { version, selection, display ->
+                display(ForgetPreview(version, selection, 328, setOf(guest.account)))
+            }, { error("This fixture never removes device records") }) {}
+        }
+        compose.onAllNodes(isToggleable())[0].performClick()
+        compose.onAllNodes(isToggleable())[1].performClick()
+        tap(label(R.string.review_seen, 2))
+        val fingerprint = compose.onNodeWithText(second.fingerprint.groupedID()).performScrollTo().assertIsDisplayed()
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(2)
+        val visible = fingerprint.fetchSemanticsNode()
+        check(visible.boundsInWindow.height >= visible.size.height - 1) { "Cleanup fingerprint is clipped" }
+        capture("679-cleanup-references")
         friends(active.copy(signed = user.copy(allowed = user.allowed - other.id)))
-        compose.onNodeWithText(label(R.string.inactive_friend_devices, 1, 1)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.all_device_access_lost, 1)).assertIsDisplayed()
         capture("60-unavailable-friend")
         friends(active.copy(signed = user.copy(friends = FriendList(), profiles = mapOf(me.account to user.me))))
         capture("61-no-friends")
@@ -476,7 +572,8 @@ class VisualReviewTest {
         home("62-account-home", admin)
         tap(R.string.my_tab)
         capture("63-me")
-        scroll(R.string.storage_cache)
+        frameAction(R.string.settings_support)
+        compose.onNodeWithText(label(R.string.dynamic_color)).assertIsDisplayed()
         capture("63-general")
         scroll(R.string.open_source_licenses)
         capture("63-support")
@@ -522,11 +619,18 @@ class VisualReviewTest {
         tap(R.string.backup_safe)
         compose.onNodeWithText(label(R.string.unlock_erase)).assertIsEnabled()
         capture("467-clear-acknowledged")
+        val unlockedPosition = compose.onNodeWithText(label(R.string.unlock_erase)).fetchSemanticsNode().boundsInWindow
+        compose.onNodeWithText(label(R.string.erase_only_here)).assertIsDisplayed()
         compose.runOnIdle { checking = true }
         compose.onNodeWithText(label(R.string.unlock_erase)).assertIsNotEnabled()
         compose.onNodeWithText(label(R.string.backup_safe)).assertIsNotEnabled()
+        compose.onNode(hasText(label(R.string.checking_local_data)) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        check(compose.onNodeWithText(label(R.string.unlock_erase)).fetchSemanticsNode().boundsInWindow == unlockedPosition) {
+            "The clear action moved when the local data check started"
+        }
         capture("620-clear-locked")
         compose.runOnIdle { checking = false }
+        compose.onNode(hasText(label(R.string.checking_local_data)) and hasAnyAncestor(isDialog())).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.unlock_erase)).assertIsEnabled()
         tap(R.string.cancel)
     }
@@ -547,7 +651,15 @@ class VisualReviewTest {
         scroll(R.string.remove_pairing_reminder).performClick()
         capture("76-acknowledge")
         show("77-storage") { StorageSettings(it) {} }
+        compose.onNodeWithText(label(R.string.cache_empty)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.cache_clear)).assertDoesNotExist()
+        compose.runOnIdle {
+            scene = { StorageSettingsForm(0L, 1_048_576L to 1, false, true, { error("Unexpected clear") }, {}) }
+        }
         tap(R.string.cache_clear)
+        compose.onNodeWithText(label(R.string.cache_release_unused,
+            formatFileSize(1_048_576L, activity.resources.configuration.locales[0])),
+            substring = true).assertIsDisplayed()
         capture("78-clear-cache")
         compose.runOnIdle { scene = { LogSettings(activity) {} } }
         compose.onNodeWithText(label(R.string.log_recording)).assertIsDisplayed()
@@ -560,35 +672,67 @@ class VisualReviewTest {
         val options = AudioState(activation = true, inputs = listOf(AudioDevice(1, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_MIC)),
             outputs = listOf(AudioDevice(2, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_EARPIECE),
                 AudioDevice(3, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)))
-        show("81-presets") { AudioSettingsForm(options, CallState(), {}) }
+        compose.runOnIdle { scene = { AudioSettingsForm(options, CallState(), {}) } }
+        frameAction(R.string.preset_echo).assertIsDisplayed()
+        capture("81-presets")
         scroll(R.string.preset_webrtc).performClick()
         capture("82-selection")
+        compose.onNodeWithText(label(R.string.apply_preset)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.preset_pending)).assertIsDisplayed()
+        tap(R.string.cancel)
         scroll(R.string.audio_input).performClick()
         scroll(R.string.audio_output).performClick()
-        scroll(R.string.microphone_test_start)
+        frameAction(R.string.microphone_test_start).assertIsEnabled()
         capture("83-outputs")
         val measuring = options.copy(applied = true, test = MicrophoneTestPhase.Measuring, progress = .7f,
             reading = CaptureReading(-30f, open = true, processing = true, preset = AudioPreset.RNNoise))
         show("84-active-preset") { AudioSettingsForm(options.copy(preset = AudioPreset.WebRTC, applied = true), CallState(), {}) }
         show("85-microphone") { AudioSettingsForm(measuring, CallState(), {}) }
         compose.onNodeWithText(label(R.string.microphone_test_listen)).assertIsDisplayed()
-        frameAction(R.string.audio_wait_capture)
+        frameAction(R.string.test_no_transmission)
         capture("86-threshold")
         compose.runOnIdle { scene = { AudioSettingsForm(options.copy(changingPreset = true), call, {}) } }
-        scroll(R.string.preset_changing)
+        scroll(R.string.preset_switching)
+        compose.onNodeWithText(label(R.string.preset_changing)).assertDoesNotExist()
         capture("87-applying")
         compose.runOnIdle { scene = { AudioSettingsForm(options.copy(error = "AUDIO_PRESET_FAILED"), call, {}) } }
-        scroll(R.string.audio_presets)
+        val failed = label(R.string.audio_kept, label(R.string.preset_rnnoise_short))
+        compose.onNodeWithText(failed).performScrollTo().assertIsDisplayed()
         capture("88-failed")
         compose.runOnIdle { scene = { AudioSettingsForm(options.copy(unconfirmed = true), call.copy(held = true), {}) } }
-        scroll(R.string.retry_preset)
+        tap(R.string.adjust_noise)
+        compose.onNodeWithText(label(R.string.retry_preset)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_resume_call)).assertIsDisplayed()
         capture("89-unconfirmed")
-        frameAction(R.string.audio_resume_call)
+        scroll(R.string.audio_input)
         capture("90-resume-audio")
     }
 
-    private fun manage(tab: AdminPage, state: MainState = admin) {
-        compose.runOnIdle { scene = { ChirpApp(activity, state, CallState(), it) } }
+    @Test fun retryFailedNoiseSelection() {
+        var settings by mutableStateOf(AudioState(applied = true))
+        var attempts = 0
+        compose.runOnIdle {
+            scene = {
+                AudioSettingsForm(settings, call.copy(micOn = true, micRequested = true), {}, change = { preset, _, _ ->
+                    check(preset == AudioPreset.WebRTC)
+                    settings = if (++attempts == 1) settings.copy(error = "AUDIO_PRESET_FAILED")
+                    else settings.copy(preset = preset, error = null)
+                })
+            }
+        }
+        scroll(R.string.preset_webrtc).performClick()
+        tap(R.string.apply_preset)
+        compose.onNodeWithText(label(R.string.audio_retry_target, label(R.string.preset_webrtc),
+            label(R.string.preset_rnnoise_short))).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.retry_preset)).assertIsEnabled()
+        capture("684-noise-retry")
+        tap(R.string.retry_preset)
+        compose.runOnIdle { check(attempts == 2 && settings.preset == AudioPreset.WebRTC) }
+        compose.onNodeWithText(label(R.string.retry_preset)).assertDoesNotExist()
+    }
+
+    private fun manage(tab: AdminPage, state: MainState = admin, updated: State<MainState>? = null) {
+        compose.runOnIdle { scene = { ChirpApp(activity, updated?.value ?: state, CallState(), it) } }
         // Resetting a search scene dismisses the IME asynchronously. On phones the
         // navigation bar returns only after the window reports the new insets.
         val adminTab = hasText(label(R.string.admin_tab)) and hasClickAction()
@@ -599,9 +743,29 @@ class VisualReviewTest {
         if (tab != AdminPage.Requests) tap(tab.label)
     }
 
+    // A confirmation belongs above the tab where it was requested. Keep the same activity
+    // and change only the in-memory ticket, without submitting anything to a server.
+    private fun adminDialog(name: String, state: MainState) {
+        val action = checkNotNull(state.intent).action
+        val tab = when (action) {
+            is AdminAction.Member -> AdminPage.Members
+            is AdminAction.Window -> AdminPage.Site
+            is AdminAction.Room, is AdminAction.Kick -> AdminPage.Rooms
+            is AdminAction.Decision, is AdminAction.Registration -> AdminPage.Requests
+        }
+        val before = state.copy(intent = null)
+        val current = mutableStateOf(before)
+        manage(tab, before, current)
+        compose.runOnIdle { current.value = state }
+        capture(name)
+    }
+
     @Test fun management() {
         manage(AdminPage.Requests)
         capture("91-requests")
+        compose.onNodeWithText(application.id.groupedID()).assertDoesNotExist()
+        tap(adminData.requests.first().name)
+        compose.onNodeWithText(application.id.groupedID()).assertExists()
         val approve = frameAction(R.string.approve).fetchSemanticsNode()
         val nav = compose.onNode(hasText(label(R.string.admin_tab)) and hasClickAction()).fetchSemanticsNode()
         check(approve.boundsInWindow.bottom <= nav.boundsInWindow.top)
@@ -625,6 +789,187 @@ class VisualReviewTest {
         capture("99-refresh")
     }
 
+    @Test fun deletionOutcomesAndSessionCleanup() {
+        var current by mutableStateOf(active)
+        compose.runOnIdle { scene = { ChirpApp(activity, current, CallState(), it) } }
+        tap(R.string.my_tab)
+        compose.runOnIdle { current = current.copy(busy = Operation.DeletingAccount) }
+        capture("689-deleting-account")
+        val stopped = ready.copy(site = site, sites = listOf(site), choosingSite = true)
+        home("690-account-deleted", stopped.copy(deletionNotice = AccountDeletionNotice.Deleted))
+        home("691-deleted-local-data", stopped.copy(deletionNotice = AccountDeletionNotice.LocalCleanupIncomplete))
+        home("692-deletion-unknown", stopped.copy(accounts = saved.accounts, deletionNotice = AccountDeletionNotice.Uncertain))
+        compose.onNodeWithText(label(R.string.delete_account_uncertain)).assertIsDisplayed()
+    }
+
+    @Test fun interruptedPairingAndPickup() {
+        val pickup = PairingPickupSummary(me.account, me.id, null)
+        val state = connected.copy(pickup = pickup, attempt = PairingAttempt(pickup.account, pickup.device))
+        home("693-pickup-signin", state)
+        compose.onNodeWithText(label(R.string.resume_pairing_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.check_pairing)).assertDoesNotExist()
+        compose.onNodeWithText(me.id.groupedID()).assertDoesNotExist()
+        tap(R.string.pickup_reference)
+        compose.onNodeWithText(me.id.groupedID()).assertIsDisplayed()
+        compose.onNodeWithText(me.account.groupedID()).assertIsDisplayed()
+        capture("724-pickup-reference")
+        tap(R.string.pickup_reference)
+        compose.onNodeWithText(me.id.groupedID()).assertDoesNotExist()
+        show("694-pickup-device") { NewDevice(state, it) {} }
+        scroll(R.string.collect_certificate).assertIsEnabled()
+        scroll(R.string.discard_pickup).performClick()
+        capture("695-pickup-discard")
+        tap(R.string.cancel)
+        compose.onNodeWithText(label(R.string.discard_pickup_title)).assertDoesNotExist()
+        home("696-pickup-collecting", state.copy(busy = Operation.CollectingDevice))
+    }
+
+    @Test fun registrationAndRecoveryResults() {
+        fun result(name: String, registering: Boolean, outcome: String, checked: Boolean = true) {
+            val request = if (registering) slot else slot.copy(application = application.copy(name = null))
+            val response = receipt.copy(kind = if (registering) "register" else "recover", state = outcome)
+            val reading = if (outcome == "approved") ClockReading(ClockStatus.Unavailable, canRetry = true) else pending.clock
+            val key = checkNotNull(ReceiptKey.forSlot(site, request))
+            val snapshot = pending.copy(
+                accounts = listOf(AccountChoice(request.account, null, request)),
+                receipts = mapOf(key to response),
+                receiptNotice = ReceiptNotice(site, response, request, checked),
+                clock = reading,
+            )
+            // Approval normally leads straight to login. An unavailable clock keeps the receipt visible instead.
+            check(snapshot.approvedSignInTarget == null)
+            home(name, snapshot)
+            compose.onNodeWithText(response.fingerprint.groupedID()).assertDoesNotExist()
+            if (outcome == "approved") {
+                compose.onAllNodesWithText(label(R.string.clock_retry)).assertCountEquals(1)
+                compose.onNodeWithText(label(R.string.clock_retry)).assertIsDisplayed().assertIsEnabled()
+            }
+        }
+        result("697-registration-checked", true, "pending")
+        tap(R.string.check_request_reference)
+        compose.onNodeWithText(receipt.id.groupedID()).assertIsDisplayed()
+        capture("725-registration-reference")
+        tap(R.string.check_request_reference)
+        result("698-registration-denied", true, "rejected")
+        result("699-registration-clock", true, "approved")
+        result("700-recovery-submitted", false, "pending", checked = false)
+        tap(R.string.check_request_reference)
+        compose.onNodeWithText(receipt.fingerprint.groupedID()).assertIsDisplayed()
+        capture("726-recovery-reference")
+        tap(R.string.check_request_reference)
+        result("701-recovery-denied", false, "rejected")
+        result("702-recovery-clock", false, "approved")
+    }
+
+    @Test fun applicationRemovalAlternatives() {
+        val recovery = slot.copy(application = application.copy(name = null))
+        val paired = slot.copy(application = null)
+        fun review(name: String, identity: IdentitySlot, status: DiscardStatus, outcome: String? = null) {
+            val record = if (outcome == null) emptyMap() else mapOf(
+                checkNotNull(ReceiptKey.forSlot(site, identity)) to
+                    receipt.copy(kind = if (identity == slot) "register" else "recover", state = outcome)
+            )
+            home(name, pending.copy(accounts = listOf(AccountChoice(me.account, null, identity)), receipts = record,
+                discardReview = DiscardReview(site, identity, status)))
+        }
+        review("703-registration-remove", slot, DiscardStatus.Rejected, "rejected")
+        review("704-registration-missing", slot, DiscardStatus.Missing)
+        review("705-recovery-discard", recovery, DiscardStatus.NonRegistration, "pending")
+        tap(R.string.check_request_reference)
+        compose.onNodeWithText(recovery.fingerprint.groupedID()).assertIsDisplayed()
+        capture("727-remove-request-reference")
+        tap(R.string.check_request_reference)
+        review("706-recovery-remove", recovery, DiscardStatus.NonRegistration, "rejected")
+        review("707-paired-discard", paired, DiscardStatus.NonRegistration)
+        tap(R.string.check_paired_identity)
+        compose.onNodeWithText(paired.device.groupedID()).assertIsDisplayed()
+        capture("728-remove-pair-reference")
+    }
+
+    @Test fun permissionClockAndBusyFeedback() {
+        home("708-correct-clock", saved.copy(failure = ClientFailure("CLOCK_OFFSET"),
+            clock = ClockReading(ClockStatus.OutOfSync, 300000L, true)))
+        compose.onAllNodesWithText(label(R.string.clock_retry)).assertCountEquals(1)
+        home("709-checking-clock", saved.copy(failure = ClientFailure("CLOCK_UNAVAILABLE"),
+            clock = ClockReading(ClockStatus.Checking)))
+        home("710-refreshing-rooms", active.copy(busy = Operation.RefreshingRooms))
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.refreshing_short)).assertIsDisplayed().assertIsNotEnabled()
+        icon(R.string.search_rooms)
+        compose.onNode(hasSetTextAction()).performTextInput(studio.name)
+        compose.onNodeWithText(lobbyRoom.name).assertDoesNotExist()
+        tap(R.string.close_search)
+        compose.onNodeWithText(lobbyRoom.name).assertIsDisplayed()
+        home("711-cancelling-switch", active.copy(busy = Operation.CheckingRoom,
+            cancellingJoin = true, ticket = OperationTicket(studio)), call)
+        home("712-saving-changes", active.copy(busy = Operation.Saving))
+        val reviewing = mutableStateOf(admin)
+        compose.runOnIdle { scene = { ChirpApp(activity, reviewing.value, CallState(), it) } }
+        tap(R.string.admin_tab)
+        compose.runOnIdle { reviewing.value = admin.copy(busy = Operation.PreparingAdmin) }
+        capture("713-checking-admin")
+        home("714-preparing-invite", inRoom.copy(busy = Operation.PreparingVerification), call)
+        val confirming = Comparison("ef".repeat(32), ComparisonKind.Request, deadline(),
+            step = ComparisonStep.Confirming, code = "0682-0059-0712", peer = other)
+        home("715-confirming", connected.copy(busy = Operation.Confirming, comparison = confirming))
+    }
+
+    @Test fun roomSafetyOutcomesAndExit() {
+        val sample = call.copy(verificationTargets = emptyList(), files = FilePanel(), chat = ChatState())
+        var live by mutableStateOf(sample.copy(security = RoomSecurity.Unsafe))
+        show("716-room-unsafe") { RoomScreen(activity, inRoom, live, it, false, {}, {}) }
+        val details = label(R.string.security_details)
+        compose.onNode((hasText(details) or hasContentDescription(details)) and hasClickAction()).performClick()
+        compose.onNode(hasText(label(R.string.leave_action)) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        capture("717-unsafe-details")
+        compose.runOnIdle { live = sample.copy(security = RoomSecurity.Pending) }
+        capture("718-checking-safety")
+        compose.runOnIdle { live = sample.copy(security = RoomSecurity.Pending.copy(rosterChanged = true)) }
+        capture("719-safety-changed")
+        compose.runOnIdle { live = sample.copy(members = sample.members.filter { it.author.own },
+            security = RoomSecurity(SecurityLevel.Solo, memberCount = 1)) }
+        capture("720-safety-solo")
+    }
+
+    @Test fun audienceReviewChangesBeforeSending() {
+        val initial = call.copy(files = FilePanel(), chat = call.chat.copy(draft = "下一首听什么？"))
+        var live by mutableStateOf(initial)
+        compose.runOnIdle { scene = { RoomScreen(activity, inRoom, live, it, true, {}, {}) } }
+        icon(R.string.send)
+        val send = compose.onNode(hasText(label(R.string.send)) and hasAnyAncestor(isDialog()))
+        send.assertIsEnabled()
+        compose.runOnIdle { live = initial.copy(chat = initial.chat.copy(draft = "再来一首？")) }
+        send.assertIsNotEnabled()
+        capture("721-draft-changed")
+        compose.runOnIdle { live = initial.copy(members = initial.members.filter { it.author.own },
+            verificationTargets = emptyList(), security = RoomSecurity(SecurityLevel.Solo, memberCount = 1),
+            audience = checkNotNull(initial.audience).copy(roster = "ac".repeat(48))) }
+        // A new audience invalidates the entire review, including its send button.
+        compose.onNode(isDialog()).assertDoesNotExist()
+        capture("722-recipients-left")
+        compose.onNodeWithText(label(R.string.draft_solo)).assertIsDisplayed()
+        icon(R.string.send)
+        compose.onNodeWithText(label(R.string.chat_solo_visibility)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.review_scope_notice)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.send_to_self)).assertIsDisplayed().assertIsEnabled()
+        capture("729-send-alone")
+        tap(R.string.cancel)
+    }
+
+    @Test fun transferWithActiveDownload() {
+        val file = checkNotNull(call.files.upload).info.copy(sender = incomingScope.author.entry)
+        val rows = listOf(
+            TransferState(file.copy(id = "ae".repeat(16), name = "吉他谱.pdf"), incomingScope,
+                TransferPhase.Downloading, 48, remote = FileState.completed),
+            TransferState(file.copy(id = "ad".repeat(16), name = "演出海报.png"), incomingScope,
+                TransferPhase.Paused, 72, remote = FileState.completed))
+        val value = call.copy(files = FilePanel(rows.reversed().associateBy { it.info.id }), chat = ChatState())
+        show("723-downloading") { TransferList(value, it.calls, {}, {}, {}) { _, _ -> } }
+        compose.onNodeWithText(label(R.string.pause_download)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("48%").assertIsDisplayed()
+        compose.onNodeWithText("72%").assertIsDisplayed()
+    }
+
     @Test fun managementConfirmations() {
         val row = adminData.requests.first()
         val actions = listOf(AdminAction.Decision(row, true), AdminAction.Decision(row, false),
@@ -635,7 +980,7 @@ class VisualReviewTest {
             } + AdminAction.Kick(lobbyRoom.id, lobbyRoom.members.first().entry, lobbyRoom.members.first())
         for ((index, action) in actions.withIndex()) {
             val intent = Administration.Intent(action, byteArrayOf(), "ce".repeat(32), deadline())
-            home("${100 + index}-admin-${action.path.substringAfterLast('/')}", admin.copy(intent = intent))
+            adminDialog("${100 + index}-admin-${action.path.substringAfterLast('/')}", admin.copy(intent = intent))
         }
     }
 
@@ -681,11 +1026,14 @@ class VisualReviewTest {
         room("129-delayed", connected.copy(audioStartDelayed = true))
         room("130-rekey", connected.copy(keys = KeySchedule(rotation.copy(
             candidate = "ef".repeat(32), kind = RoundKind.rotate, ready = 2), ScheduleMode.Confirmed)))
+        compose.onNodeWithText(label(R.string.encryption_updating), substring = true).assertIsDisplayed()
         icon(R.string.key_details)
         compose.onNodeWithText(label(R.string.keys_report_count, 2, 3)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.keys_report_count, 0, 3)).assertIsDisplayed()
         capture("131-progress")
         room("132-recovery", connected.copy(phase = CallPhase.Securing, recoveringVoice = true))
+        compose.onNodeWithText(label(R.string.reconnecting_voice_help)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_pending_short)).assertDoesNotExist()
         room("133-system-muted", connected.copy(systemMuted = true))
         icon(R.string.leave_action)
         capture("134-leave")
@@ -694,7 +1042,7 @@ class VisualReviewTest {
     @Test fun admissionQueue() {
         check(awaiting.members.map { it.person.platform } == listOf("android", "windows", "android"))
         room("135-waiting", awaiting, state = active)
-        compose.onNodeWithText(label(R.string.someone_joining)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.someone_joining, 1)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.manage_waiting)).assertDoesNotExist()
         room("137-chat-waiting", awaiting, chat = true, state = admin)
         // On compact windows the chat occupies the entire member pane.
@@ -719,6 +1067,8 @@ class VisualReviewTest {
         compose.onNode(isDialog()).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
         room("144-uploading", chat = true)
+        compose.onAllNodesWithText(checkNotNull(call.files.upload).info.displayName).assertCountEquals(1)
+        compose.onNodeWithText(label(R.string.stop_upload)).assertIsDisplayed()
         icon(R.string.transfers)
         capture("145-transfer")
         tap(R.string.stop_upload)
@@ -746,7 +1096,10 @@ class VisualReviewTest {
         room("151-files", mixed, true)
         icon(R.string.transfers)
         capture("152-retry")
-        tap(activity.getString(R.string.receipt_summary, 1, 2, 1, 0))
+        val delivery = activity.getString(R.string.receipt_summary, 1, 2, 1, 0)
+        compose.onNodeWithText(delivery).performScrollTo().performClick()
+        frameAction(R.string.receipt_limit).assertIsDisplayed()
+        compose.onNodeWithText(delivery).assertIsDisplayed()
         capture("154-receipt")
         compose.onAllNodes(hasScrollToIndexAction()).onLast().performScrollToIndex(rows.lastIndex)
         capture("153-saved")
@@ -779,6 +1132,7 @@ class VisualReviewTest {
     @Test fun returningAndRegistration() {
         home("168-previous-site", ready.copy(site = site, sites = listOf(site), choosingSite = true))
         home("172-account-chooser", saved.copy(selected = null))
+        scroll(R.string.account_actions).performClick()
         scroll(R.string.recover)
         capture("174-alternate-login")
         val approved = pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "approved")),
@@ -790,11 +1144,13 @@ class VisualReviewTest {
         capture("176-activate-confirm")
         val correction = slot.copy(application = application.copy(correcting = true))
         home("177-correct-request", pending.copy(receipts = emptyMap(), accounts = listOf(AccountChoice(me.account, null, correction))))
-        focusField(R.string.nickname)
-        input(R.string.nickname, "海风")
+        focusField(R.string.corrected_name)
+        input(R.string.corrected_name, "海风")
         aboveKeyboard(R.string.confirm_nickname)
+        aboveKeyboard(R.string.discard_application)
+        compose.onNodeWithText(label(R.string.account_actions)).assertDoesNotExist()
         capture("178-nickname")
-        compose.onNodeWithText(label(R.string.nickname)).performImeAction()
+        compose.onNodeWithText(label(R.string.corrected_name)).performImeAction()
         scroll(R.string.confirm_nickname).performClick()
         compose.onNodeWithText(label(R.string.submit_correction)).assertIsDisplayed()
         capture("179-new-name")
@@ -824,14 +1180,23 @@ class VisualReviewTest {
         val choices = listOf(AccountChoice(me.account, saved.choice?.active, child))
         val paired = saved.copy(attempt = attempt, accounts = choices)
         home("190-login-paired", paired)
+        compose.onAllNodesWithText(label(R.string.pair_login)).assertCountEquals(1)
+        tap(R.string.paired_identity_details)
+        compose.onNodeWithText(child.fingerprint.groupedID()).assertExists()
+        capture("680-paired-references")
+        tap(R.string.paired_identity_details)
         scroll(R.string.pair_login).performClick()
         capture("191-pair-will-replace")
+        tap(R.string.check_paired_identity)
+        compose.onNodeWithText(child.device.groupedID()).assertExists()
+        compose.onNodeWithText(child.fingerprint.groupedID()).performScrollTo()
+        capture("671-pair-identity-details")
         val code = Comparison("bd".repeat(32), ComparisonKind.Request, deadline(), step = ComparisonStep.Compare,
             code = "0682-0059-0712", peer = me, replacing = child)
         home("192-replace-pending", paired.copy(attempt = null, comparison = code))
         scroll(R.string.numbers_match).performClick()
         scroll(R.string.replace_staged).performClick()
-        assertPinnedDeadline()
+        assertPinnedDeadline(R.string.expires_in)
         capture("193-agree-replace")
         home("194-pair-expired", connected.copy(comparison = code.copy(deadline = 0, replacing = null)))
     }
@@ -852,7 +1217,6 @@ class VisualReviewTest {
         }
         tap(R.string.my_tab)
         tap(R.string.edit_profile)
-        val messages = activity.resources.getStringArray(R.array.client_error_messages)
         val nickname = compose.onNode(hasSetTextAction())
         for ((shot, code) in listOf(
             "601-avatar-unsupported" to "AVATAR_INVALID",
@@ -862,14 +1226,22 @@ class VisualReviewTest {
             "605-avatar-unreadable" to "DOCUMENT_UNAVAILABLE",
         )) {
             compose.runOnIdle { viewModel.report(code) }
-            val text = messages.single { it.startsWith("$code=") }.substringAfter('=')
+            val text = label(when (code) {
+                "AVATAR_INVALID" -> R.string.avatar_choose_static
+                "AVATAR_FILE_TOO_LARGE" -> R.string.avatar_smaller_photo
+                "AVATAR_DIMENSIONS" -> R.string.avatar_dimension_help
+                "AVATAR_TOO_LARGE" -> R.string.avatar_simpler_photo
+                "DOCUMENT_UNAVAILABLE" -> R.string.avatar_cannot_open_detail
+                else -> error(code)
+            })
+            compose.onNodeWithText(label(R.string.choose_again)).assertIsEnabled()
             compose.onNodeWithText(text).assertIsDisplayed()
             capture(shot)
             tap(R.string.close)
             compose.onNodeWithText(text).assertDoesNotExist()
             nickname.assertTextContains(name)
         }
-        compose.onNodeWithText(label(R.string.pick_photo)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.pick_avatar)).assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText(label(R.string.choose_photo_file)).assertDoesNotExist()
         capture("606-avatar-try-again")
     }
@@ -943,6 +1315,8 @@ class VisualReviewTest {
         val image = activity.resources.openRawResource(R.drawable.ic_chirp_avatar).use { PreparedAvatar.prepare(it.readBytes()) }
         val changed = ProfileDraft(name = "海上来信", replacement = image)
         show("195-profile-photo") { EditProfile(activity, active.copy(profileDraft = changed), it) {} }
+        compose.onNodeWithText(label(R.string.avatar_detail)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.name_hint)).assertIsDisplayed()
         back()
         capture("196-discard-profile")
         val hasPhoto = user.me.copy(avatarRevision = sha384(image.png).hex())
@@ -950,6 +1324,10 @@ class VisualReviewTest {
         show("197-remove-photo") { EditProfile(activity, signed.copy(images = rememberImages { image.png }), it) {} }
         show("198-photo-undo") { EditProfile(activity, signed.copy(profileDraft = ProfileDraft(removing = true)), it) {} }
         show("199-photo-retry") { EditProfile(activity, active.copy(profileDraft = changed.copy(nameSaved = true)), it) {} }
+        compose.onNodeWithText(label(R.string.name_hint)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.nickname_unsaved)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.avatar_pending)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.retry_avatar)).assertIsEnabled()
         val issued = listOf(devices[1].fingerprint, "cd".repeat(48))
         show("200-devices-waiting") { Devices(activity, active.copy(issued = issued.take(1)), it) {} }
         val inactive = devices[1].copy(revoked = true)
@@ -957,10 +1335,20 @@ class VisualReviewTest {
         show("201-devices-unregistered") {
             Devices(activity, active.copy(devices = listOf(devices[0], inactive, more), issued = issued), it) {}
         }
-        scroll(R.string.site_devices).performClick()
+        scroll(R.string.remove_this_reminder).performClick()
+        compose.onNodeWithText(label(R.string.reminder_unmatched)).assertIsDisplayed()
+        capture("686-reminder-unmatched")
+        tap(R.string.cancel)
+        scroll(R.string.jump_to_registered).performClick()
+        compose.onNodeWithText(label(R.string.revoked)).assertIsDisplayed()
         scroll(R.string.details).performClick()
-        scroll(R.string.inactive_device)
+        compose.onNodeWithText(label(R.string.inactive_device)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.remove_pairing_reminder)).assertIsDisplayed()
         capture("202-devices-inactive")
+        tap(R.string.remove_pairing_reminder)
+        compose.onNodeWithText(label(R.string.reminder_inactive)).assertIsDisplayed()
+        capture("685-reminder-inactive")
+        tap(R.string.cancel)
         val lastDevice = compose.onAllNodesWithText(label(R.string.details)).onLast().performScrollTo()
         capture("203-devices-collapsed")
         lastDevice.performClick()
@@ -986,11 +1374,28 @@ class VisualReviewTest {
             if (permission == ChirpPermission.LocalNetwork && Build.VERSION.SDK_INT < 37) continue
             for (stage in PermissionPrompt.entries) {
                 show("${index++}-${permission.name}-${stage.name}") {
-                    PermissionDialog(permission, stage, {}, {})
+                    PermissionDialog(permission, stage, dismiss = {},
+                        importPhoto = if (permission == ChirpPermission.Camera) ({}) else null, confirm = {})
                 }
             }
         }
-        home("220-microphone-settings", active.copy(failure = ClientFailure("MICROPHONE_PERMISSION")), call)
+        // Exercise the full failure route with the current grant and render the other branch
+        // independently. Changing the runtime permission would terminate the instrumentation.
+        val granted = activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        fun microphoneFailure(name: String, allowed: Boolean) {
+            if (allowed == granted) home(name, active.copy(failure = ClientFailure("MICROPHONE_PERMISSION")), call)
+            else show(name) {
+                ChirpApp(activity, active, call, it)
+                MicrophoneSettingsDialog({}, allowed)
+            }
+        }
+        microphoneFailure("220-microphone-settings", allowed = false)
+        compose.onNodeWithText(label(R.string.permission_settings)).assertIsDisplayed()
+        microphoneFailure("687-input-help", allowed = true)
+        compose.onNodeWithText(label(R.string.mic_access_hint)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.open_privacy_settings)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.permission_settings)).assertDoesNotExist()
     }
 
     @Test fun cameraAndPhotoSource() {
@@ -998,15 +1403,43 @@ class VisualReviewTest {
         assumeTrue(activity.checkSelfPermission(android.Manifest.permission.CAMERA) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED)
         compose.runOnIdle { scene = { ChirpApp(activity, ready, CallState(), it) } }
-        fun scan(name: String, choose: String, title: Int) {
-            tap(if (title == R.string.scan_site) R.string.scan_connection_qr else R.string.scan_qr)
-            compose.waitUntil(15_000) {
-                compose.onAllNodesWithText(label(R.string.camera_preparing)).fetchSemanticsNodes().isEmpty() &&
-                    compose.onAllNodesWithText(label(R.string.scan_camera_hint)).fetchSemanticsNodes().isNotEmpty()
+        // The camera streams frames continuously. Espresso can wait forever for main-loop idleness
+        // with two emulators. Synchronize this test with the actual visible scanner instead.
+        fun visibleText(id: Int): AccessibilityNodeInfo {
+            val target = label(id)
+            fun find(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                if (node.isVisibleToUser && node.text?.toString() == target) return node
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    find(child)?.let { return it }
+                }
+                return null
             }
-            compose.onNodeWithText(label(title)).assertIsDisplayed()
-            capture(name)
-            compose.onAllNodesWithText(label(R.string.pair_choose_image)).onLast().performClick()
+            val end = SystemClock.elapsedRealtime() + 25_000
+            do {
+                // Deliver recompositions triggered by the accessibility action without idling
+                // on CameraX. The test clock only runs when the test explicitly advances it.
+                compose.mainClock.advanceTimeBy(64)
+                val root = instrument.uiAutomation.rootInActiveWindow
+                if (root?.packageName == activity.packageName) find(root)?.let { return it }
+                SystemClock.sleep(100)
+            } while (SystemClock.elapsedRealtime() < end)
+            error("Camera did not show $target")
+        }
+        fun activate(id: Int) {
+            val action = generateSequence(visibleText(id)) { it.parent }.first { it.isClickable && it.isEnabled }
+            check(action.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
+        fun scan(name: String, choose: String, title: Int) {
+            compose.waitForIdle()
+            activate(if (title == R.string.scan_site) R.string.scan_connection_qr else R.string.scan_qr)
+            visibleText(R.string.scan_camera_hint)
+            visibleText(title)
+            compose.mainClock.advanceTimeBy(480)
+            SystemClock.sleep(550)
+            saveWindow(name)
+            activate(R.string.pair_choose_image)
+            visibleText(R.string.choose_photo_file)
             compose.onNodeWithText(label(R.string.choose_photo_file)).assertIsDisplayed()
             capture(choose)
         }
@@ -1018,11 +1451,12 @@ class VisualReviewTest {
     @Test fun administrationMembersAndRequests() {
         manage(AdminPage.Members)
         tap("Cirrus")
-        frameAction(R.string.ban_device)
+        frameAction(R.string.ban_account)
+        compose.onNodeWithText(label(R.string.ban_device)).assertIsDisplayed()
         capture("223-admin-device-actions")
         manage(AdminPage.Members)
         tap("听雨")
-        frameAction(R.string.reset_name)
+        frameAction(R.string.ban_account)
         capture("224-revoked-device")
         compose.onNodeWithText(label(R.string.ban_device)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.ban_account)).assertIsDisplayed()
@@ -1032,6 +1466,17 @@ class VisualReviewTest {
             hasText(devices[1].fingerprint.shortID(), substring = true)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.banned), substring = true).assertIsDisplayed()
         capture("596-account-and-device-status")
+        for (device in rows) {
+            val preview = device.fingerprint.shortID()
+            val lines = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            compose.onNodeWithText(preview, substring = true, useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { check(it(lines)) }
+            val layout = lines.single()
+            check(layout.lineCount == 1 && !layout.hasVisualOverflow) {
+                "Device preview ${rows.indexOf(device)}: lines=${layout.lineCount}, width=${layout.size.width}, " +
+                    "right=${layout.getLineRight(0)}, height=${layout.size.height}, bottom=${layout.getLineBottom(0)}"
+            }
+        }
         tap("Cirrus")
         frameAction(R.string.reset_name).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.ban_account)).assertDoesNotExist()
@@ -1049,15 +1494,35 @@ class VisualReviewTest {
         val recovery = admin.copy(adminData = adminData.copy(requests = listOf(row)))
         fun confirm(action: AdminAction, state: MainState = recovery, end: Long = deadline()) =
             state.copy(intent = Administration.Intent(action, byteArrayOf(), "ce".repeat(32), end))
-        home("228-review-recovery", confirm(approval))
-        scroll(R.string.checked_request).performClick()
-        assertPinnedDeadline()
+        adminDialog("228-review-recovery", confirm(approval))
+        val consent = compose.onNode(hasText(label(R.string.checked_request)) and !hasAnyAncestor(hasScrollAction()))
+        val approve = compose.onNode(hasText(label(R.string.approve)) and hasClickAction() and hasAnyAncestor(isDialog()))
+        approve.assertIsNotEnabled()
+        consent.assertIsDisplayed().assertIsOff()
+        val more = hasText(label(R.string.account_details_expand)) and hasAnyAncestor(isDialog())
+        compose.onNode(more).performScrollTo().performClick()
+        val before = consent.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        compose.onNode(hasText(row.account.groupedID()) and hasAnyAncestor(isDialog())).performScrollTo().assertIsDisplayed()
+        check(consent.assertIsOff().fetchSemanticsNode().boundsInWindow == before)
+        compose.onNode(more).performScrollTo().performClick()
+        consent.performClick()
+        approve.assertIsEnabled()
+        consent.assertIsOn()
+        assertPinnedDeadline(R.string.confirm_window)
         capture("229-checked-recovery")
-        home("230-expired-approval", confirm(approval, end = 0))
-        home("231-request-changed", confirm(approval, admin))
-        home("232-ban-self", confirm(AdminAction.Member(devices[0], AdminAction.Member.Operation.Ban)))
-        home("233-ban-local-device", confirm(AdminAction.Member(devices[0], AdminAction.Member.Operation.BanDevice)))
-        home("234-open-registration", confirm(AdminAction.Registration(true), admin.copy(adminData = adminData.copy(open = false))))
+        adminDialog("230-expired-approval", confirm(approval, end = 0))
+        compose.onNodeWithText(label(R.string.checked_request)).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.approve)) and hasClickAction() and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.back)) and hasAnyAncestor(isDialog())).assertIsEnabled()
+        adminDialog("231-request-changed", confirm(approval, admin))
+        compose.onNodeWithText(label(R.string.admin_target_changed)).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.approve)) and hasClickAction() and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        adminDialog("232-ban-self", confirm(AdminAction.Member(devices[0], AdminAction.Member.Operation.Ban)))
+        adminDialog("233-ban-local-device", confirm(AdminAction.Member(devices[0], AdminAction.Member.Operation.BanDevice)))
+        val fingerprint = compose.onNodeWithText(devices[0].fingerprint.groupedID()).assertIsDisplayed()
+        val confirmDevice = compose.onNode(hasClickAction() and hasText(label(R.string.ban_local_device)))
+        check(fingerprint.fetchSemanticsNode().boundsInRoot.bottom < confirmDevice.fetchSemanticsNode().boundsInRoot.top)
+        adminDialog("234-open-registration", confirm(AdminAction.Registration(true), admin.copy(adminData = adminData.copy(open = false))))
     }
 
     @Test fun administrationRoomEditors() {
@@ -1068,22 +1533,41 @@ class VisualReviewTest {
         tap(studio.name)
         scroll(R.string.save_description)
         capture("236-admin-room-draft")
+        compose.onNodeWithText(label(R.string.new_room_name)).assertDoesNotExist()
         scroll(R.string.room_password).performClick()
-        frameAction(R.string.repeat_room_password)
+        compose.onNodeWithText(label(R.string.repeat_room_password)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.set_password)).assertIsDisplayed()
         capture("237-password-editor")
-        input(R.string.room_password, "room example")
+        input(R.string.new_room_password, "room example")
         focusField(R.string.repeat_room_password)
         input(R.string.repeat_room_password, "different")
         aboveKeyboard(R.string.set_password)
+        aboveKeyboard(R.string.clear_password)
+        compose.onNodeWithText(label(R.string.different_passwords)).assertIsDisplayed()
         capture("238-password-different")
         input(R.string.repeat_room_password, "room example")
         aboveKeyboard(R.string.set_password)
+        aboveKeyboard(R.string.clear_password)
+        aboveKeyboard(R.string.matching_room_passwords)
+        compose.onNodeWithText(activity.getString(R.string.new_password_for_room, studio.name)).assertIsDisplayed()
         capture("239-password-ready")
+        compose.runOnUiThread { activity.window.insetsController?.hide(android.view.WindowInsets.Type.ime()) }
+        compose.waitUntil("Dismiss the keyboard before managing members", 5000) {
+            compose.runOnUiThread {
+                activity.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == false
+            }
+        }
+        // Finish editing before inspecting the separate member and removal actions.
+        scroll(R.string.room_password).performClick()
+        compose.onNodeWithText(label(R.string.repeat_room_password)).assertDoesNotExist()
         frameAction(R.string.delete_room)
+        compose.onNodeWithText(label(R.string.room_members)).assertIsDisplayed()
         capture("240-room-deletion")
         manage(AdminPage.Rooms)
         tap(lobbyRoom.name)
-        compose.onAllNodesWithText(label(R.string.kick)).onLast().performScrollTo()
+        val remove = compose.onAllNodesWithText(label(R.string.kick)).onLast()
+        remove.performScrollTo()
+        remove.assertIsDisplayed()
         capture("241-kick-controls")
         val stale = admin.copy(signed = admin.signed!!.copy(lobby = lobby.copy(
             rooms = rooms.map { if (it.id == studio.id) it.copy(name = "改名中") else it })))
@@ -1104,10 +1588,23 @@ class VisualReviewTest {
             signed = admin.signed!!.copy(lobby = lobby.copy(maintenance = off)))
         manage(AdminPage.Site, state)
         capture("244-maintenance-overdue")
+        scroll(R.string.server_details).performClick()
         compose.onNodeWithText(site.rootFingerprint).performScrollTo()
         capture("245-admin-site-info")
+        for (reference in listOf(site.invitationID, site.rootFingerprint)) {
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            compose.onNodeWithText(reference).performSemanticsAction(SemanticsActions.GetTextLayoutResult) {
+                check(it(layouts))
+            }
+            val layout = layouts.single()
+            check(layout.lineCount <= 2 && !layout.hasVisualOverflow &&
+                (layout.lineCount == 1 || layout.getLineEnd(0) % 8 == 0)) {
+                "Unexpected line endings for a ${reference.length}-character reference: " +
+                    List(layout.lineCount) { layout.getLineEnd(it) }
+            }
+        }
         val intent = Administration.Intent(AdminAction.Window(off.revision, 0), byteArrayOf(), "ce".repeat(32), deadline())
-        home("246-maintenance-end", state.copy(intent = intent))
+        adminDialog("246-maintenance-end", state.copy(intent = intent))
     }
 
     private fun builtInOutputs(): List<CallEndpointCompat> =
@@ -1124,18 +1621,26 @@ class VisualReviewTest {
         room("250-changing-output", stage.copy(routeChanging = true))
         room("251-microphone-on", stage.copy(micRequested = true, micOn = true))
         room("252-mic-starting", stage.copy(micRequested = true, micChanging = true))
+        compose.onNodeWithText(label(R.string.mic_start_short)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_pending_short)).assertDoesNotExist()
         room("253-joining-media", stage.copy(phase = CallPhase.Securing, chatVisible = false,
             admitted = true, connectingMedia = true, speaking = emptySet()))
+        compose.onNodeWithText(label(R.string.voice_pending_start)).assertIsDisplayed()
         room("254-leaving", CallState(room = stage.room, phase = CallPhase.Leaving, entryID = stage.entryID))
-        room("255-solo", stage.copy(members = stage.members.take(1), speaking = emptySet()))
+        room("255-solo", stage.copy(members = stage.members.take(1), speaking = emptySet(),
+            security = RoomSecurity(SecurityLevel.Solo, memberCount = 1), verificationTargets = emptyList()))
         tap(activity.getString(R.string.you_name, user.me.name))
+        compose.onNode(hasText(label(R.string.microphone_off), substring = true) and hasAnyAncestor(isDialog()))
+            .assertIsDisplayed()
         capture("256-my-identity")
         val entry = stage.members[1].person.entry
         room("257-custom-volume", stage.copy(volumes = mapOf(entry to 1.4f)), state = admin)
         tap("阿青")
         assertGain("140%")
         capture("258-reset-volume")
-        scroll(R.string.kick)
+        compose.onNodeWithText(activity.getString(R.string.kick_member, "阿青")).performScrollTo().assertIsDisplayed()
+        tap(R.string.member_identity)
+        compose.onNodeWithText(activity.getString(R.string.kick_member, "阿青")).performScrollTo().assertIsDisplayed()
         capture("259-member-entry")
         val now = SystemClock.elapsedRealtime()
         val wall = System.currentTimeMillis()
@@ -1158,7 +1663,10 @@ class VisualReviewTest {
                 scene = { AudioSettingsForm(options.copy(test = phase, progress = .45f), CallState(), {}) }
             }
             val playing = phase == MicrophoneTestPhase.Playing
-            frameAction(if (playing) R.string.microphone_stop_playback else R.string.microphone_test_stop)
+            if (phase == MicrophoneTestPhase.Stopping) {
+                compose.onNodeWithText(label(R.string.microphone_test_stopping)).assertIsDisplayed()
+                compose.onNodeWithText(label(R.string.microphone_test_stop)).assertDoesNotExist()
+            } else frameAction(if (playing) R.string.microphone_stop_playback else R.string.microphone_test_stop)
             compose.onNodeWithText(label(R.string.microphone_test_start)).assertDoesNotExist()
             if (playing) compose.onNodeWithText(label(R.string.microphone_test_discard)).assertIsDisplayed()
             capture("${263 + index}-test-${phase.name}")
@@ -1166,26 +1674,53 @@ class VisualReviewTest {
         val routes = builtInOutputs()
         val live = call.copy(endpoints = routes, endpoint = routes.last(), micOn = true, micRequested = true)
         show("266-chosen-preset") {
-            AudioSettingsForm(options.copy(preset = AudioPreset.WebRTC, fellBack = true), live, {})
+            AudioSettingsForm(options.copy(preset = AudioPreset.WebRTC, inputDisconnected = true), live, {})
         }
         scroll(R.string.audio_output).performClick()
         scroll(R.string.membership_sounds)
         capture("267-call-output")
+        scroll(R.string.audio_output).performClick()
         scroll(R.string.microphone_test_leave)
         capture("268-call-test-blocked")
         show("269-muted-settings") { AudioSettingsForm(options, call, {}) }
         scroll(R.string.voice_activation).performScrollTo()
         scroll(R.string.audio_threshold_help)
         capture("270-muted-meter")
-        show("271-revoked-mic") { AudioSettingsForm(options.copy(error = "MICROPHONE_PERMISSION"), CallState(), {}) }
-        frameAction(R.string.permission_settings)
+        var explain by mutableStateOf(false)
+        show("271-revoked-mic") {
+            AudioSettingsForm(options.copy(error = "MICROPHONE_PERMISSION", applied = false, actualInput = null),
+                CallState(), {}, startTest = { explain = true })
+            if (explain) PermissionDialog(ChirpPermission.Microphone, PermissionPrompt.Rationale,
+                dismiss = { explain = false }, confirm = {})
+        }
+        if (activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            compose.onNodeWithText(label(R.string.permission_settings)).assertDoesNotExist()
+            scroll(R.string.microphone_test_start).performClick()
+        } else {
+            compose.onNodeWithText(label(R.string.permission_settings)).assertIsDisplayed()
+            tap(R.string.mic_authorize_and_test)
+        }
+        compose.onNodeWithText(label(R.string.permission_mic_title)).assertIsDisplayed()
         capture("272-grant-mic")
-        val measuring = options.copy(reading = CaptureReading(-57f, open = false, processing = true, preset = AudioPreset.RNNoise))
-        show("273-below-threshold") { AudioSettingsForm(measuring, live, {}) }
-        scroll(R.string.audio_threshold_help)
+        tap(R.string.cancel)
+        var measuring by mutableStateOf(options.copy(reading = CaptureReading(-57f, open = false, processing = true, preset = AudioPreset.RNNoise)))
+        compose.runOnIdle { scene = { AudioSettingsForm(measuring, live, {}) } }
+        tap(R.string.adjust_threshold)
+        compose.onNodeWithText(label(R.string.voice_input_level, -57)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_activation_low)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_wait_capture)).assertIsDisplayed()
+        capture("273-below-threshold")
+        compose.runOnIdle { measuring = measuring.copy(reading = measuring.reading.copy(db = -96f)) }
+        compose.onNodeWithText(label(R.string.audio_activation_wait)).assertIsDisplayed()
         capture("274-noise-gate")
         show("275-resuming") { AudioSettingsForm(options, call.copy(held = true, resumingAudio = true), {}) }
-        scroll(R.string.resuming_audio)
+        compose.onNodeWithText(label(R.string.audio_reconnecting)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.held_call)).assertDoesNotExist()
+        tap(R.string.adjust_threshold)
+        compose.onNodeWithText(label(R.string.resuming_audio)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.preset_active)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.preset_saved)).assertIsDisplayed()
         capture("276-resuming-call")
     }
 
@@ -1202,8 +1737,10 @@ class VisualReviewTest {
         room("282-chat-microphone-on", sample.copy(micOn = true, micRequested = true), true)
         room("283-chat-rekey", sample.copy(phase = CallPhase.Securing, audience = null), true)
         compose.onNodeWithContentDescription(label(R.string.send)).assertIsNotEnabled()
-        val solo = sample.copy(members = call.members.take(1), chat = ChatState())
+        val solo = sample.copy(members = call.members.take(1), chat = ChatState(),
+            security = RoomSecurity(SecurityLevel.Solo, memberCount = 1), verificationTargets = emptyList())
         room("285-chat-alone", solo, true)
+        compose.onNodeWithText(label(R.string.solo_message_hint)).assertIsDisplayed()
         icon(R.string.attach)
         compose.onNodeWithText(label(R.string.attachment_needs_member)).assertIsDisplayed()
         capture("286-attachment-alone")
@@ -1233,7 +1770,8 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.sas_accept)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.sas_again)).assertDoesNotExist()
         capture("624-invited-first")
-        tap(activity.getString(R.string.security_completed, 1))
+        compose.onNodeWithText(label(R.string.sas_repeat_invitation)).assertIsDisplayed()
+        tap(activity.getString(R.string.security_other_verified, 1))
         scroll(R.string.sas_again).assertIsEnabled()
         capture("625-verified-expanded")
         scroll(R.string.security_others).performClick()
@@ -1250,7 +1788,7 @@ class VisualReviewTest {
         review.performClick()
         compose.onNodeWithText(label(R.string.sas_accept)).assertIsEnabled()
         tap(R.string.sas_later)
-        compose.onNodeWithText(label(R.string.sas_review)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.sas_revisit)).assertIsDisplayed()
         val (strangers, unverified) = previewCall(verified = false)
         room("626-unverified", unverified, state = strangers)
         val prefix = checkNotNull(unverified.members[1].author.fingerprint).take(12)
@@ -1302,9 +1840,9 @@ class VisualReviewTest {
         tap(R.string.sas_review)
         capture("634-receive-invite")
         tap(R.string.sas_later)
-        compose.onNodeWithText(label(R.string.sas_review)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.sas_revisit)).assertIsDisplayed().assertIsEnabled()
         capture("634-after-later")
-        tap(R.string.security_limited)
+        tap(R.string.security_others_unchecked)
         val review = compose.onNode(hasText(label(R.string.sas_review)) and hasAnyAncestor(isDialog()))
         review.assertIsDisplayed().assertIsEnabled()
         capture("634-pending-details")
@@ -1342,7 +1880,7 @@ class VisualReviewTest {
         for (digits in listOf("0 0 4 2", "0 9 0 0", "0 0 0 7"))
             compose.onNodeWithContentDescription(digits, substring = true).performScrollTo().assertIsDisplayed()
         focusField(R.string.private_label)
-        aboveKeyboard(R.string.security_limited)
+        aboveKeyboard(R.string.security_others_unchecked)
         aboveKeyboard(label(R.string.mute), hasContentDescription(label(R.string.mute)))
         aboveKeyboard(R.string.minimize_verification)
         aboveKeyboard(label(R.string.private_label), hasSetTextAction())
@@ -1351,7 +1889,7 @@ class VisualReviewTest {
         capture("618-sas-minimized")
         icon(R.string.room_chat)
         compose.onNode(hasSetTextAction()).performClick()
-        aboveKeyboard(R.string.security_limited)
+        aboveKeyboard(R.string.security_others_unchecked)
         compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
         aboveKeyboard(label(R.string.send), hasContentDescription(label(R.string.send)))
         aboveKeyboard(R.string.sas_resume)
@@ -1361,9 +1899,20 @@ class VisualReviewTest {
         capture("620-chat-members-changed")
         tap(R.string.sas_resume)
         compose.onNodeWithContentDescription("0 0 4 2", substring = true).assertIsDisplayed()
+        compose.waitUntil(4_000) {
+            compose.onAllNodesWithText(label(R.string.sas_compare)).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithContentDescription(label(R.string.hide_keyboard)).fetchSemanticsNodes().isEmpty()
+        }
+        compose.onNodeWithText(label(R.string.sas_cancel)).assertIsDisplayed()
         capture("621-sas-resumed")
         tap(R.string.security_changed)
+        compose.onNodeWithText(label(R.string.sas_back_to_check)).assertIsEnabled()
         capture("622-pending-progress")
+        val original = state.comparison
+        tap(R.string.sas_back_to_check)
+        compose.onNodeWithContentDescription("0 0 4 2", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.sas_back_to_check)).assertDoesNotExist()
+        compose.runOnIdle { check(state.comparison == original) }
     }
 
     @Test fun chatKeyboard() {
@@ -1375,17 +1924,27 @@ class VisualReviewTest {
         }
         val sample = call.copy(chat = call.chat.copy(draft = "我来录一下开头，大家先听听？", draftFor = call.audience),
             files = FilePanel())
+        fun expectCollapsedKeyboard() {
+            compose.waitUntil("Restore chat header and bottom controls after IME dismissal", 6_000) {
+                compose.runOnUiThread {
+                    activity.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == false
+                } && compose.onAllNodesWithContentDescription(label(R.string.hide_keyboard)).fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithContentDescription(label(R.string.key_details)).assertIsDisplayed()
+            compose.onNode(hasSetTextAction()).assertIsNotFocused().assertTextContains(sample.chat.draft)
+        }
         room("292-compose", sample, true)
         edit()
         capture("293-keyboard-muted")
         icon(R.string.hide_keyboard)
-        compose.onNode(hasSetTextAction()).assertIsNotFocused()
+        expectCollapsedKeyboard()
         capture("294-keyboard-hidden")
         room("295-compose-live", sample.copy(micOn = true, micRequested = true), true)
         edit()
         compose.onNodeWithContentDescription(label(R.string.microphone_on)).assertIsDisplayed().assertHasNoClickAction()
         capture("296-keyboard-live")
         icon(R.string.hide_keyboard)
+        expectCollapsedKeyboard()
         capture("297-live-hidden")
         fun dismissByDrag(empty: Boolean) {
             edit()
@@ -1399,12 +1958,7 @@ class VisualReviewTest {
                 val list = compose.onNode(hasScrollToIndexAction()).fetchSemanticsNode().boundsInWindow
                 dragTranscript(list.center.x, list.top + list.height * .08f, list.bottom - list.height * .08f)
             }
-            compose.waitUntil("Dismiss keyboard by dragging the transcript", 5_000) {
-                compose.runOnUiThread {
-                    activity.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == false
-                } && compose.onAllNodesWithContentDescription(label(R.string.hide_keyboard)).fetchSemanticsNodes().isEmpty()
-            }
-            field.assertIsNotFocused().assertTextContains(sample.chat.draft)
+            expectCollapsedKeyboard()
         }
         dismissByDrag(empty = false)
         compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
@@ -1462,10 +2016,17 @@ class VisualReviewTest {
         }
         room("298-empty-transfers", sample, true)
         compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
-        room("300-preparing", sample.copy(files = FilePanel(senderBusy = true)), true)
+        val preparation = FilePreparation("排练录音.wav", 1, 3)
+        room("300-preparing", sample.copy(files = FilePanel(senderBusy = true, preparation = preparation)), true)
+        compose.onNodeWithText(preparation.name).assertIsDisplayed()
         icon(R.string.transfers)
         capture("301-cancel-preparation")
-        room("302-exporting", sample.copy(exporting = true), true)
+        compose.onNodeWithText(label(R.string.preparing_upload)).assertDoesNotExist()
+        compose.onAllNodesWithText(preparation.name).assertCountEquals(1)
+        compose.onNode(hasText(preparation.name) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.prepare_auto_send)) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        room("302-exporting", sample.copy(exportingName = "日落时分.jpg"), true)
+        compose.onNodeWithText("日落时分.jpg").assertIsDisplayed()
         panel("303-cancelling",
             row(1, "演出海报.pdf", TransferPhase.Cancelling, true).copy(error = "CLIENT_NETWORK_TIMEOUT", remote = FileState.uploading),
             row(2, "合奏录音.wav", TransferPhase.Cancelling, true).copy(remote = FileState.uploading),
@@ -1478,6 +2039,8 @@ class VisualReviewTest {
             row(6, "开场录音.wav", TransferPhase.Expired).copy(remote = FileState.expired),
             row(7, "无损音轨.zip", TransferPhase.Failed).copy(error = "DOCUMENT_UNAVAILABLE"),
             row(8, "调音台参数.pdf", TransferPhase.Waiting))
+        compose.onNodeWithText(label(R.string.waiting_auto_download), substring = true).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.expired_ask_sender), substring = true).assertIsDisplayed()
         panel("306-retry-upload",
             row(9, "新乐谱.pdf", TransferPhase.Retryable, true).copy(unpublished = true, cached = true,
                 remote = FileState.reserved, error = "CLIENT_NETWORK_TIMEOUT"),
@@ -1489,11 +2052,16 @@ class VisualReviewTest {
         icon(R.string.transfers)
         capture("309-slow-panel")
         val selection = AttachmentSelection(java.util.UUID.randomUUID(), base.info.audience, base.info.sender)
-        val queued = call.copy(selecting = selection, selectedFiles = listOf(Uri.parse("content://example.org/track")))
-        room("310-queued-files", queued, true)
-        compose.onNode(isDialog()).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.file_queued)).assertIsDisplayed()
-        compose.onNodeWithContentDescription(label(R.string.transfers)).assertIsEnabled()
+        fixtureFile(".wav") { document, _ ->
+            val name = "周末排练.wav"
+            val uri = androidx.core.content.FileProvider.getUriForFile(activity, activity.packageName + ".test-files", document, name)
+            val queued = call.copy(selecting = selection, selectedFiles = listOf(uri))
+            room("310-queued-files", queued, true)
+            compose.onNode(isDialog()).assertDoesNotExist()
+            compose.onNodeWithText(name).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.file_queued, queued.selectedFiles.size)).assertIsDisplayed()
+            compose.onNodeWithContentDescription(label(R.string.transfers)).assertIsEnabled()
+        }
     }
 
     @Test fun friendActions() {
@@ -1506,6 +2074,8 @@ class VisualReviewTest {
         capture("317-rename-keyboard")
         tap(R.string.cancel)
         tap(R.string.edit_note)
+        input(R.string.private_label, "")
+        compose.onNodeWithText(label(R.string.save)).assertIsNotEnabled()
         capture("318-rename-reset")
         input(R.string.private_label, "云".repeat(80))
         capture("319-long-account-note")
@@ -1528,7 +2098,10 @@ class VisualReviewTest {
         home("331-review-pending-id", blocked.copy(selected = me.account, failure = null, pendingApplication = null))
         val comparison = Comparison("fe".repeat(32), ComparisonKind.Request, deadline(),
             qr = "chirp://pair?v=6&example=1")
-        home("332-pair-clock", connected.copy(comparison = comparison, clock = ClockReading(ClockStatus.Unavailable)))
+        home("332-pair-clock", connected.copy(comparison = comparison,
+            clock = ClockReading(ClockStatus.Unavailable, retryAtElapsed = SystemClock.elapsedRealtime() + 12_000)))
+        compose.onNodeWithText(label(R.string.qr_after_time_check)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.save_qr)).assertDoesNotExist()
         val more = listOf(devices[1].fingerprint, "4b".repeat(48), "c9".repeat(48))
         show("333-multiple-approved") { Devices(activity, active.copy(issued = more, devices = devices.take(2)), it) {} }
         manage(AdminPage.Requests, admin.copy(busy = Operation.Loading))
@@ -1564,7 +2137,7 @@ class VisualReviewTest {
                 ReturnToCall(mic, bottom = true, navigationEnabled = false) {}
             }
         }
-        home("340-muted-while-rekeying", inRoom, mic.copy(micOn = false, phase = CallPhase.Securing, audience = null))
+        home("340-muted-while-rekeying", inRoom, mic.copy(micOn = false, micRequested = false, phase = CallPhase.Securing, audience = null))
         home("341-held-during-call", inRoom, mic.interrupted())
     }
 
@@ -1575,7 +2148,8 @@ class VisualReviewTest {
         home("343-long-room", directory)
         tap(title)
         capture("344-long-room-details")
-        scroll(R.string.join_room)
+        tap(R.string.show_introduction)
+        frameAction(R.string.join_room)
         capture("345-long-room-join")
         room("346-long-call", call.copy(room = large), state = directory)
         icon(R.string.key_details)
@@ -1607,7 +2181,11 @@ class VisualReviewTest {
             pendingApplication = null, receipts = mapOf(recoverKey to receipt.copy(state = "approved", kind = "recover",
                 fingerprint = devices[1].fingerprint)),
             accounts = listOf(AccountChoice(me.account, saved.choice?.active, recoverSlot)) + saved.accounts.last()))
-        home("357-check-admin-change", admin.copy(failure = ClientFailure("RESTORED_CHANGE_UNKNOWN")))
+        var restored by mutableStateOf(admin.copy(failure = ClientFailure("RESTORED_CHANGE_UNKNOWN")))
+        show("357-check-admin-change") { ChirpApp(activity, restored, CallState(), it) }
+        tap(R.string.review_in_admin)
+        compose.runOnIdle { restored = admin }
+        compose.onNode(hasText(label(R.string.admin_tab)) and isSelected()).assertIsDisplayed()
         home("358-return-admin", admin.copy(notice = Success.LoginRestored))
     }
 
@@ -1618,7 +2196,7 @@ class VisualReviewTest {
         }
         tap(R.string.cache_clear)
         capture("360-clear-budget")
-        val clear = compose.onNode(hasText(label(R.string.cache_clear)) and hasClickAction() and hasAnyAncestor(isDialog()))
+        val clear = compose.onNode(hasText(label(R.string.cache_clear_all)) and hasClickAction() and hasAnyAncestor(isDialog()))
         clear.assertIsEnabled()
         compose.runOnIdle { enabled = false }
         clear.assertIsNotEnabled()
@@ -1658,8 +2236,10 @@ class VisualReviewTest {
         val paused = mic.interrupted()
         room("370-held", paused)
         room("371-chat-held", paused, chat = true)
+        compose.onNodeWithText(label(R.string.chat_listening_paused)).assertIsDisplayed()
         show("372-settings-held") { AudioSettingsForm(AudioState(), paused, {}) }
-        frameAction(R.string.audio_resume_call)
+        scroll(R.string.audio_output).performClick()
+        compose.onNodeWithText(label(R.string.audio_resume_call)).assertIsEnabled().assertIsDisplayed()
         capture("373-settings-resume")
         room("374-resuming", mic.interrupted().copy(resumingAudio = true))
     }
@@ -1676,12 +2256,18 @@ class VisualReviewTest {
         val failed = call.copy(endpoint = routes.first(), endpoints = routes,
             failure = ClientFailure("AUDIO_ROUTE_UNAVAILABLE"))
         home("377-route-not-available", active, failed)
+        tap(R.string.audio_choose_again)
+        compose.onNodeWithText(label(R.string.audio_output_device)).assertIsDisplayed()
         val stage = active.copy(openedEntry = call.entryID)
         home("378-retry-route", stage, failed)
         compose.onNodeWithText(label(R.string.attention)).assertDoesNotExist()
+        val currentOutput = label(R.string.audio_earpiece)
+        compose.onNodeWithText(activity.getString(R.string.audio_switch_failed_using, currentOutput)).assertIsDisplayed()
+        compose.onNodeWithText(activity.getString(R.string.audio_actual_output, currentOutput)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.audio_output_device)).assertIsDisplayed()
         home("379-silenced", stage, connected.copy(failure = ClientFailure(CAPTURE_SILENCED)))
-        compose.onNodeWithText(label(R.string.attention)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.mic_paused_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.ok)).assertIsDisplayed()
     }
 
     @Test fun delayedRouteAndMicrophone() {
@@ -1699,6 +2285,12 @@ class VisualReviewTest {
         room("385-managed-room", waiting)
         icon(R.string.audio_output_device)
         capture("386-managed-sheet")
+        val reported = CallEndpointCompat("Studio Buds", CallEndpointCompat.TYPE_BLUETOOTH,
+            android.os.ParcelUuid(java.util.UUID.randomUUID()))
+        room("682-managed-headset", waiting.copy(endpoint = reported))
+        icon(R.string.audio_output_device)
+        compose.onNodeWithText("Studio Buds").assertIsDisplayed().assertHasNoClickAction()
+        capture("683-managed-headset-sheet")
     }
 
     @Suppress("DEPRECATION") // Render Android's own expanded CallStyle template without posting a notification.
@@ -1780,16 +2372,18 @@ class VisualReviewTest {
         capture("405-switch-prompt")
         focusField(R.string.room_password)
         input(R.string.room_password, "demo")
-        compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
-        aboveKeyboard(R.string.join_room)
+        compose.onNodeWithText(label(R.string.room_password_minimum)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.switch_to_room)).assertIsNotEnabled()
+        aboveKeyboard(R.string.switch_to_room)
         capture("406-invalid-password")
         input(R.string.room_password, "demo-room")
         icon(R.string.password_show)
         compose.onNodeWithContentDescription(label(R.string.password_hide)).assertIsDisplayed()
         capture("407-visible-password")
         icon(R.string.password_hide)
-        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
-        aboveKeyboard(R.string.join_room)
+        compose.onNodeWithText(label(R.string.switch_to_room)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.room_password_minimum)).assertDoesNotExist()
+        aboveKeyboard(R.string.switch_to_room)
         compose.onNodeWithText(label(R.string.empty_room_title)).assertDoesNotExist()
         capture("408-ready-to-switch")
         val pending = CallState(lobbyRoom, CallPhase.Joining, call.entryID)
@@ -1806,6 +2400,10 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.place_expiry)).assertIsDisplayed()
         room("582-expired-place", stage.copy(waiting = listOf(pending.copy(expires = 0))))
         compose.onNodeWithText(label(R.string.place_elapsed)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.waiting_elapsed)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.back_to_room_preview)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.cancel_request)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.waiting_place)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.place_expiry)).assertDoesNotExist()
         val checking = pending.copy(pairs = pending.pairs.map { it.copy(memberResult = TrustResult.unavailable) })
         room("417-authorization", stage.copy(waiting = listOf(checking)))
@@ -1815,13 +2413,17 @@ class VisualReviewTest {
         home("418-kick-waiting", admin.copy(intent = intent), awaiting)
         compose.onNode(hasText(label(R.string.remove_waiting)) and hasClickAction()).assertIsEnabled()
         home("419-expired-waiter", admin.copy(intent = intent), call)
-        compose.onNode(hasText(label(R.string.remove_waiting)) and hasClickAction()).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.waiting_request_ended)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.waiting_person_gone)).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.remove_waiting)) and hasClickAction()).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.back)) and hasClickAction()).assertIsEnabled()
         val listing = request.copy(applicant = call.members[0].person.copy(admitted = false, alias = null),
             status = WaitingStatus.checking, pairs = emptyList())
         val own = CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(listing))
         room("420-waiting-first", own)
-        val pairs = listOf(WaitingPair(call.members[1].person, null, null))
+        val pairs = listOf(WaitingPair(call.members[1].person, null, TrustResult.eligible))
         room("421-waiting-trust", own.copy(waiting = listOf(listing.copy(pairs = pairs))))
+        compose.onNodeWithText(label(R.string.waiting_for_room)).assertIsDisplayed()
         room("422-preparing-again", own.copy(retrying = listing.id, waiting = listOf(listing.copy(
             status = WaitingStatus.preparing, pairs = listOf(WaitingPair(call.members[1].person,
                 TrustResult.eligible, TrustResult.eligible))))))
@@ -1845,18 +2447,24 @@ class VisualReviewTest {
         capture("426-use-current-confirm")
         home("427-recovered-clock", saved.copy(failure = ClientFailure("CLOCK_OFFSET")))
         home("428-busy-unlock", saved.copy(busy = Operation.Unlocking))
-        home("429-check-room", active.copy(busy = Operation.CheckingRoom), call)
-        home("430-switching", active.copy(busy = Operation.Switching))
-        home("431-request-place", active.copy(busy = Operation.Joining))
+        home("429-check-room", active.copy(busy = Operation.CheckingRoom, ticket = OperationTicket(studio)), call)
+        home("430-switching", active.copy(busy = Operation.Switching, ticket = OperationTicket(studio)))
+        home("431-request-place", active.copy(busy = Operation.Joining, ticket = OperationTicket(studio)))
         home("432-check-request", pending.copy(busy = Operation.Checking))
-        home("433-submit-application", pending.copy(busy = Operation.Submitting))
+        home("433-submit-application", pending.copy(busy = Operation.Submitting, receipts = emptyMap()))
         home("434-prepare-backup", connected.copy(busy = Operation.Backup))
         home("435-read-backup", connected.copy(busy = Operation.Reading))
         home("436-local-clear", saved.copy(busy = Operation.Clearing))
         home("437-logout", active.copy(busy = Operation.SigningOut))
-        home("438-saving", active.copy(busy = Operation.Saving))
-        home("439-preparing", active.copy(busy = Operation.Preparing))
-        home("440-confirming", admin.copy(busy = Operation.Confirming))
+        val profile = mutableStateOf(active)
+        compose.runOnIdle { scene = { ChirpApp(activity, profile.value, CallState(), it) } }
+        tap(R.string.my_tab)
+        tap(R.string.edit_profile)
+        compose.runOnIdle { profile.value = active.copy(busy = Operation.SavingProfile) }
+        compose.onNodeWithText(label(R.string.saving_profile)).assertIsDisplayed()
+        capture("438-saving")
+        home("439-preparing", active.copy(busy = Operation.PreparingPairing))
+        home("440-confirming", admin.copy(busy = Operation.ApplyingAdmin))
     }
 
     @Test fun friendListsAndStorage() {
@@ -1868,6 +2476,12 @@ class VisualReviewTest {
         friends(active.copy(signed = user.copy(friends = FriendList(1, rows))))
         tap("Cloud")
         capture("442-two-devices")
+        compose.onNodeWithText(second.fingerprint.groupedID()).assertDoesNotExist()
+        tap("Windows")
+        compose.onNodeWithText(second.fingerprint.groupedID()).assertIsDisplayed()
+        compose.onNodeWithText(other.fingerprint.groupedID()).assertDoesNotExist()
+        tap("Windows")
+        compose.onNodeWithText(second.fingerprint.groupedID()).assertDoesNotExist()
         compose.runOnIdle {
             scene = { model ->
                 Friends(active, model, loadUsage = { it(TrustUsage(user.friends.version, 12288, emptyList())) }) {}
@@ -1922,7 +2536,7 @@ class VisualReviewTest {
         tap("阿青")
         compose.onNodeWithText(label(R.string.call_diagnostics)).assertIsDisplayed()
         report(null) // The monitor clears expired samples while the sheet is visible.
-        compose.onNodeWithText(label(R.string.no_sample)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.connection_sample_expired)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.call_diagnostics)).assertDoesNotExist()
         capture("583-track-expired")
         fun status(value: ReceptionSample, title: Int, name: String) {
@@ -1941,7 +2555,7 @@ class VisualReviewTest {
         checkTrack(track.copy(decryptionFailed = true),
             R.string.track_decrypt_failed, "589-track-not-verified")
         checkTrack(track, R.string.track_waiting, "590-track-waiting")
-        checkTrack(track.copy(muted = true), R.string.microphone_off, "591-track-muted")
+        checkTrack(track.copy(muted = true), R.string.their_mic_off, "591-track-muted")
         val first = track.copy(trackID = "a", quality = "EXCELLENT", received = 12345, averageJitterBufferMS = 12.3)
         val second = track.copy(trackID = "b", lastDecryptedAt = now - 50)
         val pair = sample.copy(tracks = listOf(second, first))
@@ -1953,7 +2567,8 @@ class VisualReviewTest {
         compose.onNodeWithText(activity.getString(R.string.quality_now, label(R.string.quality_excellent))).assertIsDisplayed()
         capture("592-tracks-expanded")
         report(pair)
-        scroll(R.string.listening_limits)
+        scroll(R.string.member_identity)
+        compose.onNodeWithText(label(R.string.track_ok_short)).assertIsDisplayed()
         compose.onNodeWithText(two).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.no_verified_frame)).assertIsDisplayed()
         capture("593-tracks-ordered")
@@ -1964,7 +2579,7 @@ class VisualReviewTest {
         tap("阿青")
         assertGain("0%")
         compose.onNodeWithText(activity.getString(R.string.unmute_member, 140)).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.reset_volume)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.unmute_default)).assertIsDisplayed()
         capture("594-muted-custom-gain")
         compose.runOnIdle { scene = { RoomScreen(activity, inRoom, call.withMemberVolume(entry, 2f), it, false, {}, {}) } }
         tap("阿青")
@@ -1985,6 +2600,7 @@ class VisualReviewTest {
         capture("599-member-held")
         compose.runOnIdle {
             stage = stage.copy(held = false, volumes = emptyMap(), lastAudibleVolumes = emptyMap(),
+                security = RoomSecurity.Pending.copy(rosterChanged = true),
                 members = stage.members.filterNot { it.person.entry == entry })
         }
         compose.onNodeWithText(label(R.string.local_voice)).assertDoesNotExist()
@@ -1996,6 +2612,7 @@ class VisualReviewTest {
         val chat = call.copy(files = FilePanel())
         room("453-control-character", chat.copy(chat = ChatState(draft = "试音\u0001片段")), true)
         compose.onNodeWithContentDescription(label(R.string.send)).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.remove_chat_characters)).assertIsDisplayed().assertIsEnabled()
         val outgoing = chat.chat.messages.first { it.own && it.attachment == null }.copy(delivery = Delivery.Sending)
         room("454-sending-text", chat.copy(chat = ChatState(listOf(outgoing), pending = true)), true)
         val message = chat.chat.messages.first()
@@ -2014,7 +2631,6 @@ class VisualReviewTest {
             null, null, 3, false, 0, 0, now, deadline())
         val next = first.copy(number = 2, reason = "recovery", switched = wall - 48000)
         val add = next.copy(candidate = "ee".repeat(32), kind = RoundKind.add, count = 4, ready = 1)
-        val rotate = next.copy(candidate = "ef".repeat(32), kind = RoundKind.rotate, ready = 3)
         fun info(name: String, sample: Rotation, mode: ScheduleMode = ScheduleMode.Confirmed) = show(name) {
             CallInformation(call.copy(keys = KeySchedule(sample, mode))) {}
         }
@@ -2022,13 +2638,18 @@ class VisualReviewTest {
         info("456-members-changed", first.copy(reason = "members_changed"))
         info("457-recovery-key", next)
         info("458-key-add", add)
-        info("458-key-preparing", rotate.copy(reason = "scheduled_rotation", ready = 2))
+        val rotate = next.copy(reason = "scheduled_rotation", candidate = "ef".repeat(32), kind = RoundKind.rotate,
+            interval = 60_000, target = SystemClock.elapsedRealtime() + 5_000, ready = 3)
+        info("458-key-preparing", rotate.copy(ready = 2))
         info("459-key-ready", rotate)
         info("460-key-confirming", rotate.copy(target = now, verifying = true, accepted = 1))
         info("461-key-complete", rotate.copy(target = now, verifying = true, accepted = 3))
         info("462-updating-reports", rotate, ScheduleMode.UpdatingReports)
         room("463-mic-after-rotation", call.copy(keys = KeySchedule(rotate, ScheduleMode.Previous), audience = null,
             micRequested = true, phase = CallPhase.Securing, speaking = emptySet()))
+        compose.onNodeWithText(label(R.string.mic_waiting_for_key)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.mic_wait_short)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.room_update_help)).assertDoesNotExist()
     }
 
     @Test fun loggingActions() {
@@ -2062,7 +2683,8 @@ class VisualReviewTest {
     }
 
     @Test fun selectingBackupFiles() {
-        // Return a synthetic SAF result. No provider, account or on-disk key is opened.
+        // A synthetic SAF result with metadata only. Do not open any real backup.
+        val fixture = FixtureDocument(File(activity.cacheDir, keyFile.name))
         val source = TestDocumentPicker { contract ->
             check(contract is ActivityResultContracts.OpenDocument)
             Uri.parse("content://example.org/Chirp.chirpkey")
@@ -2072,21 +2694,26 @@ class VisualReviewTest {
         fun open(register: Boolean) = compose.runOnIdle {
             scene = { model ->
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides source) {
-                    Setup(activity, register, connected.copy(setup = if (register) draft else null), model) {}
+                    Setup(activity, register, connected.copy(setup = if (register) draft else null), model,
+                        documents = fixture.resolver) {}
                 }
             }
         }
         open(false)
-        tap(R.string.choose_file)
+        tap(R.string.choose_recovery_file)
         compose.onNodeWithText(label(R.string.choose_again)).assertIsDisplayed()
+        compose.waitUntil(5000) { compose.onAllNodesWithText(keyFile.name).fetchSemanticsNodes().isNotEmpty() }
+        check(fixture.opens == 0)
         capture("472-file-selected")
         input(R.string.backup_password, "chirp visual example")
         compose.onNode(hasText(label(R.string.backup_password)) and hasSetTextAction()).performImeAction()
         scroll(R.string.read_recovery).assertIsEnabled().assertIsDisplayed()
         capture("473-read-recovery")
         open(true)
-        tap(R.string.choose_file)
-        tap(R.string.enter_saved_password_instead)
+        capture("664-manual-file-selection")
+        tap(R.string.choose_recovery_file)
+        compose.onNodeWithText(label(R.string.choose_again)).assertIsDisplayed()
+        scroll(R.string.enter_saved_password_instead).assertIsDisplayed().performClick()
         input(R.string.backup_password, "ABCDEFGHJKLMNPQRSTUV")
         scroll(R.string.check_file).assertIsEnabled().assertIsDisplayed()
         capture("474-read-again")
@@ -2096,8 +2723,8 @@ class VisualReviewTest {
         val correction = slot.copy(application = application.copy(correcting = true))
         val state = pending.copy(receipts = emptyMap(), accounts = listOf(AccountChoice(me.account, null, correction)))
         compose.runOnIdle { scene = { ChirpApp(activity, state, CallState(), it) } }
-        input(R.string.nickname, "海".repeat(81))
-        compose.onNode(hasText(label(R.string.nickname)) and hasSetTextAction()).performImeAction()
+        input(R.string.corrected_name, "海".repeat(81))
+        compose.onNode(hasText(label(R.string.corrected_name)) and hasSetTextAction()).performImeAction()
         scroll(R.string.confirm_nickname).assertIsNotEnabled().assertIsDisplayed()
         capture("476-invalid-correction")
     }
@@ -2114,8 +2741,9 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.maintenance_update)).assertIsNotEnabled()
         capture("477-invalid-update")
         val intent = Administration.Intent(AdminAction.Window(planned.revision, 60), byteArrayOf(), "ce".repeat(32), deadline())
-        home("478-update-duration", current.copy(intent = intent))
+        adminDialog("478-update-duration", current.copy(intent = intent))
         compose.onNodeWithText(label(R.string.maintenance_update_effect)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.maintenance_manual_end)).assertIsDisplayed()
         manage(AdminPage.Site, current.copy(adminData = adminData))
         compose.onNodeWithText(label(R.string.maintenance_start)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.refresh_required)).assertIsDisplayed()
@@ -2125,11 +2753,13 @@ class VisualReviewTest {
         scroll(R.string.create_room).assertIsNotEnabled()
         capture("480-long-room-title")
         tap(studio.name)
-        scroll(R.string.save_description).assertIsEnabled()
+        scroll(R.string.restore_default).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.empty_description_hint)).assertIsDisplayed()
         capture("481-reset-description")
         val clear = AdminAction.Room(studio, AdminAction.Room.Operation.Describe, "")
-        home("482-clear-description", admin.copy(intent = Administration.Intent(clear, byteArrayOf(), "ce".repeat(32), deadline())))
+        adminDialog("482-clear-description", admin.copy(intent = Administration.Intent(clear, byteArrayOf(), "ce".repeat(32), deadline())))
         compose.onNodeWithText(label(R.string.default_description)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.new_room_description)).assertDoesNotExist()
         manage(AdminPage.Rooms, admin.copy(roomDrafts = mapOf(studio.id to RoomDraft(description = "周".repeat(281)))))
         tap(studio.name)
         scroll(R.string.save_description).assertIsNotEnabled()
@@ -2147,7 +2777,7 @@ class VisualReviewTest {
         val both = pending.copy(receipts = mapOf(recKey to receipt.copy(kind = "recover", state = "approved")),
             accounts = listOf(choice))
         home("485-recovery-check", both)
-        scroll(R.string.unlock_sign_in).performClick()
+        scroll(R.string.recovered_sign_in).performClick()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertIsDisplayed()
         capture("486-recovery-choice")
         tap(R.string.sign_in_later)
@@ -2164,7 +2794,7 @@ class VisualReviewTest {
         show("490-setup-reread") { Setup(activity, true, unreadable.copy(setup = draft), it) {} }
         val promoted = recovery.copy(pending = false)
         home("491-identity-saved", both.copy(accounts = listOf(AccountChoice(me.account, promoted, null)), promoted = promoted))
-        compose.onNodeWithText(label(R.string.sign_in_saved_identity)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.sign_in_saved_identity, promoted.displayName)).assertIsDisplayed()
         val partial = active.copy(issuedUnavailable = true, devices = devices.take(2))
         compose.runOnIdle { scene = { ChirpApp(activity, partial, CallState(), it) } }
         tap(R.string.my_tab)
@@ -2182,13 +2812,18 @@ class VisualReviewTest {
         compose.runOnIdle {
             scene = { AudioSettingsForm(selected, current, {}) }
         }
-        frameAction(R.string.audio_resume_call)
+        tap(R.string.adjust_noise)
+        compose.onNodeWithText(label(R.string.audio_resume_call)).assertIsDisplayed()
         capture("495-interrupted-resume")
         scroll(R.string.preset_webrtc).performClick()
-        scroll(R.string.apply_preset).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.apply_preset)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.preset_pending)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.preset_saved)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_resume_call)).assertIsDisplayed()
         capture("496-preset-held")
         compose.runOnIdle { current = call.copy(phase = CallPhase.Securing) }
-        scroll(R.string.apply_preset).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.apply_preset)).assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.preset_wait)).assertIsDisplayed()
         capture("497-preset-securing")
         compose.runOnIdle {
             scene = { AudioSettingsForm(selected.copy(test = MicrophoneTestPhase.PreparingPlayback), CallState(), {}) }
@@ -2200,7 +2835,10 @@ class VisualReviewTest {
         scroll(R.string.test_apply_first)
         capture("499-apply-before-test")
         room("500-unconfirmed-audio", call.copy(phase = CallPhase.Securing, micRequested = true, speaking = setOfNotNull(call.entryID)))
-        compose.onAllNodesWithText(label(R.string.audio_unknown)).onFirst().assertExists()
+        compose.onNodeWithText(label(R.string.mic_wait_short)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.mic_return_notice)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.voice_activity), useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.audio_pending_short)).assertDoesNotExist()
     }
 
     @Test fun attachmentsWhenUpdatingKeys() {
@@ -2208,14 +2846,20 @@ class VisualReviewTest {
         room("509-rekey-chat", change, true)
         compose.onNodeWithContentDescription(label(R.string.attach)).assertIsEnabled().performClick()
         compose.onNodeWithText(label(R.string.pick_photos)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.attach_will_send)).assertIsDisplayed()
         capture("510-rekey-select")
         val original = checkNotNull(call.files.upload).info
         val selection = AttachmentSelection(java.util.UUID.randomUUID(), original.audience, original.sender)
-        val queued = change.copy(selecting = selection, selectedFiles = listOf(Uri.parse("content://example.org/track")))
-        room("511-rekey-queued", queued, true)
-        compose.onNode(isDialog()).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.file_queued)).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.cancel)).assertIsEnabled()
+        fixtureFile(".wav") { document, _ ->
+            val name = "海边录音.wav"
+            val uri = androidx.core.content.FileProvider.getUriForFile(activity, activity.packageName + ".test-files", document, name)
+            val queued = change.copy(selecting = selection, selectedFiles = listOf(uri))
+            room("511-rekey-queued", queued, true)
+            compose.onNode(isDialog()).assertDoesNotExist()
+            compose.onNodeWithText(name).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.file_queued, queued.selectedFiles.size)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.cancel_file_queue)).assertIsEnabled()
+        }
         val picture = original.copy(id = "55".repeat(16), name = "海浪.jpg", mime = "image/jpeg", sender = call.members[1].person.entry)
         val download = TransferState(picture, incomingScope, TransferPhase.Waiting, remote = FileState.completed)
         val paused = download.copy(info = picture.copy(id = "76".repeat(16), name = "曲谱.jpg"), phase = TransferPhase.Paused)
@@ -2234,7 +2878,7 @@ class VisualReviewTest {
         var imported = false
         var closed = false
         show("514-camera-retry") {
-            PairingCameraDialog(purpose, { closed = true }, { imported = true }, failed, ready,
+            PairingCameraDialog(purpose, label(R.string.import_server_qr), { closed = true }, { imported = true }, failed, ready,
                 if (granted) ({ failed = false }) else null) {}
         }
         tap(R.string.scan_camera_retry)
@@ -2249,11 +2893,18 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.scan_camera_adjust)).assertDoesNotExist()
         compose.runOnIdle { granted = false; failed = true }
         compose.onNodeWithText(label(R.string.scan_camera_retry)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.scan_camera_unavailable)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.import_server_qr)).assertIsDisplayed()
         capture("516-camera-import")
         tap(R.string.pair_choose_image)
         compose.runOnIdle { check(imported) }
         tap(R.string.cancel)
         compose.runOnIdle { check(closed) }
+        show("688-device-camera-error") {
+            PairingCameraDialog(label(R.string.scan_device), label(R.string.import_new_device_qr), {}, {},
+                failed = true, ready = false, retry = null) {}
+        }
+        compose.onNodeWithText(label(R.string.import_new_device_qr)).assertIsDisplayed()
     }
 
     @Test fun savingAndImportingPairingCodes() = fixtureFile(".png") { document, uri ->
@@ -2309,9 +2960,12 @@ class VisualReviewTest {
         compose.runOnIdle { check(seen.single() == payload) }
         choose(R.string.pick_photo)
         compose.waitUntil(5_000) { seen.size == 2 }
+        // Exercise the error paths on the same screen from which a user starts an import.
+        screen { Devices(activity, active.copy(devices = devices.take(1)), it) {} }
+        wait(R.string.my_devices)
         document.writeBytes(byteArrayOf(11, 2, 4, 42))
         choose()
-        wait(R.string.qr_image_invalid)
+        wait(R.string.qr_pair_image_invalid)
         capture("519-not-a-code")
         java.io.RandomAccessFile(document, "rw").use { it.setLength(8 * 1024 * 1024L + 1) }
         choose()
@@ -2347,7 +3001,7 @@ class VisualReviewTest {
                 compose.waitUntil(5000) { compose.onAllNodesWithText(label(expected)).fetchSemanticsNodes().isNotEmpty() }
                 capture(id)
             }
-            export(R.string.logs_export_failed, "522-log-picker-missing")
+            export(R.string.logs_picker_failed, "522-log-picker-missing")
             fail = false
             export(R.string.logs_exported, "523-log-saved")
             check(file.length() > 0)
@@ -2427,11 +3081,13 @@ class VisualReviewTest {
 
     @Test fun audioAndUploadLabelsDescribePendingOperations() {
         val audio = AudioState()
-        val preset = label(audio.preset.label())
+        val preset = label(R.string.preset_rnnoise_short)
         val pending = call.copy(micOn = false, micRequested = true, micChanging = true)
         fun settings(sample: CallState, expected: Int, title: String) {
             compose.runOnIdle { scene = { AudioSettingsForm(audio, sample, {}) } }
-            compose.onNodeWithText(activity.getString(expected, preset)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(label(expected)).assertIsDisplayed()
+            scroll(R.string.preset_webrtc)
+            compose.onNodeWithText(label(expected)).assertIsDisplayed()
             compose.onNodeWithText(activity.getString(R.string.preset_selected_muted, preset)).assertDoesNotExist()
             capture(title)
         }
@@ -2458,10 +3114,11 @@ class VisualReviewTest {
         icon(R.string.password_show)
         val attempt = active.copy(busy = Operation.Joining, ticket = OperationTicket(studio))
         compose.runOnIdle { session = attempt }
+        compose.onNodeWithText(label(R.string.cancel_request)).assertIsEnabled()
         capture("537-reserving")
         compose.runOnIdle { session = attempt.copy(cancellingJoin = true) }
         compose.onNodeWithText(label(R.string.cancelling_join)).assertIsDisplayed()
-        compose.onNode(hasText(label(R.string.cancel)) and hasClickAction()).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.cancel_request)) and hasClickAction()).assertDoesNotExist()
         capture("538-cancelling")
         compose.runOnIdle { session = attempt.copy(busy = null, failure = ClientFailure("CLIENT_ROOM_ENTRY_DENIED")) }
         compose.onNodeWithText(label(R.string.attention)).assertDoesNotExist()
@@ -2469,7 +3126,13 @@ class VisualReviewTest {
         scroll(R.string.join_room)
         capture("539-retry-password")
         compose.runOnIdle { session = active }
+        focusField(R.string.room_password)
+        aboveKeyboard(R.string.join_room)
         input(R.string.room_password, "fixed-password")
+        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
+        aboveKeyboard(label(R.string.room_password), hasText(label(R.string.room_password)) and hasSetTextAction())
+        aboveKeyboard(R.string.join_microphone)
+        aboveKeyboard(R.string.join_room)
         capture("540-edited-password")
         val applying = CallState(studio, CallPhase.Joining, applicant.entry)
         compose.runOnIdle { session = active.copy(openedEntry = applying.entryID); stage = applying }
@@ -2502,10 +3165,13 @@ class VisualReviewTest {
         compose.onAllNodesWithText(label(R.string.leaving_room)).assertCountEquals(2)
         capture("546-leave-in-background")
         compose.runOnIdle { session = active; stage = CallState(failure = ClientFailure("ROOM_RELEASE_UNKNOWN")) }
+        compose.onNodeWithText(label(R.string.release_not_confirmed)).assertIsDisplayed()
         capture("547-no-release-receipt")
         compose.runOnIdle { stage = CallState(failure = ClientFailure("LEAVE_FAILED")) }
+        compose.onNodeWithText(label(R.string.switch_stopped)).assertIsDisplayed()
         capture("548-switch-stopped")
         compose.runOnIdle { stage = CallState(failure = ClientFailure("RESERVATION_RELEASE_UNKNOWN")) }
+        compose.onNodeWithText(label(R.string.reservation_not_confirmed)).assertIsDisplayed()
         capture("549-reservation-uncertain")
         compose.runOnIdle { stage = call; session = inRoom }
         tap(R.string.my_tab)
@@ -2521,6 +3187,7 @@ class VisualReviewTest {
         val connecting = CallState(call.room, CallPhase.Securing, call.entryID, admitted = true, connectingMedia = true)
         var stage by mutableStateOf(connecting)
         compose.runOnIdle { scene = { ChirpApp(activity, inRoom, stage, it) } }
+        compose.onNodeWithText(label(R.string.directory_admitted)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.connecting_media)).assertIsDisplayed()
         capture("551-admitted-strip")
         tap(studio.name)
@@ -2529,7 +3196,7 @@ class VisualReviewTest {
         capture("552-connecting-from-detail")
         compose.runOnIdle { stage = call }
         input(R.string.room_password, "valid password")
-        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.switch_to_room)).assertIsEnabled()
         compose.runOnIdle { stage = call.leaving() }
         compose.onNodeWithText(label(R.string.finish_request_first)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.switch_wait_for_release)).assertIsDisplayed()
@@ -2660,9 +3327,9 @@ class VisualReviewTest {
         tap(studio.name)
         focusField(R.string.room_password)
         input(R.string.room_password, "demo-room")
-        aboveKeyboard(R.string.join_room)
+        aboveKeyboard(R.string.switch_to_room)
         compose.onNode(hasText(studio.name) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.join_room)).assert(hasStateDescription(studio.name))
+        compose.onNodeWithText(label(R.string.switch_to_room)).assert(hasStateDescription(studio.name))
         checkReturn()
         capture("608-live-switch-keyboard")
 
@@ -2676,6 +3343,7 @@ class VisualReviewTest {
         tap(R.string.edit_note)
         focusField(R.string.private_label)
         checkReturn()
+        compose.onNodeWithText(label(R.string.note_unchanged)).assertIsDisplayed()
         capture("609-live-friend-keyboard")
         compose.runOnIdle { current = mic.copy(micOn = false) }
         checkReturn()
@@ -2690,7 +3358,7 @@ class VisualReviewTest {
         tap(R.string.my_tab)
         tap(R.string.edit_profile)
         focusField(R.string.nickname)
-        aboveKeyboard(R.string.verification_pending)
+        aboveKeyboard(R.string.waiting_other)
         capture("611-check-profile-keyboard")
     }
 
@@ -2709,20 +3377,41 @@ class VisualReviewTest {
         fun checkChat(name: String, ready: Boolean = true) {
             aboveKeyboard(label(R.string.send), hasContentDescription(label(R.string.send)))
             compose.onNode(hasSetTextAction()).assertIsFocused().assertTextContains(draft)
+            if (current.files.upload?.phase == TransferPhase.Sending) {
+                val fileName = checkNotNull(current.files.upload).info.displayName
+                compose.onAllNodesWithText(fileName).onLast().assertIsDisplayed()
+                compose.onNodeWithContentDescription(label(R.string.stop_upload)).assertIsDisplayed()
+                compose.onNodeWithText(label(R.string.stop_upload)).assertDoesNotExist()
+            }
             compose.onNodeWithContentDescription(label(R.string.leave_action)).assertDoesNotExist()
             compose.onNodeWithContentDescription(label(R.string.send)).apply {
                 if (ready) assertIsEnabled() else assertIsNotEnabled()
+            }
+            if (state.comparison != null) {
+                val strip = compose.onNodeWithText(label(R.string.waiting_other)).fetchSemanticsNode().boundsInWindow
+                val fields = listOf(compose.onNode(hasSetTextAction())) +
+                    listOf(R.string.attach, R.string.transfers, R.string.send).map {
+                        compose.onNodeWithContentDescription(label(it))
+                    }
+                fields.forEach { field ->
+                    val action = field.assertIsDisplayed().fetchSemanticsNode()
+                    check(action.boundsInWindow.height >= action.size.height - 1 &&
+                        action.boundsInWindow.bottom <= strip.top) { "Verification covers chat controls in $name" }
+                }
             }
             capture(name)
             val last = compose.onNodeWithText(live.chat.messages.last().text).assertIsDisplayed().fetchSemanticsNode()
             check(last.boundsInWindow.height >= last.size.height - 1) { "Last message clipped in $name" }
         }
-        aboveKeyboard(R.string.verification_pending)
+        aboveKeyboard(R.string.waiting_other)
         checkChat("612-compose-during-verification")
         compose.runOnIdle {
             current = live.copy(files = live.files.copy(policy = AttachmentPolicy.Paused))
         }
         compose.onNodeWithText(label(R.string.file_paused_audio)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.upload_paused_local) + " · " + checkNotNull(live.files.upload).progress + "%")
+            .assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.file_uploading), substring = true).assertDoesNotExist()
         checkChat("613-compose-paused-upload")
         compose.runOnIdle {
             state = inRoom.copy(notice = Success.Forgotten)
@@ -2736,6 +3425,12 @@ class VisualReviewTest {
                 phase = CallPhase.Securing, audience = null)
         }
         checkChat("615-compose-key-rotation", ready = false)
+        compose.runOnIdle { current = live }
+        icon(R.string.stop_upload)
+        compose.onNodeWithText(label(R.string.cancel_upload_effect)).assertIsDisplayed()
+        tap(R.string.keep_uploading)
+        compose.onNodeWithText(label(R.string.cancel_upload_effect)).assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertTextContains(draft)
     }
 
     @Test fun keyboardLeavesTheCurrentFormActionVisible() {
@@ -2758,6 +3453,33 @@ class VisualReviewTest {
         focusField(R.string.room_description)
         aboveKeyboard(R.string.save_description)
         capture("579-keyboard-description")
+    }
+
+    @Test fun licenseSearch() {
+        compose.runOnIdle { scene = { LicensesScreen {} } }
+        tap(R.string.license_livekit)
+        compose.waitUntil("Read the LiveKit notices", 6_000) {
+            compose.onAllNodesWithText("Apache License", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        icon(R.string.license_search)
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextReplacement("License")
+        field.performImeAction()
+        compose.waitUntil("Show matching pages", 6_000) {
+            compose.onAllNodes(hasText(label(R.string.license_next)) and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(label(R.string.license_previous)).assertIsNotEnabled()
+        capture("668-license-search")
+        tap(R.string.license_next)
+        compose.onNodeWithText(label(R.string.license_previous)).assertIsEnabled()
+        capture("669-license-next-hit")
+        field.performTextReplacement("zzz-search-example")
+        compose.waitUntil("No matching page", 6_000) {
+            compose.onAllNodesWithText(label(R.string.license_no_results)).fetchSemanticsNodes().isNotEmpty()
+        }
+        capture("670-license-not-found")
+        tap(R.string.clear_search)
+        compose.onNodeWithText("Apache License", substring = true).assertExists()
     }
 
     @Test fun an15SettingsAudioAdminAndLicenses() {
@@ -2816,6 +3538,7 @@ class VisualReviewTest {
         scroll(R.string.audio_section_processing).assertIsDisplayed()
         scroll(R.string.audio_presets).assertIsDisplayed()
         scroll(R.string.preset_echo).assertIsDisplayed()
+        frameAction(R.string.voice_manual).assertIsDisplayed()
         capture("640-audio-processing-chain")
 
         // 5. Admin search (Requests & Rooms), duplicate room IDs, default room non-deletable & Site certificate card
@@ -2840,6 +3563,7 @@ class VisualReviewTest {
         compose.onNode(hasText("studio-east", substring = true) and !hasSetTextAction()).assertDoesNotExist()
         capture("642-admin-duplicate-rooms")
         icon(R.string.clear_search)
+        capture("667-admin-search-cleared")
         compose.onNodeWithText(label(R.string.new_room_name)).assertIsDisplayed()
 
         manage(AdminPage.Site, twinAdmin)
@@ -2862,7 +3586,7 @@ class VisualReviewTest {
         val approved = receipt.copy(state = "approved")
         home("647-approved-sign-in", pending.copy(receipts = mapOf(receiptKey to approved),
             receiptNotice = ReceiptNotice(site, approved, slot, true)))
-        val details = compose.onNode(hasText(label(R.string.identity_details)) and hasClickAction())
+        val details = compose.onNode(hasText(label(R.string.check_request_reference)) and hasClickAction())
         details.assert(hasStateDescription(label(R.string.settings_collapsed)))
         compose.onNodeWithText(application.id.groupedID()).assertDoesNotExist()
         compose.onNodeWithText(slot.fingerprint.groupedID()).assertDoesNotExist()
@@ -2870,6 +3594,9 @@ class VisualReviewTest {
         details.assert(hasStateDescription(label(R.string.settings_expanded)))
         compose.onNodeWithText(application.id.groupedID()).assertExists()
         compose.onNodeWithText(slot.fingerprint.groupedID()).assertExists()
+        scroll(R.string.device_fingerprint)
+        capture("674-approved-identity")
+        details.performScrollTo()
         details.performClick()
         compose.onNodeWithText(application.id.groupedID()).assertDoesNotExist()
     }
@@ -2924,6 +3651,7 @@ class VisualReviewTest {
         slider.assertDoesNotExist()
         hint.assertDoesNotExist()
         help.assertDoesNotExist()
+        frameAction(R.string.voice_manual).assertIsDisplayed()
         capture("662-voice-off")
         toggle.performClick()
         toggle.assertIsOn()

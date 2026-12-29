@@ -124,7 +124,7 @@ class AudioSettingsTest {
             compose.onNodeWithText(label).performScrollTo().performClick()
             assertEquals(current, app.calls.audio.state.value.preset)
             if (current != AudioPreset.WebRTC) {
-                compose.onNodeWithText(compose.activity.getString(R.string.apply_preset)).performScrollTo().performClick()
+                compose.onNodeWithText(compose.activity.getString(R.string.apply_preset)).assertIsDisplayed().performClick()
             }
             val activation = compose.onNodeWithText(compose.activity.getString(R.string.voice_activation_enable)).performScrollTo()
             if (!app.calls.audio.state.value.activation) activation.performClick()

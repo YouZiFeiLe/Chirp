@@ -4,6 +4,11 @@ import android.content.Context
 import android.graphics.Rect
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import cn.youzifeile.chirp.R
 import java.io.File
 import java.lang.reflect.Modifier
@@ -27,6 +32,44 @@ internal class VisualLabelIndex(private val context: Context) {
         if (text.isNullOrBlank()) return emptyList()
         val label = text.toString()
         return labels[label] ?: label.split(" · ", "\n").flatMap { labels[it.trim()].orEmpty() }
+    }
+
+    // Text layout is a second pass on opt-in fixtures. Keep only resource IDs
+    // and geometry, including for dynamic labels. Never export the text itself.
+    fun measureText(nodes: List<SemanticsNode>): String = buildString {
+        for (node in nodes) {
+            val cfg = node.config
+            if (cfg.contains(SemanticsProperties.Password) || cfg.contains(SemanticsProperties.EditableText) ||
+                cfg.contains(SemanticsActions.SetText)) continue
+            val bounds = node.boundsInWindow
+            if (bounds.isEmpty) continue
+            val action = cfg.getOrNull(SemanticsActions.GetTextLayoutResult)?.action ?: continue
+            val results = mutableListOf<TextLayoutResult>()
+            if (!action(results)) continue
+            for (layout in results) {
+                val source = layout.layoutInput.text.text
+                if (source.isBlank() || layout.lineCount < 1) continue
+                val last = layout.lineCount - 1
+                val start = layout.getLineStart(last)
+                val end = layout.getLineEnd(last, visibleEnd = true)
+                val tail = if (end > start) source.codePointCount(start, end) else 0
+                // Intrinsic text can have a paragraph as wide as its parent's
+                // constraints. Compare the occupied lines to the measured size.
+                val widest = (0..last).maxOf { layout.getLineRight(it) - layout.getLineLeft(it) }
+                val widthLoss = widest - layout.size.width
+                val heightLoss = layout.getLineBottom(last) - layout.size.height
+                val flag = when {
+                    (0..last).any(layout::isLineEllipsized) -> "ellipsis"
+                    layout.multiParagraph.didExceedMaxLines || widthLoss > 1f || heightLoss > 1f -> "overflow"
+                    last > 0 && tail in 1..2 && start >= 5 && source[start - 1] != '\n' -> "short"
+                    else -> "ok"
+                }
+                val names = labels[source]?.joinToString(",") ?: "-"
+                appendLine(listOf(flag, names, bounds.left.toInt(), bounds.top.toInt(),
+                    bounds.right.toInt(), bounds.bottom.toInt(), layout.lineCount, tail,
+                    widthLoss.toInt(), heightLoss.toInt()).joinToString("\t"))
+            }
+        }
     }
 
     fun write(directory: File, name: String, root: AccessibilityNodeInfo, insets: WindowInsets?, width: Int, height: Int) {

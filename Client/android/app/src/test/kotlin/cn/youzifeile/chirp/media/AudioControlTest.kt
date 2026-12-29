@@ -102,6 +102,18 @@ class AudioControlTest {
         assertNull(selected.copy(outputs = outputs + headset).initialEndpoint(earType, endpoints))
     }
 
+    @Test fun disconnectionHintsDistinguishTheInputFromTheOutput() {
+        val choice = AudioState(input = headset.id, preferredOutput = headset.id)
+        val noInput = choice.observedDevices(emptyList(), outputs + headset, headset.id)
+        assertTrue(noInput.inputDisconnected)
+        assertFalse(noInput.outputDisconnected)
+        val noOutput = choice.observedDevices(listOf(headset), outputs, speaker.id)
+        assertFalse(noOutput.inputDisconnected)
+        assertTrue(noOutput.outputDisconnected)
+        val both = noOutput.observedDevices(emptyList(), outputs, speaker.id)
+        assertTrue(both.inputDisconnected && both.outputDisconnected)
+    }
+
     @Test fun losingASelectedDeviceFallsBackWithoutReselectingItOnReconnect() {
         val selected = AudioState(input = headset.id, outputs = outputs + headset, preferredOutput = headset.id)
         val fallback = selected.observedDevices(emptyList(), outputs, speaker.id)

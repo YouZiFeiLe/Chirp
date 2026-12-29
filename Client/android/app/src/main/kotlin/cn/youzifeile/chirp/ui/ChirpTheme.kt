@@ -183,7 +183,7 @@ private fun chirpPalette(
     val hairline = when {
         highContrast -> scheme.outlineVariant
         dark -> Color(0x24A1C5EE)
-        else -> Color(0x1819385C)
+        else -> Color(0x2119385C)
     }
     val cardBorder = when {
         highContrast -> BorderStroke(1.dp, scheme.outlineVariant)
@@ -205,7 +205,7 @@ private fun chirpPalette(
         contrast = contrast,
         hairline = hairline,
         cardBorder = cardBorder,
-        cardElevation = if (dark || highContrast) 0.dp else 1.5.dp,
+        cardElevation = if (dark || highContrast) 0.dp else 1.dp,
         shadowColor = if (dark) Color.Black else Color(0xFF122C4D),
         ownChatBubble = ownBubble,
         onOwnChatBubble = Color.White,
@@ -252,11 +252,11 @@ internal fun chirpColors(
     fun tone(light: Long, night: Long) = Color(if (dark) night else light)
     val emphasis = contrast.coerceIn(0f, 1f)
     val strongestInk = if (dark) Color.White else Color.Black
-    val baseInk = tone(0xFF122338, 0xFFECF3FC)
-    val baseMuted = tone(0xFF4A5E75, 0xFFA6BDD4)
-    val card = tone(0xFFFFFFFF, 0xFF152232)
-    val subtle = tone(0xFFE4ECF5, 0xFF1B2B3F)
-    val raised = tone(0xFFFFFFFF, 0xFF1A293B)
+    val baseInk = tone(0xFF10253D, 0xFFF0F6FF)
+    val baseMuted = tone(0xFF475E78, 0xFFB1C6DB)
+    val card = tone(0xFFFFFFFF, 0xFF152435)
+    val subtle = tone(0xFFE8EFF8, 0xFF1D3046)
+    val raised = tone(0xFFFFFFFF, 0xFF1A2B40)
     val hero = tone(0xFFE3EEFC, 0xFF183B5E)
     val gold = tone(0xFF854B0D, 0xFFFFD085)
     val sand = tone(0xFFFFF2DB, 0xFF3F2E14)
@@ -397,26 +397,26 @@ private val chirpTypography = Typography().let { defaults ->
             letterSpacing = (-0.45).sp,
         ),
         headlineMedium = defaults.headlineMedium.copy(
-            fontSize = 26.sp,
-            lineHeight = 32.sp,
+            fontSize = 28.sp,
+            lineHeight = 35.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.35).sp,
         ),
         headlineSmall = defaults.headlineSmall.copy(
-            fontSize = 21.sp,
-            lineHeight = 27.sp,
+            fontSize = 22.sp,
+            lineHeight = 29.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.2).sp,
         ),
         titleLarge = defaults.titleLarge.copy(
-            fontSize = 19.sp,
-            lineHeight = 25.sp,
+            fontSize = 20.sp,
+            lineHeight = 26.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.15).sp,
         ),
         titleMedium = defaults.titleMedium.copy(
-            fontSize = 15.5.sp,
-            lineHeight = 22.sp,
+            fontSize = 16.sp,
+            lineHeight = 23.sp,
             fontWeight = FontWeight.Medium,
             letterSpacing = 0.sp,
         ),
@@ -427,32 +427,39 @@ private val chirpTypography = Typography().let { defaults ->
             letterSpacing = 0.sp,
         ),
         bodyLarge = defaults.bodyLarge.copy(
-            fontSize = 15.5.sp,
-            lineHeight = 22.5.sp,
+            fontSize = 16.sp,
+            lineHeight = 24.sp,
             fontWeight = FontWeight.Normal,
+            letterSpacing = 0.sp,
         ),
         bodyMedium = defaults.bodyMedium.copy(
-            fontSize = 13.5.sp,
-            lineHeight = 19.5.sp,
+            fontSize = 14.sp,
+            lineHeight = 21.sp,
             fontWeight = FontWeight.Normal,
+            letterSpacing = 0.sp,
         ),
         bodySmall = defaults.bodySmall.copy(
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.Normal,
+            letterSpacing = 0.sp,
         ),
         labelLarge = defaults.labelLarge.copy(
-            fontSize = 14.sp,
+            fontSize = 15.sp,
+            lineHeight = 21.sp,
             fontWeight = FontWeight.Medium,
             letterSpacing = 0.sp,
         ),
         labelMedium = defaults.labelMedium.copy(
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
+            letterSpacing = 0.sp,
             fontWeight = FontWeight.Medium,
             fontFeatureSettings = "tnum",
         ),
         labelSmall = defaults.labelSmall.copy(
-            fontSize = 11.sp,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            letterSpacing = 0.sp,
             fontWeight = FontWeight.Medium,
         ),
     )

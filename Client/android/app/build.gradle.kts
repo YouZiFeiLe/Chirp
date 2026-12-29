@@ -99,9 +99,9 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 1
-        versionName = "2026.12.27"
-        buildConfigField("int", "CLIENT_BUILD", "6")
+        versionCode = 4
+        versionName = "2026.12.29"
+        buildConfigField("int", "CLIENT_BUILD", "4")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }

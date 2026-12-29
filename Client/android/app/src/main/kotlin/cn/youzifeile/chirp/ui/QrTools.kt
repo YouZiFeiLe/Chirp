@@ -130,9 +130,6 @@ internal fun ScanButtons(
             if (permitted) consume(value)
         }
     }
-    val camera = rememberPermission(activity, ChirpPermission.Camera, onRetryableDenial = {
-        error = R.string.camera_denied_import
-    }) { scanning = true }
     val importImage: (Uri?) -> Unit = { uri ->
         if (uri != null) scope.launch {
             loading = true
@@ -142,8 +139,11 @@ internal fun ScanButtons(
             catch (e: CancellationException) { throw e }
             catch (_: QrImageTooLarge) { error = R.string.qr_image_too_large }
             catch (e: Exception) {
-                error = if ((e as? ChirpException)?.code == "DOCUMENT_UNAVAILABLE") R.string.qr_image_unavailable
-                    else R.string.qr_image_invalid
+                error = when {
+                    (e as? ChirpException)?.code == "DOCUMENT_UNAVAILABLE" -> R.string.qr_image_unavailable
+                    onEnterCode == null -> R.string.qr_pair_image_invalid
+                    else -> R.string.qr_image_invalid
+                }
             }
             finally { loading = false }
         }
@@ -166,13 +166,20 @@ internal fun ScanButtons(
         ChirpSoftButton({
             sources = false
             try { picker.launch(arrayOf("image/*")) } catch (_: Exception) { error = R.string.qr_image_unavailable }
-        }, Modifier.fillMaxWidth(), enabled = enabled) { Text(stringResource(R.string.choose_photo_file)) }
+        }, Modifier.fillMaxWidth(), enabled = enabled) {
+            Glyph(R.drawable.ic_file_document, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.choose_photo_file))
+        }
     }
     val canStart = enabled && !loading && pending == null && !checkingOnWake
+    val camera = rememberPermission(activity, ChirpPermission.Camera, onRetryableDenial = {
+        error = if (onEnterCode == null) R.string.camera_denied_pairing else R.string.camera_denied_import
+    }, importPhoto = if (canStart) choose else null) { scanning = true }
     val startScan = { onBegin(); error = 0; camera() }
     if (onEnterCode != null) {
         WideButton(
-            stringResource(R.string.scan_connection_qr), R.drawable.ic_qr, Modifier.heightIn(min = 56.dp),
+            stringResource(R.string.scan_connection_qr), R.drawable.ic_scan, Modifier.heightIn(min = 56.dp),
             enabled = canStart, labelStyle = MaterialTheme.typography.titleMedium, click = startScan,
         )
     }
@@ -195,7 +202,7 @@ internal fun ScanButtons(
         }
         if (onEnterCode != null) {
             ChirpSoftButton({ error = 0; onEnterCode() }, button, enabled = canStart, contentPadding = padding) {
-                Glyph(R.drawable.ic_link, Modifier.size(19.dp))
+                Glyph(R.drawable.ic_keyboard, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.enter_connection_code))
             }
@@ -203,9 +210,12 @@ internal fun ScanButtons(
     }
     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (error != 0) Notice(stringResource(error), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, isError = true)
-    if (scanning && !checkingOnWake && enabled) PairingScanner(activity, purpose, { scanning = false }, choose) { code ->
-        scanning = false
-        pending = code
+    if (scanning && !checkingOnWake && enabled) {
+        val hint = stringResource(if (onEnterCode == null) R.string.import_new_device_qr else R.string.import_server_qr)
+        PairingScanner(activity, purpose, hint, { scanning = false }, choose) { code ->
+            scanning = false
+            pending = code
+        }
     }
 }
 

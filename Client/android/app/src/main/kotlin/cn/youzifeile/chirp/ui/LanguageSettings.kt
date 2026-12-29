@@ -52,11 +52,17 @@ internal fun LanguageSetting(activity: ComponentActivity) {
     val current = AppLanguage.option(AppLanguage.selected(activity))
     val choices = listOf("" to stringResource(R.string.language_system), "zh-CN" to "简体中文", "en" to "English")
     SettingRow(R.drawable.ic_language, stringResource(R.string.language),
-        supporting = choices.first { it.first == current }.second, onClick = { open = true }, tone = ChirpTone.Blue, gull = GullPose.Language)
+        value = choices.first { it.first == current }.second, onClick = { open = true }, tone = ChirpTone.Blue, gull = GullPose.Language)
     if (open) ChirpDialog(icon = R.drawable.ic_language, gull = GullPose.Language, onDismissRequest = { open = false }, title = { Text(stringResource(R.string.language)) },
         text = { Column(Modifier.selectableGroup()) {
+            val system = activity.getSystemService(LocaleManager::class.java).systemLocales
+            val deviceLanguage = system[0]?.let { locale ->
+                val simplified = LocaleList.matchesLanguageAndScript(Locale.SIMPLIFIED_CHINESE, locale)
+                val display = if (simplified && locale.country == "CN") "简体中文（中国）" else locale.getDisplayName(locale)
+                stringResource(R.string.system_language, display)
+            }
             choices.forEach { (tag, label) ->
-                RadioSetting(label, current == tag, onSelect = {
+                RadioSetting(label, current == tag, supporting = if (tag.isEmpty()) deviceLanguage else null, onSelect = {
                     open = false
                     if (current != tag) AppLanguage.choose(activity, tag)
                 })

@@ -13,7 +13,9 @@ import kotlinx.coroutines.ensureActive
 
 internal enum class Operation {
     Loading, OpeningSavedSite, Connecting, Unlocking, Recovering, Backup, Reading, Saving, Submitting, Checking,
-    RefreshingRooms, Joining, CheckingRoom, Switching, SigningOut, DeletingAccount, Preparing, Confirming, Clearing, ClearingFiles;
+    RefreshingRooms, Joining, CheckingRoom, Switching, SigningOut, DeletingAccount,
+    PreparingAdmin, ApplyingAdmin, PreparingVerification, PreparingPairing, CollectingDevice, Confirming, SavingProfile,
+    Clearing, ClearingFiles;
 
     val joining get() = this == Joining || this == Switching || this == CheckingRoom
 }
@@ -21,8 +23,9 @@ internal enum class Operation {
 // destination is needed to route a denial to its original password field.
 internal class OperationTicket(room: LobbyRoom? = null) {
     private val id = room?.takeIf { it.passwordRequired }?.id
-    private val name = room?.name
-    fun matchesPassword(room: LobbyRoom) = room.passwordRequired && room.id == id && room.name == name
+    val roomName = room?.name
+    val defaultTitle = room?.usesDefaultTitle == true
+    fun matchesPassword(room: LobbyRoom) = room.passwordRequired && room.id == id && room.name == roomName
 }
 
 internal fun LobbyRoom.canEnter(maintenance: Maintenance, call: CallState) =

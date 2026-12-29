@@ -6,8 +6,13 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.ParcelFileDescriptor
 import android.os.ParcelUuid
 import android.os.PowerManager
@@ -56,6 +61,11 @@ internal suspend fun verifyGatewayRecording(
     }
     fun stopped() = !calls.state.value.wantsMic && !media().micOn && input() == null &&
         service().foregroundServiceType == phone && media().field("tx") == null
+    suspend fun verifyDeparture(owner: JoinRequest) {
+        check(withTimeout(12_000) { owner.completed.await() })
+        check(!owner.microphone.wanted && calls.admission == null && calls.state.value.phase == CallPhase.Idle)
+        check(user.api.leaveRoom(owner.admission) == ReleasedPlace.absent)
+    }
     suspend fun await(step: String, check: () -> Boolean) {
         val ready = withTimeoutOrNull(20_000) {
             while (!check()) {
@@ -238,57 +248,108 @@ internal suspend fun verifyGatewayRecording(
                 calls.audio.chooseInput(0)
                 check(stopped())
                 calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
-                calls.interruptAudio(owner, AUDIO_TAKEN_OVER)
+                val originalMonitor = media().field("audioMonitor") as RoomAudioMonitor
+                originalMonitor.playoutFailed()
                 await("held", ::stopped)
                 calls.resume()
                 await("unheld") { calls.state.value.live && stopped() }
                 calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
                 await("resume", ::transmitting)
-                check(calls.leaveAndWait(place))
+                originalMonitor.onModeChanged(AudioManager.MODE_RINGTONE)
+                check(transmitting())
+                originalMonitor.onModeChanged(AudioManager.MODE_IN_CALL)
+                check(owner.releasing && calls.group == null)
+                verifyDeparture(owner)
                 val next = CallMicrophone(user.api, room.id).also(calls::expect)
                 val refreshed = user.trust()
                 val newPlace = checkNotNull(calls.join(user.api, user.device,
                     user.api.preflight(room.id, ""), { room }, next, { refreshed }))
                 check(newPlace.entry != place.entry)
                 await("rejoin", ::transmitting)
+                originalMonitor.onModeChanged(AudioManager.MODE_IN_CALL)
                 action.actionIntent.send()
                 delay(500)
                 check(calls.state.value.entryID == newPlace.entry && transmitting())
                 report("recording-manual")
-                calls.foreground(false, stopped = true)
             }
             if (rotation || mixed != null) return
-            host.moveToState(Lifecycle.State.CREATED)
-            delay(500)
-            withContext(main) { check(transmitting()) }
             val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
             val power = app.getSystemService(PowerManager::class.java)
             val lock = app.getSystemService(KeyguardManager::class.java)
             fun shell(command: String) {
                 ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
             }
-            try {
-                shell("input keyevent KEYCODE_SLEEP")
-                withContext(main) {
-                    await("lock") { !power.isInteractive && stopped() }
-                    check(calls.state.value.live)
+            suspend fun screenCycle(open: Boolean) {
+                val recorder = withContext(main) {
+                    val original = input()
+                    calls.foreground(false, stopped = true)
+                    original
                 }
-            } finally {
-                shell("input keyevent KEYCODE_WAKEUP")
+                fun verifyChoice() {
+                    check(calls.state.value.live)
+                    check(if (open) input() === recorder && transmitting() else stopped())
+                }
+                host.moveToState(Lifecycle.State.CREATED)
+                if (open) checkBackgroundPlayback { withContext(main) { verifyChoice() } }
+                else delay(500)
+                withContext(main) { verifyChoice() }
+                try {
+                    shell("input keyevent KEYCODE_SLEEP")
+                    withContext(main) {
+                        await("screen-off") { !power.isInteractive }
+                        delay(500) // Let both the broadcast and the capture watchdog run.
+                        check(!power.isInteractive)
+                        verifyChoice()
+                        if (open) {
+                            val sender = media().field("tx") as NativeVoice.Frame
+                            val last = checkNotNull(sender.sample()?.last)
+                            await("locked-transmission") {
+                                check(!power.isInteractive)
+                                verifyChoice()
+                                checkNotNull(sender.sample()?.last) > last
+                            }
+                        }
+                    }
+                } finally {
+                    shell("input keyevent KEYCODE_WAKEUP")
+                }
+                withTimeout(5_000) { while (!power.isInteractive) delay(50) }
+                // Check the lit lock screen before dismissing a non-secure swipe screen.
+                delay(500)
+                withContext(main) { verifyChoice() }
+                if (!lock.isDeviceSecure) shell("wm dismiss-keyguard")
+                withTimeout(5_000) { while (lock.isKeyguardLocked) delay(50) }
+                delay(500)
+                withContext(main) { verifyChoice() }
+                host.moveToState(Lifecycle.State.RESUMED)
+                withContext(main) {
+                    calls.foreground(true)
+                    verifyChoice()
+                }
             }
-            // The API 37 emulator can leave the swipe screen above ActivityScenario.
-            // Never unlock a credential-protected device. Wait for real visibility.
-            withTimeout(5_000) { while (!power.isInteractive) delay(50) }
-            if (!lock.isDeviceSecure) shell("wm dismiss-keyguard")
-            withTimeout(5_000) { while (lock.isKeyguardLocked) delay(50) }
-            delay(500)
-            withContext(main) { check(stopped() && calls.state.value.live) }
-            host.moveToState(Lifecycle.State.RESUMED)
+            screenCycle(open = true)
             withContext(main) {
-                calls.foreground(true)
-                check(stopped())
+                calls.mute(checkNotNull(calls.state.value.entryID))
+                await("mute-before-lock", ::stopped)
             }
+            screenCycle(open = false)
             report("recording-locked")
+            withContext(main) {
+                val owner = calls.field("request") as JoinRequest
+                calls.openMicrophone(owner.admission.entry, calls.state.value.microphoneRevision)
+                await("before-takeover", ::transmitting)
+                val original = checkNotNull(input())
+                val other = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.MIC).build()
+                try {
+                    check(other.audioSessionId != original.audioSessionId)
+                    other.startRecording()
+                    check(other.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                    verifyDeparture(owner)
+                    check(original.recordingState != AudioRecord.RECORDSTATE_RECORDING)
+                } finally {
+                    other.release()
+                }
+            }
         } finally {
             withContext(NonCancellable + main) {
                 calls.foreground(false, stopped = true)
@@ -296,4 +357,22 @@ internal suspend fun verifyGatewayRecording(
             }
         }
     }
+}
+
+// A video player that mixes with Telecom must not cause the room to release its recorder.
+private suspend fun checkBackgroundPlayback(verifyRoom: suspend () -> Unit) {
+    val silence = ShortArray(48_000)
+    val movie = AudioTrack.Builder()
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+        .setAudioFormat(AudioFormat.Builder().setSampleRate(48_000)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+        .setBufferSizeInBytes(silence.size * Short.SIZE_BYTES).setTransferMode(AudioTrack.MODE_STATIC).build()
+    try {
+        check(movie.write(silence, 0, silence.size) == silence.size)
+        movie.play()
+        delay(500)
+        check(movie.playbackHeadPosition > 0)
+        verifyRoom()
+    } finally { movie.release() }
 }

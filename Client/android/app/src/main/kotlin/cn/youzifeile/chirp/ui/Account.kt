@@ -8,16 +8,23 @@ import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
@@ -28,6 +35,7 @@ import androidx.core.net.toUri
 import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
+import kotlinx.coroutines.launch
 
 private const val PROJECT_REPOSITORY_URL = "https://github.com/YouZiFeiLe/Chirp"
 private const val PRIVACY_URL = "$PROJECT_REPOSITORY_URL/blob/main/PRIVACY.md"
@@ -54,7 +62,7 @@ internal fun Account(
     val colors = MaterialTheme.colorScheme
     val palette = LocalChirpPalette.current
     val heroShape = RoundedCornerShape(24.dp)
-    SettingsPage(stringResource(R.string.my_tab), largeTitle = true) {
+    SettingsPage(stringResource(R.string.my_tab), largeTitle = true, spacing = 9.dp) {
         MaintenanceNotice(state.maintenance)
         Surface(
             modifier = Modifier
@@ -66,9 +74,9 @@ internal fun Account(
             border = palette.cardBorder,
         ) {
             Column {
-                CoastalHeading(CoastScene.Sail) {
+                CoastalHeading(CoastScene.Sail, minHeight = 92.dp) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        UserAvatar(state, user.ref.account, size = 58)
+                        UserAvatar(state, user.ref.account, size = 62)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -99,7 +107,7 @@ internal fun Account(
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(14.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Button(
@@ -108,7 +116,7 @@ internal fun Account(
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
-                        Glyph(R.drawable.ic_account, Modifier.size(18.dp))
+                        Glyph(R.drawable.ic_edit, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.edit_profile), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -124,25 +132,41 @@ internal fun Account(
                 }
             }
         }
-        if (state.issuedUnavailable) {
-            Banner(stringResource(R.string.issued_unavailable), stringResource(R.string.issued_unavailable_help), warning = true) {
-                TextButton({ open(Page.Devices) }, Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.my_devices)) }
+        if (state.issuedUnavailable || state.issued.isNotEmpty()) {
+            val tone = LocalChirpTones.current.amber
+            Surface(onClick = { open(Page.Devices) }, shape = MaterialTheme.shapes.large,
+                color = tone.container, contentColor = tone.ink) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Glyph(if (state.issuedUnavailable) R.drawable.ic_notice else R.drawable.ic_fingerprint, Modifier.size(22.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(if (state.issuedUnavailable) stringResource(R.string.issued_unavailable)
+                            else pluralStringResource(R.plurals.device_review, state.issued.size, state.issued.size),
+                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(if (state.issuedUnavailable) R.string.issued_unavailable_help else R.string.open_device_review),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Glyph(R.drawable.ic_chevron, Modifier.size(18.dp))
+                }
             }
-        } else if (state.issued.isNotEmpty()) Banner(
-            pluralStringResource(R.plurals.device_review, state.issued.size, state.issued.size),
-            stringResource(R.string.review_devices_help),
-            warning = true,
-        ) {
-            TextButton({ open(Page.Devices) }, Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.my_devices)) }
         }
         state.attempt?.let { attempt ->
             Banner(stringResource(R.string.check_pairing), stringResource(R.string.other_pairing), warning = true) {
-                CopyValue(stringResource(R.string.device_id), attempt.device)
+                CopyValue(stringResource(R.string.last_paired_device), attempt.device)
             }
         }
         SettingsGroup(stringResource(R.string.account_security)) {
             SettingRow(R.drawable.ic_account, stringResource(R.string.my_devices), stringResource(R.string.devices_caption),
                 onClick = { open(Page.Devices) }, tone = ChirpTone.Blue, gull = GullPose.Laptop)
+            SettingsDivider()
+            SettingSwitchRow(
+                stringResource(R.string.auto_sign_in_next_time),
+                state.autoSignIn,
+                model::setAutoSignIn,
+                supporting = stringResource(R.string.auto_sign_in_hint),
+                enabled = state.idle,
+                tone = ChirpTone.Mint, gull = GullPose.Key,
+            )
         }
         PreferenceGroups(activity, state, model, open, inCall = inCall, closingAudio = closingAudio)
         SettingsGroup {
@@ -168,7 +192,12 @@ private fun DeleteAccountSetting(state: MainState, inCall: Boolean, submit: (Acc
     val available = state.canChangeDevices && target != null
     SettingRow(
         R.drawable.ic_delete, stringResource(R.string.delete_account),
-        stringResource(if (state.comparison != null) R.string.delete_account_busy else R.string.delete_account_hint),
+        stringResource(when {
+            state.comparison != null -> R.string.delete_account_busy
+            state.accountsUnavailable -> R.string.accounts_unavailable
+            !available -> R.string.delete_account_unavailable
+            else -> R.string.delete_account_hint
+        }),
         { reviewing = true }, enabled = available, destructive = true, gull = GullPose.DeleteAccount,
     )
     if (reviewing && target != null) {
@@ -211,17 +240,22 @@ private fun DeleteAccountSetting(state: MainState, inCall: Boolean, submit: (Acc
 
 @Composable
 internal fun AccountDeletionFeedback(notice: AccountDeletionNotice, dismiss: () -> Unit) {
-    val uncertain = notice == AccountDeletionNotice.Uncertain
-    ReadOnlyDialog(
-        stringResource(if (uncertain) R.string.delete_account_uncertain else R.string.account_deleted),
-        dismiss, icon = if (notice == AccountDeletionNotice.Deleted) R.drawable.ic_check else R.drawable.ic_notice,
-    ) {
-        Text(stringResource(when (notice) {
-            AccountDeletionNotice.Deleted -> R.string.account_deleted_detail
-            AccountDeletionNotice.LocalCleanupIncomplete -> R.string.account_deleted_cleanup_incomplete
-            AccountDeletionNotice.Uncertain -> R.string.delete_account_uncertain_detail
-        }))
-        if (!uncertain) Note(R.drawable.ic_key, stringResource(R.string.delete_account_backup))
+    val title = when (notice) {
+        AccountDeletionNotice.Deleted -> R.string.account_deleted
+        AccountDeletionNotice.LocalCleanupIncomplete -> R.string.account_cleanup_incomplete_title
+        AccountDeletionNotice.Uncertain -> R.string.delete_account_uncertain
+    }
+    val deleted = notice == AccountDeletionNotice.Deleted
+    ReadOnlyDialog(stringResource(title), dismiss, icon = if (deleted) R.drawable.ic_check else R.drawable.ic_notice) {
+        if (notice == AccountDeletionNotice.Uncertain) {
+            Note(R.drawable.ic_key, stringResource(R.string.delete_account_uncertain_detail),
+                color = LocalChirpTones.current.amber.ink)
+            Detail(stringResource(R.string.delete_account_uncertain_local))
+        } else {
+            Text(stringResource(if (deleted) R.string.account_deleted_detail else R.string.account_deleted_cleanup_incomplete))
+            Note(R.drawable.ic_key, stringResource(R.string.deleted_backup_reminder), color = MaterialTheme.colorScheme.onSurface)
+            Detail(stringResource(R.string.deleted_other_copies))
+        }
     }
 }
 
@@ -229,8 +263,10 @@ internal fun AccountDeletionFeedback(notice: AccountDeletionNotice, dismiss: () 
 internal fun LocalPreferences(
     activity: ComponentActivity, state: MainState, model: MainViewModel, open: (Page) -> Unit, back: () -> Unit,
 ) {
-    SettingsPage(stringResource(R.string.settings), back) {
-        PreferenceGroups(activity, state, model, open)
+    SettingsPage(stringResource(R.string.settings), back, spacing = 8.dp) {
+        CompositionLocalProvider(LocalSettingRowPadding provides 8.dp) {
+            PreferenceGroups(activity, state, model, open)
+        }
     }
 }
 
@@ -238,16 +274,29 @@ internal fun LocalPreferences(
 private fun ClearLocalDataSetting(state: MainState, model: MainViewModel) {
     var clear by remember { mutableStateOf(false) }
     val canClear = !state.blocking && state.signed == null && state.setup == null
-    SettingRow(R.drawable.ic_delete, stringResource(R.string.erase_all), stringResource(R.string.erase_all_note),
-        { clear = true }, enabled = canClear, destructive = true, gull = GullPose.Laptop)
+    SettingRow(R.drawable.ic_delete, stringResource(R.string.erase_all),
+        stringResource(if (state.checkingOnWake) R.string.checking_local_data else R.string.erase_all_note),
+        { clear = true }, enabled = canClear, destructive = true)
     if (clear) {
         var understood by remember { mutableStateOf(false) }
         Decision(stringResource(R.string.erase_all), stringResource(R.string.unlock_erase), { clear = false }, {
             clear = false
             model.clearAll()
         }, enabled = canClear && understood, danger = true, icon = R.drawable.ic_delete, gull = GullPose.Backup) {
-            Text(stringResource(R.string.erase_all_detail))
+            Note(R.drawable.ic_delete, stringResource(R.string.erase_all_detail), color = MaterialTheme.colorScheme.onSurface)
+            Note(R.drawable.ic_file_document, stringResource(R.string.erase_keeps))
+            Notice(stringResource(R.string.erase_recovery))
             SettingsToggle(stringResource(R.string.backup_safe), understood, enabled = canClear) { understood = it }
+            Row(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val checking = state.checkingOnWake
+                val ink = if (checking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                if (checking) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp,
+                    trackColor = ink.copy(alpha = .18f))
+                else Glyph(R.drawable.ic_info, Modifier.size(18.dp), tint = ink)
+                Text(stringResource(if (checking) R.string.checking_local_data else R.string.erase_only_here),
+                    style = MaterialTheme.typography.bodyMedium, color = ink)
+            }
         }
     }
 }
@@ -263,7 +312,7 @@ private fun ThemeSetting(current: ThemeMode, choose: (ThemeMode) -> Unit) {
     SettingRow(
         R.drawable.ic_palette,
         stringResource(R.string.theme),
-        supporting = choices.first { it.first == current }.second,
+        value = choices.first { it.first == current }.second,
         onClick = { open = true },
         avatar = { RoomThumbnail(if (LocalChirpPalette.current.dark) CoastScene.Moon else CoastScene.Sail, size = 42.dp) },
     )
@@ -296,35 +345,7 @@ private fun PreferenceGroups(
     var identity by remember(state.sessionId) { mutableStateOf(false) }
     val detail = MaterialTheme.typography.bodyMedium
     SettingsGroup(stringResource(R.string.settings_general_login)) {
-        LanguageSetting(activity)
-        SettingsDivider()
-        ThemeSetting(state.themeMode, model::themeMode)
         if (user != null) {
-            SettingsDivider()
-            SettingSwitchRow(
-                stringResource(R.string.dynamic_color),
-                state.dynamicColor, model::dynamicColor,
-                supporting = stringResource(R.string.dynamic_color_hint),
-                tone = ChirpTone.Iris, gull = GullPose.Palette,
-            )
-            SettingsDivider()
-            SettingSwitchRow(
-                stringResource(R.string.auto_sign_in_next_time),
-                state.autoSignIn,
-                model::setAutoSignIn,
-                supporting = stringResource(R.string.auto_sign_in_hint),
-                enabled = state.idle,
-                tone = ChirpTone.Mint, gull = GullPose.Key,
-            )
-        }
-        if (Build.VERSION.SDK_INT >= 37) {
-            SettingsDivider()
-            LocalNetworkRow(activity)
-        }
-        SettingsDivider()
-        if (user == null) {
-            ClearLocalDataSetting(state, model)
-        } else {
             SettingRow(
                 R.drawable.ic_speaker,
                 stringResource(R.string.audio_settings),
@@ -343,8 +364,26 @@ private fun PreferenceGroups(
                 tone = ChirpTone.Amber,
                 gull = GullPose.Folder,
             )
+            SettingsDivider()
+        }
+        LanguageSetting(activity)
+        SettingsDivider()
+        ThemeSetting(state.themeMode, model::themeMode)
+        if (user != null) {
+            SettingsDivider()
+            SettingSwitchRow(
+                stringResource(R.string.dynamic_color),
+                state.dynamicColor, model::dynamicColor,
+                supporting = stringResource(R.string.dynamic_color_hint),
+                tone = ChirpTone.Iris, gull = GullPose.Palette,
+            )
+        }
+        if (Build.VERSION.SDK_INT >= 37) {
+            SettingsDivider()
+            LocalNetworkRow(activity)
         }
     }
+    if (user == null) SettingsGroup { ClearLocalDataSetting(state, model) }
     SettingsGroup(stringResource(R.string.settings_support)) {
         if (user != null && site != null) {
             SettingRow(R.drawable.ic_fingerprint, stringResource(R.string.identity_details),
@@ -363,9 +402,12 @@ private fun PreferenceGroups(
         )
     }
     if (identity && user != null && site != null) {
-        ReadOnlyDialog(stringResource(R.string.identity_details), { identity = false }, icon = R.drawable.ic_fingerprint, gull = GullPose.Identity) {
+        ReadOnlyDialog(stringResource(R.string.identity_details), { identity = false }, icon = R.drawable.ic_fingerprint,
+            gull = GullPose.Identity, compactHeader = true) {
+            SectionHeading(stringResource(R.string.local_identity))
             IdentityDetails(user.ref)
             HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+            SectionHeading(stringResource(R.string.server_details))
             SiteDetails(site)
         }
     }
@@ -389,6 +431,7 @@ private fun PreferenceGroups(
                 fontSize = 13.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.sp, lineBreak = LineBreak.Heading,
             ),
             onClickLabel = stringResource(R.string.view_project_on_github),
+            navigationIcon = R.drawable.ic_open_external,
             tone = ChirpTone.Neutral,
         )
         SettingsDivider()
@@ -396,6 +439,7 @@ private fun PreferenceGroups(
             R.drawable.ic_shield, stringResource(R.string.privacy_policy),
             stringResource(R.string.privacy_policy_hint),
             onClick = { activity.openProjectPage(PRIVACY_URL, model) },
+            navigationIcon = R.drawable.ic_open_external,
             tone = ChirpTone.Mint, gull = GullPose.Privacy,
         )
     }
@@ -408,7 +452,7 @@ internal fun LocalNetworkRow(activity: ComponentActivity) {
         lan.granted -> R.string.permission_granted
         lan.denied -> R.string.lan_retry
         else -> R.string.lan_explain
-    }), onClick = if (lan.granted) null else lan.ask, tone = ChirpTone.Blue, gull = GullPose.Laptop)
+    }), onClick = if (lan.granted) null else lan.ask, tone = ChirpTone.Blue, gull = GullPose.Search)
 }
 
 @Composable
@@ -431,6 +475,11 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
     LogScreen(LogEvent.devices)
     var revoke by remember { mutableStateOf<RegisteredDevice?>(null) }
     var remove by remember { mutableStateOf<String?>(null) }
+    val registeredOpen = rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    val firstDevice = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
+    val unmatched = state.issued.filter { key -> state.devices.orEmpty().none { it.fingerprint == key } }
+    val matched = state.issued.size - unmatched.size
     val refresh = PageRefresh(state, state.canReadDevices, model::loadDevices)
     RefreshOnEntry(state.sessionId, refresh)
     SettingsPage(stringResource(R.string.my_devices), back, actions = {
@@ -441,7 +490,10 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
         }
     }, refresh = refresh) {
         ClockNotice(state.clock, model::retryClock)
-        if (state.comparison != null) Notice(stringResource(R.string.device_verification_pending), icon = R.drawable.ic_info)
+        state.comparison?.let {
+            Notice(stringResource(if (it.kind == ComparisonKind.Friend) R.string.finish_friend_verification
+                else R.string.device_verification_pending), icon = R.drawable.ic_info)
+        }
         SettingsCard {
             ItemHeading(stringResource(R.string.authorize_device), stringResource(R.string.issuer_help), GullPose.Key)
             Note(R.drawable.ic_lock, stringResource(R.string.authorize_own_device), color = MaterialTheme.colorScheme.tertiary)
@@ -449,26 +501,64 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
                 model::authorizeDevice, checkingOnWake = state.checkingOnWake)
         }
         if (state.issuedUnavailable) {
-            Banner(stringResource(R.string.issued_unavailable), stringResource(R.string.issued_unavailable_help), warning = true) {
+            Banner(stringResource(R.string.issued_unavailable), stringResource(R.string.issued_refresh_help), warning = true) {
                 TextButton(refresh.action, Modifier.heightIn(min = 48.dp), enabled = refresh.enabled) { Text(stringResource(R.string.refresh)) }
             }
         }
         if (state.issued.isNotEmpty()) {
-            if (!state.issuedUnavailable)
-                Banner(pluralStringResource(R.plurals.device_review, state.issued.size, state.issued.size), stringResource(R.string.review_devices_help), warning = true)
-            // Registered devices have a single entry below with both review and device actions.
-            for (fingerprint in state.issued.filter { key -> state.devices.orEmpty().none { it.fingerprint == key } }) SettingsCard {
-                CopyValue(stringResource(R.string.issued_fingerprint), fingerprint)
-                Detail(stringResource(if (state.devices == null) R.string.refresh_review else R.string.not_registered))
-                TextButton({ remove = fingerprint }, Modifier.heightIn(min = 48.dp), enabled = state.devices != null && state.idle) {
-                    Text(stringResource(R.string.remove_pairing_reminder))
+            // A matched authorization is listed only once, inside the registered devices group.
+            if (!state.issuedUnavailable) {
+                val hint = when {
+                    state.devices == null -> stringResource(R.string.refresh_review)
+                    unmatched.isEmpty() -> stringResource(if (registeredOpen.value) R.string.review_expanded_help
+                        else R.string.review_registered_help)
+                    matched > 0 -> stringResource(R.string.review_combined_help, unmatched.size, matched)
+                    else -> stringResource(R.string.review_devices_help)
+                }
+                Banner(pluralStringResource(R.plurals.device_review, state.issued.size, state.issued.size), hint, warning = true) {
+                    if (matched > 0 && unmatched.isNotEmpty()) TextButton({
+                        if (registeredOpen.value) scope.launch { firstDevice.bringIntoView() }
+                        else registeredOpen.value = true
+                    }, Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.jump_to_registered))
+                        Spacer(Modifier.width(6.dp))
+                        Glyph(R.drawable.ic_forward, Modifier.size(16.dp))
+                    }
+                }
+            }
+            for ((index, fingerprint) in unmatched.withIndex()) key(fingerprint) {
+                SettingsCard {
+                    val status = stringResource(if (state.devices == null) R.string.review_waiting else R.string.review_unmatched)
+                    val label = if (unmatched.size == 1) status else
+                        stringResource(R.string.review_item, index + 1, unmatched.size, status)
+                    Note(R.drawable.ic_clock, label, color = LocalChirpTones.current.amber.ink)
+                    Detail(stringResource(if (state.devices == null) R.string.refresh_review else R.string.not_registered))
+                    CopyValue(stringResource(R.string.issued_fingerprint), fingerprint)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
+                        if (state.devices != null) {
+                            TextButton({ remove = fingerprint }, Modifier.heightIn(min = 48.dp), enabled = state.idle) {
+                                Text(stringResource(R.string.remove_this_reminder))
+                            }
+                        }
+                        ChirpSoftButton(refresh.action, enabled = refresh.enabled) {
+                            Glyph(R.drawable.ic_refresh, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.refresh))
+                        }
+                    }
                 }
             }
         }
         SettingsGroup {
             SettingsDisclosure(
                 R.drawable.ic_shield, stringResource(R.string.site_devices),
-                state.devices?.let { pluralStringResource(R.plurals.registered_device_count, it.size, it.size) },
+                state.devices?.let {
+                    val total = pluralStringResource(R.plurals.registered_device_count, it.size, it.size)
+                    if (matched > 0) stringResource(R.string.registered_pending, total, matched) else total
+                },
+                expandedState = registeredOpen,
+                onExpanded = { if (matched > 0) firstDevice.bringIntoView() },
             ) {
                 if (state.devices == null) ChirpSoftButton(refresh.action, enabled = refresh.enabled) {
                     Text(stringResource(R.string.refresh))
@@ -483,7 +573,8 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
                 }.forEachIndexed { index, device ->
                     if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                     key(device.id) {
-                        RegisteredDeviceRow(device, state, onRemove = { remove = device.fingerprint }, onRevoke = { revoke = device })
+                        RegisteredDeviceRow(device, state, onRemove = { remove = device.fingerprint }, onRevoke = { revoke = device },
+                            modifier = if (index == 0) Modifier.bringIntoViewRequester(firstDevice) else Modifier)
                     }
                 }
             }
@@ -493,18 +584,26 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
         Decision(stringResource(R.string.remove_pairing_reminder), stringResource(R.string.remove_reminder_only), { remove = null }, {
             remove = null
             model.dismissIssued(fingerprint)
-        }, enabled = state.idle && fingerprint in state.issued && state.devices != null) {
-            Text(stringResource(R.string.keep_device_access))
+        }, enabled = state.idle && fingerprint in state.issued && state.devices != null, icon = R.drawable.ic_info) {
+            val matchedDevice = state.devices?.firstOrNull { it.fingerprint == fingerprint }
+            Text(stringResource(when {
+                matchedDevice == null -> R.string.reminder_unmatched
+                matchedDevice.banned || matchedDevice.revoked -> R.string.reminder_inactive
+                else -> R.string.keep_device_access
+            }))
             CopyValue(stringResource(R.string.device_fingerprint), fingerprint)
         }
     }
     revoke?.let { target ->
-        Decision(stringResource(R.string.revoke), stringResource(R.string.revoke), { revoke = null }, {
+        Decision(stringResource(R.string.revoke_title), stringResource(R.string.revoke), { revoke = null }, {
             revoke = null
             model.revoke(target)
         }, enabled = state.canChangeDevices && state.revocable(target), danger = true, icon = R.drawable.ic_delete) {
             state.site?.let { site -> SensitiveSelection { Note(R.drawable.ic_link, site.authority) } }
-            Text(stringResource(R.string.revoke_consequence))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(stringResource(R.string.revoke_consequence), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                Detail(stringResource(R.string.revoke_checklist))
+            }
             CopyValue(stringResource(R.string.device_id), target.id)
             CopyValue(stringResource(R.string.device_fingerprint), target.fingerprint)
         }
@@ -512,42 +611,55 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
 }
 
 @Composable
-private fun RegisteredDeviceRow(device: RegisteredDevice, state: MainState, onRemove: () -> Unit, onRevoke: () -> Unit) {
+private fun RegisteredDeviceRow(device: RegisteredDevice, state: MainState, onRemove: () -> Unit, onRevoke: () -> Unit,
+                                modifier: Modifier = Modifier) {
     val own = state.signed?.ref?.id == device.id
     val review = device.fingerprint in state.issued
     var show by remember(device.fingerprint) { mutableStateOf(false) }
+    val details = remember(device.fingerprint) { BringIntoViewRequester() }
     val (statusIcon, status, statusTone) = when {
         device.banned -> Triple(R.drawable.ic_notice, stringResource(R.string.banned), ChirpTone.Rose)
         device.revoked -> Triple(R.drawable.ic_close, stringResource(R.string.revoked), ChirpTone.Rose)
         own -> Triple(R.drawable.ic_check, stringResource(R.string.this_device), ChirpTone.Mint)
         review -> Triple(R.drawable.ic_clock, stringResource(R.string.check_delivery), ChirpTone.Amber)
-        else -> Triple(R.drawable.ic_check, stringResource(R.string.registered), ChirpTone.Blue)
+        else -> Triple(R.drawable.ic_check, stringResource(R.string.other_registered_device), ChirpTone.Blue)
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    val disclosure = stringResource(if (show) R.string.settings_expanded else R.string.settings_collapsed)
+    Row(
+        modifier.fillMaxWidth().clickable(role = Role.Button) { show = !show }
+            .semantics { stateDescription = disclosure }.padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             StatusPill(status, statusTone, icon = statusIcon)
-            if (!show) Text(stringResource(R.string.device_prefix, device.id.take(12)),
+            Text(stringResource(R.string.device_prefix, device.id.shortID()),
                 fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        TextButton({ show = !show }, Modifier.heightIn(min = 48.dp)) {
-            Text(stringResource(if (show) R.string.collapse else R.string.details))
-        }
+        Text(stringResource(if (show) R.string.collapse else R.string.details),
+            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        DisclosureArrow(show, tint = MaterialTheme.colorScheme.primary)
     }
-    DisclosureContent(show) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    DisclosureContent(show, onExpanded = { details.bringIntoView() }) {
+        Column(Modifier.fillMaxWidth().bringIntoViewRequester(details).padding(bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
             CopyValue(stringResource(R.string.device_id), device.id)
             CopyValue(stringResource(if (review) R.string.issued_fingerprint else R.string.device_fingerprint), device.fingerprint)
             if (review) {
-                if (device.banned || device.revoked) Detail(stringResource(R.string.inactive_device))
-                TextButton(onRemove, Modifier.heightIn(min = 48.dp), enabled = state.idle) {
+                Detail(stringResource(if (device.banned || device.revoked) R.string.inactive_device else R.string.review_matched))
+                ChirpSoftButton(onRemove, Modifier.fillMaxWidth(), enabled = state.idle) {
                     Text(stringResource(R.string.remove_pairing_reminder))
                 }
             }
             if (state.revocable(device)) {
-                TextButton(onRevoke, Modifier.heightIn(min = 48.dp), enabled = state.canChangeDevices,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                if (state.comparison != null) Note(R.drawable.ic_info,
+                    stringResource(if (state.comparison.kind == ComparisonKind.Friend) R.string.finish_friend_verification
+                        else R.string.revoke_blocked), color = LocalChirpTones.current.amber.ink)
+                else Note(R.drawable.ic_notice, stringResource(R.string.revoke_action_hint))
+                ChirpSoftButton(onRevoke, Modifier.fillMaxWidth(), enabled = state.canChangeDevices, danger = true) {
+                    Glyph(R.drawable.ic_delete, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.revoke))
                 }
             }

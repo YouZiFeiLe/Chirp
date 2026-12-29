@@ -9,10 +9,13 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -31,8 +34,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
@@ -89,8 +94,8 @@ internal fun Friends(
                             Glyph(R.drawable.ic_close, label = stringResource(R.string.close))
                         }
                     }
-                    TrustSpace(current.used, current.reclaimable)
                     Note(R.drawable.ic_check, stringResource(R.string.no_seen), color = LocalChirpTones.current.mint.ink)
+                    TrustSpace(current.used, current.reclaimable)
                 }
             }
         }
@@ -131,19 +136,26 @@ internal fun Friends(
                                 stringResource(R.string.blacklist_source), GullPose.Privacy)
                         }
                         if (blocked.isEmpty()) item("blocked-empty", contentType = "empty") {
+                            Spacer(Modifier.fillParentMaxHeight(.16f))
                             EmptyState(stringResource(R.string.blacklist_empty),
                                 stringResource(R.string.no_denials), gull = GullPose.Privacy)
                         }
                         for ((id, rows) in blocked) {
                             item("blocked-head-$id", contentType = "account") {
                                 val reasons = rows.flatMap { it.reasons() }.distinct().joinToString(" · ")
-                                AccountHeader(state, id, signed.name(id), reasons, rows.size, id in expanded,
-                                    isBlocked = true, modifier = accountItemMotion()) { toggle(id) }
-                            }
-                            if (id in expanded) items(rows, key = { "blocked-${it.ref.id}" }, contentType = { "blocked" }) { row ->
-                                SettingsCard(modifier = accountItemMotion()) {
-                                    StatusPill(row.reasons().joinToString(" · "), ChirpTone.Rose, icon = R.drawable.ic_notice)
-                                    CopyValue(stringResource(R.string.device_fingerprint), row.ref.fingerprint)
+                                AccountCard(state, id, signed.name(id), reasons, rows.size, id in expanded,
+                                    isBlocked = true, modifier = Modifier.accountItemMotion(this), toggle = { toggle(id) }) {
+                                    for (row in rows) key(row.ref.id) {
+                                        HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Detail(stringResource(R.string.seen_device, row.ref.id.shortID()), Modifier.weight(1f))
+                                            if (rows.size > 1) StatusPill(row.reasons().joinToString(" · "), ChirpTone.Rose,
+                                                icon = R.drawable.ic_notice)
+                                        }
+                                        CopyValue(stringResource(R.string.device_fingerprint), row.ref.fingerprint)
+                                        DeviceNumbers(row.ref)
+                                    }
                                 }
                             }
                         }
@@ -153,13 +165,14 @@ internal fun Friends(
                                 stringResource(R.string.friend_verification_hint), GullPose.Friends)
                         }
                         if (accounts.isEmpty()) item("friends-empty", contentType = "empty") {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Spacer(Modifier.fillParentMaxHeight(.16f))
+                            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 EmptyState(stringResource(R.string.no_friends),
                                     stringResource(if (inCall) R.string.trust_in_room else R.string.trust_explanation),
                                     gull = GullPose.Friends)
-                                if (!inCall) ChirpSoftButton(rooms, Modifier.fillMaxWidth()) {
-                                    Text(stringResource(R.string.browse_rooms))
-                                }
+                                if (!inCall) WideButton(stringResource(R.string.browse_rooms), R.drawable.ic_waveform,
+                                    Modifier.widthIn(max = 250.dp), click = rooms)
                             }
                         }
                         if (nearTrustLimit) item("trust-usage", contentType = "usage") {
@@ -176,44 +189,30 @@ internal fun Friends(
                         for (account in accounts) {
                             val id = account.account
                             item("friend-head-$id", contentType = "account") {
-                                AccountHeader(state, id, account.label,
-                                    stringResource(R.string.site_nickname, signed.name(id)), account.devices.size,
-                                    id in expanded, isBlocked = false, modifier = accountItemMotion(),
-                                    inactive = account.devices.count { signed.allowed[it.ref.id] != it.ref }) { toggle(id) }
-                            }
-                            if (id in expanded) {
-                                item("edit-$id", contentType = "edit") {
-                                    Row(accountItemMotion().fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
+                                val name = signed.name(id)
+                                AccountCard(state, id, account.label,
+                                    if (name == account.label) null else stringResource(R.string.site_nickname, name),
+                                    account.devices.size, id in expanded, isBlocked = false, modifier = Modifier.accountItemMotion(this),
+                                    inactive = account.devices.count { signed.allowed[it.ref.id] != it.ref },
+                                    toggle = { toggle(id) }) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Detail(stringResource(R.string.pair_account, id.shortID()), Modifier.weight(1f))
                                         ChirpSoftButton(
                                             onClick = { editing = account.devices.first() },
                                             enabled = !state.blocking,
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                         ) {
+                                            Glyph(R.drawable.ic_edit, Modifier.size(17.dp))
+                                            Spacer(Modifier.width(5.dp))
                                             Text(stringResource(R.string.edit_note))
                                         }
                                     }
-                                }
-                                items(account.devices, key = { "device-${it.ref.id}" }, contentType = { "device" }) { friend ->
-                                    SettingsCard(modifier = accountItemMotion()) {
+                                    for (friend in account.devices) key(friend.ref.id) {
                                         val valid = signed.allowed[friend.ref.id] == friend.ref
-                                        Row(
-                                            Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            PlatformBadge(friend.platform, showText = true)
-                                            StatusPill(
-                                                text = stringResource(if (valid) R.string.authorized else R.string.unauthorized),
-                                                tone = if (valid) ChirpTone.Mint else ChirpTone.Rose,
-                                                icon = if (valid) R.drawable.ic_check else R.drawable.ic_notice,
-                                            )
-                                        }
-                                        CopyValue(stringResource(R.string.device_fingerprint), friend.ref.fingerprint)
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                            TextButton({ removing = friend }, enabled = !state.blocking) {
-                                                Text(stringResource(R.string.remove_trust), color = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
+                                        HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                                        TrustedDevice(friend, valid, account.devices.size > 1, !state.blocking) { removing = friend }
                                     }
                                 }
                             }
@@ -224,24 +223,49 @@ internal fun Friends(
         }
     }
     editing?.let { friend ->
-        var text by remember(friend) { mutableStateOf(friend.label) }
-        val next = text.trim()
+        var field by remember(friend) {
+            mutableStateOf(TextFieldValue(friend.label, TextRange(friend.label.length)))
+        }
+        val next = field.text.trim()
         val valid = Friend.validLabel(next)
+        val count = next.codePointCount(0, next.length)
         val focus = remember(friend) { FocusRequester() }
         val known = signed.friends.known(friend.ref) == friend
         Decision(stringResource(R.string.edit_note), stringResource(R.string.save), { editing = null }, {
             editing = null
             model.editFriend(friend, next)
         }, enabled = known && !state.blocking && valid && next != friend.label, icon = R.drawable.ic_account) {
-            Text(stringResource(R.string.site_nickname, signed.name(friend.ref.account)))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                val id = friend.ref.account
+                Avatar(id, friend.label, signed.profiles[id], state.images?.let { it::forDisplay }, 44.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.site_nickname, signed.name(id)), style = MaterialTheme.typography.titleSmall)
+                    Detail(stringResource(R.string.pair_account, id.shortID()))
+                }
+            }
             Detail(stringResource(R.string.note_sync))
             LaunchedEffect(friend) { focus.requestFocus() }
-            OutlinedTextField(text, { if (it.length <= NOTE_DRAFT_LIMIT) text = it }, Modifier.fillMaxWidth().focusRequester(focus),
-                label = { Text(stringResource(R.string.private_label)) }, singleLine = true,
+            OutlinedTextField(field, { if (it.text.length <= NOTE_DRAFT_LIMIT) field = it },
+                Modifier.fillMaxWidth().focusRequester(focus),
+                label = { Text(stringResource(R.string.private_label)) }, maxLines = 4,
                 shape = MaterialTheme.shapes.medium,
                 colors = chirpInputColors(),
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
-                isError = text.isNotEmpty() && !valid, supportingText = { Text(stringResource(R.string.label_help)) })
+                isError = !valid, supportingText = {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val message = when {
+                            next.isEmpty() -> stringResource(R.string.label_required)
+                            count > 80 -> stringResource(R.string.note_too_long, count - 80)
+                            !valid -> stringResource(R.string.label_invalid)
+                            next == friend.label -> stringResource(R.string.note_unchanged)
+                            count == 80 -> stringResource(R.string.note_length_limit)
+                            else -> ""
+                        }
+                        Text(message, Modifier.weight(1f))
+                        Text("$count / 80")
+                    }
+                })
             if (!known) ErrorNote("TRUST_CHANGED")
         }
     }
@@ -251,10 +275,64 @@ internal fun Friends(
             removing = null
             model.editFriend(friend, null)
         }, enabled = known && !state.blocking, danger = true, icon = R.drawable.ic_delete) {
-            Text(friend.label, style = MaterialTheme.typography.titleMedium)
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val id = friend.ref.account
+                    Avatar(id, friend.label, signed.profiles[id], state.images?.let { it::forDisplay }, 44.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(friend.label, style = MaterialTheme.typography.titleMedium)
+                        Detail(stringResource(R.string.seen_device, friend.ref.id.shortID()))
+                    }
+                    if (platformIconRes(friend.platform) != null) PlatformBadge(friend.platform, subtle = true)
+                }
+            }
             Text(stringResource(R.string.remove_effect))
-            IdentityDetails(friend.ref)
+            CopyValue(stringResource(R.string.device_fingerprint), friend.ref.fingerprint)
+            DeviceNumbers(friend.ref)
             if (!known) ErrorNote("TRUST_CHANGED")
+        }
+    }
+}
+
+@Composable
+private fun DeviceNumbers(ref: DeviceRef) {
+    SettingsDisclosure(R.drawable.ic_account, stringResource(R.string.admin_device_details), null) {
+        CopyValue(stringResource(R.string.account_id), ref.account)
+        CopyValue(stringResource(R.string.device_id), ref.id)
+    }
+}
+
+@Composable
+private fun TrustedDevice(friend: Friend, valid: Boolean, multiple: Boolean, enabled: Boolean, remove: () -> Unit) {
+    var open by remember(friend.ref) { mutableStateOf(false) }
+    val details = remember { BringIntoViewRequester() }
+    val description = stringResource(if (open) R.string.settings_expanded else R.string.settings_collapsed)
+    Column(Modifier.fillMaxWidth().bringIntoViewRequester(details)) {
+        val toggle = if (multiple) Modifier.clip(MaterialTheme.shapes.small)
+            .clickable(role = Role.Button) { open = !open }
+            .semantics { stateDescription = description }.heightIn(min = 52.dp) else Modifier
+        Row(Modifier.fillMaxWidth().then(toggle), horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                PlatformBadge(friend.platform, showText = true)
+                if (multiple) Detail(stringResource(R.string.seen_device, friend.ref.id.shortID()))
+            }
+            StatusPill(
+                text = stringResource(if (valid) R.string.authorized else R.string.unauthorized),
+                tone = if (valid) ChirpTone.Mint else ChirpTone.Rose,
+                icon = if (valid) R.drawable.ic_check else R.drawable.ic_notice,
+            )
+            if (multiple) DisclosureArrow(open, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DisclosureContent(!multiple || open, onExpanded = { if (multiple) details.bringIntoView() }) {
+            Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                CopyValue(stringResource(R.string.device_fingerprint), friend.ref.fingerprint)
+                TextButton(remove, Modifier.align(Alignment.End).heightIn(min = 48.dp), enabled = enabled,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.remove_trust))
+                }
+            }
         }
     }
 }
@@ -343,64 +421,74 @@ private fun BlockedDevice.reasons() = listOfNotNull(
     if (revoked) stringResource(R.string.revoked) else null,
 )
 
-private fun LazyItemScope.accountItemMotion() = Modifier.animateItem(
-    fadeInSpec = tween(150, delayMillis = 60), placementSpec = tween(220), fadeOutSpec = tween(90),
-)
+private fun Modifier.accountItemMotion(scope: LazyItemScope) = with(scope) {
+    this@accountItemMotion.animateItem(
+        fadeInSpec = tween(150, delayMillis = 60), placementSpec = tween(220), fadeOutSpec = tween(90),
+    )
+}
 
 @Composable
-private fun AccountHeader(
+private fun AccountCard(
     state: MainState,
     id: String,
     title: String,
-    subtitle: String,
+    subtitle: String?,
     devices: Int,
     expanded: Boolean,
     isBlocked: Boolean,
     modifier: Modifier,
     inactive: Int = 0,
     toggle: () -> Unit,
+    details: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val palette = LocalChirpPalette.current
     val shape = MaterialTheme.shapes.large
     val description = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
     Surface(
-        onClick = toggle,
-        modifier = modifier
-            .fillMaxWidth()
-            .chirpShadow(shape)
-            .semantics { stateDescription = description },
+        modifier = modifier.fillMaxWidth().chirpShadow(shape),
         shape = shape,
         color = colors.surfaceContainerLow,
         border = if (expanded) BorderStroke(1.dp, colors.primary.copy(alpha = .45f)) else palette.cardBorder,
     ) {
-        Row(
-            Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            UserAvatar(state, id, size = 44)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Detail(subtitle)
+        Column {
+            Row(
+                Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle)
+                    .semantics { stateDescription = description }.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Avatar(id, title.ifEmpty { id.take(1) }, state.signed?.profiles?.get(id), state.images?.let { it::forDisplay }, 44.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (subtitle != null) Detail(subtitle)
+                }
+                StatusPill(
+                    text = when {
+                        inactive > 0 && inactive == devices -> stringResource(R.string.all_device_access_lost, devices)
+                        inactive > 0 -> stringResource(R.string.inactive_friend_devices, inactive, devices)
+                        else -> pluralStringResource(R.plurals.registered_device_count, devices, devices)
+                    },
+                    tone = when {
+                        isBlocked -> ChirpTone.Rose
+                        inactive > 0 -> ChirpTone.Amber
+                        else -> ChirpTone.Mint
+                    },
+                    icon = if (isBlocked || inactive > 0) R.drawable.ic_notice else R.drawable.ic_shield,
+                )
+                DisclosureArrow(expanded, tint = colors.onSurfaceVariant)
             }
-            StatusPill(
-                text = if (inactive > 0) stringResource(R.string.inactive_friend_devices, inactive, devices) else devices.toString(),
-                tone = when {
-                    isBlocked -> ChirpTone.Rose
-                    inactive > 0 -> ChirpTone.Amber
-                    else -> ChirpTone.Mint
-                },
-                icon = if (isBlocked || inactive > 0) R.drawable.ic_notice else R.drawable.ic_shield,
+            if (expanded) Column(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp), content = details,
             )
-            DisclosureArrow(expanded, tint = colors.onSurfaceVariant.copy(alpha = .72f))
         }
     }
 }
 
 @Composable
-private fun TrustSpace(used: Int, reclaimable: Int?) {
+private fun TrustSpace(used: Int, reclaimable: Int?, allSelected: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -411,7 +499,12 @@ private fun TrustSpace(used: Int, reclaimable: Int?) {
             }
             VerticalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.trust_reclaimable), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                val label = when {
+                    reclaimable == 0 -> R.string.trust_releasable
+                    allSelected -> R.string.trust_selected
+                    else -> R.string.trust_reclaimable
+                }
+                Text(stringResource(label), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                 Text(reclaimable?.let { fileSizeLabel(it.toLong()) } ?: "—", style = MaterialTheme.typography.titleLarge,
                     color = LocalChirpTones.current.mint.ink, fontWeight = FontWeight.SemiBold)
             }
@@ -431,6 +524,9 @@ internal fun ManageSeen(
     val signed = state.signed ?: return
     var selected by remember(usage) { mutableStateOf(emptySet<SeenDevice>()) }
     var preview by remember(usage) { mutableStateOf<ForgetPreview?>(null) }
+    val repeatedNames = remember(usage, signed.profiles) {
+        usage.devices.groupingBy { signed.name(it.account) }.eachCount().filterValues { it > 1 }.keys
+    }
     val review = preview
     val stale = signed.friends.version != usage.version || state.failure?.code == "TRUST_CHANGED"
     LaunchedEffect(stale) {
@@ -443,16 +539,21 @@ internal fun ManageSeen(
     fun back() { if (review == null || stale) close() else preview = null }
     BackHandler(onBack = ::back)
     FormPane {
-        Scaffold(topBar = { ScreenBar(stringResource(R.string.manage_seen), ::back) },
+        Scaffold(topBar = { ScreenBar(stringResource(if (review == null) R.string.manage_seen else R.string.verify_removal), ::back) },
             bottomBar = {
                 if (!stale) Surface {
-                    WideButton(stringResource(if (review == null) R.string.review_seen else R.string.confirm_forget,
-                        selected.size), R.drawable.ic_delete, enabled = enabled && selected.isNotEmpty(), danger = review != null,
-                        modifier = Modifier.padding(16.dp)) {
-                        if (review == null) reviewSelection(usage.version, selected.toList()) { preview = it }
-                        else {
-                            close()
-                            forget(review)
+                    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (review != null) ChirpSoftButton(::back) { Text(stringResource(R.string.reselect_devices)) }
+                        WideButton(stringResource(if (review == null) R.string.review_seen else R.string.confirm_forget,
+                            selected.size), if (review == null) R.drawable.ic_forward else R.drawable.ic_delete,
+                            enabled = enabled && selected.isNotEmpty(), danger = review != null,
+                            modifier = Modifier.weight(1f)) {
+                            if (review == null) reviewSelection(usage.version, selected.toList()) { preview = it }
+                            else {
+                                close()
+                                forget(review)
+                            }
                         }
                     }
                 }
@@ -460,9 +561,10 @@ internal fun ManageSeen(
             key(review) {
                 LazyColumn(Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
                     contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item {
+                    if (stale || review == null) item {
                         SettingsCard {
-                            TrustSpace(if (stale) signed.trustUsed else usage.used, usage.reclaimable.takeUnless { stale })
+                            TrustSpace(if (stale) signed.trustUsed else usage.used, usage.reclaimable.takeUnless { stale },
+                                allSelected = !stale && selected.isNotEmpty() && selected.size == usage.devices.size)
                         }
                     }
                     when {
@@ -476,7 +578,7 @@ internal fun ManageSeen(
                                 Surface(
                                     modifier = Modifier.chirpShadow(itemShape),
                                     shape = itemShape,
-                                    color = if (checked) colors.primaryContainer.copy(alpha = .4f) else colors.surfaceContainerLow,
+                                    color = if (checked) colors.primaryContainer else colors.surfaceContainerLow,
                                     border = if (checked) BorderStroke(1.2.dp, colors.primary) else LocalChirpPalette.current.cardBorder,
                                 ) {
                                     Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox) {
@@ -485,9 +587,9 @@ internal fun ManageSeen(
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                         Checkbox(checked, null, enabled = enabled)
                                         Column {
-                                            Text(signed.name(row.account), style = MaterialTheme.typography.titleMedium)
-                                            Detail(stringResource(R.string.seen_device, row.id.take(16)))
-                                            Detail(stringResource(R.string.fingerprint_prefix, row.fingerprint.take(24)))
+                                            SeenDeviceTitle(row, signed, repeatedNames)
+                                            Detail(stringResource(R.string.seen_device, row.id.shortID()))
+                                            Detail(stringResource(R.string.fingerprint_prefix, row.fingerprint.shortID()))
                                         }
                                     }
                                 }
@@ -495,15 +597,17 @@ internal fun ManageSeen(
                         }
                         else -> {
                             item {
-                                Text(pluralStringResource(R.plurals.released_bytes, review.released, review.released),
-                                    style = MaterialTheme.typography.titleMedium)
-                                Text(stringResource(R.string.forget_effect))
-                                if (review.lostRoots.isNotEmpty()) Notice(stringResource(R.string.forget_root,
-                                    review.lostRoots.size))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(pluralStringResource(R.plurals.released_bytes, review.released, review.released),
+                                        style = MaterialTheme.typography.titleMedium)
+                                    Detail(stringResource(R.string.forget_effect))
+                                    val count = review.lostRoots.size
+                                    if (count > 0) Notice(pluralStringResource(R.plurals.forget_root, count, count))
+                                }
                             }
                             items(review.selected, key = { it.id }) { row ->
                                 SettingsCard {
-                                    Text(signed.name(row.account), style = MaterialTheme.typography.titleMedium)
+                                    SeenDeviceTitle(row, signed, repeatedNames)
                                     if (row.account in review.lostRoots) Detail(stringResource(R.string.root_lost), error = true)
                                     CopyValue(stringResource(R.string.account_id), row.account)
                                     CopyValue(stringResource(R.string.device_id), row.id)
@@ -514,6 +618,17 @@ internal fun ManageSeen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SeenDeviceTitle(row: SeenDevice, signed: SignedIn, repeated: Set<String>) {
+    val name = signed.name(row.account)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (name in repeated) {
+            StatusPill(stringResource(R.string.device_ending, row.id.takeLast(6)), ChirpTone.Blue)
         }
     }
 }

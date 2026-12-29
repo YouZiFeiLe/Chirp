@@ -30,6 +30,7 @@ internal data class ClockReading(
     val status: ClockStatus = ClockStatus.Checking,
     val offsetMillis: Long = 0,
     val canRetry: Boolean = false,
+    val retryAtElapsed: Long? = null,
 ) {
     val ready get() = status == ClockStatus.Ready
 }
@@ -52,15 +53,16 @@ internal class NetworkClock(
     fun read(): ClockReading {
         val now = elapsedMillis()
         val canRetry = !measuring && due(now, MANUAL_RETRY_MS)
+        val retryAt = if (measuring || canRetry) null else lastAttempt?.plus(MANUAL_RETRY_MS)
         reference?.let { sample ->
             if (now - sample.elapsedMillis < REFERENCE_LIFETIME_MS) {
                 val offset = wallMillis() - sample.utcAt(now)
                 return if (offset in -TOLERANCE_MS..TOLERANCE_MS) ClockReading(ClockStatus.Ready)
-                else ClockReading(ClockStatus.OutOfSync, offset, canRetry)
+                else ClockReading(ClockStatus.OutOfSync, offset, canRetry, retryAt)
             }
         }
         return if (measuring || lastAttempt == null) ClockReading()
-        else ClockReading(ClockStatus.Unavailable, canRetry = canRetry)
+        else ClockReading(ClockStatus.Unavailable, canRetry = canRetry, retryAtElapsed = retryAt)
     }
 
     private fun due(now: Long, interval: Long) = lastAttempt?.let { now - it >= interval } ?: true

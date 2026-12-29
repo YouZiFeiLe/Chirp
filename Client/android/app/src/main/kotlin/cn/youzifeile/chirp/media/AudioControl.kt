@@ -59,9 +59,12 @@ internal data class AudioState(
     val applied: Boolean = false,
     val unconfirmed: Boolean = false,
     val changingPreset: Boolean = false,
-    val fellBack: Boolean = false,
+    val inputDisconnected: Boolean = false,
+    val outputDisconnected: Boolean = false,
     val cleanupFailed: Boolean = false,
 ) {
+    val fellBack: Boolean get() = inputDisconnected || outputDisconnected
+
     val actualOutput: AudioDevice?
         get() = outputs.singleOrNull { it.id == output && output != 0 }
 
@@ -93,7 +96,7 @@ internal data class AudioState(
         val lostOutput = preferredOutput != null && preferredOutput != 0 && outputs.none { it.id == preferredOutput }
         return copy(inputs = inputs, outputs = outputs, output = actualOutput,
             input = if (lostInput) 0 else input, preferredOutput = if (lostOutput) 0 else preferredOutput,
-            fellBack = lostInput || lostOutput || fellBack)
+            inputDisconnected = lostInput || inputDisconnected, outputDisconnected = lostOutput || outputDisconnected)
     }
 
     // AudioManager IDs cannot be compared with Telecom's endpoint UUIDs.
@@ -409,7 +412,7 @@ internal class AudioControl(
         if (id != 0 && info == null) { LogEvent.selectInput.record(LogOutcome.failed, "AUDIO_ROUTE_UNAVAILABLE"); mutable.update { it.copy(error = "AUDIO_ROUTE_UNAVAILABLE") }; return }
         try { LogEvent.selectInput.measure(started = true) { inputTarget?.invoke(info) } }
         catch (_: Exception) { return reportError("AUDIO_ROUTE_UNAVAILABLE") }
-        mutable.update { it.copy(input = id, error = null, fellBack = false) }
+        mutable.update { it.copy(input = id, error = null, inputDisconnected = false) }
     }
 
     private fun setIdleOutput(device: AudioDeviceInfo): Boolean = try {
@@ -423,7 +426,7 @@ internal class AudioControl(
             else manager.availableCommunicationDevices.find { it.id == id }?.let(::setIdleOutput) == true
         LogEvent.preferOutput.record(if (ok) LogOutcome.succeeded else LogOutcome.failed, if (ok) null else "AUDIO_ROUTE_UNAVAILABLE")
         if (ok) {
-            mutable.update { it.copy(preferredOutput = id, fellBack = false, error = null) }
+            mutable.update { it.copy(preferredOutput = id, outputDisconnected = false, error = null) }
         } else reportError("AUDIO_ROUTE_UNAVAILABLE")
         refreshDevices()
     }

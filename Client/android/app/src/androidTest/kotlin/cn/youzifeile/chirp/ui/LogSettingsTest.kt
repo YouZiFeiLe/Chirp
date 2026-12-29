@@ -106,7 +106,7 @@ class LogSettingsTest {
             }
             val export = compose.onNodeWithText(activity.getString(R.string.export_logs))
             export.performScrollTo().performClick()
-            val message = activity.getString(R.string.logs_export_failed)
+            val message = activity.getString(R.string.logs_picker_failed)
             compose.waitUntil(5_000) { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
             export.assertIsEnabled().performClick()
             compose.waitUntil(5_000) { attempts == 2 && compose.onAllNodes(hasText(activity.getString(R.string.export_logs)) and isEnabled())

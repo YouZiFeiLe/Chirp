@@ -5,8 +5,9 @@ import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.*
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -14,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -88,7 +90,7 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
             snapshot?.let { logs.abandonExport(it, failed = true) }
             snapshot = null
             step = Step.Idle
-            notice = R.string.logs_export_failed
+            notice = R.string.logs_picker_failed
         }
     }
 
@@ -155,24 +157,36 @@ internal fun LogSettings(activity: ComponentActivity, logs: ClientLog = (activit
         SettingsGroup {
             SettingSwitchRow(stringResource(R.string.log_recording), enabled, actions::toggle,
                 supporting = stringResource(R.string.log_retention), enabled = !actions.busy, gull = GullPose.Journal)
+            SettingsDivider()
+            Detail(stringResource(R.string.log_privacy), Modifier.padding(horizontal = 16.dp, vertical = 14.dp))
         }
+        val message = actions.notice
+        val feedback = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite }
         SettingsGroup {
-            SettingRow(R.drawable.ic_file_chirplog, stringResource(R.string.export_logs), stringResource(R.string.log_export_detail),
-                enabled = !actions.busy, onClick = actions::prepare, fullColor = true)
+            SettingRow(R.drawable.ic_share, stringResource(R.string.export_logs), stringResource(R.string.log_export_detail),
+                enabled = !actions.busy, onClick = actions::prepare)
+            when (message) {
+                R.string.logs_exported -> Note(R.drawable.ic_check, stringResource(message), feedback,
+                    color = LocalChirpTones.current.mint.ink)
+                R.string.logs_empty -> Column(feedback, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Note(R.drawable.ic_info, stringResource(message), color = MaterialTheme.colorScheme.primary)
+                    Detail(stringResource(if (enabled) R.string.log_repeat_problem else R.string.log_empty_help))
+                }
+                R.string.logs_export_failed, R.string.logs_picker_failed ->
+                    Notice(stringResource(message), feedback, isError = true)
+            }
             SettingsDivider()
             SettingRow(R.drawable.ic_delete, stringResource(R.string.clear_logs), onClick = { confirm = true },
                 enabled = !actions.busy, destructive = true)
-        }
-        if (actions.busy) LinearProgressIndicator(Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.CircleShape))
-        actions.notice?.let { message ->
-            val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             when (message) {
-                R.string.logs_cleared, R.string.logs_exported ->
-                    Note(R.drawable.ic_check, stringResource(message), feedback, color = LocalChirpTones.current.mint.ink)
-                R.string.logs_empty -> Notice(stringResource(message), feedback)
-                else -> Notice(stringResource(message), feedback, isError = true)
+                R.string.logs_cleared -> Note(R.drawable.ic_check, stringResource(message), feedback,
+                    color = LocalChirpTones.current.mint.ink)
+                R.string.logs_clear_failed -> Notice(stringResource(message), feedback, isError = true)
+                else -> Unit
             }
         }
+        if (actions.busy) LinearProgressIndicator(Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.CircleShape))
     }
     if (confirm) ConfirmDestructiveAction(R.string.clear_logs, stringResource(R.string.clear_logs_confirm), R.string.clear_logs,
         close = { confirm = false }, action = actions::clear, enabled = !actions.busy)

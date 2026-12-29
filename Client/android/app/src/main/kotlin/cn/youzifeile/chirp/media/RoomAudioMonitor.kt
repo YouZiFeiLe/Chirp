@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
@@ -26,17 +25,21 @@ internal const val AUDIO_TAKEN_OVER = "CLIENT_AUDIO_TAKEN_OVER"
 internal const val CAPTURE_SILENCED = "MICROPHONE_SILENCED"
 
 /** Application lifetime, including checks and release before a CallService exists. */
-internal class MicrophoneProtection(context: Context, stop: () -> Unit) {
+internal class MicrophoneProtection(context: Context, stop: () -> Unit, screenOff: () -> Unit) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
     private fun safeMode(mode: Int) = mode == AudioManager.MODE_NORMAL || mode == AudioManager.MODE_IN_COMMUNICATION
-    val safe get() = power.isInteractive && !keyguard.isKeyguardLocked && !manager.isMicrophoneMute && safeMode(manager.mode)
+    val audioSafe get() = !manager.isMicrophoneMute && safeMode(manager.mode)
+
+    // Only a microphone already confirmed in this call can continue behind the lock screen.
+    fun allows(mic: CallMicrophone) = audioSafe && (mic.established || power.isInteractive && !keyguard.isKeyguardLocked)
 
     init {
         context.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == Intent.ACTION_SCREEN_OFF || manager.isMicrophoneMute) stop()
+                if (manager.isMicrophoneMute) stop()
+                else if (intent.action == Intent.ACTION_SCREEN_OFF) screenOff()
             }
         }, IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
             addAction(AudioManager.ACTION_MICROPHONE_MUTE_CHANGED)
@@ -58,13 +61,15 @@ internal fun captureAccess(
     if (systemCall) return CaptureAccess.TakenOver
     val active = current?.takeIf { it > 0 }
     val own = active ?: last?.takeIf { it > 0 }
-    val receiving = sessions.filterNot { it.silenced }
-    if (receiving.isNotEmpty() && receiving.none { it.id == own }) return CaptureAccess.TakenOver
+    // Android can give our call priority and feed the new recorder silence until we release
+    // the input. Both sessions must actually be recording for that case to count.
+    val receiving = active != null && sessions.any { it.id == active && !it.silenced }
+    if (sessions.any { it.id != own && (!it.silenced || receiving) }) return CaptureAccess.TakenOver
     if (active != null && sessions.any { it.id == active && it.silenced }) return CaptureAccess.Silenced
     return CaptureAccess.Available
 }
 
-/** Telecom owns playback focus. Observe the system call mode and the microphones actually receiving input. */
+/** Other apps may play media. Only call mode and competing microphone sessions signal takeover. */
 internal class RoomAudioMonitor(
     context: Context,
     private val devices: StateFlow<AudioState>,
@@ -89,7 +94,7 @@ internal class RoomAudioMonitor(
             manager.registerAudioRecordingCallback(this, Handler(Looper.getMainLooper()))
             try {
                 // Do not displace an existing system call when opening a new one.
-                verify(available(), AUDIO_TAKEN_OVER)
+                verify(manager.mode != AudioManager.MODE_RINGTONE && available(), AUDIO_TAKEN_OVER)
                 currentCoroutineContext().ensureActive()
                 block()
             } finally {
@@ -166,15 +171,11 @@ internal class RoomAudioMonitor(
     }
 
     fun playoutFailed() {
-        // Android can mix ordinary media with a call. It is evidence of contention only if our
-        // player also failed. Chirp's tracks and room cues both use USAGE_VOICE_COMMUNICATION.
-        if (manager.activePlaybackConfigurations.any { it.audioAttributes.usage in competingPlayback }) takenOver()
-        else playbackInterrupted()
+        if (available()) playbackInterrupted() else takenOver()
     }
 
     private companion object {
         val systemModes = buildSet {
-            add(AudioManager.MODE_RINGTONE)
             add(AudioManager.MODE_IN_CALL)
             add(AudioManager.MODE_CALL_REDIRECT)
             if (Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
@@ -184,7 +185,5 @@ internal class RoomAudioMonitor(
         val microphoneSources = setOf(AudioSource.DEFAULT, AudioSource.MIC, AudioSource.CAMCORDER,
             AudioSource.VOICE_RECOGNITION, AudioSource.VOICE_COMMUNICATION, AudioSource.UNPROCESSED,
             AudioSource.VOICE_PERFORMANCE)
-        val competingPlayback = setOf(AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME,
-            AudioAttributes.USAGE_ASSISTANT, AudioAttributes.USAGE_ALARM, AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
     }
 }

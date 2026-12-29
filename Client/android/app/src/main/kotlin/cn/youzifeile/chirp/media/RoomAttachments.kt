@@ -24,11 +24,14 @@ internal data class TransferState(
     // A completed sender may need a download if Android reclaimed its local ciphertext.
     val isUpload get() = outgoing && remote?.uploaded != true && remote?.ended != true
 }
+internal data class FilePreparation(val name: String, val index: Int, val total: Int)
+
 internal data class FilePanel(
     val items: Map<String, TransferState> = emptyMap(), val senderBusy: Boolean = false,
     val policy: AttachmentPolicy = AttachmentPolicy.Normal,
     val upload: TransferState? = null,
     val reserved: Long = 0,
+    val preparation: FilePreparation? = null,
 ) {
     val preparing get() = senderBusy && upload == null
 
@@ -41,6 +44,7 @@ internal data class AttachmentSelection(
 )
 
 internal fun interface AttachmentSource {
+    val displayName: String? get() = null
     suspend fun seal(id: String, audience: RoomAudience, place: Admission, lease: AttachmentLease): AttachmentInfo
 }
 
@@ -108,6 +112,7 @@ internal class RoomAttachments(
     private var rosterVersion = 0L
     private var choice: AttachmentSelection? = null
     private var sending: Job? = null
+    private var preparation: FilePreparation? = null
     private var closed = false
     private var watching = false
     private var maintenance = false
@@ -115,7 +120,8 @@ internal class RoomAttachments(
         if (closed) return
         val batch = sending
         val active = batch?.let { job -> items.values.firstOrNull { it.job === job }?.state }
-        publish(FilePanel(items.mapValues { it.value.state }, batch != null, transport.bandwidth.policy, active, lease.reservedBytes()))
+        publish(FilePanel(items.mapValues { it.value.state }, batch != null, transport.bandwidth.policy,
+            active, lease.reservedBytes(), if (batch != null && active == null) preparation else null))
     }
     private fun Item.update(phase: TransferPhase, error: String? = null, retryAtMillis: Long? = null) {
         state = state.copy(phase = phase, error = error, retryAtMillis = retryAtMillis,
@@ -384,10 +390,13 @@ internal class RoomAttachments(
         verify(choice == selected, "RECIPIENTS_CHANGED")
         choice = null
         launchSender {
-            for (source in sources) {
+            for ((index, source) in sources.withIndex()) {
                 requireSelection(selected)
                 verify(items.size < MAX_CHAT_ITEMS, "ATTACHMENT_CACHE_FULL")
                 verify(items.values.count { it.state.isUpload && !it.state.phase.finished } < 16, "ATTACHMENT_BUSY")
+                // Keep only the already reviewed label for the current operation, never its URI.
+                preparation = source.displayName?.let { FilePreparation(it, index + 1, sources.size) }
+                if (preparation != null) refreshPanel()
                 authorized()
                 requireSelection(selected)
                 val info = LogEvent.prepareAttachment.measure { prepare(source, selected) }
@@ -404,6 +413,7 @@ internal class RoomAttachments(
                 }
                 val item = Item(TransferState(info, planned, TransferPhase.Reserving, cached = true, unpublished = true))
                 items[info.id] = item
+                preparation = null
                 publishFile(item)
             }
         }
@@ -419,7 +429,7 @@ internal class RoomAttachments(
                 ensureActive()
                 action()
             } catch (e: Exception) { if (isActive) failure(e.clientFailure("ATTACHMENT_TRANSFER_FAILED").code) }
-            finally { sending = null; refreshPanel() }
+            finally { preparation = null; sending = null; refreshPanel() }
         }
     }
 
@@ -786,6 +796,7 @@ internal class RoomAttachments(
             it.attempted && it.state.isUpload && !it.state.phase.finished
         }.map { it.info to listOfNotNull(it.job, it.cancelling) } else emptyList()
         choice = null
+        preparation = null
         owner.cancel()
         cache.clean(lease, owner)
         items.clear()

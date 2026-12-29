@@ -39,7 +39,7 @@ internal data class CallState(
     val audioStartDelayed: Boolean = false,
     val chat: ChatState = ChatState(),
     val selectedFiles: List<Uri> = emptyList(), val selecting: AttachmentSelection? = null,
-    val exportTarget: DocumentExport? = null, val exporting: Boolean = false,
+    val exportTarget: DocumentExport? = null, val exportingName: String? = null,
     val files: FilePanel = FilePanel(), val cacheRevision: Long = 0, val maintenance: Boolean = false,
     val volumes: Map<String, Float> = emptyMap(), val lastAudibleVolumes: Map<String, Float> = emptyMap(),
     val reception: ReceptionSample? = null, val failure: ClientFailure? = null, val leftRoom: String? = null,
@@ -82,8 +82,7 @@ internal data class CallState(
         return endpoints.singleOrNull { it.identifier == target.identifier }?.takeIf { it.type == target.type }
     }
 
-    // Telecom may suspend both audio directions without revoking the current
-    // group permit. A gap in permission moves to Securing and suspends data too.
+    // A playout fault can suspend audio without revoking the current group permit.
     val dataReady get() = phase == CallPhase.Connected && audience != null
     val live get() = phase == CallPhase.Connected && !held
     val canSwitchRooms get() = entryID != null &&
@@ -111,6 +110,7 @@ internal data class CallState(
     fun currentRemote(owner: String?, author: RoomAuthor) = owner != null && owner == entryID && author.remote &&
         members.any { it.author.remote && it.author.sameDevice(author) }
     val canSendChat get() = dataReady && recipients != null && chat.canSend
+    val exporting get() = exportingName != null
     val canExport get() = !exporting && exportTarget == null
     // An established conversation retains its audience during a same-roster
     // rekey. Local review and queuing can continue. Publication needs a permit.
@@ -219,7 +219,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
     private var foreground = false
     private var pending: CallMicrophone? = null
     private var permissionDenied = false
-    private val protection = MicrophoneProtection(context, ::protect)
+    private val protection = MicrophoneProtection(context, stop = ::protect, screenOff = {
+        // Screen-off can precede onStop, even while the permission dialog is open.
+        backgroundMicrophones(stopped = true)
+    })
     val audio = AudioControl(context, { reserving || request != null },
         inputChanged = ::protect,
         changingAudio = { current.routeChanging || current.micChanging || current.held },
@@ -265,7 +268,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         pending?.stop()
         pending = choice
         choice.checkAccess(granted())
-        if (!foreground || !protection.safe || current.held || current.systemMuted) choice.stop()
+        if (!foreground || !protection.allows(choice) || current.held || current.systemMuted) choice.stop()
     }
 
     fun forget(choice: CallMicrophone) {
@@ -490,7 +493,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     private fun allowed(call: JoinRequest): Boolean {
         val mic = call.microphone
         return mic.wanted && (foreground || mic.established) && mic.permission == null &&
-            granted() && protection.safe && bound(call) && routeAvailable() && service?.microphoneActive(call) == true
+            granted() && protection.allows(mic) && bound(call) && routeAvailable() && service?.microphoneActive(call) == true
     }
 
     private fun routeAvailable(): Boolean {
@@ -504,7 +507,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     private fun prepareCapture(call: JoinRequest): Boolean {
         val mic = call.microphone
         if (!mic.wanted) return false
-        if (!protection.safe || current.held || current.systemMuted) {
+        if (!protection.allows(mic) || current.held || current.systemMuted) {
             mic.stop()
             return false
         }
@@ -597,7 +600,8 @@ internal class CallController(private val context: Context, settings: LocalSetti
         val active = RoomMedia(context, join.group, join.scope, audio, audioMonitor, warning,
             fault = { code -> fail(join, ClientFailure(code).forMediaEntry(current.chatVisible)) },
             captureAllowed = { allowed(join) },
-            deviceSafe = { protection.safe },
+            // The recorder thread checks an existing input during a round change.
+            deviceSafe = { protection.audioSafe },
             rebuilding = {
                 if (request === join && !join.releasing && join.microphone.wanted) {
                     mutable.update { it.copy(micOn = false, micChanging = true) }
@@ -747,10 +751,12 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     fun foreground(value: Boolean, stopped: Boolean = false) {
         foreground = value
-        if (!value) {
-            pending?.background(stopped)
-            request?.microphone?.background(stopped)
-        }
+        if (value) updateMedia() else backgroundMicrophones(stopped)
+    }
+
+    private fun backgroundMicrophones(stopped: Boolean) {
+        pending?.background(stopped)
+        request?.microphone?.background(stopped)
         updateMedia()
     }
 
@@ -779,7 +785,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     fun mayAsk(ticket: CallMicrophone.Permission): Boolean {
         val call = request ?: return false
-        return foreground && protection.safe && call.microphone.permission === ticket &&
+        return foreground && protection.allows(call.microphone) && call.microphone.permission === ticket &&
             call.group.active == ticket.round && bound(call) && routeAvailable()
     }
 
@@ -815,7 +821,13 @@ internal class CallController(private val context: Context, settings: LocalSetti
         updateMedia()
         stage(CallStage.microphoneChanged, CAPTURE_SILENCED)
     }
-    fun interruptAudio(call: JoinRequest, cause: String? = null) {
+    fun audioTakenOver(call: JoinRequest) {
+        if (request !== call || call.releasing) return
+        pending?.stop()
+        stage(CallStage.audioInterrupted, AUDIO_TAKEN_OVER)
+        leave()
+    }
+    fun interruptAudio(call: JoinRequest) {
         if (request !== call || call.releasing || current.held && !current.resumingAudio) return
         call.resumeAudio?.cancel()
         call.resumeAudio = null
@@ -823,7 +835,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         call.microphone.stop()
         mutable.update { it.interrupted() }
         synchronize(call)
-        stage(CallStage.audioInterrupted, cause)
+        stage(CallStage.audioInterrupted)
     }
     fun resume() {
         val call = request ?: return
@@ -834,7 +846,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         val job = call.scope.launch(start = CoroutineStart.LAZY) {
             val accepted = try {
                 withTimeoutOrNull(6_000) {
-                    if (!owner.acquireAudio(entry)) return@withTimeoutOrNull false
+                    if (!owner.audioAvailable(entry)) return@withTimeoutOrNull false
                     media?.restoreOutput()
                     owner.audioAvailable(entry)
                 } == true
@@ -1052,7 +1064,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         val target = current.exportTarget?.takeIf { it.id == id } ?: return
         val holder = files ?: return
         val call = request ?: return
-        mutable.update { it.copy(exportTarget = null, exporting = destination != null) }
+        mutable.update { it.copy(exportTarget = null, exportingName = if (destination == null) null else target.info.displayName) }
         if (destination == null) {
             holder.finishExport(target.info, target.id, succeeded = false)
             return
@@ -1072,7 +1084,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
             } finally {
                 if (files === holder) {
                     val completed = holder.finishExport(target.info, target.id, succeeded)
-                    mutable.update { it.copy(exporting = false) }
+                    mutable.update { it.copy(exportingName = null) }
                     if (completed) saved()
                 }
             }
@@ -1086,7 +1098,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         }
         files?.release(cancelTransfers = true)
         mutable.update { it.copy(files = FilePanel(), selecting = null, selectedFiles = emptyList(),
-            exportTarget = null, exporting = false, cacheRevision = it.cacheRevision + 1) }
+            exportTarget = null, exportingName = null, cacheRevision = it.cacheRevision + 1) }
         files = attachments(call, transcript)
         files?.update(current.maintenance)
         cache.clearIdle()

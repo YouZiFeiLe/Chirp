@@ -1,6 +1,7 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloat
@@ -17,6 +18,8 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -127,8 +130,8 @@ internal fun <T> DetailContent(
 internal fun SlidingTabRow(
     selectedIndex: Int,
     tabCount: Int,
-    indicator: Modifier,
     modifier: Modifier = Modifier,
+    indicator: Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
     val position by animateFloatAsState(selectedIndex.toFloat(), tabSlide, label = "Tab indicator")
@@ -152,10 +155,21 @@ internal fun DisclosureArrow(expanded: Boolean, tint: Color = LocalContentColor.
 }
 
 @Composable
-internal fun DisclosureContent(expanded: Boolean, content: @Composable () -> Unit) {
+internal fun DisclosureContent(
+    expanded: Boolean, onExpanded: (suspend () -> Unit)? = null, content: @Composable () -> Unit,
+) {
     AnimatedVisibility(
         visible = expanded,
         enter = expandVertically(tween(220), expandFrom = Alignment.Top) + fadeIn(tween(160)),
         exit = shrinkVertically(tween(180), shrinkTowards = Alignment.Top) + fadeOut(tween(130)),
-    ) { content() }
+    ) {
+        content()
+        if (onExpanded != null && expanded && transition.currentState == EnterExitState.Visible) {
+            // Scroll only after the disclosure reaches its measured height, including reduced motion.
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                onExpanded()
+            }
+        }
+    }
 }

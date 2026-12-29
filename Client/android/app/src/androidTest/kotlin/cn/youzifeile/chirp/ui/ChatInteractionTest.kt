@@ -4,6 +4,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -121,6 +122,42 @@ class ChatInteractionTest {
             assertEquals(0, state.unread)
         }
         compose.onNodeWithText("Still at the end").assertIsDisplayed()
+    }
+
+    @Test fun removingUnsupportedCharactersIsExplicitAndPreservesLineBreaksAndRecipients() {
+        var state by mutableStateOf(ChatState())
+        val transcript = RoomChat(roster.place, roster.local, { roster }) { state = it }
+        val pasted = "🎵\u0001第一行\n下一行\t海风\u007f×"
+        transcript.edit(pasted, call.audience)
+        transcript.audienceChanged(checkNotNull(call.audience).copy(roster = "different"))
+        var blocked by mutableStateOf(true)
+        var sends = 0
+        compose.setContent {
+            ChirpTheme {
+                Column {
+                    if (state.draft.any(Char::unsupportedInChat)) {
+                        InvalidDraftHint(state.draft, enabled = !blocked) { transcript.edit(it, call.audience) }
+                    }
+                    ChatEditor(entry, state, Modifier, { transcript.edit(it, call.audience) }) { sends++ }
+                }
+            }
+        }
+        val action = compose.onNodeWithText(compose.activity.getString(R.string.remove_chat_characters))
+        action.assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(pasted, state.draft)
+            assertFalse(state.canSend)
+            assertNull(state.draftFor)
+            blocked = false
+        }
+        action.assertIsEnabled().performClick()
+        action.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals("🎵第一行\n下一行\t海风×", state.draft)
+            assertTrue(state.canSend)
+            assertNull(state.draftFor)
+            assertEquals(0, sends)
+        }
     }
 
     @Test fun clippingHistoryAndRejectingOneExtraByteKeepTheRecoverableDraft() {

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.heading
@@ -13,9 +14,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cn.youzifeile.chirp.data.ClientLog
 import cn.youzifeile.chirp.data.LogEvent
+
+internal val LocalSettingRowPadding = staticCompositionLocalOf { 12.dp }
 
 @Composable
 private fun SettingsHeading(title: String?) {
@@ -24,15 +26,16 @@ private fun SettingsHeading(title: String?) {
         Modifier
             .padding(start = 5.dp, top = 6.dp)
             .semantics { heading() },
-        style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
     )
 }
 
 @Composable
 internal fun SettingsCard(
-    title: String? = null,
     modifier: Modifier = Modifier,
+    title: String? = null,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     border: BorderStroke? = if (containerColor == MaterialTheme.colorScheme.surfaceContainerLow) {
         LocalChirpPalette.current.cardBorder
@@ -100,22 +103,35 @@ internal fun SettingsDisclosure(
     summary: String?,
     tone: ChirpTone = ChirpTone.Blue,
     gull: GullPose? = null,
+    onExpanded: (suspend () -> Unit)? = null,
+    action: (@Composable () -> Unit)? = null,
+    expandedState: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    SettingRow(
-        icon,
-        title,
-        summary,
-        onClick = {
-            expanded = !expanded
-            ClientLog.current?.screen(LogEvent.disclosure, expanded)
-        },
-        expanded = expanded,
-        tone = tone,
-        gull = gull,
-    )
-    DisclosureContent(expanded) {
+    var expanded by expandedState
+    val header = @Composable {
+        SettingRow(
+            icon,
+            title,
+            summary,
+            onClick = {
+                expanded = !expanded
+                ClientLog.current?.screen(LogEvent.disclosure, expanded)
+            },
+            expanded = expanded,
+            tone = tone,
+            supportingColor = if (tone == ChirpTone.Rose) LocalChirpTones.current.rose.ink
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            gull = gull,
+        )
+    }
+    if (action == null) header()
+    else Row(Modifier.fillMaxWidth().padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.weight(1f)) { header() }
+        action()
+    }
+    DisclosureContent(expanded, onExpanded = onExpanded) {
         Column(
             Modifier
                 .fillMaxWidth()
