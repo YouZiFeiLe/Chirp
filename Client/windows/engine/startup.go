@@ -84,25 +84,25 @@ func (e *application) resumeSaved(ctx context.Context, a arguments) (obj, error)
 	}
 	db := e.v.snapshot()
 	d := db.lastIdentity()
+	automatic := a.Enabled
 	if d == nil || a.Scope != db.Last.scope() || hx(d.Account) != a.Account ||
-		hx(d.ID) != a.Device || hx(d.fingerprint()) != a.Fingerprint || (a.Enabled && !db.Launch.Enabled) {
+		hx(d.ID) != a.Device || hx(d.fingerprint()) != a.Fingerprint {
 		return nil, changed
 	}
-	if a.Enabled {
-		if e.attemptedLaunch {
-			return nil, changed
-		}
-		e.attemptedLaunch = true
+	if automatic && (!db.Launch.Enabled || e.attemptedLaunch) {
+		return nil, changed
 	}
+	e.attemptedLaunch = true
 	e.proposal = nil
 	saved := *db.Last
 	e.site = &saved
-	// A cold launch has no in-memory continuity marker. Even a verified
-	// local user must not take over another device without a separate prompt.
-	if err := e.login(ctx, d, loginCondition{idle: true}); err != nil {
+	// Only a user pressing Continue may replace another device's login.
+	// Neither path changes the saved automatic sign-in preference.
+	if err := e.login(ctx, d, loginCondition{idle: automatic}); err != nil {
 		e.site = nil
 		e.closeTunnel()
 		return nil, err
 	}
+	e.l.fromSaved = true
 	return e.state(), nil
 }

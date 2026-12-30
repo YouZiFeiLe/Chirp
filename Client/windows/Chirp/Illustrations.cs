@@ -161,12 +161,6 @@ public sealed partial class MainPage
         }
         header.ActualThemeChanged += (_, _) => Paint();
         header.Loaded += (_, _) => Paint();
-        header.SizeChanged += (_, args) =>
-        {
-            var narrow = args.NewSize.Width < 335 * systemUI.TextScaleFactor;
-            art.Opacity = narrow ? .22 : 1;
-            Grid.SetColumnSpan(label, narrow ? 3 : 2);
-        };
         return header;
     }
 
@@ -194,10 +188,9 @@ public sealed partial class MainPage
         return backdrop;
     }
 
-    private static Border Cover(Coast scene, FrameworkElement content, double height, bool profile = false, bool room = false)
+    private static Border Cover(Coast scene, FrameworkElement content, double height, bool room = false)
     {
         var shade = new Grid { Style = Design("ChirpCover"), Children = { content }, Padding = new Thickness(24, 20, 24, 20) };
-        if (profile) shade.SizeChanged += (_, args) => shade.Style = Design(args.NewSize.Width < 480 ? "ChirpNarrowCover" : "ChirpCover");
         return new Border
         {
             CornerRadius = new CornerRadius(16), MinHeight = height,

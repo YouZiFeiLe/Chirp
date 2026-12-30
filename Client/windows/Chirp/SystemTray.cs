@@ -18,6 +18,7 @@ public sealed partial class MainWindow
     private DispatcherQueueTimer? trayRetry;
     private Window? trayHost;
     private MenuFlyout? trayMenu;
+    private Action? refreshTrayEntry;
     private bool trayAvailable;
 
     private NotifyIconData TrayData() => new()
@@ -28,6 +29,7 @@ public sealed partial class MainWindow
     private string lastTip = "";
     internal void UpdateTrayStatus()
     {
+        refreshTrayEntry?.Invoke();
         if (!trayAvailable || App.Exiting || lastTip == Page.TrayStatus) return;
         var icon = TrayData();
         icon.Flags = 4 | 0x80; // NIF_TIP | NIF_SHOWTIP
@@ -137,27 +139,39 @@ public sealed partial class MainWindow
         var menu = new MenuFlyout
         {
             ShouldConstrainToRootBounds = false, Placement = FlyoutPlacementMode.TopEdgeAlignedRight,
-            MenuFlyoutPresenterStyle = (Style)Application.Current.Resources["ChirpTrayMenu"]
+            MenuFlyoutPresenterStyle = (Style)Application.Current.Resources["ChirpActionMenu"]
         };
         Action? selected = null;
-        void AddItem(string name, string text, IconElement icon, Action command)
+        MenuFlyoutItem AddItem(string name, string text, IconElement icon, Action command)
         {
-            var item = new MenuFlyoutItem { Text = text, Icon = icon, MinHeight = 36 };
+            var item = new MenuFlyoutItem { Text = text, Icon = icon, MinHeight = 40 };
             AutomationProperties.SetAutomationId(item, name);
             item.Click += (_, _) => selected = command;
             menu.Items.Add(item);
+            return item;
         }
-        AddItem("TrayOpen", Page.TrayOpenLabel, new BitmapIcon
+        AddItem("TrayOpen", Page.TrayOpenLabel, new FontIcon
         {
-            UriSource = new Uri("ms-appx:///Assets/App.png"), ShowAsMonochrome = false
+            Glyph = "\uE923", Style = (Style)Application.Current.Resources["ChirpToolIcon"]
         }, BringToFront);
         var entry = Page.TrayRoomEntry;
         if (entry != "")
-            AddItem("TrayReturnCall", Page.TrayRoomLabel, new FontIcon { Glyph = "\uE717" }, () =>
+        {
+            var icon = new FontIcon { Style = (Style)Application.Current.Resources["ChirpToolIcon"] };
+            var room = AddItem("TrayReturnCall", Page.TrayRoomLabel, icon, () =>
             {
                 BringToFront();
                 Page.ReturnFromTray(entry);
             });
+            refreshTrayEntry = () =>
+            {
+                room.IsEnabled = entry == Page.TrayRoomEntry;
+                if (!room.IsEnabled) return;
+                if (room.Text != Page.TrayRoomLabel) room.Text = Page.TrayRoomLabel;
+                icon.Glyph = Page.TrayWaiting ? "\uE823" : "\uE717";
+            };
+            refreshTrayEntry();
+        }
         menu.Items.Add(new MenuFlyoutSeparator());
         AddItem("TrayExit", Page.TrayExitLabel, new FontIcon
         {
@@ -167,6 +181,7 @@ public sealed partial class MainWindow
         var handle = WinRT.Interop.WindowNative.GetWindowHandle(host);
         menu.Closed += (_, _) =>
         {
+            refreshTrayEntry = null;
             trayMenu = null;
             if (App.Exiting) return;
             var returnFocus = GetForegroundWindow() == handle;

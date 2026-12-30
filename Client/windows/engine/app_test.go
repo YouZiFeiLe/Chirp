@@ -302,15 +302,19 @@ func TestLocalDiagnostics(t *testing.T) {
 	logs := openClientLog(dir, func() time.Time { return now })
 	defer logs.shutdown()
 	e := &application{log: logs}
+	updateFailed := arguments{Action: "automaticUpdateCheckFailed", Text: "sensitive-synthetic-response"}
+	invoke(t, e, "logs", updateFailed)
 	if _, err := logs.export(t.Context(), dir); !errors.Is(err, failure("LOG_EMPTY")) {
 		t.Fatal("default diagnostics", err)
 	}
 	invoke(t, e, "logs", arguments{Action: "set", Enabled: true})
+	invoke(t, e, "logs", updateFailed)
 	done := logs.measure(logActions["chat"])
 	done(errors.New("sensitive-synthetic-path-and-password"))
 	done = logs.measure(logActions["login"])
 	done(nil)
 	invoke(t, e, "logs", arguments{Action: "set", Enabled: false})
+	invoke(t, e, "logs", updateFailed)
 	name, err := logs.export(t.Context(), dir)
 	check(t, err)
 	path := filepath.Join(dir, name)
@@ -333,6 +337,10 @@ func TestLocalDiagnostics(t *testing.T) {
 	check(t, db.QueryRow("SELECT count(*) FROM chat WHERE outcome='failed'").Scan(&n))
 	if n != 1 {
 		t.Fatal("missing diagnostic")
+	}
+	check(t, db.QueryRow("SELECT count(*) FROM network WHERE event='automaticUpdateCheck' AND outcome='failed' AND details IS NULL").Scan(&n))
+	if n != 1 {
+		t.Fatal("expected one failed update check while logging was enabled", n)
 	}
 	invoke(t, e, "logs", arguments{Action: "clear"})
 	if _, err = logs.export(t.Context(), dir); !errors.Is(err, failure("LOG_EMPTY")) {

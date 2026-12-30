@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"testing"
+	"time"
 )
 
 func portraitPNG(t *testing.T, red byte) []byte {
@@ -155,7 +156,13 @@ func TestColdLaunch(t *testing.T) {
 		t.Fatal("repeated automatic attempt", err)
 	}
 	check(t, next.l.refresh(ctx))
-	invoke(t, next, "logout", arguments{})
+	// The same card is still usable after the automatic attempt was denied.
+	q2.Enabled = false
+	if state := invoke(t, other, "resumeSaved", q2); state["restore"] != true || state["me"] == nil {
+		t.Fatal("manual continuation lost the saved preference or did not sign in")
+	}
+	check(t, other.l.refresh(ctx))
+	invoke(t, other, "logout", arguments{})
 	signedOut, manual := launch()
 	if _, err := signedOut.command(ctx, command{1, "resumeSaved", manual}); !errors.Is(err, changed) {
 		t.Fatal("signed back in after explicit logout", err)
@@ -165,11 +172,64 @@ func TestColdLaunch(t *testing.T) {
 	if signedOut.l == nil || signedOut.state()["restore"] != false {
 		t.Fatal("manual continuation changed preference")
 	}
+	// Cancel can arrive just after the server accepted a manual continuation.
+	if state := invoke(t, signedOut, "stopReconnect", arguments{}); state["me"] != nil || state["lastLogin"] == nil {
+		t.Fatal("cancel left a saved sign-in active")
+	}
+	invoke(t, signedOut, "resumeSaved", manual)
 	invoke(t, signedOut, "setLaunch", arguments{Enabled: true})
 	invoke(t, signedOut, "shutdown", arguments{})
 	interrupted, args := launch()
 	_ = invoke(t, interrupted, "inspect", arguments{Link: g.s.link("connect", map[string][]string{"v": {"6"}, "root": {b64(g.s.Pin)}})})
 	if _, err := interrupted.command(ctx, command{1, "resumeSaved", args}); !errors.Is(err, changed) {
 		t.Fatal("a new external code resumed the saved profile", err)
+	}
+}
+
+func TestContinueSavedAfterDeviceSwitch(t *testing.T) {
+	g := gateway(t)
+	ctx := t.Context()
+	desktop := activeApp(t, g, nil, "Gull")
+	original := desktop.l.own
+	conn, vault := g.connect(t)
+	candidate, err := conn.startDevice(ctx, vault)
+	check(t, err)
+	issuer, err := desktop.l.joinDevice(ctx, candidate.qr)
+	check(t, err)
+	exchange(t, candidate, issuer)
+	paired := vault.snapshot().Accounts[g.s.slot(original.Account)].Pending
+	if paired == nil || bytes.Equal(paired.ID, original.ID) {
+		t.Fatal("expected a second device for the same account")
+	}
+	_, err = conn.signIn(ctx, vault, paired, loginCondition{})
+	check(t, err)
+
+	select {
+	case <-desktop.l.ctx.Done():
+		desktop.loginEnded()
+	case <-time.After(5 * time.Second):
+		t.Fatal("the old desktop session did not end")
+	}
+	if desktop.resume != nil {
+		if err := desktop.reconnect(ctx, false); !errors.Is(err, denied) {
+			t.Fatal("background reconnect should not replace the paired login", err)
+		}
+	}
+	check(t, conn.post(ctx, "/me", nil, &me{}))
+	row, ok := desktop.state()["lastLogin"].(obj)
+	if !ok || row["id"] != hx(original.ID) {
+		t.Fatal("the displaced desktop did not return to its saved sign-in")
+	}
+	selection := arguments{
+		Scope: row["scope"].(string), Account: row["account"].(string),
+		Device: row["id"].(string), Fingerprint: row["fingerprint"].(string),
+	}
+	result := invoke(t, desktop, "resumeSaved", selection)
+	if result["me"].(obj)["id"] != selection.Device || result["restore"] != false {
+		t.Fatal("manual sign-in changed the device or automatic sign-in setting")
+	}
+	check(t, desktop.l.refresh(ctx))
+	if err := conn.post(ctx, "/me", nil, &me{}); !errors.Is(err, denied) {
+		t.Fatal("the paired login was not replaced", err)
 	}
 }

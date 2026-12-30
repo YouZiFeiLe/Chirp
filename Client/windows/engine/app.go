@@ -391,10 +391,24 @@ func (e *application) loginEnded() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	e.disconnect(ctx, false)
+	e.showSavedAfterDenial(cause, l.own)
 	v := e.state()
 	v["reason"] = errorCode(cause)
 	e.notify("session", v)
 }
+
+// A device switch can end the live session or reject its subsequent reconnect.
+// Offer Continue only for the same saved identity, never a pending replacement.
+func (e *application) showSavedAfterDenial(err error, d *device) {
+	if e.resume != nil || !errors.Is(err, denied) {
+		return
+	}
+	db := e.v.snapshot()
+	if db.lastIdentity() != nil && db.Launch.matches(e.site.slot(d.Account), hx(d.ID)) {
+		e.site = nil
+	}
+}
+
 func (e *application) reconnect(ctx context.Context, idle bool) error {
 	v := e.resume
 	if v == nil || v.expired != idle || e.l != nil || e.site == nil {
@@ -423,6 +437,9 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 		v.next = ticks() + min(15000, int64(1000)<<v.attempts)
 	} else {
 		e.dropContinuity()
+		if !idle {
+			e.showSavedAfterDenial(err, a.Active)
+		}
 	}
 	return err
 }

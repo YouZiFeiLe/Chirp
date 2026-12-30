@@ -16,27 +16,23 @@ public sealed partial class MainPage
         var title = Identify(Heading("", 23), "JoinInstruction");
         AutomationProperties.SetLiveSetting(title, AutomationLiveSetting.Polite);
         var hint = Identify(Secondary("", 15), "JoinHint");
-        var time = Identify(Secondary(""), "JoinTime");
+        var time = Identify(Text("", 14, "ChirpAccent"), "JoinTime");
         title.TextAlignment = hint.TextAlignment = time.TextAlignment = TextAlignment.Center;
         var copy = Stack(title, hint, time);
         copy.Spacing = 7;
         var spinner = new ProgressRing { Width = 30, Height = 30 };
         AutomationProperties.SetAccessibilityView(spinner, AccessibilityView.Raw);
-        var cancel = Identify(QuietButton(T("取消加入", "Cancel joining"), Leave), "LeaveButton");
+        var cancel = Identify(ActionButton(T("取消加入", "Cancel joining"), Leave), "LeaveButton");
+        cancel.MinWidth = 132;
         cancel.HorizontalAlignment = HorizontalAlignment.Center;
         var body = Stack(art, copy, spinner, cancel);
         body.VerticalAlignment = VerticalAlignment.Center;
         body.MaxWidth = 460;
         var view = Scroll(new Grid { Children = { body } });
         view.VerticalContentAlignment = VerticalAlignment.Stretch;
-        view.SizeChanged += (_, args) =>
-        {
-            var height = args.NewSize.Height;
-            art.Visibility = Visible(height >= 310);
-            art.Width = art.Height = Math.Clamp(height * .26, 76, 144);
-            body.Spacing = height < 380 ? 10 : 18;
-            body.Margin = new Thickness(18, 12, 18, height < 380 ? 12 : 36);
-        };
+        art.Width = art.Height = 140;
+        body.Spacing = 18;
+        body.Margin = new Thickness(18, 12, 18, 36);
         return new(view, title, hint, time, spinner);
     }
 
@@ -57,7 +53,13 @@ public sealed partial class MainPage
                 T("正式加入后麦克风将保持静音。", " Your mic will stay muted once admitted."));
         var timed = request.Bool("expiring") && !expired;
         panel.Time.Visibility = Visible(timed);
-        if (timed) panel.Time.Text = T($"位置保留 {PanelTime(left)}", $"Place held for {PanelTime(left)}");
+        if (timed)
+        {
+            var seconds = Math.Max(1, (left + 999) / 1000);
+            panel.Time.Text = request.Bool("retrying") || call.Bool("retrying")
+                ? T($"还会自动重试 {seconds} 秒，超时后请重新加入。", $"Retrying for {seconds}s. Join again after that.")
+                : T($"位置还会保留 {seconds} 秒，超时后请重新加入。", $"Your spot is held for {seconds}s. Join again after that.");
+        }
         panel.Spinner.IsActive = !expired;
         panel.Spinner.Visibility = Visible(!expired);
     }

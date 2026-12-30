@@ -13,6 +13,7 @@ namespace Chirp;
 public sealed partial class MessageCell : ContentControl
 {
     private ChatTimeline.Message? current;
+    internal Action<double?>? PositionAtTop { get; set; }
     public MessageCell()
     {
         DataContextChanged += (_, _) => Bind();
@@ -22,6 +23,7 @@ public sealed partial class MessageCell : ContentControl
     private void Release()
     {
         if (current != null) App.Page?.RecycleMessage(current, this);
+        PositionAtTop = null;
         current = null;
         Content = null;
     }
@@ -41,22 +43,21 @@ public sealed partial class MainPage
 {
     private readonly ChatTimeline chat = new();
     private readonly Dictionary<ChatTimeline.Message, MessageCell> visibleCells = new();
-    private readonly Dictionary<ChatTimeline.Message, Button> restoreButtons = new();
+    private readonly Dictionary<ChatTimeline.Message, (Button Button, TextBlock Hint)> restoreButtons = new();
     private int UnreadCount => chat.Unread;
     private TextBox? composer;
-    private TextBlock? bytesLine, recentHint;
-    private Button? sendText, attach, latest, cancelUpload;
+    private TextBlock? bytesLine, recentHint, latestText, emptyChatTitle, emptyChatHint;
+    private TextBlock? uploadJumpText, uploadJumpName, uploadJumpExtension;
+    private Button? keepDraft;
+    private FontIcon? attachmentRestriction;
+    private bool awaitingLatest;
+    private long latestArrivedUntil;
+    private Button? sendText, attach, latest, cancelUpload, findUpload;
     private Grid? emptyTranscript;
-    private bool NoticeOverChat => section == "stage" && stageColumns is { Wide: false, RightVisible: true } &&
-        NoticeCard.Visibility == Visibility.Visible;
-    private void FitChatPlaceholder()
-    {
-        // Only the decoration yields space. Never resize or scroll the message history.
-        if (emptyTranscript != null)
-            emptyTranscript.Margin = new Thickness(0, 0, 0, NoticeOverChat ? NoticeCard.ActualHeight + 16 : 0);
-    }
     private ListView? messages;
     private ScrollViewer? chatScroll;
+    private MessageCell? readingStart;
+    private bool readingStartQueued;
     private long extentChanged, enteringSequence = -1;
     private bool followLatest = true, scrolling, composing, submitting;
     private int compositionTicket;
@@ -68,11 +69,12 @@ public sealed partial class MainPage
     private (Grid Page, Grid Editor) ChatView()
     {
         var list = messages = Identify(ListBoxView(T("本次房间聊天", "Room messages")), "ChatMessages");
+        list.ItemContainerStyle = Design("ChirpMessageRow");
         list.ItemTemplate = (DataTemplate)Application.Current.Resources["ChirpMessage"];
         list.ItemsSource = chat.Items;
         var icon = Illustration(Gull.Mail, 132);
-        var prompt = Heading(T("聊点什么吧", "Start a conversation"), 17);
-        var detail = Secondary(T("只显示本次入房后的消息。", "Only messages from this visit appear here."));
+        var prompt = emptyChatTitle = Heading("", 17);
+        var detail = emptyChatHint = Secondary("");
         prompt.TextAlignment = detail.TextAlignment = TextAlignment.Center;
         var empty = Identify(Stack(icon, prompt, detail), "ChatEmpty");
         empty.Spacing = 7;
@@ -99,23 +101,57 @@ public sealed partial class MainPage
         };
         list.SizeChanged += (_, args) => { if (args.NewSize.Height > 0 && list == messages) QueueLatest(); };
         recentHint = Secondary("");
-        latest = Identify(Tool("\uE74B", T("回到最新", "Latest"), () =>
+        latest = Identify(ActionButton(T("回到最新消息", "Jump to latest"), () =>
         {
-            followLatest = true;
+            awaitingLatest = followLatest = true;
+            if (latest?.FocusState != FocusState.Unfocused) composer?.Focus(FocusState.Programmatic);
             QueueLatest();
             return Task.CompletedTask;
-        }), "ChatLatest");
-        cancelUpload = Identify(Tool("\uE711", T("取消当前上传", "Cancel current upload"), () =>
+        }, true), "ChatLatest");
+        latestText = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+        var jump = Line(latestText, Glyph("\uE74B", 14));
+        jump.ColumnSpacing = 7;
+        latest.Content = jump;
+        latest.HorizontalAlignment = HorizontalAlignment.Center;
+        latest.MinHeight = 34;
+        latest.Margin = new Thickness(0, 10, 0, 3);
+        latest.Padding = new Thickness(14, 5, 14, 5);
+        latest.CornerRadius = new CornerRadius(18);
+        cancelUpload = Identify(DestructiveButton(T("取消发送", "Cancel upload"), () =>
             chat.ActiveUpload is { } row ? FileAction(row, "cancel") : Task.CompletedTask), "ChatCancelUpload");
+        cancelUpload.Padding = new Thickness(10, 4, 10, 4);
+        cancelUpload.MinHeight = 32;
+        findUpload = Identify(QuietButton("", () =>
+        {
+            if (messages != null && chat.ActiveUpload is { } row && chat.Items.Contains(row))
+            {
+                followLatest = false;
+                messages.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
+                UpdateLatest();
+            }
+            return Task.CompletedTask;
+        }), "ChatFindUpload");
+        findUpload.Style = Design("ChirpSecurityAction");
+        findUpload.Padding = new Thickness(9, 1, 9, 1);
+        findUpload.MaxWidth = 172;
+        var uploadName = uploadJumpName = Secondary("", 12);
+        uploadName.TextWrapping = TextWrapping.NoWrap;
+        uploadName.TextTrimming = TextTrimming.CharacterEllipsis;
+        var jumpLabel = uploadJumpText = Text("", 13, "ChirpAccent");
+        var extension = uploadJumpExtension = Secondary("", 12);
+        var fileName = Line(uploadName, trailing: extension);
+        fileName.ColumnSpacing = 0;
+        jumpLabel.HorizontalAlignment = fileName.HorizontalAlignment = HorizontalAlignment.Center;
+        findUpload.Content = new StackPanel { Children = { jumpLabel, fileName } };
+        findUpload.Visibility = cancelUpload.Visibility = Visibility.Collapsed;
         var title = Heading(T("聊天", "Chat"), 19);
         var heading = Line(recentHint, title);
+        ToolTipService.SetToolTip(title, T("离开房间后，聊天内容会清空。", "Chat clears when you leave the room."));
         // Match the member toolbar even when both contextual actions are hidden.
         heading.MinHeight = 36;
-        var tools = Row(latest, cancelUpload);
-        tools.VerticalAlignment = VerticalAlignment.Center;
         var input = composer = new TextBox
         {
-            Text = chat.Draft, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MaxHeight = 104,
+            Text = chat.Draft, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MaxHeight = 98,
             PlaceholderText = T("发送消息", "Write a message"), MinHeight = 44, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
             Style = Design("ChirpComposer")
         };
@@ -170,47 +206,59 @@ public sealed partial class MainPage
             VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 4) };
         Label(attach, T("添加附件", "Add attachment"));
         sendText = ActionButton(T("发送", "Send"), PostText, true, "\uE724");
+        ToolTipService.SetToolTip(sendText, T("Enter 发送，Shift + Enter 换行", "Enter to send, Shift + Enter for a new line"));
         sendText.MinHeight = 44;
         sendText.CornerRadius = new CornerRadius(14);
         sendText.Padding = new Thickness(12, 6, 12, 6);
         sendText.VerticalAlignment = VerticalAlignment.Bottom;
         Identify(attach, "ChooseAttachment");
         Identify(sendText, "SendMessage");
-        bytesLine = Secondary("", 12);
+        bytesLine = Secondary("", 13);
         bytesLine.Margin = new Thickness(8, 0, 4, 4);
+        bytesLine.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetLiveSetting(bytesLine, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        keepDraft = Identify(QuietButton(T("继续编辑", "Keep editing"), () =>
+        {
+            // Acknowledge a rejected edit without sending, discarding text or accepting a new audience.
+            if (input == composer && !composing && chat.Rejected && DesktopText.WireText(input.Text) == chat.Draft)
+            {
+                chat.Edit(chat.Draft, chat.DraftAudience);
+                UpdateComposer();
+                input.Focus(FocusState.Programmatic);
+            }
+            return Task.CompletedTask;
+        }), "KeepOriginalDraft");
+        keepDraft.Style = Design("ChirpSecurityAction");
+        keepDraft.Visibility = Visibility.Collapsed;
         var entry = Line(input, attach, sendText);
+        var restricted = attachmentRestriction = Glyph("\uE733", 12);
+        restricted.Style = Design("ChirpQuietIcon");
+        restricted.HorizontalAlignment = HorizontalAlignment.Right;
+        restricted.VerticalAlignment = VerticalAlignment.Bottom;
+        restricted.Margin = new Thickness(0, 0, 2, 6);
+        restricted.IsHitTestVisible = false;
+        restricted.Visibility = Visibility.Collapsed;
+        entry.Children.Add(restricted);
         entry.ColumnSpacing = 8;
         entry.VerticalAlignment = VerticalAlignment.Bottom;
         var editor = new Grid { Children = { entry } };
 
-        var header = Line(heading, trailing: tools);
-        header.ColumnSpacing = 6;
-        var page = Split(header, transcript, bytesLine);
-        page.RowSpacing = 0;
-        page.SizeChanged += (_, args) =>
+        var uploadActions = new StackPanel
         {
-            if (input != composer || stageColumns == null) return;
-            var scale = systemUI.TextScaleFactor;
-            // Use the whole workspace below the cover. The transcript itself
-            // changes height when the editor wraps or its padding changes.
-            var height = stageColumns.Host.ActualHeight;
-            var shortWindow = height < (stageColumns.Wide ? 280 : 460) * scale;
-            var compactChat = shortWindow || height < 390 * scale;
-            input.MaxHeight = Math.Max(20 * scale + 18, shortWindow ? 44 : compactChat ? 64 : 104);
-            input.PlaceholderText = args.NewSize.Width < 265 * scale ? T("消息", "Message") : T("发送消息", "Write a message");
-            var side = stageColumns.Wide ? 14 : 0;
-            page.Padding = new Thickness(side, 0, 0, 0);
-            var tight = height < 380;
-            editor.Padding = new Thickness(stageColumns.Wide ? 6 : 0, tight ? 4 : 10, 0,
-                !stageColumns.Wide ? 0 : tight ? 6 : 16);
-            var pad = tight ? 6 : 10;
-            header.Padding = stageColumns.Wide ? new Thickness(0, pad, 0, pad) : default;
-            title.Visibility = Visible(stageColumns.Wide);
-            heading.MinHeight = stageColumns.Wide ? 36 : 22;
-            heading.ColumnSpacing = stageColumns.Wide ? 10 : 0;
-            heading.Visibility = Visible(stageColumns.Wide || !shortWindow);
-            UpdateComposer();
+            Orientation = Orientation.Horizontal, Spacing = 10,
+            Children = { findUpload, cancelUpload }
         };
+        var header = Line(heading, trailing: uploadActions);
+        header.ColumnSpacing = 6;
+        var footer = Stack(latest, Line(bytesLine, trailing: keepDraft));
+        footer.Spacing = 2;
+        var page = Split(header, transcript, footer);
+        page.RowSpacing = 0;
+        page.Padding = new Thickness(14, 0, 0, 0);
+        editor.Padding = new Thickness(8, 10, 0, 16);
+        header.Padding = new Thickness(0, 10, 0, 10);
+        heading.ColumnSpacing = 10;
+        page.Loaded += (_, _) => { if (input == composer) UpdateComposer(); };
         return (page, editor);
     }
 
@@ -237,7 +285,8 @@ public sealed partial class MainPage
     }
     private void ScrollChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
-        if (!args.IsIntermediate) CheckRead();
+        if (args.IsIntermediate) QueueReadingStart();
+        else CheckRead();
     }
     private void QueueLatest()
     {
@@ -261,17 +310,54 @@ public sealed partial class MainPage
             }
         });
     }
+    private void QueueReadingStart()
+    {
+        if (readingStartQueued) return;
+        // The panel updates its visible range after raising ViewChanged.
+        readingStartQueued = DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            readingStartQueued = false;
+            UpdateReadingStart();
+        });
+    }
+
+    // A scrolled conversation can start partway through a run of messages.
+    // Use the reserved gutter to identify the sender without moving the text.
+    private void UpdateReadingStart()
+    {
+        if (messages?.ItemsPanelRoot is not ItemsStackPanel panel) return;
+        MessageCell? first = null;
+        double y = 0;
+        for (var i = panel.FirstVisibleIndex; i >= 0 && i < chat.Items.Count && i <= panel.LastVisibleIndex; i++)
+        {
+            if (!visibleCells.TryGetValue(chat.Items[i], out var cell) || !cell.IsLoaded || cell.ActualHeight <= 0) continue;
+            y = cell.TransformToVisual(messages).TransformPoint(default).Y;
+            if (y + cell.ActualHeight < 22) continue;
+            first = cell;
+            break;
+        }
+        if (readingStart != first) readingStart?.PositionAtTop?.Invoke(null);
+        readingStart = first;
+        first?.PositionAtTop?.Invoke(y);
+    }
     private void CheckRead()
     {
         if (messages == null || chat.Items.Count == 0) return;
+        QueueReadingStart();
         if (ChatVisible && chatScroll is { } scroll && scroll.ScrollableHeight - scroll.VerticalOffset <= 12 &&
             messages.ContainerFromItem(chat.Items[^1]) is FrameworkElement { IsLoaded: true, ActualHeight: > 0 } last)
         {
             var y = last.TransformToVisual(messages).TransformPoint(new Windows.Foundation.Point()).Y;
-            var bottom = messages.ActualHeight - (NoticeOverChat ? NoticeCard.ActualHeight + 16 : 0);
+            var bottom = messages.ActualHeight;
             if (y < bottom && y + last.ActualHeight > 0)
             {
                 followLatest = true;
+                if (awaitingLatest)
+                {
+                    awaitingLatest = false;
+                    latestArrivedUntil = AudioService.Now + 5000;
+                    _ = ClearArrival(latestArrivedUntil);
+                }
                 if (UnreadCount > 0)
                 {
                     chat.MarkRead(chat.Items[^1]);
@@ -280,31 +366,178 @@ public sealed partial class MainPage
             }
         }
         UpdateLatest();
+        UpdateUploadShortcut();
     }
+    // Keep the cancel command reachable even when the original upload has
+    // scrolled out of view, or left the bounded transcript.
+    private void UpdateUploadShortcut()
+    {
+        if (cancelUpload == null || findUpload == null || recentHint == null || messages == null) return;
+        var row = chat.ActiveUpload;
+        var visible = row != null;
+        if (row != null && fileCells.TryGetValue(row, out var file) && file.Commands is { IsLoaded: true, ActualHeight: > 0 } commands)
+        {
+            var point = commands.TransformToVisual(messages).TransformPoint(default);
+            visible = point.Y < 0 || point.Y + commands.ActualHeight > messages.ActualHeight;
+        }
+        cancelUpload.Visibility = Visible(visible);
+        findUpload.Visibility = Visible(visible && row != null && chat.Items.Contains(row));
+        recentHint.Visibility = Visible(!visible);
+        if (!visible || row?.File is not { } item) return;
+        var filename = item.Str("name");
+        var changed = !Equals(cancelUpload.Tag, filename);
+        if (changed && uploadJumpName is { } name && uploadJumpExtension is { } extension)
+        {
+            cancelUpload.Tag = filename;
+            ToolTipService.SetToolTip(cancelUpload, T("取消发送", "Cancel upload") + " · " + filename);
+            ToolTipService.SetToolTip(findUpload, filename);
+            (name.Text, extension.Text) = DesktopText.UploadNameParts(filename);
+        }
+        var total = item.Num("total");
+        var percent = total > 0 && item.Str("phase") == "uploading" ?
+            $" {Math.Clamp(item.Num("progress"), 0, total) * 100 / total}%" : "";
+        var caption = T("查看上传", "View upload") + percent;
+        if (uploadJumpText is { } label && (label.Text != caption || changed))
+        {
+            label.Text = caption;
+            AutomationProperties.SetName(findUpload, caption + " · " + filename);
+        }
+    }
+    private async Task ClearArrival(long until)
+    {
+        await Task.Delay(5050);
+        if (until != latestArrivedUntil || closed) return;
+        latestArrivedUntil = 0;
+        UpdateLatest();
+    }
+
     private void UpdateLatest()
     {
-        if (latest == null || recentHint == null) return;
+        if (latest == null || recentHint == null || latestText == null) return;
         if (emptyTranscript != null) emptyTranscript.Visibility = Visible(chat.Items.Count == 0);
-        latest.Visibility = Visible(UnreadCount > 0 || !followLatest);
-        recentHint.Text = UnreadCount > 0 ? T($"{UnreadCount} 条未读", $"{UnreadCount} unread") :
-            chat.Trimmed ? T("仅保留最近 1000 条", "Last 1,000 only") : T("离房即清空", "Cleared on leaving");
+        latest.Visibility = Visible(chat.Items.Count > 0 && !followLatest);
+        var caption = UnreadCount == 0 ? T("回到最新消息", "Jump to latest") :
+            T($"{UnreadCount} 条新消息", UnreadCount == 1 ? "1 new message" : $"{UnreadCount} new messages");
+        if (latestText.Text != caption)
+        {
+            latestText.Text = caption;
+            AutomationProperties.SetName(latest, caption);
+        }
+        if (!followLatest)
+        {
+            awaitingLatest = false;
+            latestArrivedUntil = 0;
+        }
+        var arrived = latestArrivedUntil > AudioService.Now;
+        var hintStyle = Design(arrived ? "ChirpMintText" : "ChirpSecondary");
+        if (recentHint.Style != hintStyle) recentHint.Style = hintStyle;
+        recentHint.Text = arrived ? T("已到最新 · 离房清空", "Up to date · Clears on leaving") :
+            chat.Trimmed ? T("最近 1000 条 · 离房清空", "Last 1,000 · Cleared on leaving") :
+            T("离房即清空", "Cleared on leaving");
     }
-    private StackPanel RecipientPanel(IEnumerable<JsonNode> rows)
+    private StackPanel RecipientPanel(IEnumerable<JsonNode> rows, ContentControl? inspector = null, bool forReceipt = false)
     {
         var panel = Stack();
+        Action? hidePrevious = null;
+        panel.Spacing = 8;
         foreach (var person in rows)
         {
-            var info = Stack(CodeField(T("账号编号", "Account ID"), person.Str("account")),
-                CodeField(T("设备编号", "Device ID"), person.Str("device")),
-                CodeField(T("完整指纹", "Full fingerprint"), person.Str("fingerprint")));
+            var info = Stack();
             var name = MemberName(person);
-            var fingerprint = Short(person.Str("fingerprint"));
-            if (person.Str("trust") is "seen" or "verified" or "newDevice")
-                fingerprint += " · " + DeviceDescription(person);
-            var header = Line(Caption(name, fingerprint, 15), Portrait(person, 32), PlatformBadge(person, compact: true));
-            panel.Children.Add(Disclosure(header, info, name + " · " + fingerprint));
+            if (person.Str("name") != "" && person.Str("name") != name)
+                info.Children.Add(Caption(T("站点昵称", "Site name"), person.Str("name"), 14));
+            if (person.Str("fingerprint") != "")
+                info.Children.Add(CodeField(T("设备指纹", "Device fingerprint"), person.Str("fingerprint")));
+            info.Children.Add(DeviceFields(person, includeFingerprint: false));
+            var trust = Secondary("");
+            ShowMemberTrust(trust, person);
+            // Only the totals above the list are delivery information.
+            if (forReceipt && person.Str("trust") == "verified") trust.Style = Design("ChirpSecondary");
+            var profile = Stack(NameHeading(name, 15), trust);
+            profile.Spacing = 2;
+            var header = Line(profile, Portrait(person, 34), PlatformBadge(person, compact: true));
+            header.ColumnSpacing = 9;
+            var label = name + " · " + (person.Str("trust") == "self" ? trust.Text : DeviceDescription(person));
+            if (inspector == null)
+            {
+                panel.Children.Add(Disclosure(header, info, label));
+                continue;
+            }
+
+            info.Children.Insert(0, NameHeading(name, 17));
+            info.Spacing = 9;
+            var chevron = Glyph("\uE76C", 13);
+            var toggle = Identify(new Button
+            {
+                Content = Line(header, trailing: chevron),
+                Style = Design("ChirpSurfaceButton"), Padding = new Thickness(14, 10, 14, 10),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+            }, $"ReviewRecipient{panel.Children.Count}");
+            void Display(bool open)
+            {
+                toggle.Style = Design(open ? "ChirpCurrentChoice" : "ChirpSurfaceButton");
+                chevron.Glyph = open ? "\uE76B" : "\uE76C";
+                var action = open ? T("收起详情", "Hide details") : T("查看设备", "Show device");
+                Label(toggle, $"{label} · {action}");
+                inspector.Content = open ? info : null;
+                inspector.Visibility = Visible(open);
+            }
+            toggle.Click += (_, _) =>
+            {
+                var open = !ReferenceEquals(inspector.Content, info);
+                hidePrevious?.Invoke();
+                Display(open);
+                hidePrevious = open ? () => Display(false) : null;
+            };
+            Display(false);
+            panel.Children.Add(toggle);
         }
-        if (panel.Children.Count == 0) panel.Children.Add(Secondary(T("这条消息只有你能看到，后来加入的成员无法补读。", "Only you can see this message. People who join later won't receive it.")));
+        if (panel.Children.Count == 0)
+            panel.Children.Add(Secondary(T("这条消息只有你能看到，后来加入的成员无法补读。", "Only you can see this message. People who join later won’t receive it.")));
+        return panel;
+    }
+    private Grid ReviewRecipients(JsonNode[] recipients, string text)
+    {
+        var reason = Line(Text(T("编辑消息期间，房间成员有变化。请确认谁会收到这条消息。",
+            "The room changed while you were writing. Check who will receive this message.")), Tile("\uE716", Tone.Amber));
+        var content = Text(text, 15);
+        content.IsTextSelectionEnabled = true;
+        var label = Heading(T("待发消息", "Your message"), 15);
+        var full = false;
+        var more = new Button { Style = Design("ChirpSecurityAction"), Visibility = Visibility.Collapsed };
+        Identify(more, "ExpandDraft");
+        var article = Scroll(content);
+        article.MaxHeight = 198;
+        var preview = Stack(Line(label, trailing: more), article);
+        preview.Spacing = 5;
+        void ShowMessage()
+        {
+            var action = full ? T("收起", "Collapse") : T("查看全文", "Show full message");
+            more.Content = Line(Text(action, 14, "ChirpAccent"), Glyph(full ? "\uE70E" : "\uE70D", 13));
+            Label(more, action);
+            article.ChangeView(null, 0, null, true);
+            content.MaxLines = full ? 0 : 3;
+        }
+        content.TextTrimming = TextTrimming.CharacterEllipsis;
+        content.IsTextTrimmedChanged += (_, _) => more.Visibility = Visible(full || content.IsTextTrimmed);
+        more.Click += (_, _) => { full = !full; ShowMessage(); };
+        ShowMessage();
+        var heading = Heading(recipients.Length == 0 ? T("现在只有你在房间里", "You’re the only one here") :
+            T($"接收成员 · {recipients.Length} 人", $"Recipients · {recipients.Length}"), 16);
+        var inspector = new ContentControl
+        {
+            Width = 394, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center,
+            IsTabStop = false, Visibility = Visibility.Collapsed
+        };
+        var names = RecipientPanel(recipients, inspector);
+        names.Padding = new Thickness(3, 3, 6, 3);
+        var list = Scroll(names);
+        list.MaxHeight = 222;
+        var main = Stack(reason, heading, list, Inset(preview));
+        main.Width = 446;
+        main.VerticalAlignment = VerticalAlignment.Center;
+        var panel = Line(main, trailing: inspector);
+        panel.ColumnSpacing = 22;
         return panel;
     }
     private void UpdateComposer()
@@ -321,21 +554,69 @@ public sealed partial class MainPage
         }
         if (composer.IsEnabled != access.CanEdit) composer.IsEnabled = access.CanEdit;
         sendText.IsEnabled = access.CanSend && chat.CanSend && !submitting && !composing;
-        attach.IsEnabled = access.CanSend && !pickingFile && !maintenance && !chat.SendingFile && chat.Pending == null;
-        if (cancelUpload != null) cancelUpload.Visibility = Visible(chat.SendingFile);
+        // Mark longer restrictions without flashing a badge on each text send.
+        var uploading = chat.SendingFile;
+        attach.IsEnabled = access.CanSend && !pickingFile && !maintenance && !uploading && chat.Pending == null;
+        if (attachmentRestriction != null) attachmentRestriction.Visibility = Visible(maintenance || uploading);
+        var reason = maintenance ? T("维护期间暂时不能发附件。", "Attachments are unavailable during maintenance.") :
+            uploading ? T("正在发送文件，暂时不能添加新附件。", "An upload is in progress. You can only send one file at a time.") : "";
+        if (AutomationProperties.GetHelpText(attach) != reason)
+        {
+            AutomationProperties.SetHelpText(attach, reason);
+            ToolTipService.SetToolTip(attach, reason == "" ? T("添加附件", "Add attachment") : reason);
+        }
+        UpdateUploadShortcut();
         RefreshFileExpiry();
-        foreach (var (row, button) in restoreButtons) button.IsEnabled = !composing && chat.CanRestore(row, Entry);
-        var warning = chat.Rejected ? T("超出 4096 字节。已保留原稿，请先编辑再发送。", "Over 4096 bytes. Edit the retained draft before sending.") :
+        if (emptyChatTitle != null && emptyChatHint != null && chat.Items.Count == 0)
+        {
+            emptyChatTitle.Text = access.HasRecipients ? T("聊点什么吧", "Start a conversation") : T("现在只有你在房间里", "Just you for now");
+            emptyChatHint.Text = access.HasRecipients ? T("只显示本次入房后的消息。", "Only messages from this visit appear here.") :
+                T("此时发送的消息只有你能看到，后来加入的人无法补读。", "Only you can see messages sent now. Anyone joining later won’t receive them.");
+        }
+        if (keepDraft != null)
+        {
+            keepDraft.Visibility = Visible(chat.Rejected && chat.Draft.Length > 0);
+            keepDraft.IsEnabled = !composing && access.CanEdit;
+        }
+        foreach (var (row, (button, hint)) in restoreButtons)
+        {
+            button.IsEnabled = !composing && chat.CanRestore(row, Entry);
+            DescribeRestore(row, button, hint);
+        }
+        var warning = chat.Rejected ? (chat.Draft.Length > 0 ?
+            T("新内容太长，原稿已保留。\n发送前请先点「继续编辑」。", "Too long to add. Choose Keep editing before sending your original draft.") :
+            T("内容太长，未加入输入框。请分段输入。", "Too long to add. Enter it in smaller parts.")) :
             !string.IsNullOrWhiteSpace(chat.Draft) && !DesktopText.CanSend(chat.Draft) ? T("请移除文本中的控制字符。", "Remove control characters before sending.") :
-            chat.Draft != "" && access.CanSend && chat.DraftAudience != composerAudience ? T("发送前请核对当前房间成员。", "Review the current room members before sending.") :
+            chat.Draft != "" && access.CanSend && chat.DraftAudience != composerAudience ? T("房间成员有变化，发送前请再核对。", "Room members changed. Review them before sending.") :
             !access.CanSend && !access.Switching ? T("可以继续编辑，安全连接就绪后即可发送。", "Keep editing. Sending resumes when the secure connection is ready.") :
-            maintenance ? T("维护中，暂停发送新附件。", "New attachments are paused for maintenance.") : "";
+            maintenance ? T("维护期间仍可发文字，暂时不能发附件。", "You can still send text. Attachments are paused for maintenance.") : "";
         int bytes = Encoding.UTF8.GetByteCount(chat.Draft);
         bytesLine.Visibility = Visible(warning != "" || bytes > 3500);
         if (bytesLine.Visibility == Visibility.Visible)
-            bytesLine.Text = warning != "" ? warning : T($"{bytes}/4096 字节", $"{bytes}/4096 bytes");
+        {
+            bytesLine.Style = Design(chat.Rejected ? "ChirpDanger" : warning != "" ? "ChirpAmberText" : "ChirpSecondary");
+            int left = 4096 - bytes;
+            bytesLine.Text = warning != "" ? warning : left < 3 ? T("将到长度上限，请分开发送。", "At the limit. Send in parts.") :
+                T($"约还可输入 {left / 3} 个汉字", $"About {left} English letters left");
+        }
         UpdateLatest();
     }
+    private void DescribeRestore(ChatTimeline.Message row, Button button, TextBlock hint)
+    {
+        var matches = chat.Draft == row.Snapshot.Str("text");
+        button.Visibility = Visible(!matches);
+        var message = matches ? T("已在输入框，不会自动重发。", "In the draft. Nothing is resent automatically.") :
+            chat.Draft.Length == 0 ? T("恢复后不会自动发送。", "Restoring won’t send it.") :
+            T("输入框已有草稿，留空后才能恢复。", "Clear the current draft before restoring this message.");
+        if (hint.Text != message)
+        {
+            hint.Text = message;
+            hint.Style = Design(matches ? "ChirpMintText" : "ChirpSecondary");
+            hint.FontSize = 12;
+            AutomationProperties.SetHelpText(button, message);
+        }
+    }
+
     private async Task PostText()
     {
         if (submitting || composing || !chat.CanSend || !ChatAccessNow.CanSend || !Online || composerRound != Group) return;
@@ -349,9 +630,11 @@ public sealed partial class MainPage
         try
         {
             if (chat.DraftAudience != audience && !await InCallDialog(T("核对房间成员", "Review room members"),
-                Stack(RecipientPanel(recipients), Text(text)), T("发送", "Send"),
+                ReviewRecipients(recipients, text), recipients.Length == 0
+                    ? T("仅发给自己", "Send only to me")
+                    : T($"确认发送给 {recipients.Length} 人", recipients.Length == 1 ? "Send to 1 person" : $"Send to {recipients.Length} people"),
                 canConfirm: () => ChatAccessNow.CanSend && chat.CanSend && text == chat.Draft,
-                current: () => call.Str("audience") == audience)) return;
+                current: () => call.Str("audience") == audience, sidePanel: true)) return;
             RequireEntry(entry, owner);
             if (!ChatAccessNow.CanSend || audience == "" || audience != call.Str("audience") || text != chat.Draft)
                 throw new IOException("RECIPIENTS_CHANGED");
@@ -405,11 +688,42 @@ public sealed partial class MainPage
     {
         if (visibleCells.TryGetValue(row, out var current) && current == cell)
         {
+            if (readingStart == cell) readingStart = null;
             visibleCells.Remove(row);
             restoreButtons.Remove(row);
             fileCells.Remove(row);
         }
     }
+    // Secondary actions stay in the tab order. Hovering a continuation or
+    // focusing its button reveals that individual message’s details.
+    private void ContinueMessage(MessageCell cell, Grid line, Button info, JsonNode? author)
+    {
+        var mark = info.Content;
+        PersonPicture? portrait = null;
+        bool hover = false, first = false;
+        bool contrast = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
+        void Refresh()
+        {
+            bool action = hover || info.FocusState != FocusState.Unfocused || contrast;
+            bool identify = first && author != null && !action;
+            if (identify) portrait ??= Portrait(author, 26);
+            var content = identify ? portrait : mark;
+            if (info.Content != content) info.Content = content;
+            info.Opacity = action || identify ? 1 : 0;
+        }
+        line.PointerEntered += (_, _) => { hover = true; Refresh(); };
+        line.PointerExited += (_, _) => { hover = false; Refresh(); };
+        info.GotFocus += (_, _) => Refresh();
+        info.LostFocus += (_, _) => Refresh();
+        cell.PositionAtTop = offset =>
+        {
+            if (first == offset.HasValue) return;
+            first = offset.HasValue;
+            Refresh();
+        };
+        Refresh();
+    }
+
     internal void RealizeMessage(ChatTimeline.Message row, MessageCell cell)
     {
         if (row.Snapshot.Str("entry") != Entry || closed) return;
@@ -418,12 +732,8 @@ public sealed partial class MainPage
         var continuation = chat.IsContinuation(row);
         var who = row.Own ? T("我", "You") : snapshot["author"] is { } sender ? MemberName(sender) : snapshot.Str("name");
         var time = DateTimeOffset.FromUnixTimeMilliseconds(snapshot.Num("sentAt")).ToLocalTime().ToString("HH:mm", DisplayCulture);
-        var when = row.Status switch
-        {
-            ChatTimeline.Delivery.Pending => T("发送中", "Sending"),
-            ChatTimeline.Delivery.Failed => T("未确认发送", "Unconfirmed"),
-            _ => time
-        };
+        var pending = row.Status == ChatTimeline.Delivery.Pending;
+        var failed = row.Status == ChatTimeline.Delivery.Failed;
         var info = Identify(MemberInfoButton(snapshot.Str("sender"), who, snapshot), $"ChatDevices{row.Sequence}");
         var body = Stack();
         bool onColor = row.Own && row.File == null && row.Status != ChatTimeline.Delivery.Failed;
@@ -432,10 +742,18 @@ public sealed partial class MainPage
         {
             var text = Text(snapshot.Str("text"), 15, onColor ? "ChirpOnCover" : "ChirpBody");
             text.IsTextSelectionEnabled = true;
+            text.LineHeight = 22;
             body.Children.Add(text);
-            if (row.Status == ChatTimeline.Delivery.Failed)
+            if (failed)
             {
-                var restore = restoreButtons[row] = ActionButton(T("恢复到草稿", "Restore draft"), () =>
+                body.Children.Add(Rule());
+                var alert = Glyph("\uE7BA", 15);
+                alert.Style = Design("ChirpRoseIcon");
+                var status = Line(Text(T("暂时无法确认是否送达", "Delivery is uncertain"), 14, "ChirpDanger"), alert);
+                status.ColumnSpacing = 6;
+                body.Children.Add(status);
+                body.Children.Add(Secondary(T("重发前请先问问对方，避免重复。", "Check with them before sending again.")));
+                var restore = ActionButton(T("恢复到草稿", "Restore draft"), () =>
                 {
                     if (!composing && composer != null && chat.Restore(row, Entry))
                     {
@@ -443,16 +761,18 @@ public sealed partial class MainPage
                         composer.Text = chat.Draft;
                         composer.SelectionStart = composer.Text.Length;
                         composer.Focus(FocusState.Programmatic);
+                        UpdateComposer();
                     }
                     else Notice(T("请先处理当前草稿。", "Finish the current draft first."));
                     return Task.CompletedTask;
                 });
                 restore.IsEnabled = !composing && chat.CanRestore(row, Entry);
                 Identify(restore, $"ChatRestore{row.Sequence}");
-                var restoreHint = T("只放回当前房间的空草稿，不会自动发送。", "Restore into an empty draft without sending.");
-                AutomationProperties.SetHelpText(restore, restoreHint);
-                ToolTipService.SetToolTip(restore, restoreHint);
+                var hint = Secondary("", 12);
+                restoreButtons[row] = (restore, hint);
+                DescribeRestore(row, restore, hint);
                 body.Children.Add(restore);
+                body.Children.Add(hint);
             }
         }
         body.Spacing = 8;
@@ -461,48 +781,72 @@ public sealed partial class MainPage
             Style = Design(onColor ? "ChirpOutgoing" : "ChirpIncoming"),
             HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left, Child = body
         };
-        if (!row.Own) bubble.Margin = new Thickness(36, 0, 0, 0);
-        StackPanel message;
-        if (continuation && row.File == null && row.Status is ChatTimeline.Delivery.Incoming or ChatTimeline.Delivery.Sent)
+        // Continuations keep a distinct, keyboard-accessible device and
+        // recipient button, aligned in the gutter. Never merge snapshots.
+        bool grouped = continuation && row.File == null && !failed && !pending;
+        FrameworkElement message;
+        if (grouped)
         {
-            // Only identical signed author snapshots can share a byline. Each
-            // message retains its own time, recipients and accessible identity.
-            var stamp = Line(Secondary(time, 12), trailing: Glyph("\uE946", 13));
-            stamp.ColumnSpacing = 5;
-            info.Width = double.NaN;
-            info.Content = stamp;
-            info.Padding = new Thickness(6, 0, 6, 0);
-            info.VerticalAlignment = VerticalAlignment.Bottom;
-            Label(info, $"{who}  ·  {time}  ·  " + T("发送时的设备", "Devices at send time"));
-            FrameworkElement leading = info;
-            if (!row.Own)
-            {
-                // The first byline may already have scrolled out of view.
-                leading = Portrait(snapshot["author"], 24);
-                leading.Margin = new Thickness(2, 0, 6, 0);
-                bubble.Margin = default;
-            }
-            var inline = Line(bubble, leading, row.Own ? null : info);
-            inline.ColumnSpacing = 4;
-            message = Stack(inline);
+            Label(info, $"{who}  ·  {time}  ·  " + T("发送时的设备与接收范围", "Devices and recipients at send time"));
+            info.VerticalAlignment = VerticalAlignment.Center;
+            var inline = Line(bubble, info);
+            inline.ColumnSpacing = 8;
+            ContinueMessage(cell, inline, info, row.Own ? null : snapshot["author"]);
+            message = inline;
         }
         else
         {
-            var byline = Text(who);
+            var byline = NameHeading(who, 14);
             byline.MaxLines = 1;
-            byline.TextTrimming = TextTrimming.CharacterEllipsis;
-            var stamp = row.Status == ChatTimeline.Delivery.Failed ? Text(when, 12, "ChirpDanger") : Secondary(when, 12);
-            var details = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { info, stamp } };
-            if (!row.Own) details.Children.Insert(0, PlatformBadge(snapshot["author"], compact: true, subtle: true));
-            var header = Line(byline, row.Own ? null : Portrait(snapshot["author"], 28), details);
+            var details = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+            if (!row.Own) details.Children.Add(PlatformBadge(snapshot["author"], compact: true, subtle: true));
+            if (pending)
+            {
+                var clockIcon = Glyph("\uE823", 13);
+                clockIcon.Style = Design("ChirpToolIcon");
+                details.Children.Add(clockIcon);
+                details.Children.Add(Text(T("发送中", "Sending"), 12, "ChirpAccent"));
+            }
+            else details.Children.Add(Secondary(time, 12));
+            details.Children.Add(info);
+            var header = Line(byline, trailing: details);
             header.ColumnSpacing = 8;
             header.HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-            message = Stack(header, bubble);
+            var stack = Stack(header, bubble);
+            stack.Spacing = 3;
+            var portrait = row.Own ? null : Portrait(snapshot["author"], 28);
+            if (portrait != null)
+            {
+                portrait.VerticalAlignment = VerticalAlignment.Top;
+                var authorLine = Line(stack, portrait);
+                authorLine.ColumnSpacing = 8;
+                message = authorLine;
+            }
+            else message = stack;
+            if (row.Own) bubble.CornerRadius = new CornerRadius(15, 4, 15, 15);
+            // Avoid a clipped strip of the byline along the top edge.
+            // Keep its layout slot and reveal it whenever the button has focus.
+            bool clipped = false;
+            void ShowByline() => header.Opacity = clipped && info.FocusState == FocusState.Unfocused ? 0 : 1;
+            cell.PositionAtTop = offset =>
+            {
+                clipped = offset < -10;
+                ShowByline();
+                if (portrait != null)
+                {
+                    // Shift only the portrait. Changing the row height here
+                    // would move the message the user is trying to read.
+                    var top = clipped ? Math.Clamp(4 - offset!.Value, header.ActualHeight + 5,
+                        Math.Max(header.ActualHeight + 5, stack.ActualHeight - 28)) : 0;
+                    portrait.Translation = new System.Numerics.Vector3(0, (float)top, 0);
+                }
+            };
+            info.GotFocus += (_, _) => ShowByline();
+            info.LostFocus += (_, _) => ShowByline();
         }
         message.MaxWidth = 510;
-        message.Spacing = 3;
         message.HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-        message.Margin = new Thickness(row.Own ? 22 : 0, continuation ? 0 : 3, row.Own ? 0 : 22, 0);
+        message.Margin = new Thickness(row.Own ? 20 : 0, grouped ? 1 : 7, row.Own ? 0 : 8, 1);
         cell.Content = message;
         if (row.Sequence == enteringSequence)
         {
@@ -519,13 +863,18 @@ public sealed partial class MainPage
     {
         if (messages != null) messages.ItemsSource = null;
         messages = null;
+        readingStart = null;
         enteringSequence = -1;
         ObserveScroll();
         composer = null;
         attach?.Flyout?.Hide();
-        sendText = attach = latest = cancelUpload = null;
+        sendText = attach = latest = cancelUpload = findUpload = keepDraft = null;
+        attachmentRestriction = null;
+        awaitingLatest = false;
+        latestArrivedUntil = 0;
         emptyTranscript = null;
-        bytesLine = recentHint = null;
+        bytesLine = recentHint = latestText = emptyChatTitle = emptyChatHint = null;
+        uploadJumpText = uploadJumpName = uploadJumpExtension = null;
         visibleCells.Clear();
         restoreButtons.Clear();
         fileCells.Clear();

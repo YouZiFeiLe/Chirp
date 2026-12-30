@@ -53,7 +53,11 @@ public sealed partial class MainPage
         void Show(string title, string message, string action = "", string caption = "", Func<Task>? work = null)
         {
             audioNotice.Title = title;
-            audioNotice.Message = message;
+            if (audioNotice.Message != message)
+            {
+                audioNotice.Message = message;
+                audioNotice.Content = message == "" ? null : Text(message, 13);
+            }
             if (audioAction != action)
             {
                 audioNotice.ActionButton = work == null ? null : ActionButton(caption, work);
@@ -70,7 +74,7 @@ public sealed partial class MainPage
                 "resume", T("恢复声音", "Resume audio"), ResumeAudio);
         else if (MicLive && !audio.Listen)
             Show(T("麦克风仍然开启", "Your microphone is still on"),
-                T("你已停止收听，其他成员仍可能听到你的声音。", "You stopped listening. Others may still hear you."));
+                T("你已暂停收听，其他成员仍可能听到你的声音。", "You stopped listening. Others may still hear you."));
         else if (readiness.Recovering)
             Show(T("正在恢复语音", "Restoring audio"), CanMute ?
                 T("当前未发送。语音就绪后将恢复开麦，可随时取消。", "Sending paused. Your mic will resume when ready. You can cancel now.") :
@@ -81,9 +85,14 @@ public sealed partial class MainPage
                     "Check your output device in System settings → Sound and microphone. People and chat are still available."));
         else if (delayed.Length != 0 && (readiness.Started || readiness.Delayed))
         {
-            var names = string.Join(T("、", ", "), delayed.Take(3).Select(MemberName));
+            var names = string.Join(T("、", ", "), delayed.Take(3).Select(person =>
+            {
+                var name = MemberName(person);
+                var parts = System.Globalization.StringInfo.ParseCombiningCharacters(name);
+                return parts.Length > 12 ? name[..parts[12]] + "…" : name;
+            }));
             if (delayed.Length > 3) names += T($" 等 {delayed.Length} 人", $" and {delayed.Length - 3} more");
-            Show(T("部分语音接收延迟", "Some audio is delayed"), names, "retry",
+            Show(T($"接收「{names}」的语音有延迟", $"Delayed audio from {names}"), "", "retry",
                 T("重试接收", "Retry audio"), () => RetryReception());
         }
         else if (readiness.Delayed && !MediaOpen)

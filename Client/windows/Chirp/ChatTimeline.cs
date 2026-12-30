@@ -48,6 +48,7 @@ internal sealed class ChatTimeline
         internal JsonNode? File = snapshot["file"];
         internal Delivery Status = delivery;
         internal bool Own => Status != Delivery.Incoming;
+        internal int GroupOffset;
         internal bool Cleared;
         internal bool Saving { get; set; }
         internal bool Saved { get; set; }
@@ -78,7 +79,7 @@ internal sealed class ChatTimeline
     {
         if (Items.Count == 0) return false;
         long offset = row.Sequence - Items[0].Sequence;
-        return offset > 0 && offset < Items.Count && Items[(int)offset] == row && row.Continues(Items[(int)offset - 1]);
+        return row.GroupOffset > 0 && offset > 0 && offset < Items.Count && Items[(int)offset] == row;
     }
 
     internal static JsonObject SnapshotIdentity(JsonNode person) => new()
@@ -143,6 +144,11 @@ internal sealed class ChatTimeline
             Trimmed = true;
         }
         var row = new Message(snapshot, delivery, ++sequence);
+        // Repeat the author after five lines of messages. Bound each group
+        // when appending so trimming or recycling never shifts all bylines.
+        if (Items.Count > 0 && Items[^1] is { GroupOffset: < 4, FileID: "" } previous &&
+            row.FileID == "" && previous.Status != Delivery.Failed && row.Continues(previous))
+            row.GroupOffset = previous.GroupOffset + 1;
         if (row.FileID != "") attachments.Add(row.FileID, row);
         if (!row.Own) Unread++;
         Items.Add(row);

@@ -35,8 +35,6 @@ public sealed partial class MainWindow : Window
 
     internal double CaptionHeight => CaptionDragRegion.Visibility == Visibility.Visible ? CaptionDragRegion.Height : 0;
 
-    internal void SetCaptionLeftInset(double width) => CaptionDragRegion.Margin = new Thickness(width, 0, 0, 0);
-
     public MainWindow()
     {
         InitializeComponent();

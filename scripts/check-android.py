@@ -93,7 +93,7 @@ def resources():
             require(ref in defined, f"{path.name} references missing R.{ref[0]}.{ref[1]}")
     constants = {key for path in PKG.rglob("*.kt")
                  for key in re.findall(r'"([A-Z][A-Z0-9_]+)"', path.read_text(encoding="utf-8"))}
-    other = set("AES DELETE DEPRECATION EXCELLENT GET GOOD LOST NORMAL POOR POST PUT UNCHECKED_CAST UNREACHABLE_CODE".split())
+    other = set("AES CN DELETE DEPRECATION EXCELLENT GET GOOD LOST NORMAL POOR POST PUT UNCHECKED_CAST UNREACHABLE_CODE".split())
     missing = constants - other - errors.keys()
     require(not missing, f"missing localized error codes {sorted(missing)}")
     print(f"PASS resource references, {len(english)} bilingual labels and {len(errors)} localized failures")

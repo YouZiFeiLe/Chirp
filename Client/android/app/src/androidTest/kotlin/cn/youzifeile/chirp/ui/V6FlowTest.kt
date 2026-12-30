@@ -29,6 +29,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.intl.LocaleList
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,13 @@ class V6FlowTest {
     }
     private fun label(id: Int, vararg args: Any) = if (args.isEmpty()) compose.activity.getString(id) else compose.activity.getString(id, *args)
     private fun button(id: Int) = compose.onNode(hasText(label(id)) and hasClickAction())
+
+    private fun assertRegularSettingTitle(title: String) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(title, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { check(it(layouts)) }
+        assertEquals(title, FontWeight.Normal, layouts.single().layoutInput.style.fontWeight)
+    }
 
     // performScrollTo stops at the viewport edge, which extends behind the floating controls.
     private fun scrollToSetting(matcher: SemanticsMatcher): SemanticsNodeInteraction {
@@ -418,7 +427,7 @@ class V6FlowTest {
         }
         fun checkAbout(title: String, version: String, link: String, action: String, privacy: String) {
             compose.onNodeWithText(title).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(version).performScrollTo().assertIsDisplayed()
+            assertRegularSettingTitle(version)
             compose.onNodeWithText("${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})")
                 .performScrollTo().assertIsDisplayed()
             val url = "https://github.com/YouZiFeiLe/Chirp"
@@ -2241,6 +2250,8 @@ class V6FlowTest {
             compose.onNodeWithText(label(R.string.dynamic_color)).performScrollTo().assert(isToggleable())
             compose.onNodeWithText(label(R.string.auto_sign_in_next_time)).assert(isToggleable())
                 .assertTextContains(label(R.string.auto_sign_in_hint))
+            assertRegularSettingTitle(label(R.string.dynamic_color))
+            assertRegularSettingTitle(label(R.string.auto_sign_in_next_time))
             val rows = listOf(R.string.settings_general_login, R.string.audio_settings, R.string.storage_cache,
                 R.string.settings_support, R.string.identity_details, R.string.log_management)
             val positions = rows.map { compose.onNodeWithText(label(it)).getUnclippedBoundsInRoot().top }

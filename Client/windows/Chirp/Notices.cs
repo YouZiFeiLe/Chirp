@@ -14,9 +14,6 @@ public sealed partial class MainPage
     {
         var shadow = (ThemeShadow)NoticeCard.Shadow;
         shadow.Receivers.Add(Surface);
-        shadow.Receivers.Add(WelcomeScroller);
-        NoticeCard.Translation = new(0, 0, 32);
-        NoticeCard.SizeChanged += (_, _) => FitChatPlaceholder();
         foreach (var bar in Notices.Children.OfType<InfoBar>())
         {
             bar.Visibility = Visibility.Collapsed;
@@ -42,14 +39,8 @@ public sealed partial class MainPage
         {
             clockFolded = false;
             RefreshClock();
-            ClockNotice.ActionButton?.Focus(FocusState.Programmatic);
+            ClockRetry(ClockNotice)?.Focus(FocusState.Programmatic);
         };
-        void FitClock(object sender, SizeChangedEventArgs args)
-        {
-            if (!Online && !ClockReady && clockFolded == null) RefreshClock();
-        }
-        WelcomeBody.SizeChanged += FitClock;
-        PagePanel.SizeChanged += FitClock;
         bool hovering = false, focused = false;
         Banner.PointerEntered += (_, _) => hovering = true;
         Banner.PointerExited += (_, _) => hovering = false;
@@ -67,32 +58,45 @@ public sealed partial class MainPage
         };
     }
 
+    private void PlaceNotices()
+    {
+        // A connection or clock error belongs beside the affected form.
+        // During a call notices overlay only the roster, never the editor.
+        var target = Online ? (Panel)PagePanel : WelcomeBody;
+        if (target.Children.Contains(NoticeCard)) return;
+        PagePanel.Children.Remove(NoticeCard);
+        WelcomeBody.Children.Remove(NoticeCard);
+        if (Online) PagePanel.Children.Add(NoticeCard);
+        else WelcomeBody.Children.Insert(0, NoticeCard);
+        NoticeCard.Translation = new(0, 0, Online ? 32 : 0);
+        FitNotices();
+    }
+
     private void FitNotices()
     {
         if (!Notices.Children.Any(child => child.Visibility == Visibility.Visible))
         {
             if (NoticeCard.Visibility == Visibility.Collapsed) return;
             NoticeCard.Visibility = Visibility.Collapsed;
-            FitChatPlaceholder();
             CheckRead();
             return;
         }
         // Leave both the voice controls and a growing, multi-line composer accessible.
         var stage = section == "stage" && call.Bool("formal") ? stageColumns : null;
         var bottom = stage?.CallBarHeight ?? 0;
-        NoticeCard.HorizontalAlignment = stage?.Wide == true ? HorizontalAlignment.Left :
-            ClockSummary.Visibility == Visibility.Visible || Online && stage == null ?
-            HorizontalAlignment.Right : HorizontalAlignment.Center;
-        var directory = stage != null && LobbySidebar ? roomColumns?.Host.ColumnDefinitions[0].ActualWidth ?? 0 : 0;
-        NoticeCard.Margin = new Thickness(directory + 16, 8, 16, bottom + 16);
-        NoticeCard.MaxWidth = stage?.Wide == true ? Math.Clamp(stage.Host.ColumnDefinitions[0].ActualWidth - 32, 360, 424) : 424;
+        NoticeCard.HorizontalAlignment = !Online ? HorizontalAlignment.Stretch :
+            stage != null ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        var directory = stage != null ? roomColumns?.Host.ColumnDefinitions[0].ActualWidth ?? 0 : 0;
+        NoticeCard.Margin = Online ? new Thickness(directory + 16, 8, 16, bottom + 16) : default;
+        NoticeCard.MaxWidth = !Online ? double.PositiveInfinity :
+            stage != null ? Math.Clamp(stage.Host.ColumnDefinitions[0].ActualWidth - 32, 300, 424) : 424;
         NoticeCard.MaxHeight = Math.Clamp((ActualHeight - bottom) * .5, 128, 300);
         if (NoticeCard.Visibility != Visibility.Visible)
         {
             NoticeCard.Visibility = Visibility.Visible;
             Reveal(NoticeList);
+            if (!Online) WelcomeScroller.ChangeView(null, 0, null, true);
         }
-        FitChatPlaceholder();
     }
 
     private void Notice(string message, InfoBarSeverity severity = InfoBarSeverity.Informational,

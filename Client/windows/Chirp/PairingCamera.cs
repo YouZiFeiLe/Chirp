@@ -26,24 +26,31 @@ public sealed partial class MainPage
     private async Task<string?> CameraCode()
     {
         var owner = sessionNumber;
-        try
+        while (true)
         {
-            // Dispose the preview and camera before showing a picker or a permission prompt.
-            var result = await ScanWithCamera(owner);
-            RequireSession(owner);
-            if (!result.Import) return result.Code;
-        }
-        catch (Exception e) when (e is UnauthorizedAccessException or System.Runtime.InteropServices.COMException
-            or IOException { Message: "CAMERA_UNAVAILABLE" })
-        {
-            RequireSession(owner);
-            if (!await OfferCameraImport()) return null;
-            RequireSession(owner);
+            try
+            {
+                // Release the camera before asking for permission or trying again.
+                var result = await ScanWithCamera(owner);
+                RequireSession(owner);
+                if (!result.Import) return result.Code;
+                break;
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or System.Runtime.InteropServices.COMException
+                or IOException { Message: "CAMERA_UNAVAILABLE" })
+            {
+                RequireSession(owner);
+                var next = await OfferCameraImport();
+                RequireSession(owner);
+                if (next == ContentDialogResult.Primary) continue;
+                if (next != ContentDialogResult.Secondary) return null;
+                break;
+            }
         }
         return await ImageCode();
     }
 
-    private async Task<bool> OfferCameraImport()
+    private Task<ContentDialogResult> OfferCameraImport()
     {
         var settings = Identify(new HyperlinkButton
         {
@@ -52,8 +59,9 @@ public sealed partial class MainPage
         }, "OpenCameraSettings");
         var box = Dialogs.Box(XamlRoot, T("摄像头不可用", "Camera unavailable"),
             Stack(Line(Text(T("请检查摄像头连接和访问权限，也可以从本机导入二维码图片。", "Check the camera connection and permissions, or open a QR image on this PC.")), Tile("\uE722", Tone.Amber)), settings),
-            T("取消", "Cancel"), T("从图片导入", "Open image"));
-        return await Dialogs.Show(box) == ContentDialogResult.Primary;
+            T("取消", "Cancel"), T("重试摄像头", "Retry camera"));
+        box.SecondaryButtonText = T("从图片导入", "Open image");
+        return Dialogs.Show(box);
     }
 
     private ContentDialog CameraReader(Microsoft.UI.Xaml.FrameworkElement preview)
@@ -75,15 +83,12 @@ public sealed partial class MainPage
             guide.Children.Add(edge);
         }
         frame.Children.Add(guide);
-        FitToViewport(frame, height =>
-        {
-            preview.Height = Math.Clamp(Math.Floor(height - 8), 100, 240);
-            guide.Width = guide.Height = Math.Min(190, preview.Height - 28);
-        });
-        var reader = Dialogs.Box(XamlRoot, T("扫描 Chirp 二维码", "Scan a Chirp QR code"),
-            Stack(frame, Secondary(T("请将一个二维码放在取景框内。图像只在本机识别。", "Place one code inside the frame. Images are processed locally."))),
-            T("取消", "Cancel"), T("手动读取", "Scan now"));
-        reader.SecondaryButtonText = T("导入图片", "Open image");
+        preview.Height = 240;
+        var reader = Dialogs.Box(XamlRoot, Online ? T("扫描新设备上的配对码", "Scan the code on your new device") : T("扫描 Chirp 二维码", "Scan a Chirp QR code"),
+            Stack(frame, Secondary(T("对准二维码后会自动识别。未识别时，可试试手动扫描。\n图像只在本机处理。", "Center one code to scan automatically. If needed, scan manually. Images stay on this device."))),
+            T("取消", "Cancel"), T("手动扫描", "Scan manually"));
+        reader.PrimaryButtonStyle = Design("ChirpDialogButton");
+        reader.SecondaryButtonText = T("从图片导入", "Open image");
         return reader;
     }
 

@@ -12,6 +12,25 @@ internal sealed partial class ActionDialog : ContentDialog
 {
     internal bool CenterCloseButton { get; set; }
 
+    internal void FocusCloseOnOpen()
+    {
+        // The initial focus request can come before or after the Opened event.
+        // Redirect only the initial focus request, leaving later Tab and pointer input alone.
+        GettingFocus += PlaceFocus;
+        Closed += ClearFocusRequest;
+        void ClearFocusRequest(ContentDialog sender, ContentDialogClosedEventArgs args)
+        {
+            GettingFocus -= PlaceFocus;
+            Closed -= ClearFocusRequest;
+        }
+        void PlaceFocus(UIElement sender, Microsoft.UI.Xaml.Input.GettingFocusEventArgs args)
+        {
+            GettingFocus -= PlaceFocus;
+            if (args.FocusState != FocusState.Pointer && GetTemplateChild("CloseButton") is Button close &&
+                args.NewFocusedElement != close) args.TrySetNewFocusedElement(close);
+        }
+    }
+
     protected override void OnApplyTemplate()
     {
         if (Title is string { Length: > 0 })

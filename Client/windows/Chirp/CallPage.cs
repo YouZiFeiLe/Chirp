@@ -12,15 +12,14 @@ public sealed partial class MainPage
     private Grid? stagePage;
     private Columns? stageColumns;
     private Grid? seatList;
-    private TextBlock? stageName, stageStatus, stageMic, compactRoom, seatsHeading;
+    private TextBlock? stageName, stageStatus, stageMic, seatsHeading;
     private FontIcon? stageMicIcon;
     private CallAction? micButton, listenButton, chatButton, leaveButton;
     private JoiningPanel? joiningPanel;
     private ProgressRing? stageCountdown;
-    private ToggleButton? seatsTab, chatTab;
     private ContentDialog? roomDialog;
     private readonly Dictionary<string, Seat> seats = new();
-    private bool preferChat, hideWideChat;
+    private bool chatHidden;
     private long roomSnapshotAt;
     private bool HasPermit => RoomSecurity.Permitted(CurrentCall, AudioService.Now);
     private static string PanelTime(long milliseconds)
@@ -31,20 +30,20 @@ public sealed partial class MainPage
     private string Phase(JsonNode? value) => value.Str("status") switch
     {
         "queued" when value.Bool("retrying") => T("等待重试", "Awaiting retry"),
-        "queued" => T("排队进入", "Queued"),
-        "checking" => T("正在检查通信资格", "Checking access"),
-        "preparing" => T("正在建立群组密钥", "Establishing group keys"),
+        "queued" => T("正在排队", "Waiting in line"),
+        "checking" => T("正在确认能否加入房间", "Checking room access"),
+        "preparing" => T("正在建立加密通话", "Setting up the encrypted call"),
         "waitingPermit" when routeSuspended || call.Bool("interrupted") => T("声音已暂停", "Audio interrupted"),
         "waitingPermit" when readiness.Recovering => T("正在恢复语音", "Restoring audio"),
         "waitingPermit" when RotationPresentation.Switching(call, AudioService.Now) =>
-            T("正在换钥", "Switching keys"),
-        "waitingPermit" => T("等待内容许可", "Waiting for permission"),
-        "active" when !HasPermit => T("许可暂停", "Permission paused"),
+            T("正在更新通话加密", "Updating call encryption"),
+        "waitingPermit" => T("等待通话授权", "Waiting for call access"),
+        "active" when !HasPermit => T("通话许可已暂停", "Call permission paused"),
         "active" when routeSuspended || call.Bool("interrupted") => T("声音已暂停", "Audio interrupted"),
         "active" when readiness.Delayed => T("语音连接较慢", "Audio delayed"),
         "active" when !MediaOpen || !readiness.Started => T("连接语音中", "Connecting audio"),
-        "active" when !audio.Listen => T("通话中 · 未收听", "In call · Not listening"),
-        "active" when call.Bool("exhausted") => T("等待换钥后发言", "Waiting for new voice keys"),
+        "active" when !audio.Listen => T("通话中 · 已暂停收听", "In call · Listening paused"),
+        "active" when call.Bool("exhausted") => T("请等加密更新完成后再发言", "Wait for the encryption update before speaking"),
         "active" => T("通话中", "In call"),
         _ => T("正在申请位置", "Requesting a place")
     };
@@ -52,14 +51,14 @@ public sealed partial class MainPage
     {
         var view = CurrentCall;
         if (view == null) return "";
-        if (!view.Bool("formal")) return T("正在候场", "Waiting to join");
+        if (!view.Bool("formal")) return WaitingExpired ? T("候场已结束", "Wait ended") : T("尚未接通", "Not connected yet");
         var status = !readiness.Started && !routeSuspended && !view.Bool("interrupted") &&
             view.Str("status") is "preparing" or "waitingPermit" ? T("正在连接语音…", "Connecting audio…") : Phase(view);
         var elapsed = AudioService.Now - view.Num("sampledAt");
         var preparing = view.Rows("waiting").Where(w => !w.Bool("self") && w.Num("remaining") > elapsed).ToArray();
         if (preparing.Length > 0)
         {
-            status += T($" · {preparing.Length} 人正在加入", $" · {preparing.Length} joining");
+            status += T($" · 另有 {preparing.Length} 人候场，暂时听不到通话", $" · {preparing.Length} waiting outside the call, unable to hear you");
             if (preparing.Any(w => w.Bool("retrying"))) status += T("（重试中）", " (retrying)");
         }
         return status;
@@ -67,7 +66,7 @@ public sealed partial class MainPage
 
     private void UpdateStageStatus()
     {
-        if (stageName == null || stageStatus == null || stageMic == null || stageMicIcon == null || compactRoom == null) return;
+        if (stageName == null || stageStatus == null || stageMic == null || stageMicIcon == null) return;
         var live = MicLive;
         var status = CallStatus();
         var mic = live ? T("麦克风已开启", "Mic on") : CanMute ? MicPendingText.TrimStart(' ', '·') :
@@ -75,10 +74,6 @@ public sealed partial class MainPage
         stageStatus.Text = status;
         stageMicIcon.Glyph = live ? "\uE720" : "\uEC54";
         stageMic.Text = mic;
-        var compact = call.Bool("formal") ? $"{stageName.Text}  ·  {status}  ·  {mic}" : stageName.Text;
-        if (compactRoom.Text == compact) return;
-        compactRoom.Text = compact;
-        ToolTipService.SetToolTip(compactRoom, compact);
     }
 
     private void UpdateDock()
@@ -86,16 +81,17 @@ public sealed partial class MainPage
         RefreshVerificationControls();
         Owner.UpdateTrayStatus();
         if (call == null || !Online) return;
+        UpdateReturnShortcut();
         var count = UnreadCount;
         if (roomUnread != count) RefreshLobby();
         if (micButton == null || listenButton == null || chatButton == null || leaveButton == null) return;
         var listen = audio.Listen && CurrentCall.Bool("listening");
         micButton.Update(MicAction, CanMute || CanOpenMic, CanMute ? "\uEC54" : "\uE720");
-        listenButton.Update(listen ? T("停止收听", "Deafen") : T("收听", "Listen"),
+        listenButton.Update(listen ? T("暂停收听", "Pause audio") : T("恢复收听", "Resume"),
             !changingListening && !routeSuspended && !call.Bool("interrupted") && call.Bool("formal"), listen ? "\uE74F" : "\uE767");
         bool chatOn = section == "stage" && stageColumns?.RightVisible == true;
-        var chatLabel = chatOn ? T("收起聊天", "Hide chat") : T("聊天", "Chat");
-        chatButton.Update(count == 0 ? chatLabel : $"{chatLabel} ({count})", call.Bool("formal"));
+        var chatLabel = chatOn ? T("收起聊天", "Hide chat") : T("展开聊天", "Show chat");
+        chatButton.Update(chatOn || count == 0 ? chatLabel : T($"聊天 ({count})", $"Chat ({count})"), call.Bool("formal"));
         leaveButton.Update(T("离开", "Leave"), true);
     }
     private void UpdateCall(JsonNode? value)
@@ -169,7 +165,7 @@ public sealed partial class MainPage
         readiness = new();
         ClearTranscript();
         DropStage();
-        preferChat = hideWideChat = false;
+        chatHidden = false;
         if (Online && wasOnStage) Navigate("rooms");
         if (loaded && !closed) UpdateShell();
         RefreshLobby();
@@ -183,19 +179,19 @@ public sealed partial class MainPage
             panes.Page.Children.Remove(stagePage);
         stagePage = null;
         stageColumns = null;
-        stageName = stageStatus = stageMic = compactRoom = seatsHeading = null;
+        stageName = stageStatus = stageMic = seatsHeading = null;
         stageMicIcon = null;
         micButton = listenButton = chatButton = leaveButton = null;
         audioNotice = null;
         audioAction = "";
         seatList = null;
         announcement = null;
+        stageAdvisory = null;
         joiningPanel = null;
         stageCountdown = null;
         verificationShortcut = null;
         shownInvitation = null;
         shortcutCaption = null;
-        seatsTab = chatTab = null;
     }
     private void TickCall()
     {
@@ -213,36 +209,30 @@ public sealed partial class MainPage
     {
         if (call == null || !call.Bool("formal")) return;
         if (section != "stage" || stageColumns?.RightVisible != true) { ShowChat(); return; }
-        hideWideChat = stageColumns.Wide;
-        SelectCallTab(false);
+        chatHidden = true;
+        UpdateChatVisibility();
         chatButton?.Control.Focus(FocusState.Keyboard);
     }
     private void ShowChat()
     {
         if (call == null || !call.Bool("formal")) return;
-        hideWideChat = false;
-        preferChat = true;
+        chatHidden = false;
         Navigate("stage");
-        SelectCallTab(true);
+        UpdateChatVisibility();
         DispatcherQueue.TryEnqueue(() => { if (ChatVisible) composer?.Focus(FocusState.Keyboard); });
     }
-    private void SelectCallTab(bool chat)
+    private void UpdateChatVisibility()
     {
-        if (stageColumns == null || chatTab == null || seatsTab == null) return;
-        var previous = stageColumns.RightVisible;
-        preferChat = chat && call.Bool("formal");
-        if (preferChat) hideWideChat = false;
-        stageColumns.Fit(preferChat, hideWideChat || !call.Bool("formal"));
+        if (stageColumns == null) return;
+        var visible = !chatHidden && call.Bool("formal");
+        if (visible == stageColumns.RightVisible) return;
+        stageColumns.ShowChat(visible);
         FitNotices();
-        if (previous != stageColumns.RightVisible && stageColumns.Host.IsLoaded && section == "stage")
-            Reveal(stageColumns.Host, 5, 170);
-        seatsTab.IsChecked = !preferChat;
-        chatTab.IsChecked = preferChat;
-        chatTab.IsEnabled = call.Bool("formal");
-        if (preferChat) CheckRead();
-        UpdateActivityTimer();
+        if (stageColumns.Host.IsLoaded && section == "stage") Reveal(stageColumns.Host, 5, 170);
+        if (visible) CheckRead();
         UpdateDock();
     }
+
     private sealed record CallAction(Button Control, FontIcon Icon, TextBlock Caption)
     {
         internal void Update(string caption, bool enabled, string? glyph = null)
@@ -298,15 +288,6 @@ public sealed partial class MainPage
         listenButton.Control.Click += async (_, _) => await Run(ToggleListening);
         chatButton.Control.Click += (_, _) => ToggleChat();
         leaveButton.Control.Click += async (_, _) => await Run(Leave);
-        bar.SizeChanged += (_, args) =>
-        {
-            var showLabels = args.NewSize.Width >= (english ? 414 : 374) * systemUI.TextScaleFactor;
-            foreach (var action in actions)
-            {
-                action.Caption.Visibility = Visible(showLabels);
-                ((Grid)action.Control.Content).ColumnSpacing = showLabels ? 7 : 0;
-            }
-        };
         return bar;
     }
 
@@ -335,37 +316,22 @@ public sealed partial class MainPage
         {
             var width = args.NewSize.Width;
             if (width <= 0 || width == args.PreviousSize.Width) return;
-            var small = width < 510;
-            stageName.FontSize = small ? 22 : 26;
-            shade.Padding = new Thickness(small ? 16 : 24, 14, width * (small ? .3 : .36), 14);
-            shade.Style = Design(small ? "ChirpNarrowCover" : "ChirpCover");
+            shade.Padding = new Thickness(24, 14, width * .36, 14);
         };
         stageCountdown = RotationRing(24);
         AutomationProperties.SetAccessibilityView(stageCountdown, AccessibilityView.Raw);
         var lockIcon = Glyph("\uE72E", 11);
         lockIcon.Style = Design("ChirpQuietIcon");
-        var keys = Identify(Tool(new Grid { Children = { stageCountdown, lockIcon } },
-            T("房间与换钥", "Room and keys"), RoundDetails), "StageKeys");
-        seatsTab = Identify(new ToggleButton { Content = T("成员", "People"), IsChecked = !preferChat }, "ShowPeople");
-        chatTab = Identify(new ToggleButton { Content = T("聊天", "Chat"), IsChecked = preferChat }, "ShowChat");
-        seatsTab.Click += (_, _) => SelectCallTab(false);
-        chatTab.Click += (_, _) => SelectCallTab(true);
-        var tabs = new Grid { ColumnSpacing = 8 };
-        tabs.ColumnDefinitions.Add(new ColumnDefinition());
-        tabs.ColumnDefinitions.Add(new ColumnDefinition());
-        Grid.SetColumn(chatTab, 1);
-        foreach (var tab in new[] { seatsTab, chatTab })
-        {
-            tab.HorizontalAlignment = HorizontalAlignment.Stretch;
-            tab.MinHeight = 36;
-            tab.CornerRadius = new CornerRadius(9);
-            tabs.Children.Add(tab);
-        }
+        var keyContent = new Grid { Children = { stageCountdown, lockIcon } };
+        var keys = Identify(Tool(keyContent, T("查看通话加密详情", "Call encryption details"), RoundDetails), "StageKeys");
         seatsHeading = Heading(T("成员", "People"), 19);
         seatList = new Grid();
         seatList.Loaded += (_, _) => UpdateActivityTimer();
         seatList.Unloaded += (_, _) => UpdateActivityTimer();
-        audioNotice = Identify(new InfoBar { IsClosable = false, Severity = InfoBarSeverity.Warning }, "AudioNotice");
+        audioNotice = Identify(new InfoBar
+        {
+            IsClosable = false, Severity = InfoBarSeverity.Warning, Style = Design("ChirpAudioNotice")
+        }, "AudioNotice");
         audioNotice.SizeChanged += (_, _) => ArrangeSeats();
         var rows = Split(audioNotice, seatList);
         rows.RowSpacing = 0;
@@ -379,25 +345,38 @@ public sealed partial class MainPage
         {
             if (args.NewSize.Width != args.PreviousSize.Width) ArrangeSeats();
         };
-        verificationShortcut = new ContentControl { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
-        var tools = new StackPanel
+        // Keep the status and key ring in place. Only the invitation or resume
+        // action uses the remaining width, even with a long sender name.
+        verificationShortcut = new ContentControl
         {
-            Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center,
-            Children = { verificationShortcut, keys }
+            IsTabStop = false, VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Right, Margin = new Thickness(8, 0, 0, 0)
         };
-        var toolbar = Line(new Grid { Children = { seatsHeading, tabs } }, trailing: tools);
-        toolbar.SizeChanged += (_, args) =>
+        announcement = BuildSecurityStrip(verificationShortcut);
+        var peopleIcon = Glyph("\uE716", 17);
+        peopleIcon.Visibility = Visibility.Collapsed;
+        var peopleTitle = new StackPanel
         {
-            if (verificationShortcut?.Parent == tools) FitShortcut(args.NewSize.Width);
+            Orientation = Orientation.Horizontal, Spacing = 5, Children = { peopleIcon, seatsHeading }
         };
-        compactRoom = Heading("", 16);
-        compactRoom.MaxLines = 1;
-        compactRoom.TextTrimming = TextTrimming.CharacterEllipsis;
-        compactRoom.Margin = new Thickness(16, 7, 16, 7);
-        announcement = BuildSecurityStrip();
-        var summary = Stack(cover, compactRoom, announcement.Bar);
+        var roster = Line(announcement.Bar, peopleTitle);
+        roster.ColumnSpacing = 10;
+        verificationShortcut.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (sender, _) =>
+        {
+            // Keep long English verification actions and their countdown visible.
+            var active = ((ContentControl)sender).Content != null;
+            peopleIcon.Visibility = Visible(english && active);
+            UpdateSeatCount(CurrentCall.List("peers").Count);
+        });
+        var toolbar = Line(verificationShortcut, roster, keys);
+        toolbar.ColumnSpacing = 0;
+        stageAdvisory = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(0),
+            Visibility = Visibility.Collapsed, Padding = new Thickness(20, 5, 10, 5)
+        };
+        var summary = Stack(cover, stageAdvisory);
         summary.Spacing = 0;
-        // Clip the cover and the security strip together, flush with both pane edges.
         var header = new Border { CornerRadius = new CornerRadius(18), Child = summary };
         var controls = CallControls();
         var chatView = ChatView();
@@ -405,41 +384,31 @@ public sealed partial class MainPage
         {
             return width - Math.Clamp(Math.Round(width * .435), 294, 500);
         }
-        var layout = stageColumns = new Columns(toolbar, people, chatView.Page, 662, MemberWidth, (controls, chatView.Editor));
+        var layout = stageColumns = new Columns(toolbar, people, chatView.Page, MemberWidth, (controls, chatView.Editor));
         controls.SizeChanged += (_, _) => FitNotices();
         chatView.Editor.SizeChanged += (_, _) => FitNotices();
         layout.Host.Style = Design("ChirpLobbyCanvas");
         stagePage = Split(header, layout.Host);
         stagePage.Style = Design("ChirpLobbyCanvas");
-        stagePage.RowSpacing = 0;
+        stagePage.Padding = new Thickness(22, 14, 22, 0);
+        stagePage.RowSpacing = 8;
+        toolbar.Padding = new Thickness(0, 10, 10, 10);
+        controls.Margin = new Thickness(0, 10, 12, 16);
         stagePage.SizeChanged += (_, args) =>
         {
             if (layout != stageColumns) return;
-            var height = args.NewSize.Height;
-            var shortWindow = height < 494;
-            var inset = args.NewSize.Width < 720 ? 12 : args.NewSize.Width < 820 ? 16 : 22;
             RenderSecurity();
-            stagePage.Padding = new Thickness(inset, shortWindow ? 6 : 14, inset, 0);
-            stagePage.RowSpacing = shortWindow ? 0 : 6;
-            cover.Visibility = Visible(!shortWindow);
-            cover.MinHeight = Math.Clamp(height * .17, 96, 148);
-            compactRoom.Visibility = Visible(shortWindow);
+            cover.MinHeight = Math.Clamp(args.NewSize.Height * .155, 96, 142);
         };
         layout.Host.SizeChanged += (_, _) =>
         {
             if (layout != stageColumns) return;
-            tabs.Visibility = Visible(!layout.Wide);
-            seatsHeading.Visibility = Visible(layout.Wide);
-            var shortWindow = layout.Host.ActualHeight < 380;
-            var pad = shortWindow ? 6 : 10;
-            toolbar.Padding = new Thickness(0, pad, layout.Wide ? 10 : 0, pad);
-            controls.Margin = new Thickness(0, shortWindow ? 4 : 10, layout.Wide ? 12 : 0, shortWindow ? 6 : 16);
             FitNotices();
             UpdateActivityTimer();
             UpdateDock();
             if (layout.RightVisible) CheckRead();
         };
-        SelectCallTab(preferChat);
+        UpdateChatVisibility();
         RefreshStage();
         return stagePage;
     }
@@ -449,7 +418,7 @@ public sealed partial class MainPage
     private void UpdateActivityTimer()
     {
         bool visible = !closed && section == "stage" && Owner.IsForeground &&
-            seatList?.IsLoaded == true && stageColumns?.LeftVisible == true && call.Bool("formal") && !locking && !lockedByOS;
+            seatList?.IsLoaded == true && call.Bool("formal") && !locking && !lockedByOS;
         if (!visible) activityClock.Stop();
         else if (!activityClock.IsEnabled) activityClock.Start();
     }
@@ -459,40 +428,42 @@ public sealed partial class MainPage
         if (seatList is not { Parent: Grid host } grid) return;
         int count = grid.Children.Count;
         if (count == 0 || host.ActualWidth <= 0) return;
-        var gutter = stageColumns?.Wide == true && stageColumns.RightVisible ? 12 : 0;
+        var gutter = stageColumns?.RightVisible == true ? 12 : 0;
         // A warning shares the scroll viewport with the roster. Reserve its
         // measured height, including any wrapped text, before sizing the rows.
         var notice = audioNotice is { IsOpen: true } ? audioNotice : null;
         if (notice != null) notice.Margin = new Thickness(0, 0, gutter, 0);
         var top = notice == null ? 4 : 10;
         var height = host.MinHeight - (notice?.ActualHeight ?? 0);
-        var gap = count > 6 || height < 240 ? 8 : 12;
         var width = host.ActualWidth - gutter;
-        var minimum = count > 6 ? 116 : 139;
-        int capacity = Math.Clamp((int)((width + gap) / (minimum * systemUI.TextScaleFactor + gap)), 1, 5);
-        int rows = (count + capacity - 1) / capacity;
-        // Balance the rows (four people at a three-column width form a 2×2 grid).
-        int columns = (count + rows - 1) / rows;
-        grid.MaxWidth = columns * 250 + (columns - 1) * gap;
+        // At seven to ten people in a conversation, use horizontal cards.
+        // When chat is hidden, two rows of larger portraits use the extra space.
+        bool horizontal = count > 6 && width < 700;
+        int columns = horizontal ? 2 : count switch
+        {
+            <= 3 => count,
+            4 when width < 640 => 2,
+            4 => 4,
+            <= 6 when width < 820 => 3,
+            5 => 5,
+            6 => 3,
+            <= 8 => 4,
+            _ => 5
+        };
+        int rows = (count + columns - 1) / columns;
+        double gap = horizontal ? 8 : 12;
+        grid.MaxWidth = columns * (horizontal ? 302 : 250) + (columns - 1) * gap;
         grid.Margin = new Thickness(0, top, gutter, 6);
         grid.VerticalAlignment = VerticalAlignment.Center;
         grid.RowSpacing = grid.ColumnSpacing = gap;
         while (grid.RowDefinitions.Count > rows) grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
         while (grid.RowDefinitions.Count < rows) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        double minHeight = Math.Clamp(Math.Floor((height - top - 8 + gap) / rows) - gap, 0, 188);
-        foreach (var row in grid.RowDefinitions) row.MinHeight = minHeight;
-        var dense = minHeight < 128 || width / columns < 138;
-        var tiny = minHeight < 92;
-        foreach (var seat in seats.Values)
-        {
-            // Keep the same controls, focus and speaking ring as the grid changes density.
-            seat.Portrait.Height = tiny ? Math.Clamp(minHeight - 48, 28, 34) : dense ? 40 : minHeight < 160 ? 58 : 70;
-            seat.Title.FontSize = dense ? 14 : 16;
-            seat.Microphone.FontSize = seat.Speaker.FontSize = tiny ? 14 : 16;
-            seat.Body.Spacing = tiny ? 2 : dense ? 3 : 8;
-            seat.Body.Margin = tiny ? new Thickness(4, 2, 4, 2) :
-                dense ? new Thickness(6, 4, 6, 4) : new Thickness(10, 11, 10, 14);
-        }
+        // Include both outer margins and fractional-DPI rounding in the budget.
+        var available = Math.Floor((height - top - 8 - (rows - 1) * gap) / rows);
+        var cardHeight = Math.Clamp(available, horizontal ? 60 : 112, horizontal ? 102 : 196);
+        foreach (var row in grid.RowDefinitions) row.MinHeight = cardHeight;
+        foreach (var seat in seats.Values) LayoutSeat(seat, horizontal, cardHeight, width / columns);
+
         // Two tracks per seat allow a short last row to be centered by half a seat.
         while (grid.ColumnDefinitions.Count > 2 * columns) grid.ColumnDefinitions.RemoveAt(grid.ColumnDefinitions.Count - 1);
         while (grid.ColumnDefinitions.Count < 2 * columns) grid.ColumnDefinitions.Add(new ColumnDefinition());
@@ -507,18 +478,56 @@ public sealed partial class MainPage
         }
     }
 
-    private Grid SeatPortrait(JsonNode row, Border ring, double size)
+    private static void LayoutSeat(Seat seat, bool horizontal, double height, double width)
+    {
+        // Move the existing controls. Keyboard focus, the open member menu and
+        // the animated speaking ring survive roster and chat changes.
+        var size = horizontal ? Math.Clamp(height - 14, 42, 56) : Math.Clamp(height - 84, 44, width < 162 ? 68 : 78);
+        seat.Portrait.Width = seat.Portrait.Height = size;
+        seat.Body.Margin = horizontal ? new Thickness(9, 4, 4, 4) : new Thickness(6);
+        seat.Body.RowSpacing = horizontal ? 3 : height < 146 ? 5 : 9;
+        Grid.SetColumnSpan(seat.Portrait, horizontal ? 1 : 3);
+        Grid.SetRowSpan(seat.Portrait, horizontal ? 2 : 1);
+        var platformHost = horizontal ? seat.Body : (Grid)seat.Card.Child;
+        if (seat.Platform.Parent is Grid oldHost && oldHost != platformHost)
+        {
+            oldHost.Children.Remove(seat.Platform);
+            platformHost.Children.Add(seat.Platform);
+        }
+        Grid.SetColumn(seat.Platform, horizontal ? 1 : 0);
+        seat.Platform.Margin = horizontal ? new Thickness(6, 0, 4, 0) : new Thickness(10);
+        seat.Platform.VerticalAlignment = horizontal ? VerticalAlignment.Center : VerticalAlignment.Top;
+        Grid.SetColumn(seat.Title, horizontal ? 2 : 0);
+        Grid.SetColumnSpan(seat.Title, horizontal ? 1 : 3);
+        Grid.SetRow(seat.Title, horizontal ? 0 : 1);
+        seat.Title.Margin = horizontal ? new Thickness(0, 0, 34, 0) : default;
+        seat.Title.TextAlignment = horizontal ? TextAlignment.Left : TextAlignment.Center;
+        seat.Title.FontSize = horizontal ? 15 : 16;
+        Grid.SetColumn(seat.Status, horizontal ? 1 : 0);
+        Grid.SetColumnSpan(seat.Status, horizontal ? 2 : 3);
+        Grid.SetRow(seat.Status, horizontal ? 1 : 2);
+        seat.Status.Margin = horizontal ? new Thickness(9, 0, 0, 0) : default;
+        seat.Status.Spacing = horizontal ? 6 : 8;
+        seat.Status.HorizontalAlignment = horizontal ? HorizontalAlignment.Left : HorizontalAlignment.Center;
+        seat.Microphone.FontSize = seat.Speaker.FontSize = horizontal ? 15 : 16;
+        seat.Info.Margin = horizontal ? new Thickness(0, 2, 4, 0) : new Thickness(4);
+        seat.Info.Width = seat.Info.Height = horizontal ? 34 : 32;
+        if (seat.Info.Content is FontIcon details) details.FontSize = horizontal ? 18 : 16;
+    }
+
+    private Grid SeatPortrait(JsonNode row, Border ring, Border badge)
     {
         if (row.Bool("formal") && systemUI.AnimationsEnabled)
             ring.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(120) };
-        var face = row.Bool("confirmed") ? Portrait(row, size) : new PersonPicture { Width = size, Height = size };
-        return new Grid { Width = size + 10, Height = size + 10, VerticalAlignment = VerticalAlignment.Center, Children = { face, ring } };
+        var face = row.Bool("confirmed") ? Portrait(row, 60) : new PersonPicture { Width = 60, Height = 60 };
+        return new Grid { Width = 70, Height = 70, Children = { face, ring, badge } };
     }
 
-    private sealed record Seat(Border Card, StackPanel Body, Viewbox Portrait, TextBlock Title, Button Info,
-        Border Ring, FontIcon Microphone, FontIcon Speaker, StackPanel Voice, TextBlock Volume)
+    private sealed record Seat(Border Card, Grid Body, Viewbox Portrait, TextBlock Title, Button Info,
+        Border Ring, FontIcon Microphone, FontIcon Speaker, StackPanel Voice, TextBlock Volume,
+        Border Platform, StackPanel Status, Border Badge)
     {
-        internal (bool Speaking, bool? Mic, bool? Listening, bool Pending, double Volume)? Shown;
+        internal (bool Speaking, bool? Mic, bool? Listening, bool Pending, double Volume, PairStatus? Verification)? Shown;
         internal JsonNode? Peer;
     }
 
@@ -541,23 +550,37 @@ public sealed partial class MainPage
             Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center,
             Spacing = 8, Children = { mic, speaker, voice, volume }
         };
-        var portrait = new Viewbox { Child = SeatPortrait(row, ring, 60), Height = 70 };
-        var body = Stack(portrait, title, status);
-        body.VerticalAlignment = VerticalAlignment.Center;
+        var badge = new Border
+        {
+            Style = Design("ChirpApprovalBadge"), Child = Glyph("", 14), Visibility = Visibility.Collapsed,
+            BorderThickness = new Thickness(2.5), Padding = new Thickness(4)
+        };
+        var portrait = new Viewbox { Child = SeatPortrait(row, ring, badge), HorizontalAlignment = HorizontalAlignment.Center };
+        var body = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        body.ColumnDefinitions.Add(new ColumnDefinition());
+        for (int i = 0; i < 3; i++) body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.Children.Add(portrait);
+        body.Children.Add(title);
+        body.Children.Add(status);
         var info = Identify(MemberInfoButton(id, MemberName(row)), "PeerDevice_" + id);
         info.HorizontalAlignment = HorizontalAlignment.Right;
         info.VerticalAlignment = VerticalAlignment.Top;
         info.Margin = new Thickness(4);
         var platform = Identify(PlatformBadge(row, compact: true, subtle: true), "PeerPlatform_" + id);
         platform.Visibility = Visible(row.Bool("confirmed"));
-        platform.VerticalAlignment = VerticalAlignment.Top;
-        platform.Margin = new Thickness(10);
+        body.Children.Add(platform);
         var card = Identify(new Border
         {
             Style = Design("ChirpVoiceSeat"), ContextFlyout = info.ContextFlyout,
-            Child = new Grid { Children = { body, platform, info } }
+            Child = new Grid { Children = { body, info } }
         }, "PeerSeat_" + id);
-        body.Tapped += (_, _) => info.ContextFlyout?.ShowAt(info);
+        card.Tapped += (_, e) =>
+        {
+            if (e.Handled || !info.IsLoaded || info.ContextFlyout?.IsOpen == true) return;
+            info.ContextFlyout?.ShowAt(info);
+        };
         // Resolve theme changes before animating the next speaking transition.
         card.Loaded += (_, _) =>
         {
@@ -565,7 +588,7 @@ public sealed partial class MainPage
                 card.BackgroundTransition = new BrushTransition { Duration = TimeSpan.FromMilliseconds(135) };
         };
         card.Unloaded += (_, _) => card.BackgroundTransition = null;
-        return new Seat(card, body, portrait, title, info, ring, mic, speaker, voice, volume);
+        return new Seat(card, body, portrait, title, info, ring, mic, speaker, voice, volume, platform, status, badge);
     }
 
     // A tick can overtake a queued room notification. Use one installed
@@ -598,13 +621,27 @@ public sealed partial class MainPage
         var (mic, listening) = self ? ((bool?)live, (bool?)(audio.Listen && view.Bool("listening"))) :
             RoomSecurity.Controls(view, row, now);
         var volume = self ? 100 : audio.PeerVolume(id);
-        var shown = (speaking, mic, listening, self && !live && CanMute, volume);
+        var verification = self || row == null ? null : securityView.With(id)?.Status;
+        var shown = (speaking, mic, listening, self && !live && CanMute, volume, verification);
         if (!refresh && seat.Shown == shown) return;
+        if (seat.Shown == null || seat.Shown?.Verification != verification)
+        {
+            seat.Badge.Visibility = Visible(verification is PairStatus.Complete or PairStatus.CheckDevice or PairStatus.WaitingForPeer);
+            if (seat.Badge.Visibility == Visibility.Visible && verification is { } state)
+            {
+                var complete = state == PairStatus.Complete;
+                var symbol = (FontIcon)seat.Badge.Child;
+                seat.Badge.Style = Design(complete ? "ChirpApprovalBadge" : "ChirpCheckBadge");
+                symbol.Glyph = complete ? "\uE73E" : state == PairStatus.CheckDevice ? "\uE7BA" : "\uE823";
+                symbol.Style = Design(complete ? "ChirpMintIcon" : "ChirpAmberIcon");
+                Label(seat.Badge, PairText(state));
+            }
+        }
         seat.Shown = shown;
         seat.Voice.Visibility = Visible(speaking && volume > 0);
         seat.Volume.Visibility = Visible(volume != 100);
         seat.Volume.Style = Design(volume == 0 ? "ChirpAmberText" : "ChirpAccent");
-        seat.Volume.Text = volume == 0 ? T("本机静音", "Muted here") : $"{volume:0}%";
+        seat.Volume.Text = volume == 0 ? T("本机静音", "Muted here") : T($"本机 {volume:0}%", $"Local {volume:0}%");
         if (seat.Ring.Opacity != (speaking ? 1 : 0)) seat.Ring.Opacity = speaking ? 1 : 0;
         var active = Design(speaking ? "ChirpVoiceActive" : "ChirpVoiceSeat");
         if (seat.Card.Style != active) seat.Card.Style = active;
@@ -623,6 +660,7 @@ public sealed partial class MainPage
         UpdateStatusIcon(seat.Microphone, mic, "\uE720", "\uEC54", micText, speaking);
         UpdateStatusIcon(seat.Speaker, listening, "\uE767", "\uE74F", listenText);
         var status = micText + " · " + listenText;
+        if (verification != null) status += " · " + PairText(verification.Value);
         if (speaking) status += T(" · 正在说话", " · Speaking");
         if (volume != 100)
         {
@@ -642,6 +680,14 @@ public sealed partial class MainPage
         if (icon.Style != style) icon.Style = style;
         if (AutomationProperties.GetName(icon) != label) Label(icon, label);
     }
+    private void UpdateSeatCount(int count)
+    {
+        if (seatsHeading == null) return;
+        var label = T($"成员 · {count}", count == 1 ? "1 person" : $"{count} people");
+        seatsHeading.Text = english && verificationShortcut?.Content != null ? count.ToString() : label;
+        AutomationProperties.SetName(seatsHeading, label);
+    }
+
     private void RefreshStage()
     {
         if (stagePage == null || stageColumns == null || seatList == null || seatsHeading == null || call == null || !Online) return;
@@ -684,8 +730,7 @@ public sealed partial class MainPage
         var view = CurrentCall!;
         long now = AudioService.Now;
         int count = view.List("peers").Count;
-        seatsHeading.Text = T($"成员 · {count}", $"People · {count}");
-        seatsTab!.Content = seatsHeading.Text;
+        UpdateSeatCount(count);
         var present = new HashSet<string>();
         int position = 0;
         bool seatsChanged = false;
@@ -706,8 +751,9 @@ public sealed partial class MainPage
                 seatsChanged = true;
             }
             seat.Peer = row;
-            seat.Title.Text = row.Bool("confirmed") ? MemberName(row) + (self ? T(" · 我", " · You") : "") :
-                T("正在确认身份", "Confirming identity");
+            var suffix = self ? T(" · 我", " · You") : Resumable(row) ? T(" · 核验中", " · Verifying") : "";
+            seat.Title.Text = row.Bool("confirmed") ? MemberName(row) + suffix : T("正在确认身份", "Confirming identity");
+            ToolTipService.SetToolTip(seat.Title, seat.Title.Text);
             ShowActivity(seat, view, now, true);
         }
         foreach (var key in seats.Keys.Where(k => !present.Contains(k)).ToArray())
@@ -717,8 +763,7 @@ public sealed partial class MainPage
             seatsChanged = true;
         }
         if (seatsChanged) ArrangeSeats();
-        chatTab!.Content = UnreadCount == 0 ? T("聊天", "Chat") : T($"聊天 ({UnreadCount})", $"Chat ({UnreadCount})");
-        if (chatTab.IsEnabled != call.Bool("formal")) SelectCallTab(preferChat);
+        UpdateChatVisibility();
         UpdateActivityTimer();
         UpdateComposer();
     }
@@ -733,13 +778,22 @@ public sealed partial class MainPage
         InCallDialog(title, content, "", update);
 
     private async Task<bool> InCallDialog(string title, FrameworkElement content, string action,
-        Action? update = null, Func<bool>? canConfirm = null, Func<bool>? current = null, bool danger = false, string? dismiss = null)
+        Action? update = null, Func<bool>? canConfirm = null, Func<bool>? current = null, bool danger = false, string? dismiss = null,
+        Action<double>? fitPreview = null, bool sidePanel = false)
     {
         if (Entry == "" || roomDialog != null) return false;
         var entry = Entry;
         var owner = sessionNumber;
-        var box = roomDialog = Dialogs.Box(XamlRoot, title, content,
-            dismiss ?? (action == "" ? T("关闭", "Close") : T("取消", "Cancel")), action, false, danger: danger);
+        var box = Dialogs.Box(XamlRoot, title, content,
+            dismiss ?? (action == "" ? T("关闭", "Close") : T("取消", "Cancel")), action, false, danger: danger,
+            minWidth: fitPreview == null ? Dialogs.DefaultMinWidth : 738, compactPadding: fitPreview != null || sidePanel, fitContent: fitPreview);
+        roomDialog = box;
+        if (sidePanel) box.Resources["ContentDialogMaxWidth"] = ComparisonMaxWidth;
+        if (fitPreview != null)
+        {
+            box.Resources["ContentDialogMaxWidth"] = 824d;
+            box.Title = NameHeading(title, 19);
+        }
         bool Current() => entry == Entry && roomDialog == box && owner == sessionNumber && (current == null || current());
         bool Enabled() => Current() && (canConfirm == null || canConfirm());
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -754,6 +808,7 @@ public sealed partial class MainPage
             update?.Invoke();
             if (action != "") box.IsPrimaryButtonEnabled = Enabled();
         }
+        if (action.Length == 0) box.FocusCloseOnOpen();
         box.Opened += (_, _) => RefreshDialog();
         box.PrimaryButtonClick += (_, args) => { if (!Enabled()) args.Cancel = true; };
         try

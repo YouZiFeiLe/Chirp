@@ -28,7 +28,6 @@ public sealed partial class MainPage
     private Exchange? exchange;
     private ContentControl? verificationShortcut;
     private TextBlock? shortcutCaption;
-    private double shortcutWidth;
     private JsonNode? shownInvitation;
 
     private readonly InvitationAlerts invitationAlerts = new();
@@ -68,8 +67,12 @@ public sealed partial class MainPage
         if (fresh == null && shownInvitation != null && list.Any(i => IdentityDirectory.SameBinding(i, shownInvitation))) return;
         var row = shownInvitation = fresh ?? list[0];
         var name = MemberName(row);
-        var button = Identify(InvitationButton(T("接受邀请", "Accept invite"), () => ReviewInvitation(row)), "ReviewInvitation");
-        Label(button, T($"接受邀请 · {name} 邀请你核验", $"Accept invite · {name} invited you to verify"));
+        var shortName = System.Globalization.StringInfo.ParseCombiningCharacters(name);
+        var limit = english ? 8 : 3;
+        var who = shortName.Length > limit ? name[..shortName[limit]] + "…" : name;
+        var button = Identify(InvitationButton(T($"查看核验邀请 · {who}", $"View invite · {who}"), () => ReviewInvitation(row)), "ReviewInvitation");
+        var description = T($"查看核验邀请 · {name} 邀请你核验", $"View invite · {name} invited you to verify");
+        Label(button, description);
         AutomationProperties.SetLiveSetting(button, AutomationLiveSetting.Assertive);
         if (fresh != null) button.Loaded += InviteArrived;
         ShowShortcut(button, "\uE715");
@@ -96,32 +99,28 @@ public sealed partial class MainPage
     {
         shortcutCaption = (TextBlock)button.Content;
         shortcutCaption.TextWrapping = TextWrapping.NoWrap;
+        shortcutCaption.TextTrimming = TextTrimming.CharacterEllipsis;
         button.Content = null;
-        button.Content = Line(shortcutCaption, Glyph(glyph, 16));
+        var face = Line(shortcutCaption, Glyph(glyph, 16));
+        face.ColumnSpacing = english ? 5 : 7;
+        button.Content = face;
         button.Margin = new Thickness(0, 0, 6, 0);
         button.MinHeight = 34;
-        button.Padding = new Thickness(12, 4, 12, 4);
+        shortcutCaption.FontSize = 13;
+        button.Padding = english ? new Thickness(6, 4, 6, 4) : new Thickness(8, 4, 8, 4);
+        button.MaxWidth = english ? 180 : 168;
         verificationShortcut!.Content = button;
-        FitShortcut(shortcutWidth);
-    }
-
-    private void FitShortcut(double width)
-    {
-        shortcutWidth = width;
-        if (verificationShortcut?.Content is not Button { Content: Grid line } || shortcutCaption == null) return;
-        var compact = width < (english ? 364 : 330) * systemUI.TextScaleFactor;
-        shortcutCaption.Visibility = Visible(!compact);
-        line.ColumnSpacing = compact ? 0 : 7;
     }
 
     private void UpdateResumeShortcut(Exchange flow)
     {
         if (verificationShortcut?.Content is not Button button || shortcutCaption == null || shownInvitation != null) return;
         var left = PanelTime(flow.Until - AudioService.Now);
-        var caption = T($"继续核验  {left}", $"Resume  {left}");
+        var caption = T($"继续核验  剩余 {left}", $"Resume check {left} left");
+        var peer = MemberName(flow.Binding);
         if (shortcutCaption.Text == caption) return;
         shortcutCaption.Text = caption;
-        Label(button, T($"继续核验 · {VerificationStep(flow)} · 剩余 {left}", $"Resume verification · {VerificationStep(flow)} · {left} left"));
+        Label(button, T($"继续与{peer}核验 · {VerificationStep(flow)} · 剩余 {left}", $"Resume verification with {peer} · {VerificationStep(flow)} · {left} left"));
     }
 
     private string VerificationStamp(JsonNode[] incoming) =>
@@ -162,7 +161,7 @@ public sealed partial class MainPage
     {
         var caption = kind switch
         {
-            CheckAction.Accept => T("接受邀请", "Accept invite"),
+            CheckAction.Accept => T("查看邀请", "View invite"),
             CheckAction.Resume => T("继续核验", "Resume"),
             CheckAction.Repeat => T("重新发起核验", "Verify again"),
             _ => T("发起核验", "Verify")
@@ -243,17 +242,18 @@ public sealed partial class MainPage
     {
         var input = new TextBox
         {
-            Header = T("粘贴链接", "Paste a link"), MaxLength = 4096, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
+            Header = T("粘贴配对链接", "Paste the pairing link"), MaxLength = 4096, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
             PlaceholderText = "chirp://pair?…"
         };
         Identify(input, "PairCode");
         var scan = false;
         var import = false;
-        var instruction = Caption(T("只读取你本人新设备上的配对码。", "Use a code from your own new device only."),
-            T("批准后，新设备能登录你的账号。", "Approval lets it sign in to your account."), 15);
+        var instruction = Caption(T("在新设备的登录页选择「配对」", "Choose pairing on your new device"),
+            T("只使用自己设备上的配对码。授权后，新设备可以登录你的账号。",
+                "Only use a code from your own device. Once authorized, it can sign in to your account."), 16);
         var panel = Stack(Line(instruction, Illustration(Gull.Laptop, 68)), input);
         var box = Dialogs.Box(XamlRoot, T("授权新设备", "Authorize new device"),
-            panel, T("取消", "Cancel"), T("查看", "Review"));
+            panel, T("取消", "Cancel"), T("查看设备信息", "Review device"));
         input.TextChanged += (_, _) => box.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(input.Text);
         box.IsPrimaryButtonEnabled = false;
         panel.Children.Add(Divider(T("或使用二维码", "Or use a QR code")));
@@ -280,9 +280,15 @@ public sealed partial class MainPage
         if (!link.StartsWith("chirp://pair?", StringComparison.Ordinal)) throw new IOException("WRONG_CODE_KIND");
         var peer = await Rpc("inspectPeer", new { link }) ?? throw new IOException("WRONG_CODE_KIND");
         if (peer.Str("purpose") != "issuer") throw new IOException("WRONG_CODE_KIND");
-        var panel = Stack(Line(Heading(MemberName(me), 18), Portrait(me, 48)), CodeField(T("本人的账号", "Your account"), CurrentUser),
+        var person = lobby?["profile"] ?? me;
+        var details = Stack(CodeField(T("本人的账号", "Your account"), CurrentUser),
             CodeField(T("新设备候选摘要", "New device candidate digest"), peer.Str("fingerprint")),
-            Text(T("请确认设备由你本人控制。接下来需要在两台设备上核对数字。", "Make sure this is your device. Both devices will ask you to compare digits.")));
+            Secondary(T("可在新电脑的配对码下方展开「与原设备核对摘要」进行比对。", "On a new PC, choose Compare with original device below the pairing code to check the digest.")));
+        var panel = Stack(Line(Caption(MemberName(person), (state?["site"]).Str("origin"), 18), Portrait(person, 50)),
+            Inset(Line(Caption(T("确认新设备在你手边", "Have the new device ready"),
+                T("下一步请亲自核对两台设备上的三组数字，全部一致再授权。",
+                    "Compare the three groups of digits on both devices yourself. Only allow sign-in if they all match.")), Illustration(Gull.Laptop, 60))),
+            DetailSection(T("账号与新设备信息", "Account and new device"), "\uE946", details, "VerificationDetails"));
         if (await Ask(T("核对新设备", "Check new device"), panel, T("开始核验", "Verify"), true))
             await StartVerification(new { action = "issuer", link });
     }
@@ -300,7 +306,7 @@ public sealed partial class MainPage
 
     private Expander VerificationDetails(FrameworkElement details) =>
         DetailSection(T("设备信息与指纹", "Device and fingerprint"), "\uE946", details, "VerificationDetails");
-    private string VerificationStep(Exchange flow) => flow.Confirming ? T("等待对方确认", "Waiting for confirmation") :
+    private string VerificationStep(Exchange flow) => flow.Confirming ? T("已确认，等待对方", "Waiting for them to confirm") :
         flow.Comparing ? T("请核对三组数字", "Compare all three groups") :
         flow.Received ? T("正在准备数字…", "Getting numbers ready…") : T("等待对方接受邀请", "Waiting for them to accept");
 
@@ -324,12 +330,15 @@ public sealed partial class MainPage
             return Task.CompletedTask;
         }, "\uE921"), "MinimizeVerification");
         Label(minimize, T("收起核验，稍后继续", "Hide and resume later"));
-        var cancel = Identify(Tool("\uE711", T("取消核验", "Cancel verification"), () =>
+        var cancel = Identify(QuietButton(T("取消核验", "Cancel check"), () =>
         {
             dismiss(false);
             return Task.CompletedTask;
         }), "CancelVerification");
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Children = { minimize, cancel } };
+        cancel.Style = Design("ChirpDestructiveButton");
+        cancel.MinHeight = minimize.MinHeight = 36;
+        cancel.Padding = new Thickness(10, 6, 10, 6);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { minimize, cancel } };
         var person = MemberHeading(flow.Binding!, security, actions, verification: true);
         var clock = Line(time, Glyph("\uE823", 14));
         clock.ColumnSpacing = 6;
@@ -339,17 +348,23 @@ public sealed partial class MainPage
         var step = ShoreHeading(caption, Coast.Sail);
         var header = Stack(step, person);
         header.Margin = new Thickness(3, 0, 5, 0);
-        header.SizeChanged += (_, args) =>
-        {
-            var compact = args.NewSize.Width < 370 * systemUI.TextScaleFactor || CompactVerification;
-            heading.FontSize = compact ? 17 : 20;
-            header.Spacing = compact ? 6 : 12;
-            step.MinHeight = compact ? 60 : 80;
-        };
+        header.Spacing = 12;
+        step.MinHeight = 80;
         dialog.Title = header;
         AutomationProperties.SetName(dialog, heading.Text);
         RefreshVerificationControls();
     }
+
+    // Keep the full outline visible even at the shortest part of the animation.
+    private static Grid VerificationWait() => new()
+    {
+        Width = 18, Height = 18, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+        Children =
+        {
+            new Border { Style = Design("ChirpWaitTrack") },
+            new ProgressRing { Width = 18, Height = 18, IsActive = true }
+        }
+    };
 
     private Button ResumeButton(Exchange flow) =>
         Identify(ActionButton(T("继续核验", "Resume verification"), () =>
@@ -372,8 +387,11 @@ public sealed partial class MainPage
             var started = await Rpc("startSAS", args) ?? throw new IOException("VERIFICATION_ENDED");
             while (started.Bool("busy"))
             {
-                if (!await Ask(T("核验邀请", "Verification invitation"), Text(T("对方正忙，请稍后再邀请。", "They’re busy. Try again later.")),
-                    T("重新邀请", "Invite again"), true)) return;
+                var busy = Dialogs.Box(XamlRoot, T("核验邀请", "Verification invitation"),
+                    roomTarget == null ? Text(T("对方正忙，请稍后再邀请。", "They’re busy. Try again later.")) :
+                        Line(Caption(MemberName(roomTarget), T("对方正忙，请稍后再邀请。", "They’re busy. Try again later.")), Portrait(roomTarget, 48)),
+                    T("稍后再说", "Later"), T("重新邀请", "Invite again"), false);
+                if (await Dialogs.Show(busy) != ContentDialogResult.Primary) return;
                 RequireSession(flow.Owner);
                 if (flow != exchange) return;
                 if (roomTarget != null && IdentityDirectory.Target(call, roomTarget) == null)
@@ -420,33 +438,39 @@ public sealed partial class MainPage
                 var image = await Dialogs.Qr(code);
                 RequireSession(flow.Owner);
                 Label(image, T("本机配对码", "Pairing code for this device"));
-                var instructions = Secondary(T("打开本人已登录设备上的「授权新设备」扫描。", "Scan with Authorize new device on your signed-in device."));
+                var instructions = Text(T("在已登录的设备上打开「授权新设备」，扫描下方二维码。", "Open Authorize new device on your signed-in device and scan this code."));
                 instructions.TextAlignment = TextAlignment.Center;
                 body.Children.Add(QrSurface(image, instructions));
-                var saveButton = ActionButton(T("保存配对码为 PNG", "Save code as PNG"), () => SavePairingCode(code, flow), glyph: "\uE74E");
-                saveButton.HorizontalAlignment = HorizontalAlignment.Center;
-                body.Children.Add(saveButton);
-                body.Children.Add(CodeField(T("本机候选摘要", "This device's candidate digest"), started.Str("fingerprint"), centerContent: true));
+                var waiting = Line(Heading(T("等待扫码", "Waiting for scan"), 15), VerificationWait());
+                waiting.HorizontalAlignment = HorizontalAlignment.Center;
+                body.Children.Add(waiting);
+                var saveButton = ActionButton(T("保存配对码", "Save code"), () => SavePairingCode(code, flow), glyph: "\uE74E");
+                body.Children.Add(Line(Secondary(T("仅供本人配对，请勿转发图片。", "For your devices only. Never share this image.")), trailing: saveButton));
+                body.Children.Add(DetailSection(T("与原设备核对摘要", "Compare with original device"), "\uE946",
+                    CodeField(T("本机配对摘要", "Pairing digest for this PC"), started.Str("fingerprint")), "PairingDigest"));
             }
             else if (boundEntry != "")
             {
                 var details = DeviceFields(started);
                 details.Children.Add(CodeField(T("邀请编号", "Invitation ID"), flow.Id));
-                var guide = Secondary(T("双方准备好后，就可以核对数字。",
-                    "You’ll see the numbers when you’re both ready."));
-                body.Children.Add(Line(guide, Illustration(flow.Received ? Gull.Friends : Gull.Mail, 60)));
+                var guide = Secondary(flow.Received ?
+                    T("已接受邀请，三组数字准备好后会自动显示。", "Invite accepted. Three groups of digits will appear when ready.") :
+                    T("对方接受邀请后，这里会显示三组数字。", "Three groups of digits will appear when they accept."));
+                body.Children.Add(Line(guide, VerificationWait(), Illustration(flow.Received ? Gull.Friends : Gull.Mail, 60)));
                 body.Children.Add(VerificationDetails(details));
             }
             else
             {
-                body.Children.Add(Line(Caption(T("等待对方加入", "Waiting for the other device"),
-                    T("请保持双方在线，直到完成核验。", "Keep both devices online until verification finishes.")), Illustration(Gull.Mail, 72)));
+                var titleLine = Line(Heading(T("正在等待新设备连接", "Waiting for your new device"), 17), VerificationWait());
+                body.Children.Add(Line(Stack(titleLine, Secondary(
+                    T("请保持两台设备在线。连接后，两边都会显示三组数字。", "Keep both devices online. Both screens will show three groups of digits once connected."))),
+                    Illustration(Gull.Mail, 68)));
             }
-            body.Children.Add(new ProgressBar { IsIndeterminate = true });
-            // Leave room for two rows of six digest groups even with short scan instructions.
             var minimizeRequested = false;
             var dialog = flow.Dialog = Dialogs.Box(XamlRoot, title, body, boundEntry == "" ? T("取消核验", "Cancel verification") : "",
                 minWidth: 448, compactPadding: true);
+            dialog.Resources["ContentDialogMaxWidth"] = ComparisonMaxWidth;
+            body.MaxWidth = FormWidth;
             if (boundEntry != "")
             {
                 Identify(dialog, "RoomVerification");
@@ -512,12 +536,31 @@ public sealed partial class MainPage
                 return;
             }
             if (last is null) return;
+            if (last.Str("stage") == "failed" && last.Str("error") == "SAS_MISMATCH" && flow.Binding is { } other &&
+                Entry == other.Str("entry") && call.Bool("formal"))
+            {
+                var name = MemberName(other);
+                Notice(T($"与「{name}」核对的数字不一致，通话仍在继续。请先检查设备安全，通过其他可信渠道确认对方身份后再试。",
+                    $"The numbers didn’t match with {name}. The call continues. Check device security and verify their identity through another trusted channel before retrying."), InfoBarSeverity.Error);
+                return;
+            }
             if (last.Str("stage") == "failed") throw new IOException(last.Str("error"));
             if (last.Str("stage") != "complete") return;
             if (purpose == "issuer")
-                await Read(T("已签发设备证书", "Device certificate issued"), Stack(Text(T("请确认新机已保存，并在个人设备里核对以下指纹。", "Check that the new device saved its certificate. Review its fingerprint in My devices.")),
-                    CodeField(T("新设备编号", "New device ID"), (last["result"]).Str("id")),
-                    CodeField(T("设备指纹", "Device fingerprint"), (last["result"]).Str("fingerprint"))));
+            {
+                var note = Caption(T("请在新设备上确认已保存授权", "Confirm the new device saved the pairing"),
+                    T("收到授权后，请在新设备上尝试登录，并与这里的设备指纹核对。", "Try signing in on the new device and compare its fingerprint with the one below."), 17);
+                var receipt = Dialogs.Box(XamlRoot, T("已授权新设备登录", "New device authorized"),
+                    Stack(Line(note, Illustration(Gull.Laptop, 64)),
+                        CodeField(T("新设备编号", "New device ID"), (last["result"]).Str("id")),
+                        CodeField(T("设备指纹", "Device fingerprint"), (last["result"]).Str("fingerprint"))),
+                    T("关闭", "Close"), T("查看个人设备", "View my devices"));
+                if (await Dialogs.Show(receipt) == ContentDialogResult.Primary)
+                {
+                    RequireSession(flow.Owner);
+                    ShowPersonalDevices();
+                }
+            }
             else if (boundEntry != "" && last.Bool("saved"))
                 Notice(T("本机已保存核验结果。双方的结果都送达后，房间进度会更新。", "Saved on this PC. Room progress updates when both results arrive."), InfoBarSeverity.Informational);
             else if (boundEntry == "")
@@ -595,17 +638,14 @@ public sealed partial class MainPage
         if (flow?.Dialog is { IsLoaded: true } box) box.Hide();
         ClearVerificationShortcut();
     }
-    private bool CompactVerification => XamlRoot.Size.Height < 525 * systemUI.TextScaleFactor;
 
     private FrameworkElement VerificationDigits(string code)
     {
         var groups = code.Split('-');
         if (groups.Length != 3 || groups.Any(g => g.Length != 4 || !g.All(char.IsAsciiDigit))) return Mono(code);
         var panel = Identify(new Grid { ColumnSpacing = 10 }, "VerificationDigits");
-        var captions = new TextBlock[groups.Length];
         for (int i = 0; i < groups.Length; i++)
         {
-            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             panel.ColumnDefinitions.Add(new ColumnDefinition());
             var text = Identify(Mono(groups[i]), $"VerificationGroup_{i + 1}");
             text.FontSize = 28;
@@ -615,35 +655,16 @@ public sealed partial class MainPage
             text.HorizontalAlignment = HorizontalAlignment.Center;
             var spoken = string.Join(" ", groups[i].ToCharArray());
             AutomationProperties.SetName(text, T($"第 {i + 1} 组，{spoken}", $"Group {i + 1}, {spoken}"));
-            var caption = captions[i] = Secondary(T($"第 {i + 1} 组", $"Group {i + 1}"));
+            var caption = Secondary(T($"第 {i + 1} 组", $"Group {i + 1}"));
             caption.TextAlignment = TextAlignment.Center;
             // The accessible value already includes the group number and each digit.
             AutomationProperties.SetAccessibilityView(caption, AccessibilityView.Raw);
             var tile = Inset(caption, text);
+            tile.Padding = new Thickness(8, 8, 8, 10);
             ((StackPanel)tile.Child).Spacing = 2;
             Grid.SetColumn(tile, i);
             panel.Children.Add(tile);
         }
-        void FitDigits()
-        {
-            // At the minimum window size the three groups still fit on one
-            // line with smaller gutters. Stack whole groups for larger text.
-            var compact = panel.ActualWidth < 300 * systemUI.TextScaleFactor || CompactVerification;
-            var narrow = panel.ActualWidth < 265 * systemUI.TextScaleFactor;
-            panel.ColumnSpacing = compact ? 6 : 10;
-            panel.RowSpacing = narrow ? 8 : 0;
-            for (int i = 0; i < groups.Length; i++)
-            {
-                var tile = (Border)panel.Children[i];
-                tile.Padding = compact ? new Thickness(4) : new Thickness(8, 8, 8, 10);
-                captions[i].Visibility = Visible(!compact);
-                Grid.SetColumn(tile, narrow ? 0 : i);
-                Grid.SetColumnSpan(tile, narrow ? 3 : 1);
-                Grid.SetRow(tile, narrow ? i : 0);
-            }
-        }
-        panel.SizeChanged += (_, _) => FitDigits();
-        FitToViewport(panel, _ => FitDigits());
         return panel;
     }
 
@@ -669,37 +690,29 @@ public sealed partial class MainPage
         var replacePending = update.Str("replacePending");
         var issuing = update.Str("purpose") == "issuer";
         var inRoom = flow.Binding != null;
-        var body = flow.Body;
+        var host = flow.Body;
+        var body = Stack();
         // A long, expanded fingerprint can leave the old body scrolled to the bottom.
         // A new comparison must open at the first group, before the decisions.
         if (flow.Dialog.Content is DependencyObject content) FindScroll(content)?.ChangeView(null, 0, null, true);
         body.Spacing = inRoom ? 12 : 9;
-        body.Children.Clear();
+        host.Children.Clear();
         if (inRoom)
         {
             UpdateRoomStep(flow);
-            var guide = Text("");
-            var privacy = Secondary(T("房内其他人也能听到，建议当面或通过其他可信渠道核对。",
+            var guide = Text(T("一人读，另一人逐组核对。开头的 0 也要读。",
+                "One person reads, the other checks each group. Read any leading zeros."));
+            var privacy = Secondary(T("房内其他人也能听到。建议当面或通过其他可信渠道核对。",
                 "Others in the room can hear you. Compare in person or over a separate trusted channel if possible."));
+            body.Children.Add(privacy);
             body.Children.Add(guide);
             body.Children.Add(VerificationDigits(code));
-            body.Children.Add(privacy);
-            FitToViewport(guide, _ =>
-            {
-                var compact = CompactVerification;
-                body.Spacing = compact ? 5 : 12;
-                privacy.Visibility = Visible(!compact);
-                guide.Text = compact
-                    ? T("房内其他人也能听到。核对时别漏读开头的 0。",
-                        "Others can hear you. Read leading zeros too.")
-                    : T("一人读，另一人逐组核对。开头的 0 也要读。",
-                        "One person reads, the other checks each group. Read any leading zeros.");
-            });
         }
         else
         {
-            body.Children.Add(Heading(T("请逐组核对数字", "Compare all three groups"), 18));
-            body.Children.Add(Secondary(T("包括开头的零。数字不同或无法当面或通过可信渠道比对，请取消。", "Include leading zeros. Cancel if the numbers differ or you can't compare in person or over a trusted channel.")));
+            body.Children.Add(Heading(T("核对两台设备上的数字", "Compare both devices"), 18));
+            body.Children.Add(Secondary(issuing ? T("请亲自逐组核对，别漏掉开头的 0。", "Compare each group yourself, including leading zeros.") :
+                T("别漏掉开头的 0。看不到原设备上的数字，或任何一位不同，请取消。", "Include leading zeros. Cancel if you can’t see the numbers on the original device or if any digit differs.")));
             body.Children.Add(VerificationDigits(code));
         }
         var details = inRoom ? DeviceFields(update) : issuing ? Stack(CodeField(T("将授权的账号", "Account to authorize"), CurrentUser),
@@ -709,14 +722,19 @@ public sealed partial class MainPage
             details.Children.Insert(0, Text(T("数字不同就选「数字不一致」，通话会继续。暂时无法核对时可以先收起。",
                 "If any digit differs, choose “Numbers differ”. The call continues. You can hide this check and come back later.")));
         }
-        else body.Children.Add(new Expander
+        else if (issuing)
         {
-            Header = issuing ? T("授权本人新设备", "Authorize my new device") :
-                T($"账号详情 · {MemberName(update)}", $"Account details · {MemberName(update)}"),
-            Content = details, HorizontalAlignment = HorizontalAlignment.Stretch
-        });
+            var effect = Stack(Text(T("授权后，新设备可以登录你的账号。", "The new device will be able to sign in."), 14, "ChirpHeading"),
+                Text(T("数字不同或无法核对时，请取消核验。", "Cancel if the numbers differ or you can’t compare them.")));
+            effect.Spacing = 3;
+            body.Children.Add(Line(effect, Tile("\uE72E", Tone.Mint)));
+        }
         if (replace != "") body.Children.Add(Field(T("配对后成功登录将替换此本机身份", "A successful sign-in will replace this identity"), replace));
-        if (replacePending != "") body.Children.Add(PendingWarning(replacePending));
+        if (replacePending != "")
+        {
+            body.Children.Insert(0, PendingImpact());
+            details.Children.Insert(0, CodeField(T("暂存设备完整指纹", "Staged device fingerprint"), replacePending));
+        }
         var label = new TextBox { Header = T("好友备注（仅自己可见）", "Private friend label"), MaxLength = 160,
             CornerRadius = new CornerRadius(9), MinHeight = 40 };
         if (inRoom)
@@ -725,7 +743,9 @@ public sealed partial class MainPage
             body.Children.Add(LabelGuide(label, update, inRoom: true));
         }
         Identify(label, "PrivateLabel");
-        var confirm = ConfirmButton(replacePending == "" ? T("三组数字一致，确认", "All three groups match") :
+        var positive = inRoom ? T("三组数字一致，确认", "All three groups match") :
+            issuing ? T("数字一致，授权登录", "Numbers match, allow sign-in") : T("数字一致，继续配对", "Numbers match, continue pairing");
+        var confirm = ConfirmButton(replacePending == "" ? positive :
             T("数字一致，替换暂存身份", "Numbers match, replace staged identity"), async () =>
         {
             if (flow != exchange || flow.Final != null || flow.Confirming || AudioService.Now >= flow.Until) return;
@@ -744,13 +764,18 @@ public sealed partial class MainPage
             finally { if (!flow.Confirming) label.IsEnabled = true; }
             if (flow != exchange || flow.Final != null || flow.Invalid) return;
             // Keep the digits visible for the other party until both tags arrive.
-            body.Children.Clear();
-            if (inRoom) body.Children.Add(Secondary(T("你已确认，请等对方核对完毕。",
-                "You confirmed. Give them time to finish checking.")));
-            body.Children.Add(VerificationDigits(code));
+            host.Children.Clear();
+            host.Width = double.NaN;
+            host.MaxWidth = FormWidth;
+            var mark = Glyph("\uE73E", 19);
+            mark.Style = Design("ChirpMintIcon");
+            host.Children.Add(Line(Caption(inRoom ? T("已确认，等待对方核对", "Confirmed. Waiting for the other person") :
+                T("本机已确认，等待另一台设备", "Confirmed. Waiting for the other device"),
+                inRoom ? T("双方确认后即可完成核验。", "Both of you need to confirm.") :
+                    T("请保持两台设备在线，直到核验完成。", "Keep both devices online until verification finishes.")), mark,
+                VerificationWait()));
+            host.Children.Add(VerificationDigits(code));
             if (inRoom) UpdateRoomStep(flow);
-            else body.Children.Add(Text(T("已确认，等待另一台设备完成核验。", "Confirmed. Waiting for the other device.")));
-            body.Children.Add(new ProgressBar { IsIndeterminate = true });
         }, "\uE73E");
         if (replacePending != "") confirm.Style = Design("ChirpDestructiveButton");
         if (inRoom)
@@ -768,13 +793,9 @@ public sealed partial class MainPage
             }, "\uE711"), "MismatchVerification");
             var actions = AccessPair(mismatch, Identify(confirm, "ConfirmVerification"));
             actions.ColumnDefinitions[1].Width = new GridLength(1.45, GridUnitType.Star);
-            FitToViewport(actions, _ =>
-            {
-                mismatch.MinHeight = confirm.MinHeight = CompactVerification ? 38 : 46;
-                mismatch.Padding = confirm.Padding = CompactVerification ? new Thickness(6, 5, 6, 5) : new Thickness(8, 9, 8, 9);
-            });
+            mismatch.MinHeight = confirm.MinHeight = 46;
+            mismatch.Padding = confirm.Padding = new Thickness(8, 9, 8, 9);
             body.Children.Add(actions);
-            body.Children.Add(VerificationDetails(details));
         }
         else
         {
@@ -782,6 +803,9 @@ public sealed partial class MainPage
             confirm.HorizontalAlignment = HorizontalAlignment.Center;
             body.Children.Add(Identify(NeedsTime(confirm), "ConfirmVerification"));
         }
-        if (body.IsLoaded) Reveal(body, 6, 180);
+        var heading = inRoom ? T("设备信息与指纹", "Device and fingerprint") :
+            issuing ? T("授权账号与设备详情", "Account and device details") : T("核对账号和设备详情", "Account and device details");
+        host.Children.Add(ComparisonView(host, body, details, heading, inRoom ? "VerificationDetails" : "PairingAccountDetails"));
+        if (host.IsLoaded) Reveal(host, 6, 180);
     }
 }

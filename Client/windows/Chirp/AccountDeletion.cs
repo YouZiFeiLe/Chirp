@@ -11,16 +11,14 @@ public sealed partial class MainPage
     private bool deletingAccount;
     private string? pendingDeletionOutcome;
 
-    private double AccountActionWidth => english ? 400 : 360;
-
     private Grid DeleteAccountRow(string id)
     {
         var title = T("删除账号", "Delete account");
-        var hint = T("永久删除您的账号及关联数据", "Permanently delete your account and associated data");
+        var hint = T("永久删除本站账号及关联数据", "Permanently delete this account and its data");
         var button = Identify(DestructiveButton(title, ConfirmAccountDeletion, "\uE74D"), id);
         AutomationProperties.SetHelpText(button, hint);
         button.HorizontalAlignment = HorizontalAlignment.Right;
-        return WithActions(Line(Caption(title, hint), Illustration(Gull.Delete, SettingArtSize)), button, AccountActionWidth);
+        return Line(Caption(title, hint), Illustration(Gull.Delete, SettingArtSize), button);
     }
 
     private static async Task VerifyWindowsUser(nint hwnd, string prompt)
@@ -67,21 +65,27 @@ public sealed partial class MainPage
             Secondary(T("为防止旧身份被重新使用，站点会保留账号编号、设备编号和公钥的摘要。",
                 "To prevent reuse, the server keeps hashes of account IDs, device IDs and public keys.")));
         details.Spacing = 8;
-        if (call != null) details.Children.Add(Secondary(LeaveWarning()));
-        details.Children.Add(Inset(Line(Caption(T("请手动删除离线备份", "Delete offline backups manually"),
+        if (call != null)
+            details.Children.Add(Advisory(T("删除账号会结束当前通话", "Deleting your account ends this call"), LeaveWarning()));
+        details.Children.Add(Inset(Line(Caption(T("账号删除成功后，再清理离线备份", "Remove offline backups after deletion succeeds"),
             T("请自行删除 .chirpkey、密码文件及云盘副本。已另存的文件和他人持有的副本会保留。",
                 "Remove your .chirpkey, password file and cloud copies yourself. Files saved elsewhere and copies held by others will remain."), 15),
             Illustration(Gull.Backup, 48))));
         var label = T("我明白，即使有备份也无法恢复这个账号。", "I understand that even a backup cannot restore this account.");
-        var acknowledge = Identify(new CheckBox { Content = Text(label), HorizontalAlignment = HorizontalAlignment.Stretch },
-            "AcknowledgeDeleteAccount");
-        AutomationProperties.SetName(acknowledge, label);
-        details.Children.Add(acknowledge);
+        var acknowledge = Acknowledgement("AcknowledgeDeleteAccount", label);
+        var consent = new Border { Child = acknowledge, Style = Design("ChirpAcknowledgement") };
+        details.Children.Add(consent);
         var box = Identify(Dialogs.Box(XamlRoot, title, details, T("取消", "Cancel"),
             T("永久删除账号", "Delete permanently"), defaultPrimary: false, minWidth: 432, danger: true, compactPadding: true), "ConfirmDeleteAccount");
         box.IsPrimaryButtonEnabled = false;
-        acknowledge.Checked += (_, _) => box.IsPrimaryButtonEnabled = true;
-        acknowledge.Unchecked += (_, _) => box.IsPrimaryButtonEnabled = false;
+        box.FocusCloseOnOpen();
+        void UpdateConsent(object sender, RoutedEventArgs args)
+        {
+            box.IsPrimaryButtonEnabled = acknowledge.IsChecked == true;
+            consent.Style = Design(box.IsPrimaryButtonEnabled ? "ChirpReviewed" : "ChirpAcknowledgement");
+        }
+        acknowledge.Checked += UpdateConsent;
+        acknowledge.Unchecked += UpdateConsent;
         if (await Dialogs.Show(box) != ContentDialogResult.Primary || acknowledge.IsChecked != true) return;
         CheckTarget();
         await WithHello("deleteAccount", async secret =>

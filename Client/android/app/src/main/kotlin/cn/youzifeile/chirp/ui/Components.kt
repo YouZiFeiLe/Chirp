@@ -654,6 +654,7 @@ internal fun SettingSwitchRow(
     gull: GullPose,
     enabled: Boolean = true,
     tone: ChirpTone = ChirpTone.Blue,
+    titleWeight: FontWeight = FontWeight.SemiBold,
 ) {
     val view = LocalView.current
     val colors = MaterialTheme.colorScheme
@@ -675,7 +676,7 @@ internal fun SettingSwitchRow(
             Text(
                 title,
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = titleWeight,
                 color = if (enabled) colors.onSurface else disabledInk,
             )
             Text(
@@ -709,6 +710,7 @@ internal fun SettingRow(
     valueColor: Color = supportingColor,
     valueBesideTitle: Boolean = false,
     @DrawableRes navigationIcon: Int = R.drawable.ic_chevron,
+    titleWeight: FontWeight? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
@@ -737,11 +739,12 @@ internal fun SettingRow(
             if (valueBesideTitle && value != null) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = ink)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                        fontWeight = titleWeight, color = ink)
                     Text(value, style = MaterialTheme.typography.labelLarge, color = if (enabled) valueColor else disabledInk,
                         modifier = Modifier.widthIn(max = 148.dp))
                 }
-            } else Text(title, style = MaterialTheme.typography.titleMedium, color = ink)
+            } else Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = titleWeight, color = ink)
             if (supporting != null) {
                 val detail: @Composable () -> Unit = {
                     Text(supporting, if (valueBesideTitle) Modifier.fillMaxWidth() else Modifier,

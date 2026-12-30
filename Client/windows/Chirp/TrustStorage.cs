@@ -1,9 +1,28 @@
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Chirp;
 
+internal sealed record TrustChoice(string Name, string Identifiers);
+
 public sealed partial class MainPage
 {
+    private StackPanel TrustUsage(long used, long limit)
+    {
+        var full = limit > 0 && used >= limit;
+        var title = full ? T("信任记录空间已满", "Trust storage is full") : T("信任记录已用空间", "Trust storage used");
+        var amount = $"{Bytes(used)} / {Bytes(limit)}";
+        var meter = new ProgressBar
+        {
+            Maximum = Math.Max(1, limit), Value = Math.Clamp(used, 0, Math.Max(1, limit)),
+            Height = 8, VerticalAlignment = VerticalAlignment.Center
+        };
+        Label(meter, $"{title} · {amount}");
+        var content = Stack(Line(Text(title, 15, full ? "ChirpAmberText" : "ChirpHeading"), trailing: Secondary(amount)), meter);
+        content.Spacing = 6;
+        return content;
+    }
+
     private async Task ManageTrust()
     {
         var owner = sessionNumber;
@@ -12,29 +31,38 @@ public sealed partial class MainPage
         var title = T("管理未核验设备", "Manage unverified devices");
         var used = usage.Num("used");
         var limit = usage.Num("limit");
-        var summary = Caption(T($"已用 {used:N0} 字节", $"{used:N0} bytes used"),
-            T($"信任库上限为 {limit:N0} 字节。", $"Trust storage limit is {limit:N0} bytes."), 18);
-        var panel = Stack(Line(summary, Illustration(Gull.Privacy, 56)));
         var rows = usage.Rows("devices").ToArray();
+        var summary = TrustUsage(used, limit);
         if (rows.Length == 0)
         {
-            panel.Children.Add(Text(T("没有可以安全遗忘的设备。空间不足时，可缩短私人备注。若仍不足，需要扩容。",
-                "No devices can be safely forgotten. If space is low, shorten private labels. If that is insufficient, more capacity is needed.")));
-            await Read(title, panel);
+            await Read(title, Stack(
+                EmptyState(Gull.Privacy, T("没有可清理的设备", "No devices to clear"),
+                    T("空间不足时，可展开好友并缩短备注。", "If you need more space, open a friend in the list and shorten their label.")),
+                Inset(summary)));
             return;
         }
-        panel.Children.Add(Text(T("请选择要遗忘的空闲设备。这里只列出仅有首次相遇记录且身份无冲突的设备。",
-            "Select idle devices to forget. Only devices with a first-contact record and no identity conflict appear here.")));
+        var panel = Stack(Inset(summary),
+            Text(T("勾选要清理的记录。这里只列出未核验且当前未使用的设备，昵称仅供参考。",
+                "Select records to clear. Only idle, unverified devices are listed. Nicknames are for reference.")));
         var list = Identify(ListBoxView(title), "ForgetDeviceList");
         list.SelectionMode = ListViewSelectionMode.Multiple;
         list.ItemContainerStyle = Design("ChirpDeviceChoice");
-        list.MaxHeight = 224;
-        // Let the list virtualize the summaries even when the store is full.
-        list.ItemsSource = rows.Select(row => $"{Short(row.Str("device"), 16)} · {MemberName(row)}\n{Short(row.Str("fingerprint"), 26)}").ToArray();
+        list.MaxHeight = 256;
+        // Keep the list virtualized. Use the original rows only when preparing the preview.
+        list.ItemTemplate = (DataTemplate)Resources["TrustChoice"];
+        list.ItemsSource = rows.Select(row => new TrustChoice(MemberName(row),
+            T($"设备 {Short(row.Str("device"), 10)}   ·   指纹 {Short(row.Str("fingerprint"), 14)}",
+                $"Device {Short(row.Str("device"), 10)}   ·   Fingerprint {Short(row.Str("fingerprint"), 14)}"))).ToArray();
         panel.Children.Add(list);
-        var box = Dialogs.Box(XamlRoot, title, panel, T("取消", "Cancel"), T("查看所选设备", "Review selection"), false);
+        var review = T("请先选择设备", "Select devices first");
+        var box = Dialogs.Box(XamlRoot, title, panel, T("取消", "Cancel"), review, false);
         box.IsPrimaryButtonEnabled = false;
-        list.SelectionChanged += (_, _) => box.IsPrimaryButtonEnabled = list.SelectedItems.Count > 0;
+        list.SelectionChanged += (_, _) =>
+        {
+            int count = list.SelectedItems.Count;
+            box.IsPrimaryButtonEnabled = count > 0;
+            box.PrimaryButtonText = count == 0 ? review : T($"核对所选的 {count} 台", $"Review selected ({count})");
+        };
         if (await Dialogs.Show(box) != ContentDialogResult.Primary) return;
         RequireSession(owner);
         var selected = list.SelectedRanges.SelectMany(range => Enumerable.Range(range.FirstIndex, (int)range.Length))
@@ -45,22 +73,29 @@ public sealed partial class MainPage
         RequireSession(owner);
         var released = preview.Num("releasedBytes");
         var roots = preview.Rows("forgottenRoots").Select(node => node.ToString()).ToHashSet();
-        var confirm = Stack(Heading(T($"预计释放 {released:N0} 字节", $"Estimated space freed · {released:N0} bytes"), 18),
-            Text(T("遗忘后，下次遇到这些设备时会像初次见面一样重新信任。", "Next time you meet these devices, they will be trusted as if you were meeting for the first time.")));
+        var confirm = Stack(
+            Line(Heading(T($"预计释放 {Bytes(released)}", $"Free up {Bytes(released)}"), 18), Tile("\uE74D")),
+            Text(T("清理会同步到你的其他设备。下次遇到时，会重新建立信任。",
+                "This change syncs to your other devices. Next time, these devices will be trusted as if you were meeting for the first time.")));
         if (roots.Count > 0)
-            confirm.Children.Add(Text(T($"其中 {roots.Count} 个账号将失去最后一条记录。其账号根也会被遗忘，以后无法检查账号根是否变化。",
-                $"This removes the last record for {roots.Count} accounts. Their root fingerprints will be lost, so future root changes cannot be detected.")));
+            confirm.Children.Add(Advisory(T($"{roots.Count} 个账号会失去最后一条记录", $"Last record for {roots.Count} account(s)"),
+                T("以后将无法用这条记录检查对方的账号身份是否有变化。",
+                    "You’ll no longer be able to use these records to detect changes to the accounts’ identities.")));
         foreach (var row in selected)
         {
-            confirm.Children.Add(Caption(MemberName(row), roots.Contains(row.Str("account"))
-                ? T("同时遗忘账号根", "Also forget account root") : T("保留账号根", "Keep account root")));
-            confirm.Children.Add(DeviceFields(row));
+            var last = roots.Contains(row.Str("account"));
+            var hint = last ? T("最后一条记录", "Last record") : T("保留账号记录", "Account record kept");
+            var device = T("设备指纹 ", "Fingerprint ") + Short(row.Str("fingerprint"), 16);
+            var header = Line(Caption(MemberName(row), device), trailing: Pill(hint, last ? Tone.Amber : Tone.Mint));
+            header.Padding = new Thickness(0, 10, 0, 10);
+            confirm.Children.Add(Disclosure(header, TrustIdentifiers(row), $"{MemberName(row)} · {device} · {hint}"));
         }
-        if (!await Ask(T($"遗忘所选的 {devices.Length} 台设备？", $"Forget {devices.Length} selected devices?"),
-            confirm, T("确认遗忘", "Forget devices"), danger: true)) return;
+        var confirmation = Dialogs.Box(XamlRoot, T($"清理所选的 {devices.Length} 台设备记录？", $"Clear records for {devices.Length} selected devices?"),
+            confirm, T("取消", "Cancel"), T("确认清理", "Clear records"), false, danger: true, compactPadding: true);
+        if (await Dialogs.Show(confirmation) != ContentDialogResult.Primary) return;
         RequireSession(owner);
         await Rpc("forgetSeen", new { token = preview.Str("token"), confirmed = true });
         RequireSession(owner);
-        Notice(T("已遗忘所选设备。", "Selected devices forgotten."), InfoBarSeverity.Success);
+        Notice(T("已清理所选设备的记录。", "Selected records cleared."), InfoBarSeverity.Success);
     }
 }

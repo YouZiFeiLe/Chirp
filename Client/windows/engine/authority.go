@@ -50,6 +50,7 @@ type lobbySnapshot struct {
 type login struct {
 	active       atomic.Pointer[admission]
 	automatic    bool
+	fromSaved    bool
 	sessionID    string // Local UI confirmation scope, fresh even on reconnect.
 	t            *tunnel
 	v            *vault

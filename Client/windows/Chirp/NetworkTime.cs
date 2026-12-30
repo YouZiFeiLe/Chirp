@@ -10,7 +10,7 @@ public sealed partial class MainPage
     private JsonNode? clockStatus;
     private readonly List<WeakReference<Button>> timedActions = [];
     private WeakReference<InfoBar>? pairingTime;
-    private bool? clockFolded;
+    private bool clockFolded;
     private bool ClockReady => clockStatus.Str("status") == "ready";
 
     private Button NeedsTime(Button control)
@@ -41,17 +41,23 @@ public sealed partial class MainPage
     {
         var visible = !closed && !stopped && !locking && !lockedByOS && !ClockReady &&
             (Online ? section == "profile" : state != null && !state.Bool("corrupt"));
-        if (!visible) clockFolded = null;
-        // Preserve a manual expand/collapse across automatic retries. In a short window,
-        // offer the same details on demand instead of covering the sign-in controls.
-        var space = (ActualHeight - WelcomeBody.ActualHeight) / 2;
-        var fits = Online || space >= (clockStatus.Str("status") == "checking" ? 80 : 192) * systemUI.TextScaleFactor;
-        var folded = visible && (clockFolded ?? !fits);
+        if (!visible) clockFolded = false;
+        var folded = visible && clockFolded;
+        if (folded)
+        {
+            ClockLabel.Text = Online
+                ? T("校时未完成，暂不能授权设备 · 查看详情", "Pairing paused until time is checked · Details")
+                : T("校时未完成，暂不能登录 · 查看详情", "Sign-in paused until time is checked · Details");
+            Label(ClockSummary, ClockLabel.Text);
+        }
         ClockSummary.Visibility = Visible(folded);
         UpdateClockNotice(ClockNotice, visible && !folded);
         FitNotices();
         if (pairingTime?.TryGetTarget(out var notice) == true) UpdateClockNotice(notice, true);
     }
+    private static Button? ClockRetry(InfoBar bar) =>
+        (bar.Content as ActionWrapPanel)?.Children.OfType<Button>().FirstOrDefault();
+
     private void UpdateClockNotice(InfoBar bar, bool visible)
     {
         if (!visible || ClockReady) { bar.IsOpen = false; return; }
@@ -61,25 +67,33 @@ public sealed partial class MainPage
         bar.Severity = status is "offset" or "unavailable" ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
         bar.Message = status switch
         {
-            "offset" => T($"本机时间比网络时间{(tenths < 0 ? "慢" : "快")}约 {seconds} 秒。请同步时钟，偏差在 2 秒内即可登录或授权设备。",
+            "offset" => T($"本机时间比网络时间{(tenths < 0 ? "慢" : "快")}约 {seconds} 秒。请先同步时钟，再回来核对。\n登录或授权设备时，时间偏差需在 2 秒内。",
                 $"Your clock is about {seconds} s {(tenths < 0 ? "behind" : "ahead")}. Sync it to within 2 seconds to sign in or pair devices."),
-            "unavailable" => T("暂时无法校时。请确认网络允许 NTP（UDP 123）。登录与设备授权将等待校时成功，应用会自动重试。",
-                "Can't check the clock. Allow NTP (UDP 123) for sign-in and pairing. Chirp will retry automatically."),
+            "unavailable" => T("暂时无法核对时间。请检查网络，Chirp 会自动重试。时间核对成功后才能登录或授权设备。",
+                "Check your connection. Chirp will retry the time check automatically. Sign-in and pairing will be available once it succeeds."),
             _ => T("正在核对系统时间…", "Checking system time…")
         };
         var key = status + Language;
         if (!Equals(bar.Tag, key))
         {
             bar.Tag = key;
-            bar.Content = status == "offset" ? Identify(new HyperlinkButton
+            if (status == "checking") bar.Content = null;
+            else
             {
-                Content = T("打开日期和时间设置", "Open Date & time settings"),
-                NavigateUri = new Uri("ms-settings:dateandtime")
-            }, "OpenTimeSettings") : null;
-            bar.ActionButton = status == "checking" ? null : Identify(ActionButton(T("重新校验", "Check again"),
-                async () => await Rpc("retryClock")), "RetryNetworkClock");
+                var actions = Row();
+                actions.Margin = new Microsoft.UI.Xaml.Thickness(0, 0, 0, 12);
+                if (status == "offset")
+                    actions.Children.Add(Identify(new HyperlinkButton
+                    {
+                        Content = T("打开日期和时间设置", "Date & time settings"),
+                        NavigateUri = new Uri("ms-settings:dateandtime")
+                    }, "OpenTimeSettings"));
+                actions.Children.Add(Identify(ActionButton(T("重新核对时间", "Check time again"),
+                    async () => await Rpc("retryClock")), "RetryNetworkClock"));
+                bar.Content = actions;
+            }
         }
-        if (bar.ActionButton != null) bar.ActionButton.IsEnabled = clockStatus.Bool("retry");
+        if (ClockRetry(bar) is { } retry) retry.IsEnabled = clockStatus.Bool("retry");
         bar.IsOpen = true;
     }
 }

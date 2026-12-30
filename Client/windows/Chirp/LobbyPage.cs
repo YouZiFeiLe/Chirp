@@ -12,7 +12,7 @@ public sealed partial class MainPage
     private ListView? roomList;
     private Grid? lobbyPage;
     private LobbyNavigation? lobbyNavigation;
-    private sealed record RoomPanes(StackPanel Header, TextBlock Title, Button Home, Grid List, Grid Detail, Grid Page);
+    private sealed record RoomPanes(StackPanel Header, TextBlock Title, Button Home, Grid Detail, Grid Page);
     private RoomPanes? roomPanes;
     private Columns? roomColumns;
     private ContentControl? roomDetail;
@@ -22,7 +22,7 @@ public sealed partial class MainPage
     private readonly WorkspaceList roomRows = new();
     private FrameworkElement? noRooms;
     private int roomUnread;
-    private bool showingDetail, renderingRooms;
+    private bool renderingRooms;
     private EntryAttempt? joining;
     private sealed class EntryAttempt(int login, string target, string previous, bool open)
     {
@@ -31,7 +31,7 @@ public sealed partial class MainPage
         internal readonly string Target = target;
         internal readonly string Previous = previous;
         internal bool Open = open;
-        internal bool Cancelled, Reserving;
+        internal bool Cancelled, Reserving, Reporting;
         internal JsonNode? Snapshot;
         internal CallMicrophone? Receipt;
         internal bool WantsMic => Receipt?.Wanted ?? Open;
@@ -42,27 +42,21 @@ public sealed partial class MainPage
             Receipt?.Mute();
         }
     }
+    // The desktop always has a room directory. In a call the user can hide
+    // the conversation, giving all its space to the people in the room.
     private sealed class Columns
     {
-        private readonly FrameworkElement left, header;
         private readonly Grid right;
-        private readonly Grid? controls, editor;
-        private readonly double minimum;
+        private readonly Grid? editor;
         private readonly Func<double, double> leftWidth;
         private readonly ColumnDefinition lead = new(), tail = new();
-        private bool showRight, hideWideDetail;
         internal readonly Grid Host = new() { Style = Design("ChirpRoomWorkspace") };
-        internal Button? Back { get; init; }
-        internal bool Wide => Host.ActualWidth >= minimum;
-        internal bool LeftVisible => left.Visibility == Visibility.Visible;
         internal bool RightVisible => right.Visibility == Visibility.Visible;
-        internal double CallBarHeight => controls == null ? 0 : Host.RowDefinitions[2].ActualHeight + Host.RowDefinitions[3].ActualHeight;
-        internal Columns(FrameworkElement header, FrameworkElement left, Grid right, double minimum,
+        internal double CallBarHeight => editor == null ? 0 : Host.RowDefinitions[2].ActualHeight;
+
+        internal Columns(FrameworkElement header, FrameworkElement left, Grid right,
             Func<double, double> leftWidth, (Grid Controls, Grid Editor)? callBar = null)
         {
-            this.minimum = minimum;
-            this.header = header;
-            this.left = left;
             this.right = right;
             this.leftWidth = leftWidth;
             Host.ColumnDefinitions.Add(lead);
@@ -72,52 +66,45 @@ public sealed partial class MainPage
             Host.Children.Add(header);
             Grid.SetRow(left, 1);
             Host.Children.Add(left);
+            Grid.SetColumn(right, 1);
+            Grid.SetRowSpan(right, 2);
+            Host.Children.Add(right);
             if (callBar is { } bar)
             {
-                (controls, editor) = bar;
-                // Bottom-align the voice controls with the last line of a growing draft.
+                editor = bar.Editor;
+                // Bottom-align call controls and the last line of a growing draft.
+                Host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                Grid.SetRow(bar.Controls, 2);
                 Grid.SetColumn(editor, 1);
                 Grid.SetRow(editor, 2);
-                Host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                Host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                Host.Children.Add(controls);
+                Host.Children.Add(bar.Controls);
                 Host.Children.Add(editor);
+                right.Style = editor.Style = Design("ChirpWideChatPane");
             }
-            else right.Style = Design("ChirpLobbyCanvas");
-            Grid.SetColumn(right, 1);
-            Host.Children.Add(right);
-            Host.SizeChanged += (_, _) => Fit(showRight, hideWideDetail);
-            Fit(false);
-        }
-        internal void Fit(bool preferRight, bool collapseDetail = false)
-        {
-            showRight = preferRight;
-            hideWideDetail = collapseDetail;
-            var both = Wide && !collapseDetail;
-            // The right pane uses the full height on desktop. In a narrow
-            // window the same header stays above either selected pane.
-            Grid.SetColumnSpan(header, Wide ? 1 : 2);
-            Grid.SetRow(right, Wide ? 0 : 1);
-            Grid.SetRowSpan(right, Wide ? 2 : 1);
-            if (controls != null && editor != null)
+            else
             {
-                // On a single pane the call actions stay below the visible editor.
-                Grid.SetRow(controls, Wide ? 2 : 3);
-                Grid.SetColumnSpan(controls, Wide ? 1 : 2);
-                editor.Visibility = Visible(both || showRight);
-                // Continue the chat background through the shared bottom row.
-                right.Style = editor.Style = Design(both ? "ChirpWideChatPane" : "ChirpChatPane");
+                right.Style = Design("ChirpLobbyCanvas");
+                right.BorderThickness = new Thickness(1, 0, 0, 0);
             }
-            else right.BorderThickness = new Thickness(both ? 1 : 0, 0, 0, 0);
+            Host.SizeChanged += (_, _) => MeasureColumns();
+            MeasureColumns();
+        }
+
+        internal void ShowChat(bool visible)
+        {
+            if (editor == null || RightVisible == visible) return;
+            right.Visibility = editor.Visibility = Visible(visible);
+            MeasureColumns();
+        }
+
+        private void MeasureColumns()
+        {
             var width = Host.ActualWidth - Host.BorderThickness.Left - Host.BorderThickness.Right;
-            lead.Width = both ? new GridLength(leftWidth(width)) :
-                showRight ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-            tail.Width = both || showRight ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            left.Visibility = Visible(both || !showRight);
-            right.Visibility = Visible(both || showRight);
-            if (Back != null) Back.Visibility = Visible(!both && showRight);
+            lead.Width = RightVisible ? new GridLength(Math.Max(0, leftWidth(width))) : new GridLength(1, GridUnitType.Star);
+            tail.Width = RightVisible ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         }
     }
+
     private static TextBox SearchBox(string prompt, string help)
     {
         var input = new TextBox
@@ -136,7 +123,7 @@ public sealed partial class MainPage
         icon.VerticalAlignment = VerticalAlignment.Center;
         icon.Margin = new Thickness(13, 0, 0, 0);
         icon.IsHitTestVisible = false;
-        var field = new Grid { Children = { input, icon } };
+        var field = new Grid { Visibility = input.Visibility, Children = { input, icon } };
         input.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => field.Visibility = input.Visibility);
         return field;
     }
@@ -144,38 +131,28 @@ public sealed partial class MainPage
     {
         page.RowSpacing = 20;
         page.Padding = new Thickness(26, 22, 26, 24);
-        page.SizeChanged += (_, args) =>
-        {
-            var compact = args.NewSize.Width < 660 || args.NewSize.Height < 550;
-            var shortWindow = args.NewSize.Height < 390;
-            page.RowSpacing = shortWindow ? 8 : compact ? 12 : 20;
-            page.Padding = shortWindow ? new Thickness(12, 8, 12, 8) :
-                compact ? new Thickness(16, 14, 16, 16) : new Thickness(26, 22, 26, 24);
-        };
         return page;
     }
     private sealed record LobbyNavigation(Grid Brand, StackPanel Header, Grid Footer, Grid CallHost, Button Friends, Button Admin,
         InfoBadge AdminBadge, InfoBadge ProfileBadge, TextBlock Site, Button Profile, Button Settings, ContentControl Portrait, TextBlock Name);
 
-    // These shortcuts share the destinations, identity and reminders of the
-    // regular navigation pane. The room list itself stays in one ListView.
     private LobbyNavigation LobbyLinks()
     {
-        Button Link(NavigationViewItem item, FrameworkElement content, string id)
+        Button Link(string target, string label, FrameworkElement content, string id)
         {
             var button = Identify(new Button { Content = content, Style = Design("ChirpLobbyLink") }, id);
-            AutomationProperties.SetName(button, (string)item.Content);
-            button.Click += (_, _) => Navigate((string)item.Tag);
+            AutomationProperties.SetName(button, label);
+            button.Click += (_, _) => Navigate(target);
             return button;
         }
-        Button Destination(NavigationViewItem item, InfoBadge? badge, string id)
+        Button Destination(string target, string title, string glyph, InfoBadge? badge, string id)
         {
-            var icon = Glyph(((FontIcon)item.Icon).Glyph, 18);
+            var icon = Glyph(glyph, 18);
             icon.Style = Design("ChirpToolIcon");
-            var caption = Text((string)item.Content, 15);
+            var caption = Text(title, 15);
             caption.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-            var button = Link(item, Line(caption, icon, badge), id);
-            button.MinHeight *= 1.1;
+            var button = Link(target, title, Line(caption, icon, badge), id);
+            button.MinHeight = 44;
             return button;
         }
 
@@ -189,8 +166,8 @@ public sealed partial class MainPage
         var brand = Line(wordmark, mark);
         brand.Margin = new Thickness(10, 0, 8, 12);
         var due = new InfoBadge { Value = 1 };
-        var friends = Destination(FriendsItem, null, "LobbyFriends");
-        var admin = Destination(AdminItem, due, "LobbyAdmin");
+        var friends = Destination("friends", T("好友", "Friends"), "\uE716", null, "LobbyFriends");
+        var admin = Destination("admin", T("空间管理", "Administration"), "\uEA18", due, "LobbyAdmin");
         var divider = Rule();
         divider.Margin = new Thickness(8, 9, 8, 0);
         var header = Stack(brand, friends, admin, divider);
@@ -200,10 +177,10 @@ public sealed partial class MainPage
         var name = Text("", 15, "ChirpHeading");
         name.MaxLines = 1;
         name.TextTrimming = TextTrimming.CharacterEllipsis;
-        var identity = Stack(name, Secondary((string)ProfileItem.Content, 12));
+        var identity = Stack(name, Secondary(T("我的账号", "My account"), 12));
         identity.Spacing = 2;
         var reviews = new InfoBadge();
-        var profile = Link(ProfileItem, Line(identity, portrait, reviews), "LobbyProfile");
+        var profile = Link("profile", T("我的账号", "My account"), Line(identity, portrait, reviews), "LobbyProfile");
         profile.Padding = new Thickness(8, 6, 8, 6);
         var settings = Identify(Tool("\uE713", SystemSettingsTitle, () =>
         {
@@ -212,7 +189,7 @@ public sealed partial class MainPage
         }), "LobbySettings");
         var account = Line(profile, trailing: settings);
         account.Margin = new Thickness(0, 8, 5, 10);
-        var callHost = new Grid();
+        var callHost = new Grid { Children = { ReturnCall } };
         var footer = Split(callHost, account);
         footer.RowSpacing = 0;
         footer.Margin = new Thickness(4, 0, 4, 0);
@@ -220,22 +197,25 @@ public sealed partial class MainPage
         footer.BorderThickness = new Thickness(0, 1, 0, 0);
         callHost.Margin = new Thickness(0, 6, 0, 0);
         lobbyNavigation = new(brand, header, footer, callHost, friends, admin, due, reviews, site, profile, settings, portrait, name);
-        UpdateLobbyIdentity();
+        UpdateWorkspaceIdentity();
         UpdateAccountBadges();
         return lobbyNavigation;
     }
 
-    private void UpdateLobbyIdentity()
+    private void UpdateWorkspaceIdentity()
     {
         if (lobbyNavigation is not { } nav) return;
-        nav.Site.Text = WorkspaceSite.Text;
+        var profile = Online ? lobby?["profile"] ?? me : null;
+        string origin = Online ? (state?["site"]).Str("origin") : "";
+        nav.Site.Text = origin.StartsWith("https://", StringComparison.Ordinal) ? origin[8..] : origin;
         nav.Site.Visibility = Visible(nav.Site.Text.Length != 0);
-        ToolTipService.SetToolTip(nav.Site, nav.Site.Text);
-        nav.Name.Text = WorkspaceName.Text;
-        Label(nav.Profile, AutomationProperties.GetName(WorkspaceIdentity));
-        if (Equals(nav.Portrait.Tag, WorkspacePortrait.Tag)) return;
-        nav.Portrait.Tag = WorkspacePortrait.Tag;
-        nav.Portrait.Content = Online ? Portrait(lobby?["profile"] ?? me, 38) : null;
+        ToolTipService.SetToolTip(nav.Site, origin);
+        nav.Name.Text = profile == null ? "" : MemberName(profile);
+        Label(nav.Profile, T($"我的账号 · {nav.Name.Text}\n{origin}", $"My account · {nav.Name.Text}\n{origin}"));
+        string key = profile == null ? "" : $"{profile.Str("account")}/{profile.Str("avatar")}/{nav.Name.Text}";
+        if (Equals(nav.Portrait.Tag, key)) return;
+        nav.Portrait.Tag = key;
+        nav.Portrait.Content = profile == null ? null : Portrait(profile, 38);
     }
 
     // The directory, account and call shortcut stay mounted when the right page changes.
@@ -300,7 +280,7 @@ public sealed partial class MainPage
         roomList.ItemClick += (_, args) =>
         {
             if (args.ClickedItem is not FrameworkElement { Tag: string id }) return;
-            if (roomColumns?.Wide == true && id == call.Str("room"))
+            if (id == call.Str("room"))
             {
                 Navigate("stage");
                 return;
@@ -335,7 +315,8 @@ public sealed partial class MainPage
             return host;
         }
         noRooms = Identify(Placeholder(EmptyState(Gull.Friends, T("暂时没有房间", "No rooms yet"),
-            T("管理员创建房间后，会显示在这里。", "Rooms created by the administrator will appear here."))), "NoRooms");
+            T("管理员创建房间后，会显示在这里。", "Rooms created by the administrator will appear here."),
+            Identify(QuietButton(T("刷新房间", "Refresh rooms"), Refresh, "\uE72C"), "RefreshEmptyRooms"))), "NoRooms");
         var content = new Grid { Children = { roomList } };
         var links = LobbyLinks();
         var master = new Grid { Children = { content, links.Footer } };
@@ -343,73 +324,43 @@ public sealed partial class MainPage
         master.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetRow(links.Footer, 1);
         master.Padding = new Thickness(12, 0, 12, 0);
-        var back = Identify(QuietButton(T("返回房间列表", "Back to rooms"), () =>
-        {
-            CancelRoomCheck();
-            showingDetail = false;
-            roomColumns?.Fit(false);
-            roomList?.Focus(FocusState.Keyboard);
-            return Task.CompletedTask;
-        }, "\uE72B"), "BackToRooms");
-        back.Margin = new Thickness(-8, 0, 0, 0);
         var refresh = Identify(Tool("\uE72C", T("刷新大厅", "Refresh lobby"), Refresh), "RefreshRooms");
-        var home = Identify(Tool("\uE80F", T("返回房间主页", "Back to room overview"), () =>
+        var home = Identify(QuietButton(T("主页", "Home"), () =>
         {
             Navigate("rooms");
             return Task.CompletedTask;
-        }), "StageLobby");
+        }, "\uE80F"), "StageLobby");
+        home.Padding = new Thickness(7, 4, 7, 4);
+        Label(home, T("返回房间主页", "Back to room overview"));
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Children = { home, refresh } };
-        var title = Line(caption, back, toolbar);
+        var title = Line(caption, trailing: toolbar);
         title.ColumnSpacing = 0;
         title.Margin = new Thickness(9, 0, 0, 0);
         var header = Stack(links.Header, title);
-        header.Spacing = 8;
         var page = new Grid();
         var detailPane = new Grid { Children = { roomDetail, page } };
-        roomPanes = new(header, heading, home, content, detailPane, page);
-        var columns = roomColumns = new Columns(header, master, detailPane, LobbySplitWidth,
-            width => Math.Clamp(width * .26, 270, 316) * .95) { Back = back };
-        lobbyPage = columns.Host;
+        roomPanes = new(header, heading, home, detailPane, page);
+        detailPane.Children.Add(noRooms);
+        header.Spacing = 10;
+        master.RowSpacing = 7;
+        roomColumns = new Columns(header, master, detailPane, width => Math.Clamp(Math.Round(width * .245), 268, 304));
+        lobbyPage = roomColumns.Host;
         lobbyPage.Style = Design("ChirpRoomPane");
-        void FitTitle(DependencyObject sender, DependencyProperty property)
-        {
-            bool detail = back.Visibility == Visibility.Visible;
-            caption.Visibility = Visible(!detail);
-        }
-        back.RegisterPropertyChangedCallback(VisibilityProperty, FitTitle);
-        lobbyPage.SizeChanged += (_, args) =>
-        {
-            var compact = args.NewSize.Height < 600;
-            links.Brand.Visibility = Visible(args.NewSize.Height >= 510);
-            links.Header.Spacing = compact ? 0 : 3;
-            header.Spacing = compact ? 2 : 10;
-            master.RowSpacing = compact ? 4 : 7;
-            if (columns == roomColumns) FitRoomPanes();
-        };
     }
 
     private void FitRoomPanes()
     {
-        if (roomPanes is not { } panes || roomColumns is not { } columns || lobbyNavigation is not { } links) return;
+        if (roomPanes is not { } panes || roomDetail == null) return;
         var overview = section == "rooms";
-        var sidebar = columns.Wide;
-        columns.Fit(!overview || showingDetail && roomList!.Items.Count > 0);
-        panes.Header.Visibility = Visible(overview || sidebar);
         panes.Home.Visibility = Visible(!overview);
-        links.Header.Visibility = links.Footer.Visibility = Visible(sidebar);
-        panes.Header.Padding = new Thickness(12, sidebar ? Math.Max(Owner.CaptionHeight, 20) : 12,
-            12, columns.Host.ActualHeight < 600 ? 4 : 8);
-        panes.Title.FontSize = sidebar ? 16 : 20;
-        panes.Detail.Padding = new Thickness(0, sidebar ? Owner.CaptionHeight : 0, 0, 0);
-        roomDetail!.Visibility = Visible(overview);
+        panes.Header.Padding = new Thickness(12, Math.Max(Owner.CaptionHeight, 20), 12, 8);
+        panes.Detail.Padding = new Thickness(0, Owner.CaptionHeight, 0, 0);
+        roomDetail.Visibility = Visible(overview);
         panes.Page.Visibility = Visible(!overview);
-        // An unloaded pane can still own its children while Parent is null.
-        var target = sidebar && overview ? panes.Detail : panes.List;
-        if (target.Children.Contains(noRooms!)) return;
-        var other = target == panes.List ? panes.Detail : panes.List;
-        if (other.Children.Contains(noRooms!)) other.Children.Remove(noRooms!);
-        target.Children.Add(noRooms!);
+        noRooms!.Visibility = Visible(overview && roomList!.Items.Count == 0);
+        PlaceEntryNotice();
     }
+
     private string RoomName(string id) => lobby.Rows("rooms").FirstOrDefault(x => x.Str("room") == id).Str("name") is { Length: > 0 } name ? name : id;
     private string Occupancy(JsonNode room)
     {
@@ -421,7 +372,8 @@ public sealed partial class MainPage
     {
         if (roomList == null || roomCount == null || roomPanes is not { } panes || !Online) return;
         var rows = lobby.List("rooms");
-        var signature = $"{rows.ToJsonString()}|{Entry}|{call.Bool("formal")}|{call.List("peers").Count}|{(lobby?["maintenance"]).Bool("active")}|{joining?.Target}|{exchange != null}|{UnreadCount}";
+        var window = lobby?["maintenance"];
+        var signature = $"{rows.ToJsonString()}|{Entry}|{call.Bool("formal")}|{call.List("peers").Count}|{window.Bool("active")}|{window.Num("end")}|{window.Num("end") > UnixNow}|{joining?.Target}|{exchange != null}|{UnreadCount}";
         if (!force && signature == lobbySignature) return;
         lobbySignature = signature;
         roomUnread = UnreadCount;
@@ -432,7 +384,6 @@ public sealed partial class MainPage
         {
             CancelRoomCheck();
             selectedRoom = chosen;
-            showingDetail = false;
         }
         renderingRooms = true;
         try
@@ -440,7 +391,6 @@ public sealed partial class MainPage
             roomCount.Text = $"·  {results.Length}";
             AutomationProperties.SetName(panes.Title, $"{panes.Title.Text}  {roomCount.Text}");
             roomList.Visibility = Visible(results.Length != 0);
-            noRooms!.Visibility = Visible(results.Length == 0);
             roomRows.Apply(roomList, results, r => r.Id, PresentRoom);
             var selected = section switch
             {
@@ -457,17 +407,21 @@ public sealed partial class MainPage
         var room = result.Room;
         var active = result.Id == call.Str("room");
         var capacity = result.Capacity;
-        var names = string.Join(english ? ", " : "、", result.Members);
+        var preview = result.Members.Length > 2 ? 2 : result.Members.Length;
+        var names = string.Join(english ? ", " : "、", result.Members.Take(preview));
+        if (result.Members.Length > preview) names += T($" 等{result.Members.Length}人", $" +{result.Members.Length - preview}");
         var waiting = capacity.Waiting == 0 ? "" : T($"{capacity.Waiting} 人候场", $"{capacity.Waiting} waiting");
         var details = active ? (UnreadCount > 0 ? T($"{UnreadCount} 条未读", $"{UnreadCount} unread") :
-            call.Bool("formal") ? T($"成员 · {call.List("peers").Count}", $"People · {call.List("peers").Count}") : T("正在候场", "Waiting to enter")) :
+            call.Bool("formal") ? T($"成员 · {call.List("peers").Count}", $"People · {call.List("peers").Count}") : T("暂时无法收听", "No audio yet")) :
             capacity.Occupied == 0 ? T("暂无成员", "No members") :
             string.Join(" · ", new[] { waiting, names }.Where(s => s.Length > 0));
-        var status = active ? T("当前", "Here") : !capacity.CanRequest ? T("已满", "Full") : $"{capacity.Occupied}";
+        var status = active ? (call.Bool("formal") ? T("通话中", "In call") : T("候场中", "Waiting")) :
+            capacity.HoldsPlace ? T("已留位", "Held") :
+            !capacity.CanRequest ? T("已满", "Full") : $"{capacity.Occupied}";
         var stamp = $"{room.Str("name").Length}:{room.Str("name")}|{details}|{status}|{room.Bool("password")}|{capacity}";
         if (row.Stamp == stamp) return;
         row.Stamp = stamp;
-        var title = Text(room.Str("name"), 15);
+        var title = Text(room.Str("name"), 15, "ChirpHeading");
         var subtitle = Secondary(details);
         title.MaxLines = subtitle.MaxLines = 1;
         title.TextTrimming = subtitle.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -475,11 +429,21 @@ public sealed partial class MainPage
         text.Spacing = 2;
         var picture = new Grid { Children = { Thumbnail(SceneFor(result.Id), 40) }, VerticalAlignment = VerticalAlignment.Center };
         if (room.Bool("password")) picture.Children.Add(new Border { Style = Design("ChirpRoomLock"), Child = CoverIcon("\uE72E", 10) });
-        var label = active || capacity.Occupied > 0 || !capacity.CanRequest
-            ? Pill(status, active ? Tone.Mint : !capacity.CanRequest ? Tone.Amber : Tone.Blue) : null;
-        if (label != null) label.Padding = new Thickness(8, 2, 8, 2);
+        Border? label = null;
+        if (active || capacity.HoldsPlace) label = Pill(status, Tone.Mint);
+        else if (!capacity.CanRequest) label = Pill(status, Tone.Amber);
+        else if (capacity.Occupied > 0)
+        {
+            var people = Glyph("\uE716", 12);
+            people.Style = Design("ChirpToolIcon");
+            var amount = Line(Text(status, 12, "ChirpAccent"), people);
+            amount.ColumnSpacing = 4;
+            label = new Border { Style = Design("ChirpPill"), Child = amount };
+        }
+        if (label != null) label.Padding = new Thickness(7, 3, 7, 3);
         var card = Line(text, picture, label);
-        card.Padding = new Thickness(12, 8.5, 12, 8.5);
+        card.ColumnSpacing = 9;
+        card.Padding = new Thickness(10, 9, 10, 9);
         Identify(row.Host, "Room_" + result.Id);
         row.Host.Content = card;
         var access = room.Bool("password") ? T("需要密码", "Password required") : T("无需密码", "No password");
@@ -490,20 +454,10 @@ public sealed partial class MainPage
         if (!Online || id.Length == 0) return;
         if (selectedRoom != id) CancelRoomCheck();
         selectedRoom = id;
-        showingDetail = true;
         if (section != "rooms") Navigate("rooms");
+        if (roomList != null && roomRows.Get(id) is { } selected && !ReferenceEquals(roomList.SelectedItem, selected))
+            roomList.SelectedItem = selected;
         ShowRoomDetail();
-        roomColumns?.Fit(true);
-        if (roomColumns?.Wide == true) return;
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (section != "rooms" || roomDetail is not { IsLoaded: true } ||
-                selectedRoom != id || roomColumns?.RightVisible != true) return;
-            // On short windows focusing Join would scroll the cover out of view.
-            var target = roomColumns.Host.ActualHeight < 470 ? roomColumns.Back :
-                Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(roomDetail) as UIElement;
-            target?.Focus(FocusState.Programmatic);
-        });
     }
 
     private bool MayJoin(JsonNode room) =>
@@ -514,8 +468,8 @@ public sealed partial class MainPage
 
     private MenuFlyout RoomMenu(FrameworkElement item, string id)
     {
-        var menu = new MenuFlyout();
-        var enter = Identify(new MenuFlyoutItem(), "EnterRoom_" + id);
+        var menu = new MenuFlyout { MenuFlyoutPresenterStyle = Design("ChirpActionMenu") };
+        var enter = Identify(new MenuFlyoutItem { MinHeight = 40 }, "EnterRoom_" + id);
         menu.Items.Add(enter);
         bool current = false;
         bool Available() => Online && roomRows.Get(id) == item &&
@@ -525,7 +479,7 @@ public sealed partial class MainPage
         {
             current = call.Str("room") == id;
             enter.Text = current ? T("返回通话", "Return to call") : JoinRoomLabel;
-            enter.Icon = Glyph(current ? "\uE717" : "\uE72A");
+            enter.Icon = Glyph("\uE717");
             enter.IsEnabled = Available();
         };
         enter.Click += async (_, _) =>
@@ -543,6 +497,7 @@ public sealed partial class MainPage
     private void ShowRoomDetail()
     {
         if (roomDetail == null) return;
+        PlaceEntryNotice();
         var room = lobby.Rows("rooms").FirstOrDefault(x => x.Str("room") == selectedRoom);
         if (room is null)
         {
@@ -553,7 +508,9 @@ public sealed partial class MainPage
         var id = room.Str("room");
         var current = call.Str("room") == id;
         var maintenance = (lobby?["maintenance"]).Bool("active");
-        var stamp = $"{room.ToJsonString()}|{Entry}|{call.Bool("formal")}|{maintenance}|{exchange != null}|{joining != null}";
+        var timing = maintenance ? MaintenanceTiming() : "";
+        var attempt = joining is { Reporting: true } active && active.Target == id ? active : null;
+        var stamp = $"{room.ToJsonString()}|{Entry}|{call.Bool("formal")}|{routeSuspended}|{maintenance}|{timing}|{exchange != null}|{joining != null}|{attempt?.Id}|{attempt?.Reserving}|{attempt?.WantsMic}|{attempt?.Cancelled}";
         if (roomDetailStamp == stamp) return;
         bool same = roomDetailId == id;
         var focused = same ? FocusedItem(roomDetail) : "";
@@ -564,7 +521,7 @@ public sealed partial class MainPage
         var members = room.Rows("members").ToArray();
         var protectedRoom = room.Bool("password");
         var cover = LobbyCover(room, capacity);
-        var button = ActionButton(current ? T("返回通话", "Return to call") :
+        var button = attempt != null ? CancelEntryButton(attempt) : ActionButton(current ? T("返回通话", "Return to call") :
             protectedRoom ? T("输入房间密码", "Enter password") :
             call != null ? T("切换到此房间", "Switch to this room") : JoinRoomLabel,
             async () =>
@@ -573,8 +530,13 @@ public sealed partial class MainPage
                 await OpenRoom(id);
             }, true, protectedRoom && !current ? "\uE72E" : call != null && !current ? "\uE8AB" : "\uE717");
         var canJoin = MayJoin(room);
-        Identify(button, "JoinRoom");
-        button.IsEnabled = current || canJoin;
+        if (attempt == null)
+        {
+            Identify(button, "JoinRoom");
+            button.IsEnabled = current || canJoin;
+        }
+        if (focused == "JoinRoom" && attempt != null) focused = "CancelEntry";
+        else if (focused == "CancelEntry" && attempt == null) focused = "JoinRoom";
         button.MinHeight = 42;
         button.MinWidth = 148;
         button.HorizontalAlignment = HorizontalAlignment.Right;
@@ -584,18 +546,23 @@ public sealed partial class MainPage
         var capacityTitle = Line(Secondary(T("房间容量", "Room capacity"), 14), trailing: amount);
         var meter = SeatMeter(capacity);
         meter.Margin = new Thickness(0, 0, 0, 7);
-        string hint = current ? (call.Bool("formal") ? T("你正在此房间通话。", "You're in this call.") : T("你正在此房间候场。", "You're waiting to join this room.")) :
+        string hint = attempt != null ? EntryStatus(attempt) : current ? (call.Bool("formal") ? T("你正在此房间通话。", "You're in this call.") : T("你正在此房间候场。", "You're waiting to join this room.")) :
+            canJoin && routeSuspended ? T("声音已暂停，加入后麦克风将保持静音。", "Audio is paused. Your mic will stay muted when you join.") :
+            canJoin && call != null ? T("切换前会请你确认。接通新房间后默认开麦。", "You’ll confirm before switching. Your mic turns on when connected.") :
             canJoin ? T("语音接通后默认开麦，候场期间不会采集声音。", "Your mic turns on when audio connects. It stays off while you wait.") :
-            maintenance ? T("维护期间暂停加入。", "Room entry is paused for maintenance.") :
+            maintenance ? T($"暂停加入房间和发送新附件。{timing}。", $"Room entry and new uploads are paused. {timing}.") :
             exchange != null ? T("请先结束正在进行的核验。", "Finish the current verification first.") :
-            !capacity.CanRequest ? T("暂时没有空位。", "The room is full.") : joining != null ? T("正在检查入房条件。", "Checking room access.") :
+            !capacity.CanRequest ? T("房间已满，有空位后再加入。", "This room is full. Join when a place opens up.") : joining != null ? EntryStatus(joining) :
             T("请先取消原房间的候场申请。", "Cancel the current room request first.");
         var icon = Glyph(current ? "\uE717" : canJoin ? "\uE720" : "\uE946", 16);
-        icon.Style = Design("ChirpQuietIcon");
-        var note = Line(Secondary(hint, 14), icon);
+        var caution = attempt == null && !current && (maintenance || !capacity.CanRequest);
+        icon.Style = Design(caution ? "ChirpAmberIcon" : "ChirpQuietIcon");
+        var note = Line(Text(hint, 14, caution ? "ChirpAmberText" : attempt == null ? "ChirpSecondary" : "ChirpHeading"),
+            attempt == null ? icon : new ProgressRing { Width = 18, Height = 18, IsActive = true });
+        if (attempt != null) AutomationProperties.SetLiveSetting(note, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         note.ColumnSpacing = 8;
         note.VerticalAlignment = VerticalAlignment.Center;
-        var actions = Stack(capacityTitle, meter, WithActions(note, button, english ? 430 : 408));
+        var actions = Stack(capacityTitle, meter, Line(note, trailing: button));
         actions.Spacing = 8;
         var card = Stack(cover, actions);
         card.Spacing = 0;
@@ -606,16 +573,13 @@ public sealed partial class MainPage
         var detail = Stack(panel, directory);
         detail.MaxWidth = 880;
         var host = Scroll(new Grid { Children = { detail } });
-        host.SizeChanged += (_, args) =>
+        detail.Margin = new Thickness(28, 18, 28, 24);
+        detail.Spacing = 26;
+        actions.Padding = new Thickness(24, 17, 24, 19);
+        detail.SizeChanged += (_, args) =>
         {
-            var compact = args.NewSize.Height < 580;
-            var narrow = args.NewSize.Width < 580;
-            var inset = narrow ? 16 : args.NewSize.Width < 750 ? 24 : 32;
-            detail.Margin = new Thickness(inset, compact || narrow ? 12 : 18, inset, 24);
-            detail.Spacing = compact ? 18 : 26;
             var ratio = members.Length > 6 ? .25 : .295;
-            cover.MinHeight = compact ? 138 : Math.Clamp((args.NewSize.Width - 2 * inset) * ratio, 172, 242);
-            actions.Padding = narrow || compact ? new Thickness(16, 12, 16, 14) : new Thickness(24, 17, 24, 19);
+            cover.MinHeight = Math.Clamp(args.NewSize.Width * ratio, 172, 242);
         };
         if (offset > 0 || focused.Length != 0)
         {
@@ -625,7 +589,7 @@ public sealed partial class MainPage
                 host.Loaded -= Restore;
                 if (!ReferenceEquals(roomDetail?.Content, host) || roomDetailStamp != stamp) return;
                 if (offset > 0) host.ChangeView(null, offset, null, true);
-                if (section == "rooms" && roomColumns?.RightVisible == true) RestoreItem(host, focused);
+                if (section == "rooms") RestoreItem(host, focused);
             }
         }
         roomDetail.Content = host;
@@ -689,18 +653,15 @@ public sealed partial class MainPage
         {
             var width = args.NewSize.Width;
             if (width <= 0 || width == args.PreviousSize.Width) return;
-            var pad = width < 510 ? 18 : 26;
-            var small = width < 410;
-            var vertical = small ? 12 : 20;
+            const double pad = 26;
             var column = Math.Max(1, width * .61 - pad);
-            hero.Spacing = small ? 6 : 10;
-            name.FontSize = small ? 26 : 31;
+            name.FontSize = 31;
             name.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
             if (name.DesiredSize.Width > column) name.FontSize = 25;
             hero.Measure(new Windows.Foundation.Size(column, double.PositiveInfinity));
-            var wrap = width < 368 || hero.DesiredSize.Height > 256;
-            shade.Style = Design(wrap ? "ChirpNarrowCover" : "ChirpCover");
-            shade.Padding = new Thickness(pad, vertical, wrap ? pad : width * .39, vertical);
+            var wrap = hero.DesiredSize.Height > 256;
+            shade.Style = Design(wrap ? "ChirpTextCover" : "ChirpCover");
+            shade.Padding = new Thickness(pad, 20, wrap ? pad : width * .39, 20);
         };
         return cover;
     }
@@ -709,58 +670,67 @@ public sealed partial class MainPage
     {
         if (members.Length == 0)
         {
-            var art = new Viewbox { Child = Illustration(Gull.Friends, 128) };
-            var title = Heading(T("暂无已加入的成员", "Nobody in the room yet"), 16);
-            var hint = Secondary(T("你可以先加入，等朋友进来。", "Join now and wait for friends."), 14);
+            var art = Illustration(Gull.Friends, 108);
+            var title = Heading(T("还没有人加入", "Nobody in the room yet"), 16);
+            var hint = Secondary(call == null ?
+                T("你可以先加入，等朋友进来。", "Join now and wait for friends.") :
+                T("切换到这里后，可以等朋友加入。", "Switch to this room to wait for friends."), 14);
             title.TextAlignment = hint.TextAlignment = TextAlignment.Center;
             hint.Visibility = Visible(canBeFirst);
             var empty = Stack(art, title, hint);
             empty.Spacing = 8;
-            FitToViewport(empty, height => art.Width = art.Height = height < 650 ? 90 : 128);
             return empty;
         }
 
         var grid = new Grid { RowSpacing = 12, ColumnSpacing = 12 };
         var dense = members.Length > 6;
-        foreach (var p in members)
+        var columns = dense ? 4 : members.Length == 4 ? 2 : 3;
+        for (int i = 0; i < columns; i++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+        for (int index = 0; index < members.Length; index++)
         {
+            var p = members[index];
             var isMe = CurrentUser == p.Str("account");
-            var name = Text(MemberName(p), 15, "ChirpHeading");
-            name.IsTextSelectionEnabled = true;
-            var face = Portrait(p, dense ? 36 : 42);
-            var row = Line(name, face,
-                isMe ? Pill(T("我", "You"), Tone.Mint) : Identify(Tool("\uE946", T($"查看{MemberName(p)}的账号", $"View account for {MemberName(p)}"),
-                    () => Read(MemberName(p), CodeField(T("账号编号", "Account ID"), p.Str("account")))), "RoomMember_" + p.Str("entry")));
+            var name = NameHeading(MemberName(p), 15);
+            var look = Glyph("\uE946", 15);
+            look.Style = Design("ChirpQuietIcon");
+            var row = Line(name, Portrait(p, dense ? 36 : 42), isMe ? Pill(T("我", "You"), Tone.Mint) : look);
             row.ColumnSpacing = dense ? 7 : 10;
-            grid.Children.Add(new Border
+            var pad = dense ? new Thickness(12) : new Thickness(15);
+            FrameworkElement card;
+            if (isMe) card = new Border { Style = Design("ChirpCard"), Child = row, CornerRadius = new CornerRadius(14), Padding = pad };
+            else
             {
-                Style = Design("ChirpCard"), Child = row, CornerRadius = new CornerRadius(14),
-                Padding = dense ? new Thickness(12, 12, 5, 12) : new Thickness(15, 15, 9, 15)
-            });
-        }
-        grid.SizeChanged += (_, args) =>
-        {
-            var columns = dense ? Math.Clamp((int)((args.NewSize.Width + 12) / 195), 1, 4) :
-                Math.Clamp((int)((args.NewSize.Width + 12) / 226), 1, members.Length == 4 ? 2 : 3);
-            if (columns == grid.ColumnDefinitions.Count) return;
-            grid.ColumnDefinitions.Clear();
-            grid.RowDefinitions.Clear();
-            for (int i = 0; i < columns; i++) grid.ColumnDefinitions.Add(new ColumnDefinition());
-            for (int i = 0; i < grid.Children.Count; i++)
-            {
-                if (i % columns == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                Grid.SetRow((FrameworkElement)grid.Children[i], i / columns);
-                Grid.SetColumn((FrameworkElement)grid.Children[i], i % columns);
+                var member = Identify(new Button
+                {
+                    Style = Design("ChirpSurfaceButton"), Content = row,
+                    HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(14), Padding = pad
+                }, "RoomMember_" + p.Str("entry"));
+                Label(member, T($"查看{MemberName(p)}的账号", $"View account for {MemberName(p)}"));
+                member.Click += async (_, _) => await Run(() => RoomMemberDetails(p));
+                card = member;
             }
-        };
+            if (index % columns == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(card, index / columns);
+            Grid.SetColumn(card, index % columns);
+            grid.Children.Add(card);
+        }
         var shield = Glyph("\uEA18", 15);
         shield.Style = Design("ChirpQuietIcon");
         shield.VerticalAlignment = VerticalAlignment.Top;
         shield.Margin = new Thickness(0, 2, 0, 0);
-        var note = Line(Secondary(T("昵称和头像由服务器提供。请核对安全码确认身份。", "Names and photos are from the server. Check security codes to confirm identity.")), shield);
+        var note = Line(Secondary(T("昵称和头像由服务器提供。加入后，点成员卡片核对安全码。", "The server provides names and photos. Select a member after joining to compare security codes.")), shield);
         note.ColumnSpacing = 7;
         note.Margin = new Thickness(2, 4, 0, 0);
         return Stack(grid, note);
+    }
+
+    private Task RoomMemberDetails(JsonNode person)
+    {
+        var info = Stack(Line(NameHeading(MemberName(person), 20), Portrait(person, 56)),
+            CodeField(T("账号编号", "Account ID"), person.Str("account")),
+            Secondary(T("账号编号可区分同名成员。入房后，点成员卡片核对安全码。", "The ID helps distinguish people with the same name. After joining, select the member to compare security codes.")));
+        return Read(T("房间成员", "Room member"), info);
     }
 
     private static Border CoverLabel(string label) =>
@@ -773,7 +743,8 @@ public sealed partial class MainPage
         for (int index = 0; index < Math.Min(10, capacity.Total); index++)
         {
             meter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var segment = new Border { Style = Design(index < capacity.Joined ? "ChirpSeatMember" :
+            var segment = new Border { Style = Design(!capacity.CanRequest && capacity.Waiting == 0 ? "ChirpSeatWaiting" :
+                index < capacity.Joined ? "ChirpSeatMember" :
                 index < capacity.Occupied ? "ChirpSeatWaiting" : "ChirpSeatFree") };
             Grid.SetColumn(segment, index);
             meter.Children.Add(segment);
@@ -788,13 +759,45 @@ public sealed partial class MainPage
         return Task.CompletedTask;
     }
 
+    private string EntryStatus(EntryAttempt attempt) => attempt.Cancelled ? T("正在取消加入…", "Cancelling entry…") :
+        !attempt.Reserving ? T($"正在检查能否加入「{RoomName(attempt.Target)}」", $"Checking access to {RoomName(attempt.Target)}") :
+        attempt.WantsMic ? T("正在加入，语音接通后将开麦。", "Joining. Your mic will turn on when audio connects.") :
+        T("正在加入，麦克风将保持静音。", "Joining. Your mic will stay muted.");
+
+    private Button CancelEntryButton(EntryAttempt attempt)
+    {
+        var button = Identify(ActionButton(T("取消加入", "Cancel joining"),
+            () => joining == attempt ? CancelEntry() : Task.CompletedTask), "CancelEntry");
+        button.IsEnabled = !attempt.Cancelled;
+        return button;
+    }
+
+    // Keep cancellation in the same place as Join. Only use the global
+    // banner while the user is looking at a different room or page.
+    private void PlaceEntryNotice()
+    {
+        if (joining is not { Reporting: true } attempt) return;
+        var inline = section == "rooms" && selectedRoom == attempt.Target && roomList?.Items.Count > 0;
+        if (inline)
+        {
+            EntryNotice.IsOpen = false;
+            EntryNotice.ActionButton = null;
+            return;
+        }
+        var target = RoomName(attempt.Target);
+        EntryNotice.Message = !attempt.Reserving || attempt.Cancelled ? EntryStatus(attempt) :
+            attempt.WantsMic ? T($"正在加入「{target}」，接通后将开麦。", $"Joining {target}. Mic on when connected.") :
+            T($"正在加入「{target}」，接通后保持静音。", $"Joining {target}. Mic will stay muted.");
+        EntryNotice.ActionButton ??= CancelEntryButton(attempt);
+        EntryNotice.ActionButton.IsEnabled = !attempt.Cancelled;
+        EntryNotice.IsOpen = true;
+    }
+
     private void RefreshEntryNotice()
     {
-        if (joining is not { } attempt) return;
-        EntryNotice.Message = attempt.Cancelled ? T("正在取消…", "Cancelling…") :
-            !attempt.Reserving ? T($"正在检查「{RoomName(attempt.Target)}」", $"Checking {RoomName(attempt.Target)}") :
-            attempt.WantsMic ? T("正在加入，语音就绪后将开麦。", "Joining. Your mic will turn on when audio is ready.") :
-            T("正在加入，麦克风将保持静音。", "Joining. Your mic will stay muted.");
+        if (joining is not { Reporting: true }) return;
+        if (section == "rooms") ShowRoomDetail();
+        else PlaceEntryNotice();
     }
 
     private void RevokeEntryMic()
@@ -812,14 +815,22 @@ public sealed partial class MainPage
         var target = room.Str("room");
         var previous = Entry;
         var attempt = joining = new EntryAttempt(owner, target, previous, !routeSuspended);
-        var input = Identify(new PasswordBox { Header = T("房间密码", "Room password"), MaxLength = 256 }, "RoomPassword");
+        var input = Identify(new PasswordBox
+        {
+            Header = T("房间密码", "Room password"), MaxLength = 256,
+            PlaceholderText = T("输入房间密码", "Enter the room password"), PasswordRevealMode = PasswordRevealMode.Peek
+        }, "RoomPassword");
         string plan = "";
         try
         {
             if (room.Bool("password"))
             {
-                var box = Dialogs.Box(XamlRoot, room.Str("name"), input,
-                    T("取消", "Cancel"), T("检查密码", "Check password"));
+                var action = previous == "" ? T("验证并加入", "Verify and join") : T("检查密码", "Check password");
+                var hint = previous != "" ? T("密码正确后，还需要你确认是否换房。", "You’ll confirm the switch after the password is checked.") :
+                    attempt.WantsMic ? T("验证后申请加入。候场不收音，语音接通时自动开麦。", "A valid password requests entry. Your mic stays off while waiting and turns on when the call connects.") :
+                        T("密码正确后会申请加入，麦克风将保持静音。", "A valid password requests entry. Your mic will stay muted.");
+                var box = Dialogs.Box(XamlRoot, room.Str("name"), Stack(input, Secondary(hint)),
+                    T("取消", "Cancel"), action);
                 ShoreTitle(box, NameHeading(room.Str("name"), 20), room.Str("name"), SceneFor(target));
                 box.IsPrimaryButtonEnabled = false;
                 input.PasswordChanged += (_, _) => box.IsPrimaryButtonEnabled = input.Password.Length > 0;
@@ -828,11 +839,9 @@ public sealed partial class MainPage
             }
             RequireSession(owner);
             if (!Checking()) return;
-            RefreshEntryNotice();
-            EntryNotice.IsOpen = true;
-            EntryNotice.ActionButton = Identify(ActionButton(T("取消加入", "Cancel joining"),
-                () => joining == attempt ? CancelEntry() : Task.CompletedTask), "CancelEntry");
+            attempt.Reporting = true;
             RefreshLobby();
+            RefreshEntryNotice();
             var result = await Rpc("preflight", new { room = target, name = room.Str("name"), password = input.Password, entry = previous, attempt = attempt.Id });
             input.Password = "";
             plan = result.Str("id");
@@ -841,14 +850,24 @@ public sealed partial class MainPage
                 result.Bool("switching") != (previous != "")) throw new IOException("ROOM_CHANGED");
             if (result.Bool("switching"))
             {
-                var panel = Stack(Heading($"{RoomName(call.Str("room"))}  →  {room.Str("name")}", 18), Text(LeaveWarning()),
-                    Secondary(T("确认后会再检查一次。检查通过再离开原房，之后申请新位置可能失败。", "Access will be checked again before leaving. A place in the new room cannot be guaranteed.")));
-                if (!await Ask(T("切换房间？", "Switch rooms?"), panel, T("切换房间", "Switch rooms"), true)) return;
+                attempt.Reporting = false;
+                EntryNotice.IsOpen = false;
+                ShowRoomDetail();
+                var panel = Stack(Heading($"{RoomName(call.Str("room"))}  →  {room.Str("name")}", 18),
+                    Text(T("确认后会再次检查空位，通过后才会离开原房间。", "We’ll check for space again. You’ll leave the current room only if the check succeeds.")),
+                    Advisory(T("离开后，原房间的聊天和草稿将清空", "You’ll lose the chat and draft in this room"),
+                        T("文件传输会停止，附件缓存将清空。请先另存所需文件。\n离开后若未能加入新房间，需要自行重新加入原房间。",
+                            "Transfers stop and cached files are cleared. Save files you need first.\nIf joining fails after you leave, you’ll need to rejoin the original room yourself.")),
+                    Line(Text(attempt.WantsMic ?
+                        T("新房间语音接通时将自动开麦。", "Your mic will turn on when audio connects in the new room.") :
+                        T("麦克风将保持静音。", "Your mic will stay muted."), 14, "ChirpHeading"),
+                        Glyph(attempt.WantsMic ? "\uE720" : "\uEC54", 17)));
+                if (!await Ask(T("切换房间？", "Switch rooms?"), panel, T("确认换房", "Switch rooms"), true)) return;
             }
             RequireSession(owner);
             if (!Checking()) return;
             if (AudioService.Now >= result.Num("deadline")) throw new IOException("CONFIRMATION_EXPIRED");
-            attempt.Reserving = true;
+            attempt.Reserving = attempt.Reporting = true;
             RefreshEntryNotice();
             var admitted = await Rpc("enter", new { id = plan, attempt = attempt.Id });
             plan = "";
@@ -919,17 +938,15 @@ public sealed partial class MainPage
             }
         }
     }
-    private string LeaveWarning() => T("离开会停止传输，清空本次聊天、草稿和附件缓存。请先另存所需文件。", "Leaving clears this chat, draft and attachment cache, and stops transfers. Save any files you want to keep first.");
+    private string LeaveWarning() => T("离开会停止传输，清空本次聊天、草稿和附件缓存。\n请先另存所需文件。", "Leaving clears this chat, draft and attachment cache, and stops transfers. Save any files you want to keep first.");
     private async Task<bool> ConfirmLeave()
     {
-        var question = Heading(T("您确认要离开房间吗？", "Do you want to leave this room?"), 18);
-        question.TextAlignment = TextAlignment.Center;
-        var box = Dialogs.Box(XamlRoot, "", question, T("取消", "Cancel"), T("离开房间", "Leave room"),
-            defaultPrimary: false, minWidth: 296, danger: true);
-        box.Resources["ContentDialogMinHeight"] = 0d;
-        box.Resources["ContentDialogTitleMargin"] = new Thickness(0);
-        box.Resources["ContentDialogPadding"] = new Thickness(20, 18, 20, 18);
-        AutomationProperties.SetName(box, question.Text);
+        var title = T("离开房间？", "Leave room?");
+        var body = Stack(Text(T("离开后会停止文件传输，清空本次聊天、草稿和附件缓存。", "Leaving stops transfers and clears this chat, your draft and cached attachments.")),
+            Secondary(T("需要保留的文件，请先另存到电脑。", "Save any files you want to keep on this PC first.")));
+        var box = Dialogs.Box(XamlRoot, title, body, T("留在房间", "Stay"), T("离开房间", "Leave room"), false, danger: true);
+        var name = RoomName(call.Str("room"));
+        ShoreTitle(box, Caption(title, name, 20), title, SceneFor(call.Str("room")));
         return await Dialogs.Show(box) == ContentDialogResult.Primary;
     }
     private async Task Leave()

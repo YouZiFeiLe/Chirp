@@ -21,7 +21,12 @@ public sealed partial class MainPage : Page
     internal string TrayOpenLabel => T("打开 Chirp", "Open Chirp");
     internal string TrayExitLabel => T("退出 Chirp", "Exit Chirp");
     internal string TrayRoomEntry => Online && !prompting ? Entry : "";
-    internal string TrayRoomLabel => T("返回房间", "Return to room");
+    internal bool TrayWaiting => !call.Bool("formal");
+    private string CallMicStatus => MicLive ? (audio.Listen ? T("麦克风开启", "Mic on") :
+        T("开麦中，未收听", "Mic on, not listening")) :
+        CanMute ? MicPendingText.TrimStart(' ', '·') : T("已静音", "Mic muted");
+    internal string TrayRoomLabel => TrayWaiting ? T("查看入房进度", "Check join progress") :
+        T("返回通话", "Return to call") + " · " + CallMicStatus;
     internal void ReturnFromTray(string entry)
     {
         if (entry != "" && entry == TrayRoomEntry && Dialogs.NoticeFor(XamlRoot) == null)
@@ -33,7 +38,7 @@ public sealed partial class MainPage : Page
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private JsonNode? state, me, lobby, directory, call;
     private string section = "", pendingCallback = "";
-    private bool english, loaded, changingPage, locking, lockedByOS, stopped, statusBusy;
+    private bool english, loaded, locking, lockedByOS, stopped, statusBusy;
     private volatile bool closed;
     private int sessionNumber, workingCount;
     private readonly SessionOrder order = new();
@@ -43,12 +48,27 @@ public sealed partial class MainPage : Page
     private string Entry => call.Str("entry");
     private string Group => call.Str("group");
     private string CurrentUser => me.Str("account");
-    private Grid returnCallHost;
+    private readonly TextBlock ReturnLabel = new() { FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+    private readonly TextBlock ReturnNote = new()
+    {
+        FontSize = 12, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis
+    };
+    private readonly Button ReturnCall;
 
     public MainPage()
     {
         InitializeComponent();
-        returnCallHost = PaneCallHost;
+        var shortcut = Stack(ReturnLabel, ReturnNote);
+        shortcut.Spacing = 2;
+        ReturnCall = Identify(new Button
+        {
+            Content = Line(shortcut, Glyph("\uE717", 18)), Visibility = Visibility.Collapsed,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            MinHeight = 42, HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(6, 4, 6, 8), Padding = new Thickness(12, 8, 12, 8),
+            Style = Design("AccentButtonStyle")
+        }, "ReturnCall");
+        ReturnCall.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ms-appx:///AttentionButton.xaml") });
         Loaded += async (_, _) =>
         {
             if (loaded || closed) return;
@@ -58,17 +78,8 @@ public sealed partial class MainPage : Page
             await Run(Start);
         };
         SizeChanged += (_, _) => FitWindow();
-        Nav.RegisterPropertyChangedCallback(NavigationView.IsPaneOpenProperty, (_, _) => FitNavigation());
-        Nav.DisplayModeChanged += (_, _) => FitNavigation();
-        Nav.SelectionChanged += (_, args) =>
-        {
-            if (!changingPage && Online && args.SelectedItem is NavigationViewItem { Tag: string tag }) Navigate(tag);
-        };
         SetupNotices();
         WelcomeSettings.Click += async (_, _) => { DisarmLaunch(); await Run(WelcomeOptions); };
-        ScanSite.Click += async (_, _) => await ImportSiteQr(CameraCode);
-        OpenSiteImage.Click += async (_, _) => await ImportSiteQr(ImageCode);
-        WorkspaceIdentity.Click += (_, _) => Navigate("profile");
         ReturnCall.Click += (_, _) => Navigate("stage");
         clock.Tick += (_, _) => Tick();
         activityClock.Tick += (_, _) => ActivityTick();
@@ -76,100 +87,36 @@ public sealed partial class MainPage : Page
 
     private void FitWindow()
     {
-        if (loaded) FitWorkspace();
         FitNotices();
-        FitWelcome();
+        if (loaded) FitWorkspace();
     }
-
-    // On the desktop the room directory doubles as the workspace sidebar.
-    // Use the window width, not the remaining width after opening a pane.
-    private const double LobbySplitWidth = 760;
-    private bool LobbySidebar => Online && ActualWidth >= LobbySplitWidth;
-    private NavigationViewItem? SectionItem => section switch
-    {
-        "stage" => null, "admin" => AdminItem, "friends" => FriendsItem,
-        "profile" => ProfileItem, "settings" => SettingsItem, _ => RoomsItem
-    };
 
     private void FitWorkspace()
     {
-        var sidebar = LobbySidebar;
-        var pane = Online && !sidebar;
-        // The lobby can paint up to the top edge. Only the controls clear the drag strip.
-        PagePanel.Padding = new Thickness(0, sidebar ? 0 : Owner.CaptionHeight, 0, 0);
-        if (Nav.IsPaneVisible != pane)
-        {
-            // Clear the selection while its container is still realized. Updating
-            // it on a hidden WinUI pane can leave two items visually selected.
-            if (!pane) Nav.SelectedItem = null;
-            Nav.IsPaneVisible = pane;
-            Nav.PaneDisplayMode = pane ? NavigationViewPaneDisplayMode.Auto : NavigationViewPaneDisplayMode.LeftMinimal;
-            Nav.IsPaneOpen = pane && Nav.DisplayMode == NavigationViewDisplayMode.Expanded;
-            Owner.SetCaptionLeftInset(pane ? Nav.CompactPaneLength : 0);
-            if (pane) Nav.SelectedItem = SectionItem;
-        }
-        FitNavigation();
+        // Only the right pane clears the draggable title strip in the workspace.
+        PagePanel.Padding = new Thickness(0, Online ? 0 : Owner.CaptionHeight, 0, 0);
+        if (Online) FitRoomPanes();
     }
 
-    private void FitNavigation()
+    private void UpdateReturnShortcut()
     {
-        WorkspaceIdentity.Visibility = Visible(Online && Nav.IsPaneOpen);
-        // Keep the pane footer in the layout so NavigationView can remeasure
-        // its menu when the return button disappears.
-        var show = Online && call != null && section != "stage";
-        ReturnCall.Visibility = Visible(show);
-
-        // Compact mode still has an icon rail. Only minimal mode hides it entirely.
-        var sidebar = show && LobbySidebar ? lobbyNavigation?.CallHost : null;
-        var inline = show && sidebar == null && !Nav.IsPaneOpen && Nav.DisplayMode == NavigationViewDisplayMode.Minimal;
-        var host = sidebar ?? (inline ? InlineCallHost : PaneCallHost);
-        if (host != returnCallHost)
-        {
-            // Parent can be null while the pane is unloaded. Its Children
-            // collection still owns the button until we explicitly remove it.
-            returnCallHost.Children.Remove(ReturnCall);
-            host.Children.Add(ReturnCall);
-            returnCallHost = host;
-        }
-        if (!show) return;
-        var compact = sidebar == null && !Nav.IsPaneOpen && !inline;
-        // Clear the navigation toggle and its focus ring when the pane is hidden.
-        ReturnCall.Margin = inline ? new Thickness(12, 48 - Owner.CaptionHeight, 12, 8) : new Thickness(8, 0, 8, 6);
-        ReturnCall.Padding = compact ? new Thickness(10, 0, 10, 0) : new Thickness(12, 8, 12, 8);
-        ReturnLabel.Visibility = Visible(!compact);
+        var visible = Online && call != null && section != "stage";
+        ReturnCall.Visibility = Visible(visible);
+        var state = !call.Bool("formal") ? T("候场中", "Waiting") : CallMicStatus;
+        var hint = visible ? $"{state}  ·  {RoomName(call.Str("room"))}" : "";
+        if (ReturnNote.Text == hint) return;
+        ReturnNote.Text = hint;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(ReturnCall, hint);
     }
 
-    private void FitWelcome()
-    {
-        var wide = !Online && ActualWidth >= 900 && ActualHeight >= 570;
-        ArtColumn.Width = wide ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-        Art.Visibility = Visible(wide);
-        if (Online) return;
-        // Keep the ten-character slogan on one line at the narrow end of the split layout.
-        BrandLine.FontSize = ActualWidth < 1024 ? 30 : 36;
-        var banner = !wide && ActualHeight >= 565;
-        if (banner && SmallArt.Content == null)
-        {
-            var logo = Text("Chirp", 27, "ChirpOnCover");
-            logo.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
-            SmallArt.Content = Cover(Coast.Tide, logo, 104);
-        }
-        SmallArt.Visibility = Visible(banner);
-        SmallBrand.Visibility = Visible(!wide && !banner && ActualHeight >= 430);
-        WelcomeBody.Spacing = wide ? 26 : 18;
-        // Center the form against the full illustration, including the drag region.
-        var offset = PagePanel.Padding.Top / 2;
-        WelcomeBody.Padding = ActualHeight < 540 ? new Thickness(24, 12, 24, 16) : new Thickness(24, 24 - offset, 24, 28 + offset);
-    }
-
-    // Limit the crop of the square illustration so both wingtips stay clear of the fade.
+    // Limit the crop of the illustration to keep both wingtips in view.
     private void SizeTide(object sender, SizeChangedEventArgs args)
     {
         var size = args.NewSize;
         var first = double.IsNaN(Tide.Width) && size.Width > 0 && size.Height > 0;
         if (first) SettleArtwork((Canvas)sender, size.Width, size.Height);
         Tide.Width = size.Width;
-        Tide.Height = Math.Min(size.Height, size.Width * 1.3);
+        Tide.Height = Math.Min(size.Height, size.Width * 1.42);
         Canvas.SetTop(Tide, (size.Height - Tide.Height) / 2);
         // The canvas zooms on first display. Keep the clip fixed at the column boundary.
         Art.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
@@ -194,24 +141,14 @@ public sealed partial class MainPage : Page
         Owner.SetPreviewCaption(T("已隐藏窗口内容", "Preview hidden"));
         if (XamlRoot?.Content is FrameworkElement root) root.Language = Language;
         ApplyTheme();
-        ClockLabel.Text = T("校时未完成", "Clock check pending");
-        Label(ClockSummary, T("查看校时详情", "Check clock status"));
-        BrandLine.Text = T("为你的声音加一把锁。", "A lock for your voice.");
-        BrandPrivacy.Text = T("语音和消息端到端加密", "End-to-end encrypted voice and messages");
-        BrandPostQuantum.Text = T("基于后量子加密设计", "Designed with post-quantum encryption");
-        Label(SiteQrMenu, T("使用二维码", "Use a QR code"));
-        ScanSite.Text = T("扫码", "Scan");
-        OpenSiteImage.Text = T("从图片导入", "Open image");
+        BrandLine.Text = T("为你的声音加一把锁。", "Talk freely with friends.");
+        BrandPrivacy.Text = T("数据受后量子端到端加密保护", "End-to-end encryption for calls and messages");
         var settings = T("设置", "Settings");
         WelcomeSettings.Content = Line(new TextBlock { Text = settings, VerticalAlignment = VerticalAlignment.Center }, Glyph("\uE713", 15));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(WelcomeSettings, settings);
-        RoomsItem.Content = T("房间", "Rooms");
-        ReturnLabel.Text = TrayRoomLabel;
+        ReturnLabel.Text = T("返回房间", "Return to room");
         Label(ReturnCall, ReturnLabel.Text);
-        FriendsItem.Content = T("好友", "Friends");
-        AdminItem.Content = T("空间管理", "Administration");
-        ProfileItem.Content = T("我的账号", "My account");
-        SettingsItem.Content = SystemSettingsTitle;
+        TranslateRelease(UpdateNotice);
         if (state is null) return;
         ResetLocalizedViews();
         UpdateShell();
@@ -228,6 +165,7 @@ public sealed partial class MainPage : Page
             App.Protocol = new ProtocolClient(Storage, OnNotification, action => DispatcherQueue.TryEnqueue(() => action()), audio.BeforeDispatch);
             ConfigureAudio();
             clock.Start();
+            _ = CheckForUpdates();
             AcceptState(await Rpc("state"));
         }
         catch (Exception e) when (e is not OperationCanceledException) { EngineStopped(e.Message); }
@@ -339,7 +277,9 @@ public sealed partial class MainPage : Page
         if (!Online)
         {
             RenderAccess();
-            if (!state.Bool("reconnecting") && !state.Bool("expired") && state.Str("reason").Length != 0)
+            if (state?["lastLogin"] != null && state.Str("reason") == "DENIED")
+                SuggestContinue();
+            else if (!state.Bool("reconnecting") && !state.Bool("expired") && state.Str("reason").Length != 0)
                 Notice(Error(state.Str("reason")), InfoBarSeverity.Warning);
             ShowDeletionResult();
         }
@@ -363,43 +303,36 @@ public sealed partial class MainPage : Page
     private void UpdateShell()
     {
         RefreshClock();
-        Welcome.Visibility = WelcomeScroller.Visibility = Visible(!Online);
+        Art.Visibility = WelcomeScroller.Visibility = Visible(!Online);
+        if (Online) WelcomeSettings.Visibility = Visibility.Collapsed;
+        PlaceNotices();
+        ArtColumn.Width = Online ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         Surface.Visibility = Visible(Online);
         FitWorkspace();
-        FitWelcome();
+        UpdateReturnShortcut();
         UpdateWorkspaceIdentity();
-        AdminItem.Visibility = Visible(Online && me.Bool("admin"));
         UpdateAccountBadges();
         if (!Online) { ServiceNotice.IsOpen = false; return; }
         if (call != null) UpdateDock();
         UpdateNotices();
     }
-    private void UpdateWorkspaceIdentity()
+    private string MaintenanceTiming()
     {
-        var profile = Online ? lobby?["profile"] ?? me : null;
-        string key = profile == null ? "" : $"{profile.Str("account")}/{profile.Str("avatar")}/{MemberName(profile)}";
-        if (WorkspacePortrait.Tag as string != key)
-        {
-            WorkspacePortrait.Tag = key;
-            WorkspacePortrait.Content = profile == null ? null : Portrait(profile, 42);
-        }
-        WorkspaceName.Text = profile == null ? "" : MemberName(profile);
-        string origin = Online ? (state?["site"]).Str("origin") : "";
-        WorkspaceSite.Text = origin.StartsWith("https://", StringComparison.Ordinal) ? origin[8..] : origin;
-        Label(WorkspaceIdentity, profile == null ? "" : $"{ProfileItem.Content} · {WorkspaceName.Text}\n{origin}");
-        UpdateLobbyIdentity();
+        var end = (lobby?["maintenance"]).Num("end");
+        return end > UnixNow ? T($"预计维护至 {LocalTime(end)}", $"Expected to end at {LocalTime(end)}") :
+            T("已过预计时间，正在等待管理员结束维护", "Past the estimated end time. Waiting for the administrator");
     }
     private void UpdateNotices()
     {
         var maintenance = lobby?["maintenance"];
         if (!maintenance.Bool("active")) dismissedMaintenance = null;
-        var show = Online && maintenance.Bool("active") && dismissedMaintenance != maintenance.Num("revision");
+        // The room preview places maintenance information beside its join button.
+        var hasInlineNotice = section == "rooms" && selectedRoom.Length != 0 && selectedRoom != call.Str("room");
+        var show = Online && !hasInlineNotice && maintenance.Bool("active") && dismissedMaintenance != maintenance.Num("revision");
         if (show)
         {
-            var end = maintenance.Num("end");
-            var timing = end > UnixNow ? T($"预计至 {LocalTime(end)}", $"Planned until {LocalTime(end)}") :
-                T("等待管理员结束", "Waiting for the administrator to end maintenance");
-            ServiceNotice.Message = T($"服务器正在维护，暂时无法加入房间或发送新附件。{timing}。", $"Maintenance pauses room entry and new uploads. {timing}.");
+            var timing = MaintenanceTiming();
+            ServiceNotice.Message = T($"服务器维护中，暂停加入房间和发送新附件。\n{timing}。", $"Room entry and new uploads are paused for maintenance.\n{timing}.");
         }
         ServiceNotice.IsOpen = show;
         UpdateInvitations();
@@ -409,15 +342,10 @@ public sealed partial class MainPage : Page
     private void UpdateAccountBadges()
     {
         int count = Online ? me.List("reviews").Count : 0;
-        if (count == 0) ProfileItem.InfoBadge = null;
-        else if (ProfileItem.InfoBadge is { } review) review.Value = count;
-        else ProfileItem.InfoBadge = new InfoBadge { Value = count };
         bool due = Online && DesktopText.CertificateDue(me.Bool("admin"), me.Num("expiry"), UnixNow);
-        if (due && AdminItem.InfoBadge == null) AdminItem.InfoBadge = new InfoBadge { Value = 1 };
-        else if (!due) AdminItem.InfoBadge = null;
         if (lobbyNavigation is { } nav)
         {
-            nav.Admin.Visibility = AdminItem.Visibility;
+            nav.Admin.Visibility = Visible(Online && me.Bool("admin"));
             nav.AdminBadge.Visibility = Visible(due);
             nav.ProfileBadge.Visibility = Visible(count > 0);
             nav.ProfileBadge.Value = count;
@@ -430,8 +358,8 @@ public sealed partial class MainPage : Page
     }
     private void LobbyUpdated()
     {
-        UpdateNotices();
         RefreshLobby();
+        UpdateNotices();
         RefreshContacts();
         RefreshProfile();
         AdminLobbyUpdated();
@@ -445,18 +373,10 @@ public sealed partial class MainPage : Page
         if (!force && target == section) return;
         if (section == "rooms" && target != section) CancelRoomCheck();
         if (target != section) protocol?.Notify("logs", new { action = target });
-        changingPage = true;
-        try
-        {
-            section = target;
-            FitWorkspace();
-            if (Nav.IsPaneVisible) Nav.SelectedItem = SectionItem;
-            if (Nav.DisplayMode != NavigationViewDisplayMode.Expanded) Nav.IsPaneOpen = false;
-            Surface.Content = WorkspaceView();
-        }
-        finally { changingPage = false; }
-        if (call != null) UpdateInvitations();
-        FitNavigation();
+        section = target;
+        Surface.Content = WorkspaceView();
+        UpdateNotices();
+        UpdateReturnShortcut();
         FitNotices();
         UpdateActivityTimer();
         RefreshClock();
@@ -469,6 +389,7 @@ public sealed partial class MainPage : Page
         if (!Online) return;
         UpdateAccountBadges();
         if (call != null) TickCall();
+        if (section == "admin" && maintenanceDeadline > 0 && UnixNow >= maintenanceDeadline) RenderAdmin();
         if (validDirectoryUntil > 0 && AudioService.Now >= validDirectoryUntil) { validDirectoryUntil = 0; RefreshContacts(true); }
         if (AudioService.Now >= nextRefresh && !statusBusy)
         {
@@ -502,6 +423,7 @@ public sealed partial class MainPage : Page
     {
         sessionNumber++;
         DisarmLaunch();
+        ClearSavedProgress();
         EntryNotice.IsOpen = false;
         EntryNotice.ActionButton = null;
         InterruptUnlock();
@@ -517,7 +439,7 @@ public sealed partial class MainPage : Page
         choosingSite = false;
         state = me = lobby = directory = null;
         Surface.Content = Access.Content = null;
-        WelcomeFooter.Visibility = Visibility.Collapsed;
+        WelcomeSettings.Visibility = Visibility.Collapsed;
         EndCall();
         ResetLocalizedViews();
         ClearSessionViews();
@@ -538,6 +460,7 @@ public sealed partial class MainPage : Page
     {
         if (closed) return;
         closed = true;
+        stopUpdates.Cancel();
         clock.Stop();
         ResetSession();
     }
