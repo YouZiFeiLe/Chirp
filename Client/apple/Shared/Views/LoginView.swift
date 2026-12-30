@@ -947,7 +947,7 @@ struct LoginView: View {
         .onChange(of: app.invite) { if app.api == nil && !app.busy { app.failure = nil } }
         #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if app.busy && app.pairing == nil {
+            if app.busy && app.pairing == nil && !app.savingRegistrationBackup {
                 HStack {
                     ChirpProgressNotice(connecting: app.api == nil)
                     if app.resumingLaunch {

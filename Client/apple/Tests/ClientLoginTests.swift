@@ -351,56 +351,54 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
 }
 #endif
 
-@Test func backupConfirmsSharedFolderBeforeCreatingEitherFileEvenUnderAnAlias() async throws {
+@Test func registrationBackupChecksBothFilesInTheSelectedFolderAndHonorsReminder() async throws {
     let core = try v6Core()
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let folder = root.appending(path: "selected"), alias = root.appending(path: "alias")
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
-    for other in [folder, alias] {
-        await #expect(throws: RecoveryFile.LocationError.sameFolder) {
-            try await RecoveryFile.register(core, name: "Robin", keyFolder: folder, passwordFolder: other)
-        }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
-    }
-    let result = try await RecoveryFile.register(core, name: "Robin", keyFolder: folder, passwordFolder: folder,
-                                                 confirmedSameFolder: true)
-    let saved = try #require(result.saved)
-    #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == [saved.key, saved.password])
-}
-
-@Test func registrationBackupChecksBothFilesAndHonorsReminder() async throws {
-    let core = try v6Core()
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let keys = root.appending(path: "keys"), secrets = root.appending(path: "secrets")
-    try FileManager.default.createDirectory(at: keys, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createDirectory(at: secrets, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
     let now = Date()
     let name = "小林/海边"
-    let stem = RecoveryFile.filename(nickname: name, now: now).dropLast(".chirpkey".count)
-    let previous = secrets.appending(path: String(stem) + ".txt")
-    try Data("keep".utf8).write(to: previous)
-    let draft = try await RecoveryFile.register(core, name: name, keyFolder: keys, passwordFolder: secrets, now: now)
+    let draft = try await RecoveryFile.register(core, name: name, folder: folder, now: now)
     let saved = try #require(draft.saved)
-    #expect(draft.checked && draft.name == name && saved.key == "\(stem) (2).chirpkey")
-    #expect(saved.password == "\(stem) (2).txt")
-    #expect(try FileManager.default.contentsOfDirectory(atPath: keys.path) == [saved.key])
-    #expect(try Data(contentsOf: previous) == Data("keep".utf8))
-    let copy = try RecoveryFile.read(keys.appending(path: saved.key))
-    let password = try RecoveryFile.read(secrets.appending(path: saved.password))
+    #expect(draft.checked && !draft.staged && draft.name == name)
+    #expect(saved.folder == folder.lastPathComponent)
+    #expect(saved.key == RecoveryFile.filename(nickname: name, now: now))
+    #expect(saved.password == String(saved.key.dropLast(".chirpkey".count)) + ".txt")
+    #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == [saved.key, saved.password])
+    let copy = try RecoveryFile.read(folder.appending(path: saved.key))
+    let password = try RecoveryFile.read(folder.appending(path: saved.password))
+    #expect(copy == draft.backup)
     #expect(password.count == 20 && password.allSatisfy(RecoveryFile.alphabet.contains))
     #expect(try core.restore(file: copy, password: password).account == draft.device.bundle.account)
     #expect(draft.reminder(at: saved.confirmedAt) == 5)
     #expect(draft.reminder(at: saved.confirmedAt + .milliseconds(4999)) == 1)
     #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared(at: saved.confirmedAt + .seconds(4)) }
     #expect(try draft.prepared(at: saved.confirmedAt + .seconds(5)).awaitingReceipt)
-    await #expect(throws: ClientFailure(.backupSaveFailed)) {
-        try await RecoveryFile.register(core, name: "Robin", keyFolder: keys, passwordFolder: previous)
+}
+
+@Test func registrationBackupSkipsEitherFileCollisionWithoutLeavingPartialCopies() async throws {
+    let core = try v6Core()
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let folder = root.appending(path: "selected"), alias = root.appending(path: "alias")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+    let now = Date()
+    let stem = RecoveryFile.filename(nickname: "Robin", now: now).dropLast(".chirpkey".count)
+    let existing = ["\(stem).txt", "\(stem) (2).chirpkey"]
+    for file in existing {
+        try Data("keep".utf8).write(to: folder.appending(path: file))
     }
-    #expect(try FileManager.default.contentsOfDirectory(atPath: keys.path) == [saved.key])
-    #expect(try Data(contentsOf: previous) == Data("keep".utf8))
+    let draft = try await RecoveryFile.register(core, name: "Robin", folder: alias, now: now)
+    let saved = try #require(draft.saved)
+    #expect(saved.key == "\(stem) (3).chirpkey" && saved.password == "\(stem) (3).txt")
+    await #expect(throws: ClientFailure(.backupSaveFailed)) {
+        try await RecoveryFile.register(core, name: "Robin", folder: folder.appending(path: existing[0]))
+    }
+    #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == Set(existing + [saved.key, saved.password]))
+    for file in existing {
+        #expect(try Data(contentsOf: folder.appending(path: file)) == Data("keep".utf8))
+    }
 }
 
 @MainActor @Test func savedLoginIsBoundToTheLastPromotedDeviceAndSite() throws {

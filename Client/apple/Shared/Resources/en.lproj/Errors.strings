@@ -30,8 +30,8 @@
 "CLIENT_PICKUP_EXPIRED" = "This certificate is no longer available. Discard the pickup, then use the original device to check and revoke the unfinished pairing before starting again.";
 "CLIENT_PICKUP_PENDING" = "Complete or clear your previous pairing on the sign-in screen before pairing another device.";
 "CLIENT_IDENTITY_EXPIRED" = "This verification has expired. Start again.";
-"CLIENT_BACKUP_SAVE_FAILED" = "Couldn’t save the offline backup. Check folder permissions and free space, then choose the folders again.";
-"CLIENT_BACKUP_CONFIRMATION_FAILED" = "Couldn’t verify that both backup files are complete and match. Create and verify a new backup.";
+"CLIENT_BACKUP_SAVE_FAILED" = "Couldn’t save the offline backup. Check folder permissions and free space, then choose a folder again.";
+"CLIENT_BACKUP_CONFIRMATION_FAILED" = "Couldn’t verify the backup. Choose a folder again to save both files.";
 "CLIENT_SAVED_LOGIN_DENIED" = "Automatic sign-in failed. Check whether this account is active on another device before signing in manually.";
 "CLIENT_VERIFICATION_MISMATCH" = "The numbers differ. Verification stopped. Pause sensitive conversations and contact the other person through a separate trusted channel.";
 "CLIENT_VERIFICATION_ENDED" = "This verification has ended. Start a new one to try again.";

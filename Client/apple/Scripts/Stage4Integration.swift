@@ -133,6 +133,7 @@ extension NativeIdentityChecks {
     #expect(try await admin.listedDevices(own: bootstrapDevice, all: false).count == 1)
     #expect(try await admin.listedRooms().contains { $0.isDefault })
     print("Swift ⇄ Go: delete a disposable account and retain the administrator")
+    let former: TrustedDevice
     do {
         #if os(iOS)
         let app = try await freshApp()
@@ -148,6 +149,20 @@ extension NativeIdentityChecks {
         try await app.login()
         let own = try #require(app.ownDevice)
         try #require(own.account == disposable.bundle.account)
+        #else
+        _ = try await client.authenticate(disposable)
+        #endif
+        // Another member's encrypted book survives deletion. The paired
+        // device below will see that book for the first time at login.
+        former = try TrustedDevice(disposable.bundle, admin.native.verify(disposable.bundle))
+        let status = try await admin.verifiedStatus(account: former.account, device: former.id, root: former.root, minimum: 0)
+        try #require(status.bundle == disposable.bundle && !status.banned && !status.revoked)
+        var seed = TrustBook()
+        try seed.pin([former])
+        try seed.verify(former.named("Former member"), previousLabel: nil)
+        let packet = try seed.seal(site: site, own: bootstrapDevice, key: old.syncKey)
+        try #require(await admin.request("/sync/put", packet).0 == 200)
+        #if os(iOS)
         try await app.deleteAccount(own, on: client)
         #expect(app.accountDeletionNotice == .deleted)
         #expect(!app.signedIn && !app.reconnecting && app.api == nil && app.invite.isEmpty)
@@ -155,7 +170,6 @@ extension NativeIdentityChecks {
         #expect(remaining.account(own.account) == nil && remaining.account(old.bundle.account)?.saved != nil)
         #expect(try DeviceIdentityStore.lastSignIn(for: site) == nil)
         #else
-        _ = try await client.authenticate(disposable)
         let challenge = try await client.accountDeletionChallenge()
         let mac = try client.native.loginMAC(bundle: disposable.bundle, keys: disposable.keys, challenge: challenge)
         try await client.submitAccountDeletion(mac: mac)
@@ -276,7 +290,17 @@ extension NativeIdentityChecks {
     #expect(try await admin.request("/me").0 == 403)
     let childOwn = try TrustedDevice(device.bundle, childAPI.native.verify(device.bundle))
     let synced = try await TrustBook.open(childAPI.post("/sync/get"), site: site, own: childOwn, key: device.syncKey, previous: nil)
-    #expect(synced.version >= 2 && synced.friends(identities: [trusted.id: trusted.device], removed: [:]).devices == [trusted])
+    #expect(synced.version >= 3 && synced.records[former.id]?.verified == true)
+    var signed = try await AuthorizationRefresh.read(own: childOwn, core: childAPI.native, pins: synced) {
+        try await childAPI.statusTargets(own: childOwn)
+    } status: { account, id, root in
+        try await childAPI.verifiedStatus(account: account, device: id, root: root, minimum: 0)
+    }
+    _ = try await signed.checkPresence(of: synced, previous: nil, on: childAPI)
+    try synced.validate(previous: synced, directory: signed)
+    #expect(signed.identities[former.id] == nil)
+    #expect(synced.friends(identities: signed.identities, removed: [:]).devices == [trusted])
+    print("Swift ⇄ Go: paired device retained a deleted member's pin without granting access")
 
     print("Swift ⇄ Go: account recovery and signed revocation")
     let replacement = try await connect()

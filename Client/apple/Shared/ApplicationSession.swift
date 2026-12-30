@@ -51,6 +51,7 @@ import Observation
     private var authorization: AuthorizationRefresh?
     var ownDevice: TrustedDevice? { authorization?.own }
     var draft: Enrollment? { didSet { replacingFingerprint = nil } }
+    private(set) var savingRegistrationBackup = false
     private(set) var pairing: DevicePairingSession?
     var pairingCollapsed = false
     var showingPairing: Bool { pairing != nil && !pairingCollapsed }
@@ -375,6 +376,7 @@ import Observation
 
     private func clearSession() {
         epoch = UUID(); operation?.cancel(); operation = nil; busy = false
+        savingRegistrationBackup = false
         roomJoin = nil; cancellingJoin = false
         openingSavedSite = false; needsManualSignIn = false
         launchContext?.invalidate(); launchContext = nil
@@ -494,6 +496,18 @@ import Observation
             pairingSaved = false
         }
         try loadSignInChoice(site)
+    }
+
+    func saveRegistrationBackup(name: String, in folder: URL) {
+        guard let api, !busy, draft == nil else { return }
+        savingRegistrationBackup = true
+        run {
+            defer { if self.api === api { self.savingRegistrationBackup = false } }
+            let verified = try await RecoveryFile.register(api.native, name: name, folder: folder)
+            try self.current(api)
+            guard self.draft == nil else { return }
+            self.draft = verified
+        }
     }
 
     func submit(replacing: Data? = nil) async throws {
@@ -705,7 +719,8 @@ import Observation
     private func loadSession(_ api: APIClient, _ local: LocalDevice, own: TrustedDevice,
                              me: (name: String, admin: Bool), unlock: LAContext? = nil, automatic: Bool? = nil) async throws {
         try await refreshTrust(api, local, own: own)
-        try await refreshProfiles(api, account: local.bundle.account)
+        // The initial trust check may already have read the full member list.
+        if profiles.isEmpty { try await refreshProfiles(api, account: local.bundle.account) }
         let snapshot = try await LobbySnapshot(api.post("/state"))
         try current(api); try checkDeadline()
         try networkClock.requireReady()
@@ -1046,12 +1061,15 @@ import Observation
                                                         targets: { targets }, status: api.checkedStatus)
         try current(api)
         guard result.allowed[own.id]?.bundle == device.bundle else { throw ClientFailure(.identityChanged) }
+        let checkedProfiles = try await result.checkPresence(of: baseline, previous: authorization, on: api)
+        try current(api)
         let response = try await api.post("/sync/get")
         try current(api); try checkDeadline()
         let fresh = try DeviceIdentityStore.acceptBook(response, site: api.site, own: own, key: device.syncKey)
-        try fresh.validate(previous: baseline, identities: result.identities)
+        try fresh.validate(previous: baseline, directory: result)
         try result.enforceHistory(api.site)
         try acceptDeadline(result.expires, started: started)
+        if authorization == nil, let checkedProfiles { directory = checkedProfiles }
         authorization = result
         book = fresh
         updateCallTrust()
@@ -1152,7 +1170,7 @@ import Observation
             do {
                 try self.checkDeadline()
                 let next = try DeviceIdentityStore.acceptBook(response, site: api.site, own: own, key: device.syncKey)
-                try next.validate(previous: self.book, identities: directory.identities)
+                try next.validate(previous: self.book, directory: directory)
                 if self.book != next {
                     self.book = next
                     self.updateCallTrust()

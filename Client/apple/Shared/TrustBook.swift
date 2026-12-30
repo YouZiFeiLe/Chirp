@@ -47,7 +47,7 @@ struct TrustBook: Equatable, Sendable {
             (records[peer.id].map { $0.fingerprint == peer.fingerprint } ?? true)
     }
 
-    func validate(previous: Self, identities: [Data: TrustedDevice]) throws {
+    func validate(previous: Self, directory: AuthorizationRefresh) throws {
         for (id, old) in previous.records {
             if let root = roots[old.account], root != old.rootHash { throw ClientFailure(.identityChanged) }
             if old.verified && records[id]?.verified != true { throw ClientFailure(.identityChanged) }
@@ -55,8 +55,15 @@ struct TrustBook: Equatable, Sendable {
                 throw ClientFailure(.identityChanged)
             }
         }
-        for id in records.keys {
-            guard let peer = identities[id] else { throw ClientFailure(.directoryInvalid) }
+        let identities = directory.identities
+        for (id, record) in records {
+            guard let peer = identities[id] else {
+                // Only an unchanged, previously pinned device may remain
+                // outside this snapshot. A new or edited row still needs proof.
+                guard directory.unlistedAccounts.contains(record.account), previous.records[id] == record
+                else { throw ClientFailure(.directoryInvalid) }
+                continue
+            }
             guard matches(peer) else { throw ClientFailure(.identityChanged) }
         }
     }
