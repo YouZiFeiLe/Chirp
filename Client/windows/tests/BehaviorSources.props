@@ -7,6 +7,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CallReception.cs" Link="CallReception.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CallMicrophone.cs" Link="CallMicrophone.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/DesktopState.cs" Link="DesktopState.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ReleaseChecker.cs" Link="ReleaseChecker.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RoomSecurity.cs" Link="RoomSecurity.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/IdentityDirectory.cs" Link="IdentityDirectory.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)IdentityDirectoryChecks.cs" Link="IdentityDirectoryChecks.cs" Condition="'$(MSBuildProjectName)' == 'CoreChecks'" />

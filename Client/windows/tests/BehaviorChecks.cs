@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http;
 using System.Text.Json.Nodes;
 
 namespace Chirp;
@@ -10,24 +11,88 @@ internal static class BehaviorChecks
         if (!pass) throw new InvalidOperationException(reason);
     }
 
+    private sealed class Releases(Func<int, CancellationToken, Task<HttpResponseMessage>> response) : HttpMessageHandler
+    {
+        internal int Requests { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Check(request.Method == HttpMethod.Get && request.RequestUri?.AbsoluteUri == "https://getchirp.youzifeile.com/api/releases" &&
+                request.Content == null && request.Headers.Authorization == null, "unexpected update request");
+            return response(++Requests, token);
+        }
+    }
+
+    private static async Task CheckReleases()
+    {
+        static Task<HttpResponseMessage> Reply(string body) =>
+            Task.FromResult(new HttpResponseMessage { Content = new StringContent(body) });
+        const string valid = """
+            {"android":{"version":"2099.1.1.1"},"windows":{"version":"2026.12.30.10","downloadUrl":"https://example.invalid/setup.exe"}}
+            """;
+        var retry = new Releases((attempt, _) => attempt switch
+        {
+            1 => throw new HttpRequestException(),
+            2 => throw new TaskCanceledException(),
+            _ => Reply(valid)
+        });
+        using var http = new HttpClient(retry);
+        var checker = new ReleaseChecker(http, TimeSpan.Zero);
+        var latest = await checker.CheckAsync(true, default);
+        Check(retry.Requests == 3 && latest == new Version(2026, 12, 30, 10) && latest > new Version(2026, 12, 30, 9) &&
+            ReleaseChecker.DownloadPage == "https://getchirp.youzifeile.com/", "Windows version, retry or download target");
+        Check(await checker.CheckAsync(false, default) == latest && retry.Requests == 4, "manual check reused a completed request");
+
+        foreach (var invalid in new[] { "<html>", "[]", """{"macos":{"version":"2099.1.1.1"}}""",
+            """{"windows":null}""", """{"windows":{"version":123}}""", """{"windows":{"version":"2026.12.30"}}""",
+            """{"windows":{"version":"2026.12.30.10-beta"}}""" })
+        {
+            var failed = new Releases((_, _) => Reply(invalid));
+            using var client = new HttpClient(failed);
+            var check = new ReleaseChecker(client, TimeSpan.Zero);
+            Check(await check.CheckAsync(true, default) == null && failed.Requests == 3, "automatic update retry limit");
+            Check(await check.CheckAsync(false, default) == null && failed.Requests == 4, "manual update retry limit");
+        }
+
+        using var stop = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new Releases(async (_, token) =>
+        {
+            started.SetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return await Reply(valid);
+        });
+        using var delayed = new HttpClient(slow);
+        var waiting = new ReleaseChecker(delayed, TimeSpan.Zero);
+        var launch = waiting.CheckAsync(true, stop.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Check(launch == waiting.CheckAsync(false, stop.Token), "overlapping update checks");
+        stop.Cancel();
+        Check(await launch.WaitAsync(TimeSpan.FromSeconds(3)) == null && slow.Requests == 1, "retried an update after exit");
+        Console.WriteLine("PASS Windows releases, malformed responses, retry limits, shared requests and shutdown");
+    }
+
     internal static async Task Run()
     {
+        await CheckReleases();
         IdentityDirectoryChecks.Run();
         await CheckRegistrationBackup();
         CheckApplicationReceipts();
         var centered = WindowPlacement.Fit(0, 0, 1920, 1040, 96);
-        Check(centered == new WindowPlacement(368, 130, 1184, 780, 420, 420), "initial window size");
+        Check(centered == new WindowPlacement(368, 130, 1184, 780, 1120, 700), "initial window size");
         var second = WindowPlacement.Fit(-1920, -50, 1860, 1080, 144);
-        Check(second == new WindowPlacement(-1878, -32, 1776, 1044, 630, 630), "DPI or monitor origin");
+        Check(second == new WindowPlacement(-1878, -35, 1776, 1050, 1680, 1050), "DPI or monitor origin");
         foreach (var dpi in new uint[] { 0, 96, 120, 144, 192, 240 })
-        foreach (var (width, height) in new[] { (1366, 728), (1024, 720), (385, 340), (3840, 2160) })
+        foreach (var (width, height) in new[] { (1366, 728), (1920, 1040), (2560, 1392), (3840, 2160) })
         {
             var bounds = WindowPlacement.Fit(-560, 48, width, height, dpi);
+            var scale = (dpi == 0 ? 96 : dpi) / 96d;
+            Check(bounds.MinWidth == Math.Min(width, Math.Ceiling(1120 * scale)) &&
+                bounds.MinHeight == Math.Min(height, Math.Ceiling(700 * scale)), "desktop minimum must follow monitor DPI");
             Check(bounds.X >= -560 && bounds.Y >= 48 && bounds.X + bounds.Width <= width - 560 &&
                 bounds.Y + bounds.Height <= height + 48 && bounds.Width >= bounds.MinWidth && bounds.Height >= bounds.MinHeight,
                 "call controls or title bar may be outside the work area");
         }
-        Console.WriteLine("PASS window bounds, taskbar offsets, small work areas and mixed display scaling");
+        Console.WriteLine("PASS window bounds, desktop minimum, taskbar offsets and mixed display scaling");
 
         var rooms = JsonNode.Parse("""
             [
@@ -62,6 +127,16 @@ internal static class BehaviorChecks
             "chirp://pair?\nx", "chirp://unknown?v=6", "chirp://pair?" + new string('x', 4096) })
             Check(DesktopText.ActivationLink(invalid) == null, "accepted unexpected activation");
         Console.WriteLine("PASS external URI purposes, raw queries and invalid paths");
+
+        const string preview = "chirp://connect?v=6&sid=example&root=example&origin=";
+        Check(DesktopText.ConnectionHint(preview + "https%3A%2F%2Fchirp.invalid") == "chirp.invalid" &&
+              DesktopText.ConnectionHint(preview + "https://chirp.invalid:8443") == "chirp.invalid:8443", "missing target preview");
+        foreach (var bad in new[] { "http://chirp.invalid", "https://trusted.invalid@other.invalid", "https://a.invalid/",
+            "https://a.invalid&origin=https://b.invalid", "https://a.invalid&%6frigin=https://b.invalid",
+            "https://a.invalid%2Fhidden", "https://a.invalid%23fragment", "https://a.invalid%0a", "https://a.invalid%20",
+            "https://a.invalid%3fquery", "https://a.invalid%5c", "https://a.invalid:0", "https://a.invalid%E2%80%AE" })
+            Check(DesktopText.ConnectionHint(preview + bad) == "", "ambiguous target preview");
+        Console.WriteLine("PASS optional connection target hint excludes ambiguous addresses");
 
         var newLogin = new JsonObject { ["pending"] = true, ["kind"] = "register", ["selected"] = false, ["restore"] = false };
         Check(LaunchLogin.DefaultFor(newLogin), "new registration defaults to automatic sign-in");
@@ -159,6 +234,13 @@ internal static class BehaviorChecks
         Check(DesktopText.WireText(" a\r\n b\rc ") == " a\n b\nc " && DesktopText.CanSend("\t test \n"), "whitespace and multiline text");
         Check(!DesktopText.CanSend(" \t\n") && !DesktopText.CanSend("a\u0001b") && !DesktopText.CanSend("a\u0085b"), "invalid chat text");
         Console.WriteLine("PASS UTF-8 editing and normalized multiline messages");
+
+        Check(DesktopText.UploadNameParts("itinerary.pdf") == ("itiner", "ary.pdf"), "trimmed extension without context");
+        Check(DesktopText.UploadNameParts("周末出行安排.pdf") == ("周末出行安排", ".pdf"), "short filename");
+        Check(DesktopText.UploadNameParts("Photo-👩‍💻e\u0301x.png") == ("Photo-", "👩‍💻e\u0301x.png"), "split a text element");
+        foreach (var filename in new[] { "notes", ".profile", "name.", "backup.timestamp" })
+            Check(DesktopText.UploadNameParts(filename) == (filename, ""), "unexpected upload suffix");
+        Console.WriteLine("PASS upload label keeps complete text elements and a visible short extension");
 
         var routes = new AudioRoute("fixed-input", "fixed-output", 2);
         Check(routes.WithAvailableEndpoints((capture, id) => capture ? "" : id) == new AudioRoute("", "fixed-output", 2), "fixed device disappeared");
@@ -510,11 +592,18 @@ internal static class BehaviorChecks
         Check(!cluster.IsContinuation(Incoming(1000)) && cluster.IsContinuation(Incoming(120999)) &&
               !cluster.IsContinuation(Incoming(240999)) && !cluster.IsContinuation(Incoming(241000, "def")),
             "message grouping crossed a time or identity boundary");
+        for (int i = 1; i <= 6; i++)
+            Check(cluster.IsContinuation(Incoming(241000 + i, "def")) == (i != 5),
+                "a long streak did not repeat the sender after five messages");
         Check(chat.Edit("  first\r\n", "one") && chat.Edit("  first  ", "two") &&
             chat.DraftAudience == "one", "a roster update changed the draft audience");
         Check(!chat.Edit(new string('x', 4097), "two") && !chat.CanSend && chat.Draft == "  first  ",
             "oversize paste lost the draft or permitted accidental send");
-        Check(chat.Edit(chat.Draft, "two") && chat.CanSend && chat.Begin(Row("stale")) is null,
+        Check(chat.Edit(chat.Draft, chat.DraftAudience) && chat.DraftAudience == "one" &&
+              chat.Draft == "  first  " && chat.CanSend && chat.Pending == null && chat.Items.Count == 0,
+            "keeping a rejected draft must not send it or rebind the audience");
+        chat.RejectEdit();
+        Check(!chat.CanSend && chat.Edit(chat.Draft, "two") && chat.CanSend && chat.Begin(Row("stale")) is null,
             "send started with a stale draft");
         var attempt = chat.Begin(Row(chat.Draft))!;
         Check(attempt.Own && chat.Draft == "" && chat.DraftAudience == "" &&

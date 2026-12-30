@@ -1,5 +1,5 @@
 # Local, unlocked Windows desktop. Uses only a disposable test project.
-param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account)
+param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account, [switch]$Updates)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $before = $env:WINAPP_UI_WORKFLOW_ID
@@ -26,7 +26,9 @@ function Invoke-Ui {
 function Invoke-Scenario([string]$mode) {
     if (Test-Path -LiteralPath $answer) { Remove-Item -LiteralPath $answer }
     [IO.File]::WriteAllText("$work/request", $mode)
-    Move-Item -LiteralPath "$work/request" -Destination "$work/command"
+    # A timeout can leave the last command pending. Only teardown may
+    # supersede it, so cleanup does not mask the failed step with a file error.
+    [IO.File]::Move("$work/request", "$work/command", $mode -eq 'stop')
     if ($mode -eq 'stop') { return }
     for ($i=0; $i -lt 80; $i++) {
         Start-Sleep -Milliseconds 75
@@ -35,6 +37,7 @@ function Invoke-Scenario([string]$mode) {
         if ($status -like 'ERROR*') { throw $status }
         if ($status) { return }
     }
+    if ($fixtureProcess.HasExited) { throw "Fixture exited with code $($fixtureProcess.ExitCode) before responding to $mode" }
     throw "No response to $mode"
 }
 function Wait-Element([string]$item,[string]$value='') {
@@ -83,6 +86,7 @@ function Test-CheckButton([string]$member, [string]$caption, [string]$color) {
 function Start-RoomFixture {
     $script:launch = Invoke-WinAppChecked run $project -c Debug --arch x64 --no-build --devtools off --detach --json | ConvertFrom-Json
     if (!$launch.ProcessId -or $launch.ProcessScope -eq 'sandbox') { throw 'Missing local test PID' }
+    $script:fixtureProcess = Get-Process -Id $launch.ProcessId
     $script:launched = $true
     for ($i=0; $i -lt 100 -and !(Test-Path $answer); $i++) { Start-Sleep -Milliseconds 100 }
     if (!(Test-Path $answer)) { throw 'Fixture not ready' }
@@ -98,6 +102,10 @@ try {
     dotnet build $project -c Debug -p:Platform=x64
     if ($LASTEXITCODE) { throw 'Build failed' }
     Start-RoomFixture
+    if ($Updates) {
+        . "$PSScriptRoot/Test-Updates.ps1"
+        return
+    }
     if ($Account) {
         . "$PSScriptRoot/Test-Account.ps1"
         return
@@ -132,6 +140,9 @@ try {
         Invoke-Control ResetPeerVolume
         Wait-Element PeerVolumeValue '100%'
         Invoke-Control PeerConnection
+        # Diagnostic samples expire after three seconds. Refresh after the
+        # volume controls so slower UIA invocations cannot age out the sample.
+        Invoke-Scenario reception
         Wait-Element PeerNetwork '1240'
         Invoke-Control MemberIdentity
         Wait-Element 'C-DEMO'
@@ -141,8 +152,18 @@ try {
         Invoke-Scenario compare
         Wait-Element PrivateLabel Robin
         Wait-Element Android
+        Invoke-Control VerificationDetails
+        Wait-Element 'C-DEMO'
+        Wait-Element VerificationGroup_1
+        Wait-Element VerificationGroup_2
+        Wait-Element VerificationGroup_3
+        Wait-Element MismatchVerification
         Invoke-Ui wait-for ConfirmVerification -p IsEnabled --value True -t 2000 | Out-Null
         Invoke-Scenario mask
+        Save-Evidence compare-details
+        Invoke-Control VerificationDetails
+        Assert-Absent 'C-DEMO'
+        Invoke-Ui wait-for ConfirmVerification -p IsEnabled --value True -t 2000 | Out-Null
         Save-Evidence nickname
         Invoke-Ui set-value PrivateLabel ('文' * 81) | Out-Null
         Invoke-Ui wait-for ConfirmVerification -p IsEnabled --value False -t 2000 | Out-Null
@@ -169,7 +190,7 @@ try {
         Invoke-Scenario compare
         Wait-Element PrivateLabel Robin
         Invoke-Control ConfirmVerification
-        Wait-Element VerificationStep '等待对方确认'
+        Wait-Element VerificationStep '已确认，等待对方'
         Wait-Element Android
         Invoke-Scenario saved
         Assert-Absent VerificationStep
@@ -191,7 +212,7 @@ try {
         Wait-Element PrivateLabel '小林'
         Invoke-Control CancelVerification
         Invoke-Scenario dark
-        Invoke-Scenario compact
+        Invoke-Scenario minimum
         Invoke-Scenario limited
         Invoke-Scenario stage
         Invoke-MemberCheck C
@@ -200,14 +221,12 @@ try {
         Wait-Element PrivateLabel '小林'
         Invoke-Scenario mask
         Save-Evidence dark-verification
-        Invoke-Scenario small
-        Save-Evidence small-verification
         Invoke-Control MismatchVerification
         Assert-Absent VerificationStep
         [ordered]@{
             status = 'PASS'
             scenarios = @('member controls', 'collapsed diagnostics and identity', 'editable prefill', 'minimize and resume',
-                'accept and confirm', 'grouped devices', 'account label', 'narrow English mismatch')
+                'accept and confirm', 'grouped devices', 'account label', 'English mismatch at the desktop minimum')
             screenshots = @(Get-ChildItem -LiteralPath $evidence -Filter '*.png' | Select-Object -ExpandProperty FullName)
         } | ConvertTo-Json | Set-Content -LiteralPath "$work/test-results.json"
         Write-Output 'PASS member details, editable prefill, resume, confirmation, mismatch and repeated device platforms'
@@ -216,8 +235,19 @@ try {
     if ($Security) {
         Invoke-Scenario rotationMatrix
         Write-Output $status
+        Invoke-Scenario solo
+        Test-RoomStatus '仅你一人'
+        Invoke-Ui hover VerificationProgress --dwell-time 250 | Out-Null
+        Invoke-Scenario checkSecurityStrip
+        Save-Evidence solo-hover
+        Invoke-Ui click StageKeys | Out-Null
+        Invoke-Ui wait-for '通话加密详情' --type Text -t 2500 | Out-Null
+        Invoke-Control CloseButton
+        Assert-Absent CloseButton
+        Write-Output 'PASS solo status on hover and compact lock opens call encryption details'
         Invoke-Scenario allNew
         Test-RoomStatus '安全等级受限'
+        Invoke-Scenario checkSecurityStrip
         Assert-Absent RoomSecurityAdvice
         Invoke-Scenario rememberStage
         Invoke-Control VerificationProgress
@@ -228,12 +258,12 @@ try {
         Save-Evidence checks-new
         Invoke-Scenario invite
         Invoke-Scenario invite
-        Test-CheckButton C '接受邀请' Yellow
+        Test-CheckButton C '查看邀请' Yellow
         Test-CheckButton B '发起核验' Mint
         Save-Evidence checks-incoming
         Invoke-Scenario awaitReports
         Wait-Element ProgressLevel '正在确认核验状态'
-        Test-CheckButton C '接受邀请' Yellow
+        Test-CheckButton C '查看邀请' Yellow
         Assert-Absent ProgressCheck_B
         Invoke-Scenario allNew
         Invoke-Control ProgressCheck_C
@@ -242,7 +272,7 @@ try {
         Invoke-Control VerificationDetails
         Wait-Element 'C-DEMO'
         Invoke-Control CloseButton
-        Wait-Element ReviewInvitation '接受邀请'
+        Wait-Element ReviewInvitation '查看核验邀请'
         Invoke-Scenario color-ReviewInvitation-Yellow
         Invoke-Scenario checkShortcut
         Invoke-Scenario stableStage
@@ -250,7 +280,7 @@ try {
         Invoke-Scenario contacts
         Assert-Absent ReviewInvitation
         Invoke-Control ReturnCall
-        Wait-Element ReviewInvitation '接受邀请'
+        Wait-Element ReviewInvitation '查看核验邀请'
         Invoke-Scenario invite
         Invoke-Scenario stableStage
         Invoke-Scenario fixtureWarning
@@ -285,34 +315,35 @@ try {
         Invoke-Control CancelVerification
         Assert-Absent VerificationStep
         Test-RoomStatus '安全等级已就绪'
+        Invoke-Scenario checkSecurityStrip
         Save-Evidence room-ready
         Invoke-Control VerificationProgress
         Wait-Element VerifiedMembers
         Assert-Absent ProgressCheck_C
         Invoke-Scenario invite
-        Test-CheckButton C '接受邀请' Yellow
+        Test-CheckButton C '查看邀请' Yellow
         Assert-Absent ProgressCheck_B
         Invoke-Scenario dismiss
         Assert-Absent ProgressCheck_C
         Invoke-Control CloseButton
         Write-Output 'PASS one-sided checks, collapsed verified members, manual rechecks and invite priority'
         Invoke-Scenario dark
-        Invoke-Scenario small
+        Invoke-Scenario minimum
         Invoke-Scenario allNew
         Test-RoomStatus 'Limited security'
         Invoke-Control VerificationProgress
         Test-CheckButton C 'Verify' Mint
         Invoke-Scenario invite
-        Test-CheckButton C 'Accept invite' Yellow
+        Test-CheckButton C 'View invite' Yellow
         Save-Evidence checks-dark
         Invoke-Scenario dismiss
         Invoke-Scenario one
         Test-CheckButton C 'Verify again' Gray
         Invoke-Control CloseButton
         Invoke-Scenario rememberStage
-        Invoke-Control ShowChat
+        Wait-Element ChatComposer
         Invoke-Scenario invite
-        Wait-Element ReviewInvitation 'Accept invite'
+        Wait-Element ReviewInvitation 'View invite'
         Invoke-Scenario checkShortcut
         Invoke-Scenario stableStage
         Invoke-Scenario dismiss
@@ -336,14 +367,16 @@ try {
         Invoke-Scenario clockOK
         Assert-Absent ClockNotice
         Assert-Absent ClockSummary
-        Write-Output 'PASS narrow dark English verification actions'
+        Write-Output 'PASS minimum desktop dark English verification actions'
         return
     }
     if ($Sounds) {
         Invoke-Scenario sounds-setup
         Test-RoomStatus '安全等级已就绪'
+        Invoke-Ui wait-for MicButton -p IsEnabled --value True -t 2500 | Out-Null
+        Invoke-Ui focus MicButton | Out-Null
         Invoke-Control MicButton
-        Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2500 | Out-Null
+        Invoke-Ui wait-for MicButton -p Name --value 关麦 -t 2500 | Out-Null
         Invoke-Scenario sounds-slow
         Write-Output $status
         Save-Evidence slow-rotation
@@ -374,11 +407,10 @@ try {
             throw 'High contrast resource substitution missing'
         }
         Invoke-Scenario dark
-        Invoke-Scenario small
+        Invoke-Scenario minimum
         Invoke-Scenario limited
         Wait-Element RoomSecurity 'Limited security'
         Invoke-Scenario message
-        Invoke-Control ShowChat
         Wait-Element ChatComposer
         Invoke-Control ChatDevices1
         Wait-Element PeerVolume
@@ -392,7 +424,7 @@ try {
         Invoke-Scenario unsafe
         Wait-Element RoomSecurity 'Security issue'
         Save-Evidence contrast-unsafe
-        Write-Output 'PASS simulated high contrast, English UIA labels and narrow chat'
+        Write-Output 'PASS simulated high contrast, English UIA labels and side-by-side chat'
         return
     }
 
@@ -405,12 +437,11 @@ try {
     Assert-Absent RoomSearch
     Assert-Absent RoomFilter
     Wait-Element JoinRoom
-    Invoke-Scenario small
+    Invoke-Scenario minimum
     Wait-Element Room_test
-    Assert-Absent LobbyFriends
+    Wait-Element LobbyFriends
     Invoke-Ui click Room_test | Out-Null
-    Wait-Element BackToRooms
-    Invoke-Control BackToRooms
+    Wait-Element JoinRoom
     Wait-Element RoomDirectory
     Invoke-Scenario wide
     Wait-Element JoinRoom
@@ -423,7 +454,7 @@ try {
     Wait-Element RoomDirectory
     Invoke-Ui click Room_test | Out-Null
     Wait-Element JoinRoom
-    Write-Output 'PASS persistent sidebar, full room directory, narrow room details and return'
+    Write-Output 'PASS persistent sidebar, full room directory, minimum-size room details and return'
 
     Invoke-Scenario both
     Invoke-Scenario contacts
@@ -443,7 +474,7 @@ try {
     Invoke-Scenario blockedDevices
     Wait-Element BlockedDevice_device-d
     Wait-Element BlockedDevice_device-e
-    Wait-Element '设备已撤权'
+    Wait-Element '设备授权已撤销'
     Wait-Element '账号已封禁'
     Assert-Absent '移除信任'
     Assert-Absent '编辑备注'
@@ -478,28 +509,31 @@ try {
     Invoke-Scenario available
     Invoke-Ui wait-for JoinRoom -p IsEnabled --value True -t 2000 | Out-Null
     Invoke-Control JoinRoom
-    Wait-Element JoinInstruction '检查通信资格'
+    Wait-Element JoinInstruction '确认能否加入房间'
     Assert-Absent VerificationProgress
     Assert-Absent ReviewInvitation
     Invoke-Scenario queued
     Wait-Element JoinInstruction '排队'
+    Wait-Element JoinTime '位置还会保留'
     Invoke-Scenario retrying
     Wait-Element JoinInstruction '重试'
+    Wait-Element JoinTime '还会自动重试'
     Invoke-Scenario elapsed
     Wait-Element JoinInstruction '过期'
+    Assert-Absent JoinTime
     Invoke-Control LeaveButton
     Wait-Element Room_test
     Start-Sleep -Milliseconds 500
     Invoke-Ui click Room_test --double | Out-Null
-    Wait-Element JoinInstruction '检查通信资格'
-    Invoke-Scenario small
+    Wait-Element JoinInstruction '确认能否加入房间'
+    Invoke-Scenario minimum
     Wait-Element LeaveButton
     Assert-Absent MuteWaiting
     Assert-Absent MicButton
     Save-Evidence checking
     Invoke-Scenario wide
     Invoke-Scenario preparing
-    Wait-Element JoinInstruction '密钥'
+    Wait-Element JoinInstruction '建立加密通话'
     Test-Status '2/0/0/0/0'
     Write-Output 'PASS button, cancel, double-click, checking, queue, retry, expiry, group setup'
     Invoke-Scenario solo
@@ -509,7 +543,7 @@ try {
     Wait-Element StageLobby
     Assert-Absent RoomSearch
     Assert-Absent RoomFilter
-    Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2500 | Out-Null
+    Invoke-Ui wait-for MicButton -p Name --value 关麦 -t 2500 | Out-Null
     if ($status.Contains('0/0 对')) { throw 'Solo fraction' }
     Invoke-Scenario checkSecurityStrip
     Invoke-Ui wait-for VerificationProgress -p Name --value '查看安全状态' -t 2500 | Out-Null
@@ -529,7 +563,7 @@ try {
     Wait-Element Room_test
     Assert-Absent MicButton
     Test-ReturnCall Blue
-    Invoke-Scenario small
+    Invoke-Scenario minimum
     Test-ReturnCall Blue
     Invoke-Scenario wide
     Wait-Element LobbyProfile
@@ -575,7 +609,7 @@ try {
     Write-Output 'PASS removing trust clears the label, keeps the call and offers another check'
     Invoke-Scenario adding
     Test-RoomStatus '安全等级受限'
-    Wait-Element CallStatus '正在加入'
+    Wait-Element CallStatus '人候场，暂时听不到通话'
     Invoke-Scenario limited
     Invoke-Scenario message
     Wait-Element ChatDevices1
@@ -632,7 +666,7 @@ try {
     Assert-Absent MyVerificationComplete
     Save-Evidence one-sided
     Invoke-Scenario pending
-    Wait-Element PairState_C '等待确认'
+    Wait-Element PairState_C '正在等双方的结果'
     Assert-Absent MyVerificationComplete
     Invoke-Scenario others
     Wait-Element MyVerificationComplete
@@ -660,14 +694,16 @@ public static class RoomProbe {
     $live = [System.Windows.Automation.AutomationElementIdentifiers]::LiveRegionChangedEvent
     [System.Windows.Automation.Automation]::AddAutomationEventHandler($live,$label,[System.Windows.Automation.TreeScope]::Element,[RoomProbe]::Handler)
     try {
+        Invoke-Scenario restore
         Invoke-Ui focus VerificationProgress | Out-Null
+        Invoke-Ui wait-for VerificationProgress -p HasKeyboardFocus --value True -t 2500 | Out-Null
         Invoke-Scenario rotate
         Invoke-Scenario rotate
         Test-RoomStatus '安全等级已就绪'
         if ([RoomProbe]::Count -ne 0) { throw 'Continuous rotation announced a security change' }
         Invoke-Scenario rotateMissing
         Invoke-Scenario rotateMissing
-        Wait-Element RoomSecurity '正在确认核验状态'
+        Wait-Element RoomSecurity '正在确认'
         if ($label.Current.Name.Contains('名单已变')) { throw 'Same-roster warning' }
         Invoke-Scenario rotate
         Test-RoomStatus '安全等级已就绪'
@@ -676,8 +712,10 @@ public static class RoomProbe {
         Wait-Element RoomSecurity '名单已变'
         Start-Sleep -Milliseconds 350
         if ([RoomProbe]::Count -ne 3) { throw "Unexpected live announcements $([RoomProbe]::Count)" }
-        if ([System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId -ne 'VerificationProgress') {
-            throw 'The announcement moved keyboard focus'
+        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement.Current
+        if ($focused.AutomationId -ne 'VerificationProgress') {
+            if ($focused.ProcessId -ne $launch.ProcessId) { throw 'The test window lost foreground activation during the focus check' }
+            throw "The announcement moved keyboard focus to $($focused.AutomationId)"
         }
     } finally {
         [System.Windows.Automation.Automation]::RemoveAutomationEventHandler($live,$label,[RoomProbe]::Handler)
@@ -731,7 +769,7 @@ public static class RoomProbe {
     Invoke-Ui wait-for ConfirmVerification -p IsEnabled --value True -t 2000 | Out-Null
     Invoke-Control MinimizeVerification
     Wait-Element ResumeVerification
-    Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2000 | Out-Null
+    Invoke-Ui wait-for MicButton -p Name --value 关麦 -t 2000 | Out-Null
     Invoke-Control MicButton
     Invoke-Ui wait-for MicButton -p Name --value 开麦 -t 2000 | Out-Null
     Wait-Element StageMicrophone '麦克风已静音'
@@ -781,7 +819,7 @@ public static class RoomProbe {
         Invoke-Scenario compare
         Wait-Element PrivateLabel Robin
         Invoke-Control ConfirmVerification
-        Wait-Element VerificationStep '等待对方确认'
+        Wait-Element VerificationStep '已确认，等待对方'
         Invoke-Scenario $result
         Assert-Absent VerificationStep
         Test-RoomStatus '安全等级受限'
@@ -792,7 +830,7 @@ public static class RoomProbe {
     Invoke-Scenario compare
     Invoke-Control MismatchVerification
     Assert-Absent VerificationStep
-    Wait-Element '数字不一致，本次核验失败。请留意设备安全状态，通过独立可信的渠道核对身份后再试。'
+    Wait-Element '与「Robin」核对的数字不一致，通话仍在继续。请先检查设备安全，通过其他可信渠道确认对方身份后再试。'
     Test-RoomStatus '安全等级受限'
     Invoke-Scenario checkSeats
     Save-Evidence 'mismatch'
@@ -806,7 +844,7 @@ public static class RoomProbe {
     Invoke-Scenario limited
     Invoke-Scenario message
     Invoke-Control ListenButton
-    Invoke-Ui wait-for ListenButton -p Name --value 收听 -t 2000 | Out-Null
+    Invoke-Ui wait-for ListenButton -p Name --value 恢复收听 -t 2000 | Out-Null
     Invoke-Control MicButton
     Test-Status '2/1/1/2/0' 'Chirp · 麦克风已开，未收听'
     Invoke-Scenario checkStatusIcons
@@ -815,20 +853,22 @@ public static class RoomProbe {
     Invoke-Control MicButton
     Invoke-Control ListenButton
     Invoke-Scenario dark
-    Invoke-Scenario small
-    Wait-Element ShowChat
-    Invoke-Control ShowChat
+    Invoke-Scenario minimum
+    Wait-Element ChatComposer
+    Invoke-Control ChatButton
+    Assert-Absent ChatComposer
+    Invoke-Control ChatButton
     Wait-Element ChatComposer
     Invoke-Scenario verified
     Invoke-Scenario rotate
     Test-RoomStatus 'Security ready'
     Invoke-Scenario rotateMissing
-    Wait-Element RoomSecurity 'Checking verification'
+    Wait-Element RoomSecurity 'Checking'
     Invoke-Scenario checkSecurityStrip
     Invoke-Ui wait-for VerificationProgress -p Name --value 'View security status' -t 2500 | Out-Null
     Save-Evidence dark-rotation
     Invoke-Scenario changed
-    Wait-Element RoomSecurity 'Members changed'
+    Wait-Element RoomSecurity 'Roster changed'
     Invoke-Scenario verified
     Invoke-Scenario minimize
     Start-Sleep -Milliseconds 500
@@ -844,13 +884,13 @@ public static class RoomProbe {
     Write-Output 'PASS minimized duplicate downgrade without a tray notification, clean tray tooltip and menu'
     Invoke-Scenario contacts
     Test-ReturnCall Yellow 'Return to room'
-    Save-Evidence return-dark-narrow
+    Save-Evidence return-dark
     Invoke-Scenario verified
     Test-ReturnCall Blue 'Return to room'
-    Invoke-Scenario compact
+    Invoke-Scenario minimum
     Invoke-Scenario others
     Test-ReturnCall Yellow 'Return to room'
-    Save-Evidence return-compact
+    Save-Evidence return-minimum
     Invoke-Scenario wide
     Wait-Element FriendsCategoryTab0
     Wait-Element FriendsCategoryTab1 'Blacklist'
@@ -872,7 +912,7 @@ public static class RoomProbe {
 } finally {
     try {
         if ($launched) {
-            Invoke-Scenario stop
+            if (!$fixtureProcess.HasExited) { Invoke-Scenario stop }
             Invoke-WinAppChecked ui yield | Out-Null
         }
     } finally {

@@ -27,6 +27,19 @@ public sealed partial class MainPage
         ToolTipService.SetToolTip(control, name);
     }
 
+    private static CheckBox Acknowledgement(string id, string label)
+    {
+        var check = Identify(new CheckBox
+        {
+            Content = Text(label), MinHeight = 40, Padding = new Thickness(8, 4, 0, 4),
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center
+        }, id);
+        check.Resources["ControlCornerRadius"] = new CornerRadius(4);
+        AutomationProperties.SetName(check, label);
+        return check;
+    }
+
     private static TextBlock Text(string value, double size = 14, string style = "ChirpBody") => new()
     {
         Style = Design(style), Text = value, FontSize = size, VerticalAlignment = VerticalAlignment.Center
@@ -149,60 +162,29 @@ public sealed partial class MainPage
         return tabs;
     }
 
-    // The ComboBox tracks the selected category even when the tabs are visible.
-    private static Grid DirectoryPage(FrameworkElement heading, ComboBox choices, ListView list, double breakpoint, TextBox? query = null)
+    private static SelectorBar DirectoryTabs(string id, string title, params string[] names)
     {
-        var id = AutomationProperties.GetAutomationId(choices);
-        var tabs = Tabs(id + "Tabs", AutomationProperties.GetName(choices));
-        foreach (var name in (string[])choices.ItemsSource)
+        var tabs = Tabs(id + "Tabs", title);
+        foreach (var name in names)
             tabs.Items.Add(Identify(new SelectorBarItem { Text = name }, id + "Tab" + tabs.Items.Count));
-        tabs.SelectedItem = tabs.Items[choices.SelectedIndex];
-        tabs.SelectionChanged += (_, _) =>
+        tabs.SelectedItem = tabs.Items[0];
+        return tabs;
+    }
+    private static int SelectedTab(SelectorBar? tabs) =>
+        tabs?.SelectedItem is { } item ? tabs.Items.IndexOf(item) : -1;
+
+    private static Grid DirectoryPage(FrameworkElement heading, SelectorBar tabs, ListView list,
+        FrameworkElement? tool = null)
+    {
+        // Keep search and actions outside the list so a refresh never interrupts typing.
+        FrameworkElement layout = tool switch
         {
-            if (tabs.SelectedItem is { } item) choices.SelectedIndex = tabs.Items.IndexOf(item);
+            TextBox query => Line(SearchField(query), tabs),
+            null => tabs,
+            _ => Line(tabs, trailing: tool)
         };
-        choices.SelectionChanged += (_, _) =>
-        {
-            if (choices.SelectedIndex >= 0) tabs.SelectedItem = tabs.Items[choices.SelectedIndex];
-        };
-        var selector = new Grid { Children = { choices, tabs } };
-        tabs.Visibility = Visibility.Collapsed;
-        var layout = selector;
-        Grid? search = null;
-        if (query != null)
-        {
-            // Keep search outside the ListView so rebuilding results never interrupts typing.
-            search = SearchField(query);
-            layout = Line(search, selector);
-            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        }
-        var toolbar = Stack(heading, layout);
-        var page = CanvasPage(Split(toolbar, list));
+        var page = CanvasPage(Split(Stack(heading, layout), list));
         page.MaxWidth = 1100;
-        void Fit()
-        {
-            var width = layout.ActualWidth;
-            var wide = width >= breakpoint * systemUI.TextScaleFactor;
-            toolbar.Spacing = page.ActualHeight < 470 ? 8 : 12;
-            var move = (wide ? (Control)choices : tabs).FocusState == FocusState.Keyboard;
-            choices.Visibility = Visible(!wide);
-            tabs.Visibility = Visible(wide);
-            if (search != null)
-            {
-                var tight = page.ActualHeight < 280 * systemUI.TextScaleFactor;
-                var stack = !tight && width < 350 * systemUI.TextScaleFactor;
-                choices.MaxWidth = stack || search.Visibility == Visibility.Collapsed ? width : width * (tight ? .56 : .48);
-                Grid.SetColumnSpan(selector, stack ? 2 : 1);
-                Grid.SetColumn(search, stack ? 0 : 1);
-                Grid.SetColumnSpan(search, stack ? 2 : 1);
-                Grid.SetRow(search, stack ? 1 : 0);
-                search.Margin = new Thickness(0, stack ? 8 : 0, 0, 0);
-            }
-            if (move) (wide ? (Control)tabs : choices).Focus(FocusState.Keyboard);
-        }
-        page.SizeChanged += (_, _) => Fit();
-        layout.SizeChanged += (_, _) => Fit();
         return page;
     }
 
@@ -244,12 +226,6 @@ public sealed partial class MainPage
         layout.Spacing = 18;
         layout.MaxWidth = 1100;
         layout.Padding = new Thickness(26, 22, 26, 36);
-        layout.SizeChanged += (_, args) =>
-        {
-            var compact = args.NewSize.Width < 660;
-            layout.Padding = compact ? new Thickness(16, 14, 16, 24) : new Thickness(26, 22, 26, 36);
-            layout.Spacing = compact ? 14 : 18;
-        };
         // Keep the extent equal to the viewport. A MaxWidth directly on a
         // ScrollViewer's child can offset the entire form and clip its actions.
         return Scroll(new Grid { Children = { layout } });
@@ -274,6 +250,20 @@ public sealed partial class MainPage
     }
     private static Border Rule() => new() { Style = Design("ChirpRule") };
     private static Border Inset(params UIElement[] children) => new() { Style = Design("ChirpInset"), Child = Stack(children) };
+    private static Border Advisory(string title, string message, bool danger = false)
+    {
+        var icon = Glyph("\uE7BA", 18);
+        icon.Style = Design(danger ? "ChirpRoseIcon" : "ChirpAmberIcon");
+        icon.VerticalAlignment = VerticalAlignment.Top;
+        icon.Margin = new Thickness(0, 2, 0, 0);
+        var content = Stack(Text(title, 15, danger ? "ChirpDanger" : "ChirpAmberText"), Text(message));
+        content.Spacing = 5;
+        return new Border
+        {
+            Style = Design(danger ? "ChirpCaution" : "ChirpWaiting"),
+            Padding = new Thickness(14, 12, 14, 12), Child = Line(content, icon)
+        };
+    }
     private static Grid Divider(string label)
     {
         var grid = new Grid { ColumnSpacing = 14 };
@@ -304,13 +294,6 @@ public sealed partial class MainPage
             action.Margin = new Thickness(0, 6, 0, 0);
             block.Children.Add(action);
         }
-        FitToViewport(block, height =>
-        {
-            var compact = height < 288;
-            art.Width = art.Height = compact ? 78 : 122;
-            block.Margin = compact ? new Thickness(12, 8, 12, 10) : new Thickness(16, 22, 16, 24);
-            block.Spacing = compact ? 7 : 12;
-        });
         return block;
     }
     private static Border Field(string label, string value) => Card(Secondary(label), Mono(value));
@@ -402,15 +385,17 @@ public sealed partial class MainPage
         catch (Exception e) when (e is System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
         { throw new IOException("CLIPBOARD_UNAVAILABLE", e); }
     }
-    private Button CopyButton(string value) => Tool("\uE8C8", T("复制", "Copy"), () =>
-    {
-        Copy(value);
-        Notice(T("已复制到剪贴板", "Copied to clipboard"), InfoBarSeverity.Success);
-        return Task.CompletedTask;
-    });
     private Border CodeField(string title, string value, bool centerContent = false)
     {
-        var copy = CopyButton(value);
+        var copy = QuietButton(T("复制", "Copy"), () =>
+        {
+            Copy(value);
+            Notice(T("已复制到剪贴板", "Copied to clipboard"), InfoBarSeverity.Success);
+            return Task.CompletedTask;
+        }, "\uE8C8");
+        copy.Style = Design("ChirpSecurityAction");
+        copy.MinHeight = 32;
+        copy.Padding = new Thickness(8, 4, 8, 4);
         Label(copy, T($"复制{title}", $"Copy {title}"));
         var code = Mono(value);
         var caption = Text(title, 13, "ChirpHeading");
@@ -462,7 +447,7 @@ public sealed partial class MainPage
             Grid.SetRow(code, inline ? 0 : 1);
             if (!grouped) return;
             var groupWidth = 63.5 * scale;
-            var available = width - (inline ? 144 * scale + 56 : 0);
+            var available = width - (inline ? titleColumn.Width.Value + Math.Max(72, copy.ActualWidth) + 20 : 0);
             // Keep both lines balanced for 64- and 96-character identities.
             var groups = available >= groupWidth * 8 && value.Length == 64 ? 8 :
                 available >= groupWidth * 6 && value.Length == 96 ? 6 :
@@ -481,6 +466,54 @@ public sealed partial class MainPage
         caption.Spacing = 4;
         ShoreTitle(dialog, caption, title, scene);
     }
+    private const double ComparisonMaxWidth = 940;
+    private const double FormWidth = 472;
+
+    // Keep the figures and the decision together. Open additional identifiers
+    // beside them so a long fingerprint cannot scroll the comparison away.
+    private Grid ComparisonView(StackPanel host, StackPanel form, StackPanel details, string title, string id)
+    {
+        const double main = 448, side = 398, gap = 22;
+        var panel = new Grid();
+        panel.ColumnDefinitions.Add(new ColumnDefinition());
+        panel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        form.VerticalAlignment = VerticalAlignment.Center;
+        details.Children.Insert(0, Heading(title, 16));
+        details.Spacing = 10;
+        details.Width = side;
+        details.Margin = new Thickness(gap, 0, 0, 0);
+        details.VerticalAlignment = VerticalAlignment.Center;
+        details.Visibility = Visibility.Collapsed;
+        Grid.SetColumn(details, 1);
+        var toggle = Identify(new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Style = Design("ChirpSurfaceButton"),
+            Padding = new Thickness(14, 10, 14, 10)
+        }, id);
+        void Update()
+        {
+            var open = details.Visibility == Visibility.Visible;
+            var text = open ? T("收起详情", "Hide details") : title;
+            toggle.Content = Line(Text(text), Glyph("\uE946"), Glyph(open ? "\uE76B" : "\uE76C", 13));
+            Label(toggle, text);
+            form.Width = open ? main : double.NaN;
+            host.MaxWidth = open ? main + side + gap : FormWidth;
+            host.Width = open ? main + side + gap : double.NaN;
+        }
+        toggle.Click += (_, _) =>
+        {
+            details.Visibility = Visible(details.Visibility != Visibility.Visible);
+            Update();
+        };
+        Update();
+        form.Children.Add(toggle);
+        panel.Children.Add(form);
+        panel.Children.Add(details);
+        return panel;
+    }
+
     private async Task<bool> Ask(string title, FrameworkElement panel, string action, bool preferCancel = false, bool danger = false)
     {
         var box = Dialogs.Box(XamlRoot, title, panel, T("取消", "Cancel"), action, !preferCancel && !danger, danger: danger);
@@ -491,60 +524,15 @@ public sealed partial class MainPage
         var box = Dialogs.Box(XamlRoot, title, panel, T("关闭", "Close"));
         await Dialogs.Show(box);
     }
-    // Fit the pairing code within the dialog’s scrolling viewport.
-    private static void FitToViewport(FrameworkElement target, Action<double> apply)
-    {
-        ScrollViewer? view = null;
-        void Resize(object sender, SizeChangedEventArgs args) => apply(args.NewSize.Height);
-        target.Loaded += (_, _) =>
-        {
-            for (DependencyObject? parent = target; parent != null; parent = VisualTreeHelper.GetParent(parent))
-            {
-                if (parent is not ScrollViewer scroller) continue;
-                view = scroller;
-                view.SizeChanged += Resize;
-                apply(view.ActualHeight);
-                break;
-            }
-        };
-        target.Unloaded += (_, _) =>
-        {
-            if (view != null) view.SizeChanged -= Resize;
-            view = null;
-        };
-    }
     private static FrameworkElement QrSurface(Image image, TextBlock instruction)
     {
-        var frame = new Border
+        image.Width = image.Height = 224;
+        return Stack(instruction, new Border
         {
             Background = new SolidColorBrush(Microsoft.UI.Colors.White),
             Child = image, Padding = new Thickness(6), CornerRadius = new CornerRadius(12),
             HorizontalAlignment = HorizontalAlignment.Center
-        };
-        var panel = new Grid { Children = { frame } };
-        panel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        panel.ColumnDefinitions.Add(new ColumnDefinition());
-        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetColumnSpan(frame, 2);
-        instruction.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumnSpan(instruction, 2);
-        Grid.SetRow(frame, 1);
-        panel.Children.Add(instruction);
-        FitToViewport(panel, height =>
-        {
-            var beside = height < 340;
-            image.Width = image.Height = Math.Clamp(Math.Floor(height - 20), 96, beside ? 150 : 236);
-            // Long instructions can grow taller than the scroller. Anchor
-            // the whole code at the top of its row so it is scannable at once.
-            frame.VerticalAlignment = beside ? VerticalAlignment.Top : VerticalAlignment.Center;
-            Grid.SetColumnSpan(frame, beside ? 1 : 2);
-            Grid.SetRow(frame, beside ? 0 : 1);
-            Grid.SetColumn(instruction, beside ? 1 : 0);
-            Grid.SetColumnSpan(instruction, beside ? 1 : 2);
-            instruction.Margin = beside ? new Thickness(12, 0, 0, 0) : new Thickness(0, 0, 0, 12);
         });
-        return panel;
     }
     private static async Task SaveNew(string path, byte[] data)
     {
@@ -581,13 +569,18 @@ public sealed partial class MainPage
         string account = p.Str("account"), revision = p.Str("avatar");
         var name = MemberName(p);
         var seed = account.Length == 0 ? name : account;
-        var style = (seed.FirstOrDefault() % 5) switch
+        // Give the same account a stable tint in lists, messages and calls.
+        // Common prefixes and a shared first initial must not choose the tint.
+        uint tint = 0;
+        foreach (char part in seed) tint = unchecked(tint * 31 + part);
+        var style = (tint % 5) switch
         {
             1 => "ChirpAvatarIris", 2 => "ChirpAvatarAmber",
             3 => "ChirpAvatarMint", 4 => "ChirpAvatarRose", _ => "ChirpAvatar"
         };
         var avatar = new PersonPicture { Width = size, Height = size, Style = Design(style) };
-        SetPortraitName(avatar, name);
+        if (p.Str("name").Length != 0 || IdentityDirectory.PrivateLabel(p).Length != 0)
+            SetPortraitName(avatar, name);
         var saved = p.Str("savedAvatar");
         if (account.Length != 64 || (saved.Length == 0 && revision.Length != 96)) return avatar;
         var owner = sessionNumber;
@@ -672,8 +665,10 @@ public sealed partial class ActionWrapPanel : Panel
         double x = 0, y = 0, rowHeight = 0, usedWidth = 0;
         foreach (var child in Children)
         {
-            if (child.Visibility == Visibility.Collapsed) continue;
+            // Measure collapsed controls too. WinUI then invalidates the row when
+            // an action such as Undo becomes visible for the first time.
             if (!arrange) child.Measure(new Size(width, double.PositiveInfinity));
+            if (child.Visibility == Visibility.Collapsed) continue;
             var size = child.DesiredSize;
             // Grid can round fractional DIP widths down at non-integral DPI.
             // Do not add an unmeasured line for a subpixel difference.

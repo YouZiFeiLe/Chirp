@@ -52,6 +52,7 @@
       <SolidColorBrush x:Key="NavigationViewItemForegroundSelected" Color="#104F9B"/>
       <SolidColorBrush x:Key="ButtonForegroundDisabled" Color="#758398"/>
       <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
+      <StaticResource x:Key="ComboBoxForegroundDisabled" ResourceKey="AccentButtonForegroundDisabled"/>
       <SolidColorBrush x:Key="ButtonBackground" Color="#F3F7FD"/>
       <StaticResource x:Key="ComboBoxBackground" ResourceKey="ButtonBackground"/>
       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#E6EFFB"/>
@@ -159,6 +160,7 @@
       <SolidColorBrush x:Key="NavigationViewItemForegroundSelected" Color="#C5E2FF"/>
       <SolidColorBrush x:Key="ButtonForegroundDisabled" Color="#8194AD"/>
       <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
+      <StaticResource x:Key="ComboBoxForegroundDisabled" ResourceKey="AccentButtonForegroundDisabled"/>
       <SolidColorBrush x:Key="ButtonBackground" Color="#26384F"/>
       <StaticResource x:Key="ComboBoxBackground" ResourceKey="ButtonBackground"/>
       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#304561"/>

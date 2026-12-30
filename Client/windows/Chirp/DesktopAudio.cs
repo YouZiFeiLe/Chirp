@@ -23,7 +23,7 @@ public sealed partial class MainPage
     private JsonNode? CurrentCall => audio.Latest(call);
     private bool MicLive => Volatile.Read(ref mayCapture) && !routeSuspended && audio.Live(Entry);
     private string MicAction => !CanMute ? T("开麦", "Unmute") : MicLive ?
-        T("静音", "Mute") : T("取消开麦", "Cancel unmute");
+        T("关麦", "Mute") : T("取消开麦", "Cancel unmute");
     private string MicPendingText => callMic?.On == true ? T(" · 麦克风暂停", " · Mic paused") :
         T(" · 等待开麦", " · Waiting to unmute");
     private long lastOutputIssue, nextPlaybackCheck;
@@ -34,7 +34,6 @@ public sealed partial class MainPage
     internal void HideToTray()
     {
         InterruptUnlock();
-        MuteLocally();
         exchange?.Resume?.TrySetResult(false);
         Dialogs.Dismiss(XamlRoot);
         DisarmLaunch();
@@ -90,17 +89,16 @@ public sealed partial class MainPage
     }
     private void MicrophoneIssue()
     {
-        var message = Error("AUDIO_INPUT_FAILED") +
-            (call == null ? "" : T("已静音。检查后点「开麦」重试。", " Muted. Select Unmute to retry."));
-        var compact = section == "stage" && ActualHeight < 580;
+        var message = call == null || MicLive ? Error("AUDIO_INPUT_FAILED") :
+            T("麦克风无法开启，已静音。\n检查麦克风权限和设备连接后，点「开麦」重试。",
+                "Mic unavailable. You’re muted.\nCheck your microphone permissions and connection, then select Unmute.");
         var settings = T("打开麦克风隐私设置", "Open microphone privacy settings");
         var link = Identify(new HyperlinkButton
         {
-            Content = compact ? T("麦克风设置", "Mic settings") : settings,
+            Content = settings,
             NavigateUri = new Uri("ms-settings:privacy-microphone")
         }, "OpenMicrophoneSettings");
-        if (compact) Label(link, $"{settings} · {message}");
-        Notice(compact ? T("开麦失败，已静音。", "Mic unavailable. Muted.") : message, InfoBarSeverity.Error, link);
+        Notice(message, InfoBarSeverity.Error, link);
     }
 
     private void AudioFailed(long version, string message) => DispatcherQueue.TryEnqueue(() =>

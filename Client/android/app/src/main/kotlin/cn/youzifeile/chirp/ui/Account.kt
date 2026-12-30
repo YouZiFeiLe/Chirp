@@ -164,6 +164,7 @@ internal fun Account(
                 state.autoSignIn,
                 model::setAutoSignIn,
                 supporting = stringResource(R.string.auto_sign_in_hint),
+                titleWeight = FontWeight.Normal,
                 enabled = state.idle,
                 tone = ChirpTone.Mint, gull = GullPose.Key,
             )
@@ -375,6 +376,7 @@ private fun PreferenceGroups(
                 stringResource(R.string.dynamic_color),
                 state.dynamicColor, model::dynamicColor,
                 supporting = stringResource(R.string.dynamic_color_hint),
+                titleWeight = FontWeight.Normal,
                 tone = ChirpTone.Iris, gull = GullPose.Palette,
             )
         }
@@ -416,6 +418,7 @@ private fun PreferenceGroups(
             R.drawable.ic_chirp_avatar,
             stringResource(R.string.client_version),
             "${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})",
+            titleWeight = FontWeight.Normal,
             supportingSelectable = true,
             fullColor = true,
             supportingStyle = detail.copy(fontFeatureSettings = "tnum"),

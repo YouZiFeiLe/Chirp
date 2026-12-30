@@ -154,7 +154,7 @@ public sealed partial class MainPage
                     RequireSound(Group == old.Str("group") && audio.Capturing("rotation") && MicLive &&
                         own.Microphone.Glyph == "\uE720" && remote.Microphone.Glyph == "\uE720" &&
                         remote.Speaker.Glyph == "\uE767" && securityView is { Level: "verified", Done: 1, Total: 1 } &&
-                        stageStatus!.Text.Contains("通话中") && micButton!.Caption.Text == "静音" &&
+                        stageStatus!.Text.Contains("通话中") && micButton!.Caption.Text == "关麦" &&
                         captureStarts == 1 && soundReceipts.IsEmpty && audio.AlertsDone.IsCompleted,
                         "stale activity clock or duplicate alert");
                     audio.Pulse()();

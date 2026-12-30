@@ -11,6 +11,7 @@ public sealed partial class MainPage
     private readonly RoomHistory roomHistory = new();
     private RoomSecurity securityView = RoomSecurity.Pending;
     private SecurityStrip? announcement;
+    private Border? stageAdvisory;
     private Action? verificationProgressChanged;
     private sealed record SecurityStrip(Border Bar, FontIcon Icon, TextBlock Title);
 
@@ -40,6 +41,7 @@ public sealed partial class MainPage
         "limited" => T("安全等级受限", "Limited security"),
         "verified" => T("安全等级已就绪", "Security ready"),
         _ when roomHistory.Changed => T("名单已变，正在确认", "Members changed"),
+        _ when securityView.AllMine => T("等待其他成员的核验结果", "Waiting for other members"),
         _ => T("正在确认核验状态", "Checking verification")
     };
 
@@ -52,6 +54,8 @@ public sealed partial class MainPage
             "A device, authorization or verification report couldn’t be validated. Stop sharing, leave and check devices and access."),
         "solo" => T("其他人加入后，你们可以在这里核对安全码，确认彼此的身份。",
             "Once someone joins, you can compare security codes here to confirm each other’s identity."),
+        "limited" when securityView.AllMine => T("请其他成员互相核对安全码。全部完成前，请避免交流敏感内容。",
+            "The other members still need to verify each other. Avoid sensitive topics until they finish."),
         "limited" => (HasPermit ? T("通话已端到端加密。", "The call is end-to-end encrypted. ") : "") +
             T("部分成员尚未互验。请先核对安全码，再谈敏感内容。",
               "Avoid sensitive topics until everyone has compared security codes."),
@@ -75,34 +79,76 @@ public sealed partial class MainPage
             FrameworkElementAutomationPeer.FromElement(element)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
-    private SecurityStrip BuildSecurityStrip()
+    // Keep the control and the live text in place as the verification result
+    // changes. An already focused details button should never lose focus.
+    private SecurityStrip BuildSecurityStrip(ContentControl shortcut)
     {
-        var title = Identify(Heading("", 14), "RoomSecurity");
+        var title = Identify(Heading("", 13), "RoomSecurity");
         AutomationProperties.SetLiveSetting(title, AutomationLiveSetting.Polite);
-        var icon = Glyph("", 16);
+        var icon = Glyph("", 15);
+        var arrow = Glyph("\uE76C", 11);
+        arrow.Style = Design("ChirpQuietIcon");
+        var line = Line(title, icon, arrow);
+        // The English label is longer. Keep both the status and the adjacent
+        // invitation legible without reducing either button's height.
+        var gap = english ? 4 : 6;
+        line.ColumnSpacing = gap;
+        line.Padding = english ? new Thickness(7, 5, 6, 5) : new Thickness(11, 5, 10, 5);
+        // Keep the full status text, live region and click target. The banner
+        // already shows a warning symbol when the group needs attention.
+        shortcut.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (sender, _) =>
+        {
+            var showIcons = ((ContentControl)sender).Content == null;
+            icon.Visibility = arrow.Visibility = Visible(showIcons);
+            line.ColumnSpacing = showIcons ? gap : 0;
+        });
+
         var action = T("查看安全状态", "View security status");
-        var progress = Identify(ActionButton(action, ShowSecurity), "VerificationProgress");
-        progress.Style = Design("ChirpSecurityAction");
-        var caption = (TextBlock)progress.Content;
-        var link = Line(caption, trailing: Glyph("\uE76C", 12));
-        progress.Content = link;
-        ToolTipService.SetToolTip(progress, action);
-        var line = Line(title, icon, progress);
+        var progress = Identify(new Button
+        {
+            Content = line, Style = Design("ChirpQuietButton"), CornerRadius = new CornerRadius(16),
+            HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
+            Padding = new Thickness(0), MinHeight = 32, MinWidth = 0
+        }, "VerificationProgress");
+        Label(progress, action);
+        progress.Click += async (_, _) => await Run(ShowSecurity);
         var bar = new Border
         {
-            Child = line, HorizontalAlignment = HorizontalAlignment.Stretch,
-            CornerRadius = new CornerRadius(0), Padding = new Thickness(20, 5, 10, 5)
-        };
-        bar.SizeChanged += (_, args) =>
-        {
-            var width = args.NewSize.Width / systemUI.TextScaleFactor;
-            var narrow = width < (english ? 370 : 300);
-            line.ColumnSpacing = narrow ? 7 : 10;
-            caption.Text = narrow ? T("安全状态", "Security") : action;
-            caption.Visibility = Visible(width >= (english ? 290 : 235));
-            link.ColumnSpacing = caption.Visibility == Visibility.Visible ? 6 : 0;
+            Child = progress,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(16), Padding = new Thickness(0)
         };
         return new(bar, icon, title);
+    }
+
+    private string StageSecurity => securityView.Level switch
+    {
+        "limited" or "verified" or "unsafe" or "solo" => SecurityTitle,
+        _ => roomHistory.Changed ? T("名单已变", "Roster changed") : T("正在确认", "Checking")
+    };
+
+    private void UpdateStageAdvisory()
+    {
+        if (stageAdvisory == null) return;
+        var risk = securityView.Level == "unsafe";
+        var caution = securityView.Level switch
+        {
+            "unsafe" => T("无法确认房间安全。请停止交流，离开后检查设备。", "Stop sharing. Leave the room and check your devices."),
+            "limited" => T("还有成员未互相核验。请先核对安全码，再谈敏感内容。", "Compare security codes before sharing anything sensitive."),
+            "pending" when roomHistory.Changed => T("正在确认新成员，暂时不要分享敏感内容。", "Membership changed. Wait before sharing sensitive information."),
+            _ => ""
+        };
+        stageAdvisory.Visibility = Visible(call.Bool("formal") && caution != "");
+        if (caution == "" || Equals(stageAdvisory.Tag, caution)) return;
+        stageAdvisory.Tag = caution;
+        stageAdvisory.Style = Design(risk ? "ChirpRoseTile" : "ChirpAmberTile");
+        var icon = Glyph(risk ? "\uE783" : "\uE7BA", 16);
+        icon.Style = Design(risk ? "ChirpRoseIcon" : "ChirpAmberIcon");
+        var label = Text(caution, 14, risk ? "ChirpDanger" : "ChirpAmberText");
+        var details = QuietButton(T("查看核验详情", "Verification details"), ShowSecurity, "\uE76C");
+        details.MinHeight = 32;
+        details.Style = Design("ChirpSecurityAction");
+        stageAdvisory.Child = Line(label, icon, details);
     }
 
     private JsonNode? displayedSecurity;
@@ -137,11 +183,12 @@ public sealed partial class MainPage
     private void RenderSecurity()
     {
         if (announcement is not { } ui) return;
+        UpdateStageAdvisory();
         ui.Bar.Visibility = Visible(call.Bool("formal"));
         if (!call.Bool("formal")) return;
         StyleSecurity(ui);
-        if (ui.Bar.IsLoaded && Dialogs.NoticeFor(XamlRoot) == null) Announce(ui.Title, SecurityTitle);
-        else ui.Title.Text = SecurityTitle;
+        if (ui.Bar.IsLoaded && Dialogs.NoticeFor(XamlRoot) == null) Announce(ui.Title, StageSecurity);
+        else ui.Title.Text = StageSecurity;
     }
 
     private void StyleSecurity(SecurityStrip ui)
@@ -164,14 +211,20 @@ public sealed partial class MainPage
         var id = peer.Str("id");
         var status = kind switch
         {
-            CheckAction.Accept => T("邀请你核验", "Invited you to verify"),
+            CheckAction.Accept => T("邀请你核对安全码", "Invited you to compare codes"),
             CheckAction.Resume => T("核验进行中", "Verification in progress"),
+            _ when state == PairStatus.Pending => T("正在等双方的结果。若核验中断，可重新发起。", "Waiting for both results. Restart only if interrupted."),
             _ => PairText(state)
         };
         var detail = Identify(Secondary(status), "PairState_" + id);
-        var text = Stack(Heading(name, 15), detail);
+        var platform = PlatformBadge(peer);
+        platform.Padding = new Thickness(6, 2, 6, 2);
+        var identity = Line(NameHeading(name, 15), trailing: platform);
+        identity.HorizontalAlignment = HorizontalAlignment.Left;
+        identity.ColumnSpacing = 8;
+        var text = Stack(identity, detail);
         text.Spacing = 2;
-        var profile = Line(text, Portrait(peer, 36));
+        var profile = Line(text, Portrait(peer, 40));
         profile.ColumnSpacing = 10;
         var device = DeviceDescription(peer) + " · " + Short(peer.Str("fingerprint"));
         ToolTipService.SetToolTip(profile, device);
@@ -220,6 +273,8 @@ public sealed partial class MainPage
         var box = Dialogs.Box(XamlRoot, caption, panel, T("关闭", "Close"),
             minWidth: 448, compactPadding: true);
         ShoreTitle(box, Line(Heading(caption, 20), Illustration(Gull.Privacy, 60)), caption, Coast.Beacon);
+        if (securityView.Level == "pending" && exchange == null && IdentityDirectory.Invitations(call, lobby).Length == 0)
+            box.FocusCloseOnOpen();
         roomDialog = box;
         Func<Task>? selected = null;
         Task Select(Func<Task> command)
@@ -261,10 +316,14 @@ public sealed partial class MainPage
             mine.Visibility = Visibility.Visible;
             if (view.Level == "unsafe")
             {
-                mine.Children.Add(Identify(DestructiveButton(T("离开房间", "Leave room"), () => Select(Leave)), "SecurityLeave"));
+                box.CloseButtonText = T("仅关闭提示", "Dismiss alert");
+                var leave = DestructiveButton(T("离开房间", "Leave room"), () => Select(Leave), "\uE778");
+                mine.Children.Add(Secondary(T("离开后，这个房间的聊天记录将清空。", "Leaving clears your chat history for this room.")));
+                mine.Children.Add(Identify(WideAccessButton(leave), "SecurityLeave"));
                 return;
             }
 
+            box.CloseButtonText = T("关闭", "Close");
             // Distinguish duplicate display names without putting device IDs on every row.
             var duplicates = call.Rows("peers").GroupBy(MemberName).Where(g => g.Count() > 1)
                 .Select(g => g.Key).ToHashSet();
@@ -299,7 +358,7 @@ public sealed partial class MainPage
             else if (view.AllMine && !ready)
                 mine.Children.Add(Identify(Text(T("你已与所有成员完成核验", "You’ve verified with everyone.")), "MyVerificationComplete"));
             else mine.Visibility = Visibility.Collapsed;
-            verifiedTitle.Text = T($"已核验成员（{completed}）", $"Verified members ({completed})");
+            verifiedTitle.Text = T($"与你互相核验的成员（{completed}）", $"Verified with you ({completed})");
             AutomationProperties.SetName(verifiedGroup, verifiedTitle.Text);
             verifiedGroup.Visibility = Visible(completed > 0);
             if (focused.Length > 0) RestoreItem(panel, focused);

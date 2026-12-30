@@ -5,6 +5,7 @@ function Test-DeletionDialog([string]$entry, [string]$image) {
     Save-Evidence $entry
     Invoke-Control $entry
     Wait-Element AcknowledgeDeleteAccount
+    Invoke-Ui wait-for CloseButton -p HasKeyboardFocus --value True -t 2500 | Out-Null
     Invoke-Ui wait-for AcknowledgeDeleteAccount -p IsOffscreen --value False -t 2500 | Out-Null
     Invoke-Ui wait-for PrimaryButton -p IsEnabled --value False -t 2500 | Out-Null
     Invoke-Control AcknowledgeDeleteAccount
@@ -27,11 +28,11 @@ Test-DeletionDialog DeleteAccount deletion-zh
 Invoke-Scenario limited
 Invoke-Scenario settings
 Invoke-Scenario dark
-Invoke-Scenario compact
+Invoke-Scenario minimum
 Test-PolicyLink 'Privacy policy and contact'
 Test-DeletionDialog SettingsDeleteAccount deletion-en
 Invoke-Scenario trayMenu
-Invoke-WinAppChecked ui wait-for TrayReturnCall -a $launch.ProcessId --type MenuItem -p Name --value 'Return to room' -t 3500 | Out-Null
+Invoke-WinAppChecked ui wait-for TrayReturnCall -a $launch.ProcessId --type MenuItem -p Name --value 'Return to call · Mic muted' -t 3500 | Out-Null
 Invoke-WinAppChecked ui invoke TrayReturnCall -a $launch.ProcessId --type MenuItem | Out-Null
 Wait-Element RoomSecurity
 Assert-Absent SettingsDeleteAccount
@@ -63,7 +64,7 @@ foreach ($kind in 'register', 'recover') {
     if ($kind -eq 'register') { Save-Evidence approved-zh }
     else {
         # A long name must stay readable to UI Automation while the title wraps and resizes.
-        foreach ($size in 'compact', 'wide') {
+        foreach ($size in 'minimum', 'wide') {
             Invoke-Scenario $size
             Wait-Element LoginDisplayName '沿着灯塔和白色风帆一路向南的海岸旅行者'
             Invoke-Ui wait-for AutoSignInNextTime -p IsOffscreen --value False -t 2500 | Out-Null
@@ -72,7 +73,7 @@ foreach ($kind in 'register', 'recover') {
     }
     Invoke-Control CloseButton
     Assert-Absent ApplicationApproved
-    Wait-Element '登录'
+    Wait-Element ($kind -eq 'register' ? '激活并登录' : '登录')
 }
 [ordered]@{
     status = 'PASS'

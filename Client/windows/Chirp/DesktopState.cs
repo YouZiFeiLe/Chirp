@@ -13,14 +13,15 @@ internal readonly record struct WindowPlacement(int X, int Y, int Width, int Hei
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
         var scale = (dpi == 0 ? 96 : dpi) / 96.0;
-        var minimum = (int)Math.Ceiling(420 * scale);
-        var inset = (int)Math.Round(12 * scale);
-        int Span(int available, int preferred) => Math.Min(available,
-            Math.Max(minimum, Math.Min((int)Math.Round(preferred * scale), available - inset * 2)));
-        var w = Span(width, 1184);
-        var h = Span(height, 780);
-        return new(x + (width - w) / 2, y + (height - h) / 2, w, h,
-            Math.Min(width, minimum), Math.Min(height, minimum));
+        // Keep the room directory and the two call panes on screen together.
+        // OverlappedPresenter expects physical pixels on the current monitor.
+        int Pixels(int dip) => (int)Math.Ceiling(dip * scale);
+        var minWidth = Math.Min(width, Pixels(1120));
+        var minHeight = Math.Min(height, Pixels(700));
+        var inset = Pixels(12);
+        var w = Math.Clamp(width - inset * 2, minWidth, Pixels(1184));
+        var h = Math.Clamp(height - inset * 2, minHeight, Pixels(780));
+        return new(x + (width - w) / 2, y + (height - h) / 2, w, h, minWidth, minHeight);
     }
 }
 
@@ -108,6 +109,31 @@ internal static class DesktopText
         return address is "chirp://connect" or "chirp://pair" ? address + link[split..] : null;
     }
 
+    // This is a display hint only. Never start inspection or change the
+    // protocol's active proposal just because Windows delivered a link.
+    internal static string ConnectionHint(string link)
+    {
+        const string prefix = "chirp://connect?";
+        if (!link.StartsWith(prefix, StringComparison.Ordinal) || ActivationLink(link) == null) return "";
+        string? origin = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in link[prefix.Length..].Split('&'))
+        {
+            int cut = part.IndexOf('=');
+            if (cut <= 0 || cut == part.Length - 1) return "";
+            var key = part[..cut];
+            if (key is not ("v" or "origin" or "sid" or "root") || !seen.Add(key)) return "";
+            if (key == "origin") origin = Uri.UnescapeDataString(part[(cut + 1)..]);
+        }
+        // Only preview unambiguous ASCII authorities. Leave all other inputs to
+        // the original parser when the user explicitly requests a review.
+        if (seen.Count != 4 || origin == null || origin.Any(c => !char.IsAscii(c) || char.IsWhiteSpace(c)) ||
+            !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            uri.HostNameType is not (UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6) ||
+            uri.Port == 0 || !origin.Equals("https://" + uri.Authority, StringComparison.OrdinalIgnoreCase)) return "";
+        return uri.Authority;
+    }
+
     internal static bool English(int choice, IEnumerable<string> preferred)
     {
         if (choice != 0) return choice == 2;
@@ -126,6 +152,17 @@ internal static class DesktopText
     internal static string Milliseconds(JsonNode? sample, IFormatProvider culture) =>
         sample is JsonValue value && value.TryGetValue<double>(out var ms) && double.IsFinite(ms)
             ? ms.ToString("F2", culture) + " ms" : "—";
+
+    // The upload shortcut trims the first run only. Keep the last few
+    // characters with the extension so the ellipsis isn't next to a dot.
+    internal static (string Start, string End) UploadNameParts(string filename)
+    {
+        var dot = filename.LastIndexOf('.');
+        if (dot <= 0 || filename.Length - dot is < 2 or > 8) return (filename, "");
+        var chars = StringInfo.ParseCombiningCharacters(filename[..dot]);
+        var split = chars.Length >= 8 ? chars[^3] : dot;
+        return (filename[..split], filename[split..]);
+    }
 
     internal static string WireText(string value) => value.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     internal static bool FitsDraft(string value) => Encoding.UTF8.GetByteCount(value) <= 4096;

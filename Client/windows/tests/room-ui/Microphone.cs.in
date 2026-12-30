@@ -1,6 +1,7 @@
 // Only compiled in prepare.py's disposable desktop. No device handles,
 // real preferences, network, account data or stored audio samples.
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 
 namespace Chirp;
@@ -34,6 +35,8 @@ internal sealed partial class AudioService
 
 public sealed partial class MainPage
 {
+    [DllImport("user32.dll")] private static extern nint SendMessageW(nint hwnd, uint message, nuint wParam, nint lParam);
+
     private bool testMicrophone, holdListening, muted = true;
     private int captureStarts, packets, openRequests, releases, cancelRequests, revision;
     private string target = "", targetEntry = "", attemptId = "", group = "one", lastStop = "";
@@ -197,7 +200,14 @@ public sealed partial class MainPage
             case "device": ChangeRoute(new AudioRoute("usb", "", audio.Preset)); break;
             case "sleep": await SuspendAudio(); break;
             case "wake": await ResumeAudio(); break;
-            case "tray": HideToTray(); break;
+            case "tray":
+            {
+                var epoch = audio.CaptureEpoch;
+                SendMessageW(WindowHandle, 0x0010 /* WM_CLOSE */, 0, 0);
+                if (Owner.AppWindow.IsVisible) throw new InvalidOperationException("Close did not hide the window");
+                if (audio.CaptureEpoch != epoch) throw new InvalidOperationException("Closing to tray revoked capture");
+                break;
+            }
             case "protect": SessionLockChanged(true); break;
             case "unlock": SessionLockChanged(false); break;
             case "race": audio.Fail()(); Snapshot("retire"); break;

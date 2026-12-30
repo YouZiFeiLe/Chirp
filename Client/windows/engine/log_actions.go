@@ -17,7 +17,7 @@ import (
 var systemVersion string // Numeric Windows release only, initialized before logging starts.
 
 func logEnvironment() obj {
-	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.27", "app_build": 4, "protocol": 6, "profile": httpapi.ApplicationProfile}
+	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.30", "app_build": 6, "protocol": 6, "profile": httpapi.ApplicationProfile}
 	if systemVersion != "" {
 		info["os_version"] = systemVersion
 	}
@@ -132,6 +132,8 @@ func (e *application) logging(ctx context.Context, a arguments) (obj, error) {
 		l.record(l.epoch(), logEntry{op: logOp{"audio", "captureInitialized"}, details: obj{"sample_rate_hz": 48000, "channels": 1, "rnnoise": flag(a.Enabled)}})
 	case "captureFailed", "renderFailed", "deviceChanged":
 		l.record(l.epoch(), logEntry{op: logOp{"audio", a.Action}})
+	case "automaticUpdateCheckFailed":
+		l.record(l.epoch(), logEntry{op: logOp{"network", "automaticUpdateCheck"}, outcome: "failed"})
 	case "voiceActivation":
 		event := "disableVoiceActivation"
 		if a.Enabled {

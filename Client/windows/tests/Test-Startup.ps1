@@ -98,11 +98,11 @@ try {
 
     $window = $app.MainWindowHandle
     Wait-WindowState { [ChirpTests.WindowState]::HasIcon($window) } 'Chirp did not register its tray icon.'
-    foreach ($control in 'SiteCode', 'InspectSite', 'SiteQrMenu', 'WelcomeSettings') {
+    foreach ($control in 'SiteCode', 'PasteSite', 'ScanSite', 'OpenSiteImage', 'WelcomeSettings') {
         winapp ui wait-for $control -a $app.Id -p IsOffscreen --value False --timeout 15000
         if ($LASTEXITCODE) { throw "Chirp did not display $control." }
     }
-    foreach ($control in 'NewWindowButton', 'PasteSite', 'WelcomeExit', 'ScanSite', 'OpenSiteImage') {
+    foreach ($control in 'NewWindowButton', 'InspectSite', 'WelcomeExit', 'SiteQrMenu') {
         winapp ui wait-for $control -a $app.Id --gone --timeout 1000
         if ($LASTEXITCODE) { throw "Chirp still displays $control." }
     }

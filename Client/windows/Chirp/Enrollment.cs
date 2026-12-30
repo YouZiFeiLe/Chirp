@@ -13,13 +13,13 @@ public sealed partial class MainPage
 
     private async Task<string?> RegistrationName(string title)
     {
-        var nickname = Identify(new TextBox { Header = T("昵称", "Display name"), MaxLength = 160 }, "RegisterName");
+        var nickname = Identify(new TextBox { Header = T("昵称", "Display name"), PlaceholderText = T("例如，小满", "For example, Alex"), MaxLength = 160 }, "RegisterName");
         var hint = Secondary("");
         var name = Stack(nickname, hint);
         name.Spacing = 5;
         var form = Stack(Secondary((state?["site"]).Str("origin")), name,
-            Line(Text(T("Chirp 会随机生成 20 位恢复密码，并将明文密码（.txt）和恢复文件（.chirpkey）保存到「文档」文件夹。",
-                "Chirp will generate a random 20-character recovery password and save it as plain text (.txt) alongside your recovery file (.chirpkey) in Documents.")), Illustration(Gull.Backup, 64)));
+            Line(Text(T("下一步，Chirp 会把恢复文件和一份明文密码保存到「文档」。请分开保管，再提交申请。",
+                "Chirp will save your recovery file and a plain-text password in Documents. Store them separately, then submit your request.")), Illustration(Gull.Backup, 64)));
         var input = Dialogs.Box(XamlRoot, title, form, T("取消", "Cancel"), T("生成离线备份", "Create offline backup"));
         void Check()
         {
@@ -36,13 +36,15 @@ public sealed partial class MainPage
 
     private async Task<byte[]?> RecoveryPassword(string title)
     {
-        var password = Identify(new PasswordBox { Header = T("恢复密码", "Recovery password"), MaxLength = 1024 }, "RecoveryPassword");
-        var advice = Secondary(T("密码需为 16～1024 个 UTF-8 字节，包含首尾空格。请与恢复文件分开保管。", "Use 16–1024 UTF-8 bytes. Spaces count. Keep the password separate from the file."));
+        var password = new PasswordBox { Header = T("恢复密码", "Recovery password"), MaxLength = 1024,
+            PlaceholderText = T("输入备份中保存的原密码", "Enter the password from your backup") };
+        Identify(password, "RecoveryPassword");
+        var advice = Secondary(T("请保留密码开头和结尾的空格。下一步选择配套的 .chirpkey 文件。", "Keep any spaces at either end. Next, choose the matching .chirpkey file."));
         var entry = Stack(password, advice);
         entry.Spacing = 5;
         var status = Secondary("");
         var form = Stack(Secondary((state?["site"]).Str("origin")),
-            Line(Text(T("如果还能使用已登录的设备，建议优先配对。恢复需要管理员审批，也不会撤销丢失的设备。", "Pair from a signed-in device if possible. Recovery requires approval and leaves lost devices registered.")), Illustration(Gull.Key, 64)),
+            Line(Text(T("其他设备还在登录？建议先试试配对。恢复需要管理员批准，丢失的设备仍会保留。", "Pair from a signed-in device if possible. Recovery requires approval and leaves lost devices registered.")), Illustration(Gull.Key, 64)),
             entry, status);
         var input = Dialogs.Box(XamlRoot, title, form, T("取消", "Cancel"), T("选择恢复文件", "Open file"));
         input.IsPrimaryButtonEnabled = false;
@@ -53,11 +55,10 @@ public sealed partial class MainPage
             try { bytes = StrictUtf8.GetByteCount(password.Password); }
             catch (EncoderFallbackException) { bytes = 0; }
             input.IsPrimaryButtonEnabled = bytes is >= 16 and <= 1024;
-            status.Text = bytes > 1024 ? T("密码过长，最多 1024 字节。", "Password too long. Use at most 1024 bytes.") :
-                bytes < 16 ? T($"已输入 {bytes} 字节，至少 16 字节。", $"{bytes} bytes entered. Use at least 16.") :
-                T($"{bytes} 字节", $"{bytes} bytes");
-            status.Style = Design(input.IsPrimaryButtonEnabled ? "ChirpSecondary" : "ChirpDanger");
-            status.Visibility = Visible(password.Password.Length != 0);
+            status.Text = bytes > 1024 ? T("密码过长，请检查是否多复制了内容。", "Password too long. Check for extra text.") :
+                T("密码太短，请输入完整的恢复密码。", "Enter the full recovery password.");
+            status.Style = Design("ChirpDanger");
+            status.Visibility = Visible(!input.IsPrimaryButtonEnabled && password.Password.Length != 0);
         };
         try
         {
@@ -66,7 +67,7 @@ public sealed partial class MainPage
         finally { password.Password = ""; }
     }
 
-    private StackPanel RegistrationDetails(RegistrationBackup files)
+    private StackPanel RegistrationDetails(RegistrationBackup files, JsonNode draft)
     {
         static Grid FileRow(string label, string path, string glyph, Tone tone)
         {
@@ -87,10 +88,10 @@ public sealed partial class MainPage
         check.Style = Design("ChirpMintIcon");
         var status = Line(Secondary(T("已保存到「文档」并通过校验", "Saved and verified in Documents")), check);
         status.ColumnSpacing = 6;
-        var header = Stack(Heading(T("已为您生成账号离线备份密钥", "Your offline backup is ready"), 17), status);
+        var header = Stack(Heading(T("账号备份已就绪", "Your offline backup is ready"), 17), status);
         header.Spacing = 4;
         var saved = Inset(WithActions(header, Identify(open, "OpenRegistrationFolder"), 375), Rule(),
-            FileRow(T("恢复密钥", "Recovery key"), files.KeyPath, "\uE72E", Tone.Blue),
+            FileRow(T("恢复文件", "Recovery file"), files.KeyPath, "\uE72E", Tone.Blue),
             FileRow(T("恢复密码（明文）", "Recovery password (plain text)"), files.PasswordPath, "\uE8A5", Tone.Iris));
         saved.Padding = new Thickness(16, 14, 16, 14);
         saved.CornerRadius = new CornerRadius(14);
@@ -99,23 +100,23 @@ public sealed partial class MainPage
         caution.Style = Design("ChirpAmberIcon");
         caution.VerticalAlignment = VerticalAlignment.Top;
         caution.Margin = new Thickness(0, 2, 0, 0);
-        var warning = Stack(Identify(Text(T("请妥善保管这两份文件", "Keep both files safe"), 16, "ChirpAmberText"), "BackupWarning"),
-            Text(T("这两份文件相当于传统聊天软件的账号和密码。请尽快将它们转移到安全的地方，分开保管，切勿发给他人。",
-                "Together, these files act like a username and password in other chat apps. Move them to separate, secure locations as soon as possible. Never share them.")));
+        var warning = Stack(Identify(Text(T("请分开保管这两份文件", "Keep both files safe"), 16, "ChirpAmberText"), "BackupWarning"),
+            Text(T("恢复账号时两份文件缺一不可。请尽快把它们移到不同的安全位置，切勿发给他人。",
+                "You need both to recover your account. Move them to separate, safe locations soon. Never share them.")));
         warning.Spacing = 5;
-        return Stack(saved, new Border
+        return Stack(Line(NameHeading(MemberName(draft), 17), Portrait(draft, 36), Secondary((state?["site"]).Str("origin"))), saved, new Border
         {
             Style = Design("ChirpWaiting"), Padding = new Thickness(16, 14, 16, 14),
             CornerRadius = new CornerRadius(14), Child = Line(warning, caution)
         });
     }
 
-    private async Task<bool> ConfirmRegistration(string title, StackPanel details)
+    private async Task<bool> ConfirmRegistration(string title, StackPanel details, bool replacePending)
     {
         const int delay = 5;
-        var submit = T("提交注册申请", "Submit registration");
-        string Countdown(int seconds) => T($"{submit}（{seconds} 秒）", $"{submit} ({seconds}s)");
-        var box = Dialogs.Box(XamlRoot, title, details, T("取消", "Cancel"), Countdown(delay));
+        var submit = replacePending ? T("替换并提交注册", "Replace and submit") : T("提交注册申请", "Submit registration");
+        string Countdown(int seconds) => T($"{seconds} 秒后可提交", $"Submit in {seconds}s");
+        var box = Dialogs.Box(XamlRoot, title, details, T("取消", "Cancel"), Countdown(delay), !replacePending, danger: replacePending, compactPadding: true);
         box.IsPrimaryButtonEnabled = false;
         var elapsed = new Stopwatch();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -140,20 +141,60 @@ public sealed partial class MainPage
         finally { timer.Stop(); }
     }
 
-    private InfoBar PendingWarning(string fingerprint) => new()
-    {
-        Severity = InfoBarSeverity.Warning, IsClosable = false, IsOpen = true,
-        Title = T("将替换一份暂存身份", "A staged identity will be replaced"),
-        Message = T("本机会删除下列设备的暂存密钥，服务器会保留设备登记。若要保留密钥，请取消并先登录。",
-            "This PC will lose the staged key for the device below. Its registration stays on the server. Cancel and sign in first to keep it."),
-        Content = CodeField(T("暂存设备完整指纹", "Staged device fingerprint"), fingerprint)
-    };
+    private Border PendingImpact() =>
+        Advisory(T("将删除本机暂存的身份", "The pending identity will be deleted"),
+            T("提交后，这台电脑将无法再用原来的暂存身份登录。服务器仍保留设备登记。要保留原身份，请取消。",
+                "This PC will no longer be able to sign in with the previous pending identity. The device will stay registered. Cancel to keep that identity."), true);
 
-    private Task<bool> DiscardDraft(bool exported) => Ask(T("退出本次申请？", "Discard this application?"),
-        Text(exported ? T("退出后需要重新开始。刚生成的两份文件会保留，但不能用来恢复未提交的账号。请自行删除这两份文件。",
-            "You'll need to start again. The two files will remain, but cannot restore an unsubmitted account. Please delete both files.") :
-            T("本次资料尚未提交。退出后需要重新开始。", "Nothing has been submitted. You'll need to start again.")),
-        T("退出申请", "Discard"), danger: true);
+    private StackPanel PendingWarning(string fingerprint) => Stack(
+        PendingImpact(),
+        DetailSection(T("查看暂存身份的指纹", "Check the previous fingerprint"), "\uE946",
+            CodeField(T("暂存设备完整指纹", "Staged device fingerprint"), fingerprint), "PendingFingerprint"));
+
+    private async Task<bool> DiscardDraft(bool exported)
+    {
+        FrameworkElement body = exported
+            ? Advisory(T("刚生成的两份文件将不能用于恢复", "These backup files won’t work"),
+                T("申请尚未提交。退出后文件仍会保留，请自行删除，下次注册时重新生成。", "The request hasn’t been sent. Both files will stay on this PC. Delete them and create new ones when you register again."))
+            : Text(T("尚未提交申请。退出后需要重新开始。", "Nothing has been submitted. You'll need to start again."));
+        var box = Dialogs.Box(XamlRoot, T("退出本次申请？", "Leave this request?"), body,
+            T("继续申请", "Continue"), T("退出申请", "Discard"), false, danger: true);
+        return await Dialogs.Show(box) == ContentDialogResult.Primary;
+    }
+
+    private async Task<bool> ConfirmRecovery(string title, JsonNode draft, string replace, string pending)
+    {
+        var identity = Line(NameHeading(AccountTitle(draft), 18), Portrait(draft, 44),
+            Pill(T("恢复文件已校验", "Backup verified"), Tone.Mint));
+        var numbers = Stack(CodeField(T("要恢复的账号编号", "Account to recover"), draft.Str("account")),
+            CodeField(T("新设备编号", "New device ID"), draft.Str("device") == "" ? draft.Str("id") : draft.Str("device")));
+        var form = Stack(identity, Secondary((state?["site"]).Str("origin")),
+            Text(T("提交后，请与管理员核对申请编号和设备指纹。获批后回到这台电脑登录。切勿提供恢复文件或密码。",
+                "After submitting, check the request ID and device fingerprint with the administrator. Sign in here after approval. Never share your file or password.")),
+            CodeField(T("申请编号", "Request ID"), draft.Str("request")),
+            CodeField(T("新设备指纹", "New device fingerprint"), draft.Str("fingerprint")));
+        if (replace != "")
+        {
+            form.Children.Insert(0, Advisory(T("登录后将替换本机原身份", "Sign-in will replace the local identity"),
+                T("申请获批并登录前，原身份仍可使用。", "The original identity remains available until your request is approved and you sign in.")));
+            numbers.Children.Insert(0, CodeField(T("原设备指纹", "Previous device fingerprint"), replace));
+        }
+        if (pending != "")
+        {
+            form.Children.Insert(0, PendingImpact());
+            numbers.Children.Insert(0, CodeField(T("将移除的暂存设备指纹", "Fingerprint of the device to remove"), pending));
+        }
+        var more = pending != "" || replace != "" ? T("原身份与新设备编号", "Previous identity and new device ID") :
+            T("账号与设备编号", "Account and device IDs");
+        var host = Stack();
+        host.Children.Add(ComparisonView(host, form, numbers, more, "RecoveryIdentifiers"));
+        var submit = pending == "" ? T("提交恢复申请", "Submit request") :
+            T("替换暂存身份并提交", "Replace and submit");
+        var box = Dialogs.Box(XamlRoot, title, host, T("取消", "Cancel"), submit, defaultPrimary: false,
+            minWidth: 448, danger: pending != "", compactPadding: true);
+        box.Resources["ContentDialogMaxWidth"] = ComparisonMaxWidth;
+        return await Dialogs.Show(box) == ContentDialogResult.Primary;
+    }
 
     private async Task Enroll(bool recover)
     {
@@ -198,19 +239,21 @@ public sealed partial class MainPage
             while (true)
             {
                 RequireSession(owner);
-                var details = files == null ? DeviceIdentity(draft) : RegistrationDetails(files);
-                if (recover)
+                bool confirmed;
+                if (files == null) confirmed = await ConfirmRecovery(title, draft, replace, replacePending);
+                else
                 {
-                    details.Children.Insert(0, Pill(T("恢复文件已校验", "Recovery file verified")));
-                    details.Children.Add(Secondary(T("提交后请在本机检查原申请，获批后在这里登录。向管理员核对申请编号和设备指纹，切勿提供文件或密码。", "Check the original request here and sign in here after approval. Share only the request ID and device fingerprint with the administrator, never the file or password.")));
+                    var details = RegistrationDetails(files, draft);
+                    if (replace != "")
+                    {
+                        var end = replace[Math.Max(0, replace.Length - 6)..];
+                        details.Children.Insert(0, DetailSection(
+                            T($"登录新账号将替换本机原身份（指纹尾号 {end}）", $"Signing in with the new account replaces the local identity (fingerprint ending in {end})"),
+                            "\uE7BA", CodeField(T("原设备指纹", "Previous device fingerprint"), replace), "PreviousDevice"));
+                    }
+                    if (replacePending != "") details.Children.Insert(0, PendingWarning(replacePending));
+                    confirmed = await ConfirmRegistration(title, details, replacePending != "");
                 }
-                if (replace != "")
-                    details.Children.Add(Field(T("登录成功后将替换的本机身份", "Local identity replaced after successful sign-in"), replace));
-                if (replacePending != "") details.Children.Add(PendingWarning(replacePending));
-                var confirmed = recover
-                    ? await Ask(title, details, replacePending == "" ? T("提交审批申请", "Submit for approval") :
-                        T("替换并提交", "Replace and submit"), true)
-                    : await ConfirmRegistration(title, details);
                 if (confirmed) break;
                 if (await DiscardDraft(!recover)) return;
             }

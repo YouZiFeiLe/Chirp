@@ -73,6 +73,8 @@ function Assert-AboutChirp {
             Invoke-LoginUI @('wait-for', 'AboutTitle', '--value', ($english ? 'About Chirp' : '关于 Chirp'))
             Invoke-LoginUI @('wait-for', 'VersionLabel', '--value', ($english ? 'Chirp version' : 'Chirp 版本'))
             Invoke-LoginUI @('wait-for', 'AppVersion', '--value', $number)
+            Invoke-LoginUI @('wait-for', 'CheckForUpdates', '-p', 'Name', '--value', ($english ? 'Check for updates' : '检查更新'))
+            Invoke-LoginUI @('wait-for', 'CheckForUpdates', '-p', 'IsKeyboardFocusable', '--value', 'True')
             Invoke-LoginUI @('wait-for', 'ProjectLabel', '--value', ($english ? 'Project link' : '项目地址'))
             Invoke-LoginUI @('wait-for', 'ProjectRepository', '-p', 'IsKeyboardFocusable', '--value', 'True')
             $policy = $english ? 'Privacy policy and contact' : '隐私政策与联系方式'
@@ -99,7 +101,7 @@ function Assert-SiteDraftAfterSettings([string]$ExpectedCode) {
     }
     $logs = (Invoke-LoginUI @('get-property', 'Diagnostics', '--json') -ReadJson).element
     $licenses = (Invoke-LoginUI @('get-property', 'Licenses', '--json') -ReadJson).element
-    # Allow for pixel rounding and the single-column layout at large text scales.
+    # Allow for pixel rounding at the desktop display scale.
     if ([Math]::Abs($logs.width - $licenses.width) -gt 1 -or
         ($logs.x + $logs.width -gt $licenses.x -and $logs.y + $logs.height -gt $licenses.y)) {
         throw 'Expected equal-width, non-overlapping Diagnostics and Licenses buttons.'
@@ -115,7 +117,7 @@ function Assert-SavedLogin {
     foreach ($id in 'ContinueSaved', 'SwitchSiteOrAccount') {
         Invoke-LoginUI @('wait-for', $id, '-p', 'IsOffscreen', '--value', 'False')
     }
-    foreach ($id in 'SiteCode', 'InspectSite', 'SiteQrMenu', 'PairThisDevice',
+    foreach ($id in 'SiteCode', 'InspectSite', 'PasteSite', 'ScanSite', 'OpenSiteImage', 'PairThisDevice',
                     'StartRegistration', 'StartRecovery', 'WelcomeSettings', 'BackToSavedLogin') {
         Invoke-LoginUI @('wait-for', $id, '--gone')
     }
@@ -123,7 +125,8 @@ function Assert-SavedLogin {
 
 function Assert-AccountSetup {
     Invoke-LoginUI @('wait-for', 'StartRegistration', '-p', 'IsEnabled', '--value', 'True', '-t', '25000')
-    foreach ($id in 'SiteCode', 'SiteQrMenu', 'WelcomeSettings', 'ChangeSite', 'ReviewOrigin', 'Banner') {
+    Invoke-LoginUI @('wait-for', 'ChangeSite', '-p', 'IsOffscreen', '--value', 'False')
+    foreach ($id in 'SiteCode', 'PasteSite', 'InspectSite', 'ScanSite', 'OpenSiteImage', 'WelcomeSettings', 'ReviewOrigin', 'Banner') {
         Invoke-LoginUI @('wait-for', $id, '--gone')
     }
     $previousRow = $null
@@ -178,7 +181,8 @@ try {
     Invoke-LoginUI @('wait-for', 'ContinueSaved', '--gone')
     Invoke-LoginUI @('wait-for', 'SwitchSiteOrAccount', '--gone')
     if (!$SavedIdentity) { Invoke-LoginUI @('wait-for', 'BackToSavedLogin', '--gone') }
-    Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsEnabled', '--value', 'False')
+    Invoke-LoginUI @('wait-for', 'InspectSite', '--gone')
+    Invoke-LoginUI @('wait-for', 'PasteSite', '-p', 'IsEnabled', '--value', 'True')
     $sample = "chirp://connect?v=6&origin=https%3A%2F%2Fchirp.invalid&sid=$(ConvertTo-CodePart 32)&root=$(ConvertTo-CodePart 48)"
     if ($CheckRedirect) {
         Send-ChirpTestActivation $sample
@@ -194,37 +198,37 @@ try {
         Invoke-LoginUI @('wait-for', 'Banner', '--gone')
         Write-Output 'PASS second-launch URI fills the first code without connecting'
     }
-    $idle = (Invoke-LoginUI @('get-property', 'InspectSite', '--json') -ReadJson).element.name
     Invoke-LoginUI @('set-value', 'SiteCode', "$sample&v=6")
+    Invoke-LoginUI @('wait-for', 'PasteSite', '--gone')
+    Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsOffscreen', '--value', 'False')
+    $idle = (Invoke-LoginUI @('get-property', 'InspectSite', '--json') -ReadJson).element.name
     Invoke-LoginUI @('invoke', 'InspectSite')
     Invoke-LoginUI @('wait-for', 'Banner', '-p', 'IsOffscreen', '--value', 'False')
     Invoke-LoginUI @('wait-for', 'SiteCode', '--value', "$sample&v=6")
+    Invoke-LoginUI @('wait-for', 'ReplaceSiteCode', '-p', 'IsOffscreen', '--value', 'False')
     Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'Name', '--value', $idle)
     Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsEnabled', '--value', 'True')
     Invoke-LoginUI @('wait-for', 'ReviewOrigin', '--gone')
     Invoke-LoginUI @('set-value', 'SiteCode', $sample)
+    Invoke-LoginUI @('wait-for', 'Banner', '--gone')
+    Invoke-LoginUI @('wait-for', 'ReplaceSiteCode', '--gone')
     Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsEnabled', '--value', 'True')
-    Invoke-LoginUI @('invoke', 'SiteQrMenu')
     foreach ($id in 'ScanSite', 'OpenSiteImage') {
-        Invoke-LoginUI @('wait-for', $id, '--type', 'MenuItem', '-p', 'IsOffscreen', '--value', 'False')
-    }
-    Invoke-LoginUI @('send-keys', 'escape', '--via', 'send-input')
-    foreach ($id in 'ScanSite', 'OpenSiteImage') {
-        Invoke-LoginUI @('wait-for', $id, '--gone')
+        Invoke-LoginUI @('wait-for', $id, '--type', 'Button', '-p', 'IsOffscreen', '--value', 'False')
+        Invoke-LoginUI @('wait-for', $id, '-p', 'IsEnabled', '--value', 'True')
     }
     Invoke-LoginUI @('wait-for', 'SiteCode', '--value', $sample)
-    Write-Output 'PASS QR menu exposes scan and image import, then closes without changing the site code'
+    Write-Output 'PASS camera and image import have separate, visible commands beside the retained code'
     Assert-SiteDraftAfterSettings $sample
     Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsEnabled', '--value', 'True')
     Invoke-LoginUI @('set-value', 'SiteCode', ' ')
-    Invoke-LoginUI @('wait-for', 'InspectSite', '-p', 'IsEnabled', '--value', 'False')
+    Invoke-LoginUI @('wait-for', 'InspectSite', '--gone')
+    Invoke-LoginUI @('wait-for', 'PasteSite', '-p', 'IsEnabled', '--value', 'True')
     Invoke-LoginUI @('set-value', 'SiteCode', '')
     Invoke-LoginUI @('wait-for', 'SiteCode', '--value', '')
     Write-Output 'PASS empty input, duplicate fields, retry and unsent site code retained across settings'
     if ($TestSiteCode) {
-        # Finish on the account page. Dismiss the duplicate-field error before checking the fingerprint.
-        Invoke-LoginUI @('invoke', '--root', 'Banner', '--type', 'Button')
-        Invoke-LoginUI @('wait-for', 'Banner', '--gone')
+        # The format warning was cleared when the connection code changed.
         $wrongRoot = $TestSiteCode -creplace '(?<=&root=)[A-Za-z0-9_-]{64}(?=&|$)', (ConvertTo-CodePart 48)
         if ($wrongRoot -ceq $TestSiteCode) { throw 'Expected a test site code with a root fingerprint.' }
         Invoke-LoginUI @('set-value', 'SiteCode', $wrongRoot)

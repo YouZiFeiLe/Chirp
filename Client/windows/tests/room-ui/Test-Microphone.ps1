@@ -32,10 +32,13 @@ function Open-TestMic {
     Invoke-Control MicButton
     Test-MicStep read 'held=mute-*input=False permit=False live=False'
     Test-MicStep open 'input=False permit=False live=False'
-    Test-MicStep reply 'live=True*ui=静音'
+    Test-MicStep reply 'live=True*ui=关麦'
 }
 
 Test-MicStep init 'entry=-'
+Test-MicStep tray 'entry=-*intent=False input=False permit=False live=False starts=0 frames=0 opens=0*stop=-'
+Invoke-Scenario restore
+Write-Output 'PASS closing to tray outside a room leaves the microphone alone'
 Save-Evidence microphone-default
 Assert-Absent JoinMic
 Invoke-Control JoinRoom
@@ -98,6 +101,7 @@ Test-MicStep ready
 Test-MicStep left 'entry=-'
 Write-Output 'PASS foreign entry, delayed permit, missing media, mute during unmute RPC, stale success'
 
+Wait-Element JoinRoom
 Invoke-Ui click Room_test --double | Out-Null
 Test-MicStep read 'held=preflight-*choice=True'
 Test-MicStep reply 'held=enter-'
@@ -105,9 +109,13 @@ Test-MicStep waiting
 Test-MicStep reply 'entry=E6-*intent=True input=False'
 Test-MicStep ready 'held=mute-*starts=0 frames=0 opens=2'
 Test-MicStep reply 'intent=True input=False permit=False live=False'
-Test-MicStep open 'live=True starts=1 frames=0 opens=2*ui=静音'
+Test-MicStep open 'live=True starts=1 frames=0 opens=2*ui=关麦'
+Test-MicStep tray 'entry=E6-*intent=True input=True permit=True live=True*front=False'
 Test-MicStep pulse 'live=True starts=1 frames=1 opens=2'
 Test-MicStep ready 'live=True starts=1 frames=1 opens=2'
+Invoke-Scenario restore
+Test-MicStep read 'live=True starts=1 frames=1 opens=2*ui=关麦'
+Write-Output 'PASS closing to tray keeps the same recorder sending while hidden and after restore'
 Test-MicStep add 'live=True starts=1 frames=1 opens=2'
 Test-MicStep rotate 'intent=True input=True permit=True live=True starts=1 frames=1 opens=2'
 Test-MicStep pulse 'live=True starts=1 frames=2 opens=2'
@@ -126,6 +134,11 @@ Test-MicStep pulse 'live=True starts=2 frames=4 opens=2'
 Test-MicStep retire
 Invoke-Control MicButton
 Test-MicStep rebuild 'intent=False input=False permit=False live=False starts=2 frames=4 opens=2'
+Test-MicStep tray 'entry=E6-*intent=False input=False permit=False live=False*front=False'
+Test-MicMuted
+Invoke-Scenario restore
+Test-MicStep read 'live=False starts=2 frames=4 opens=2*ui=开麦'
+Write-Output 'PASS closing to tray and restoring keeps a muted call muted'
 Write-Output 'PASS double click, exactly one unmute, PCM to Opus, addition, receive grace, rebuild, delayed callbacks and mute during retirement'
 
 Open-TestMic
@@ -158,7 +171,7 @@ Test-MicStep read 'held=enter-*choice=True'
 Test-MicStep reply
 Test-MicStep ready 'held=mute-*opens=1'
 Test-MicStep open
-Test-MicStep reply 'live=True*ui=静音'
+Test-MicStep reply 'live=True*ui=关麦'
 Write-Output 'PASS old preference ignored after restart, default unmute runs once'
 Start-MicSwitch other
 Invoke-Control PrimaryButton
@@ -198,7 +211,7 @@ Test-MicStep reply 'held=mute-*input=False'
 Test-MicStep forced 'intent=False'
 Test-MicStep reply
 Test-MicMuted
-foreach ($action in 'failure','forced','sleep','tray','race','device','staleControls') {
+foreach ($action in 'failure','forced','sleep','race','device','staleControls') {
     Test-MicStep ready
     Open-TestMic
     Test-MicStep $action 'intent=False'
@@ -233,9 +246,15 @@ Test-MicStep read 'choice=False*cancels=1'
 Test-MicStep reply 'held=-*entry=-*intent=False'
 Start-MicJoin
 Test-MicStep reply
+Invoke-Control LobbyFriends
+Wait-Element CancelEntry
+Assert-Absent JoinRoom
 Invoke-Control CancelEntry
 Test-MicStep read 'entry=-*cancels=2 leaves=1'
-Test-MicStep ready 'entry=-*intent=False'
+Test-MicStep ready 'entry=-*intent=False input=False permit=False live=False'
+Assert-Absent CancelEntry
+Invoke-Ui click Room_test | Out-Null
+Wait-Element JoinRoom
 Write-Output 'PASS expired preflight, foreign receipt, cancellation before preflight and after enter receipt'
 Start-MicJoin
 Test-MicStep reply
@@ -249,7 +268,6 @@ Test-MicStep retire 'intent=False input=False permit=False live=False'
 Test-MicStep rebuild 'intent=False input=False permit=False live=False'
 Test-MicStep sleep
 Test-MicStep wake
-Test-MicStep tray
 Test-MicMuted
 Test-MicStep ready
 Invoke-Control MicButton
@@ -280,4 +298,4 @@ Test-MicStep reply
 Test-MicStep waiting
 Test-MicStep protect 'intent=False input=False permit=False live=False'
 Test-MicStep ready 'intent=False input=False permit=False live=False'
-Write-Output 'PASS forced mute, recorder failure, sleep, tray, device, stale login, protection while waiting'
+Write-Output 'PASS forced mute, recorder failure, sleep, device, stale login, protection while waiting'

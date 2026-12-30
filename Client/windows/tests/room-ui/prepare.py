@@ -52,6 +52,9 @@ edit("MainPage.xaml.cs", [
 ])
 # The isolated app must never open a system credential prompt or contact a
 # server. Exercise the real confirmation, target checks and result handling.
+edit("SettingsPage.cs", [
+    ("ReleaseChecker.Windows.CheckAsync(automatic, stopUpdates.Token)", None, "Task.FromResult(fixtureRelease)")
+])
 edit("LocalProtection.cs", [
     ("await VerifyWindowsUser(hwnd, prompt);", None, "await Task.Yield();")
 ])
@@ -59,6 +62,8 @@ edit("AccountDeletion.cs", [
     ("var client = protocol ??", '("deleteAccount", new', "var next = await FixtureRpc")
 ])
 edit("DesktopStorage.cs", [
+    ("    internal static string Root =>", "    // Never open",
+     '    internal static string Root => Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!;\n\n'),
     ("    private static object? GetValue", "    private static readonly Dictionary",
      """    private static string TestValue(string key) =>
         Path.Combine(Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!, key + ".pref");

@@ -127,10 +127,12 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		}
 		return e.state(), nil
 	case "stopReconnect":
-		// A user may have clicked Back just as the background sign-in
-		// succeeded. Do not leave a hidden authenticated login in that case.
-		if e.l != nil && e.l.automatic {
+		// Cancel may race with a successful reconnect or a click on Continue.
+		if l := e.l; l != nil && (l.automatic || l.fromSaved) {
 			e.disconnect(ctx, true)
+			if l.fromSaved {
+				e.site = nil
+			}
 		}
 		e.dropContinuity()
 		return e.state(), nil
