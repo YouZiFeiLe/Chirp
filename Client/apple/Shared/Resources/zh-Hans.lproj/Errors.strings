@@ -31,7 +31,7 @@
 "CLIENT_PICKUP_PENDING" = "请先在登录页完成或清理上次配对，再授权新设备。";
 "CLIENT_IDENTITY_EXPIRED" = "本次核验已过期，请重新开始。";
 "CLIENT_BACKUP_SAVE_FAILED" = "离线备份未保存。请检查文件夹权限和剩余空间，再重新选择保存位置。";
-"CLIENT_BACKUP_CONFIRMATION_FAILED" = "无法确认两份备份文件完整且匹配。请重新生成并校验备份。";
+"CLIENT_BACKUP_CONFIRMATION_FAILED" = "备份校验失败。请重新选择文件夹保存两份文件。";
 "CLIENT_SAVED_LOGIN_DENIED" = "未能自动登录。请检查账号是否已在其他设备登录，确认后再手动登录。";
 "CLIENT_VERIFICATION_MISMATCH" = "数字不一致，已停止本次核验。请暂停敏感交流，通过独立可信的渠道联系对方。";
 "CLIENT_VERIFICATION_ENDED" = "本次核验已结束。如需核验，请重新发起。";

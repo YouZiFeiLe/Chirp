@@ -105,7 +105,9 @@ func vectorBytes(_ hex: Any?) throws -> Data {
     #expect(local.devices.map(\.id) == [b.id] && book.records[a.id]?.verified == true)
     #expect(!book.matches(account: a.account, root: own.root, id: a.id))
     #expect(!book.matches(TrustedDevice(account: a.account, root: a.root, id: a.id, fingerprint: b.fingerprint)))
-    #expect(throws: ClientFailure(.identityChanged)) { try cleaned.validate(previous: book, identities: identities) }
+    let directory = AuthorizationRefresh(sid: core.sid, origin: core.origin, expires: .max, own: own,
+                                         allowed: [a.id: (a, phone), b.id: (b, desktop)])
+    #expect(throws: ClientFailure(.identityChanged)) { try cleaned.validate(previous: book, directory: directory) }
     #expect(try TrustBook.decode(book.encoded, own: own) == book)
     var single = TrustBook()
     try single.pin([a])

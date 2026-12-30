@@ -670,8 +670,7 @@ import Testing
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let app = ApplicationSession(savedInvite: "")
-        app.draft = try await RecoveryFile.register(api.native, name: "Robin", keyFolder: folder, passwordFolder: folder,
-                                                    confirmedSameFolder: true)
+        app.draft = try await RecoveryFile.register(api.native, name: "Robin", folder: folder)
         let form = IdentitySetupView(app: app, api: api, mode: .register, checkProgress: {}) {}
         let host = NSHostingView(rootView: form.frame(width: 420))
         let window = showWindow(host, size: host.fittingSize)

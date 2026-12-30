@@ -50,8 +50,42 @@ struct AuthorizationRefresh {
     var bannedAccounts = Set<Data>()
     var revokedDevices = Set<Data>()
     var denied = [Data: TrustedDevice]()
+    private(set) var unlistedAccounts = Set<Data>()
     var identities: [Data: TrustedDevice] { allowed.mapValues(\.peer).merging(denied) { _, newer in newer } }
     private(set) var allowed: [Data: (peer: TrustedDevice, bundle: DeviceBundle)]
+
+    // Deleting an account removes all its devices, but other members' encrypted
+    // books retain their pins. Absence grants no access and is not a revocation.
+    @MainActor mutating func checkPresence(of pins: TrustBook, previous: Self?, on api: APIClient) async throws -> MemberDirectory? {
+        let current = identities
+        let listed = Set(current.values.map(\.account))
+        var missing = Set<Data>()
+        func requireAbsentAccount(_ account: Data) throws {
+            guard account != own.account, !listed.contains(account) else { throw ClientFailure(.directoryInvalid) }
+            missing.insert(account)
+        }
+        if let previous {
+            for (id, peer) in previous.identities {
+                if let next = current[id] {
+                    guard next == peer else { throw ClientFailure(.identityChanged) }
+                } else {
+                    try requireAbsentAccount(peer.account)
+                }
+            }
+        }
+        for (id, pin) in pins.records where current[id] == nil {
+            try requireAbsentAccount(pin.account)
+        }
+        guard !missing.isEmpty else { return nil }
+
+        // Use a fresh, complete member list. Never query the missing IDs or
+        // fall back to the cached profiles used for display.
+        var profiles = MemberDirectory()
+        try await profiles.refresh(api.post("/profiles").items.map(MemberChoice.init), own: own.account)
+        guard missing.isDisjoint(with: profiles.members.map(\.id)) else { throw ClientFailure(.directoryInvalid) }
+        unlistedAccounts = missing
+        return profiles
+    }
 
     // Another request may have learned a denial while this directory was
     // being read. Also prune the live cache immediately on such a decision.

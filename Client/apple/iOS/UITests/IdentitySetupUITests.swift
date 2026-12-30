@@ -117,6 +117,8 @@ import XCTest
         XCTAssertTrue(cancelPicker.waitForExistence(timeout: 5))
         cancelPicker.tap()
         XCTAssertTrue(select.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, nickname)
+        XCTAssertEqual(step.label, "Step 1 of 3")
         XCTAssertFalse(app.buttons["submit-application"].exists)
         folder.tap()
         XCTAssertTrue(select.waitForExistence(timeout: 10), app.debugDescription)
@@ -132,24 +134,16 @@ import XCTest
         }
         XCTAssertTrue(select.wait(for: \.isEnabled, toEqual: true, timeout: 8), app.debugDescription)
         select.tap()
-        let second = app.buttons["choose-password-folder"]
-        XCTAssertTrue(second.waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(step.wait(for: \.label, toEqual: "Step 2 of 3", timeout: 3))
-        XCTAssertFalse(app.buttons["submit-application"].exists)
-        let generate = app.buttons["generate-backup"]
-        reveal(generate, in: app)
-        generate.tap()
-        let ok = app.buttons["Keep Together for Now"]
-        XCTAssertTrue(ok.waitForExistence(timeout: 5), app.debugDescription)
-        ok.tap()
+        // One folder selection writes and verifies both files without another action.
         let submit = app.buttons["submit-application"]
         XCTAssertTrue(submit.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertFalse(submit.isEnabled)
+        XCTAssertFalse(folder.exists || app.buttons["choose-password-folder"].exists || app.buttons["generate-backup"].exists)
         XCTAssertTrue(step.wait(for: \.label, toEqual: "Step 3 of 3", timeout: 3))
-        for ext in [".chirpkey", ".txt"] {
-            let file = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label ENDSWITH %@", nickname, ext))
-            XCTAssertTrue(file.firstMatch.exists, app.debugDescription)
-        }
+        let key = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH '.chirpkey'", nickname)).firstMatch
+        XCTAssertTrue(key.exists, app.debugDescription)
+        let passwordFile = String(key.label.dropLast(".chirpkey".count)) + ".txt"
+        XCTAssertTrue(app.staticTexts[passwordFile].exists, app.debugDescription)
         XCTAssertTrue(submit.wait(for: \.isEnabled, toEqual: true, timeout: 8))
         let leave = app.buttons["cancel-account-setup"]
         reveal(leave, in: app)
@@ -517,7 +511,7 @@ import XCTest
         let choose = app.buttons["import-recovery-file"]
         XCTAssertTrue(choose.waitForExistence(timeout: 3))
         XCTAssertFalse(choose.isEnabled)
-        XCTAssertFalse(app.buttons["read-recovery-file"].exists || app.buttons["generate-backup"].exists)
+        XCTAssertFalse(app.buttons["read-recovery-file"].exists || app.buttons["choose-backup-folder"].exists)
         XCTAssertFalse(app.textFields["register-name"].exists)
         XCTAssertFalse(app.secureTextFields["recovery-confirm-password"].exists)
         checkPasswordVisibility("recovery-password", in: app)

@@ -49,30 +49,15 @@ extension RecoveryFile {
     }
 
     struct Saved: Sendable {
+        let folder: String
         let key: String
         let password: String
-        let keyFolder: String
-        let passwordFolder: String
         let confirmedAt: ContinuousClock.Instant
 
         func reminder(at now: ContinuousClock.Instant) -> Int {
             let duration = now.duration(to: confirmedAt + .seconds(5)).components
             return min(5, max(0, Int(duration.seconds) + (duration.attoseconds > 0 ? 1 : 0)))
         }
-    }
-
-    enum LocationError: Error { case sameFolder }
-
-    // File-provider bookmarks, case folding and symlinks may give one
-    // directory two names. Compare the opened location after taking access.
-    private static func directory(_ url: URL) throws -> stat {
-        var info = stat()
-        let valid = url.withUnsafeFileSystemRepresentation { name in
-            guard let name else { return false }
-            return fstatat(AT_FDCWD, name, &info, 0) == 0 && info.st_mode & S_IFMT == S_IFDIR
-        }
-        guard valid else { throw ClientFailure(.backupSaveFailed) }
-        return info
     }
 
     /// Keep an exclusive handle to each new file through read-back. Rollback
@@ -101,16 +86,18 @@ extension RecoveryFile {
             }
         }
 
-        func writeAndRead(_ bytes: Data) throws -> Data {
+        func write(_ bytes: Data) throws {
             do {
                 try file.write(contentsOf: bytes)
                 try file.synchronize()
-                try file.seek(toOffset: 0)
-                guard let saved = try file.read(upToCount: bytes.count + 1), saved == bytes, matchesPath
-                else { throw ClientFailure(.backupConfirmationFailed) }
-                return saved
-            } catch let failure as ClientFailure { throw failure }
-            catch { throw ClientFailure(.backupSaveFailed) }
+            } catch { throw ClientFailure(.backupSaveFailed) }
+        }
+
+        func readBack(matching bytes: Data) throws -> Data {
+            try file.seek(toOffset: 0)
+            guard let saved = try file.read(upToCount: bytes.count + 1), saved == bytes, matchesPath
+            else { throw ClientFailure(.backupConfirmationFailed) }
+            return saved
         }
 
         deinit {
@@ -121,20 +108,13 @@ extension RecoveryFile {
 
     /// The password never enters a SwiftUI binding, a draft or a serialized
     /// application. The provider has to support both exclusive create and read.
-    @concurrent static func register(_ core: MLSClient, name: String, keyFolder: URL, passwordFolder: URL,
-                                     confirmedSameFolder: Bool = false, now: Date = .now) async throws -> Enrollment {
-        guard let nickname = NicknameInput.value(name), keyFolder.isFileURL, passwordFolder.isFileURL
-        else { throw ClientFailure(.invalid) }
-        let keyAccess = keyFolder.startAccessingSecurityScopedResource()
-        let passwordAccess = passwordFolder.startAccessingSecurityScopedResource()
-        defer {
-            if keyAccess { keyFolder.stopAccessingSecurityScopedResource() }
-            if passwordAccess { passwordFolder.stopAccessingSecurityScopedResource() }
-        }
-        let keys = try directory(keyFolder), passwords = try directory(passwordFolder)
-        if !confirmedSameFolder && keys.st_dev == passwords.st_dev && keys.st_ino == passwords.st_ino {
-            throw LocationError.sameFolder
-        }
+    @concurrent static func register(_ core: MLSClient, name: String, folder: URL, now: Date = .now) async throws -> Enrollment {
+        guard let nickname = NicknameInput.value(name), folder.isFileURL else { throw ClientFailure(.invalid) }
+        let access = folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { throw ClientFailure(.backupSaveFailed) }
         let filename = filename(nickname: nickname, now: now)
         let stem = filename.dropLast(".chirpkey".count)
         var password = generatePassword()
@@ -145,18 +125,24 @@ extension RecoveryFile {
         for copy in 1...1000 {
             try Task.checkCancellation()
             let base = copy == 1 ? String(stem) : "\(stem) (\(copy))"
-            let keyURL = keyFolder.appending(path: base + ".chirpkey")
-            let passwordURL = passwordFolder.appending(path: base + ".txt")
+            let keyURL = folder.appending(path: base + ".chirpkey")
+            let passwordURL = folder.appending(path: base + ".txt")
             guard let key = try Output(keyURL), let secret = try Output(passwordURL) else { continue }
-            let saved = try key.writeAndRead(bytes)
-            var checked = try secret.writeAndRead(password)
-            defer { checked.resetBytes(in: checked.indices) }
-            try await draft.readBack(core, file: saved, password: checked)
+            try key.write(bytes)
+            try secret.write(password)
+            do {
+                let saved = try key.readBack(matching: bytes)
+                var checked = try secret.readBack(matching: password)
+                defer { checked.resetBytes(in: checked.indices) }
+                try await draft.readBack(core, file: saved, password: checked)
+            } catch {
+                try Task.checkCancellation()
+                throw ClientFailure(.backupConfirmationFailed)
+            }
             try Task.checkCancellation()
             guard key.matchesPath, secret.matchesPath else { throw ClientFailure(.backupConfirmationFailed) }
-            draft.completeBackup(Saved(key: keyURL.lastPathComponent, password: passwordURL.lastPathComponent,
-                                      keyFolder: keyFolder.lastPathComponent, passwordFolder: passwordFolder.lastPathComponent,
-                                      confirmedAt: .now))
+            draft.completeBackup(Saved(folder: folder.lastPathComponent, key: keyURL.lastPathComponent,
+                                       password: passwordURL.lastPathComponent, confirmedAt: .now))
             key.committed = true
             secret.committed = true
             return draft
