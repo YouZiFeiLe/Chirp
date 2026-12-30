@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文) · [English](#english) · [GitHub Issues](https://github.com/YouZiFeiLe/Chirp/issues) · [私密报告漏洞 / Report a vulnerability privately](https://github.com/YouZiFeiLe/Chirp/security/advisories/new)
 
-更新日期 / Last updated · 2026-12-27
+更新日期 / Last updated · 2026-12-30
 
 ## 简体中文
 
@@ -36,6 +36,8 @@
 ### 外部连接与反馈
 
 Apple 客户端在登录或设备配对界面处于前台时自动校时。Windows 客户端在启动时和运行期间定期校时。Android 客户端在应用进入前台时检查时间，并在前台定期校时。客户端向 `time.windows.com`、`ntp.aliyun.com` 和 `time.cloudflare.com` 发起网络校时请求（UDP 123），可能早于你首次连接站点。时间服务可看到来源 IP 和请求时间。校时请求不携带 Chirp 账号、连接码或聊天内容。
+
+Windows 客户端启动时会在后台向 `getchirp.youzifeile.com` 查询公开的版本信息，失败后最多重试两次。你也可以在设置中手动检查。下载站和提供网络服务的 Cloudflare 可以看到来源 IP 和请求时间。版本比较在本机完成，请求不携带本机版本号、Chirp 账号、连接码或聊天内容。只有点击「前往下载页」才会打开浏览器。
 
 Chirp 不展示广告，不出售个人信息，也不使用跨应用跟踪或第三方广告分析工具。开发者只允许集成的第三方组件为本政策所列目的处理数据，并要求受托处理个人信息的服务提供商提供与本政策同等或更高的保护。
 
@@ -83,6 +85,8 @@ Never submit real connection or pairing codes, recovery files, passwords, privat
 ### External connections and feedback
 
 On Apple devices, Chirp checks network time while the sign-in or device pairing screen is in the foreground. On Windows, it checks at startup and periodically while running. On Android, the app checks when it enters the foreground and periodically while in the foreground. These checks contact `time.windows.com`, `ntp.aliyun.com` and `time.cloudflare.com` over UDP port 123. This can happen before you first connect to a server. Time providers can see your source IP address and request time. These requests do not include your Chirp account, connection code or messages.
+
+At startup, Chirp for Windows checks public release information at `getchirp.youzifeile.com` in the background. If the check fails, it retries up to twice. You can also check manually in Settings. The download site and its network provider, Cloudflare, can see your source IP address and request time. Chirp compares versions on your PC. The request omits your installed version, Chirp account, connection code and messages. Your browser opens only when you select “Open download page.”
 
 Chirp displays no ads, sells no personal information and uses no cross-app tracking or third-party advertising analytics. The developer allows integrated third-party components to process data only for the purposes described here and requires providers processing personal information on the developer’s behalf to provide at least the level of protection described in this policy.
 

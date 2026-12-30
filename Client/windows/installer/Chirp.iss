@@ -18,7 +18,7 @@ ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.17763
 DefaultDirName={localappdata}\Programs\Chirp
 DefaultGroupName=Chirp
-DisableDirPage=yes
+DisableDirPage=no
 DisableProgramGroupPage=yes
 AppMutex={#RunningMutex}
 RestartApplications=no
@@ -61,9 +61,9 @@ Name: "{group}\Chirp"; Filename: "{app}\Chirp.exe"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,Chirp}"; Filename: "{uninstallexe}"; Flags: preventpinning
 
 [Registry]
-; File-type icons only. Existing handlers and the user's open-with choices stay intact.
-Root: HKCU; Subkey: "Software\Classes\.chirpkey\DefaultIcon"; ValueType: string; ValueData: """{app}\Assets\ChirpKey.ico"",0"; Flags: createvalueifdoesntexist; Check: NoFileIcon('.chirpkey')
-Root: HKCU; Subkey: "Software\Classes\.chirplog\DefaultIcon"; ValueType: string; ValueData: """{app}\Assets\ChirpLog.ico"",0"; Flags: createvalueifdoesntexist; Check: NoFileIcon('.chirplog')
+; Update only missing icons or icons owned by the previous Chirp installation.
+Root: HKCU; Subkey: "Software\Classes\.chirpkey\DefaultIcon"; ValueType: string; ValueData: """{app}\Assets\ChirpKey.ico"",0"; Check: CanSetFileIcon('.chirpkey', 'Assets\ChirpKey.ico')
+Root: HKCU; Subkey: "Software\Classes\.chirplog\DefaultIcon"; ValueType: string; ValueData: """{app}\Assets\ChirpLog.ico"",0"; Check: CanSetFileIcon('.chirplog', 'Assets\ChirpLog.ico')
 Root: HKCU; Subkey: "Software\Classes\{#Scheme}"; ValueType: string; ValueData: "URL:Chirp"
 Root: HKCU; Subkey: "Software\Classes\{#Scheme}"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\{#Scheme}\DefaultIcon"; ValueType: string; ValueData: """{app}\Chirp.exe"",0"
@@ -78,19 +78,41 @@ Type: dirifempty; Name: "{localappdata}\{#AppDataPublisher}\Windows"
 Type: dirifempty; Name: "{localappdata}\{#AppDataPublisher}"
 
 [Code]
-function NoFileIcon(const Extension: String): Boolean;
+var
+  PreviousAppDir: String;
+
+procedure InitializeWizard;
 begin
-  Result := not RegValueExists(HKCR, Extension + '\DefaultIcon', '');
+  RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1',
+                      'InstallLocation', PreviousAppDir);
+end;
+
+function IconMatches(const Key, Directory, Icon: String): Boolean;
+var
+  Value: String;
+begin
+  Result := (Directory <> '') and RegQueryStringValue(HKCU, Key, '', Value) and
+            (CompareText(Value, '"' + AddBackslash(Directory) + Icon + '",0') = 0);
+end;
+
+function CanSetFileIcon(const Extension, Icon: String): Boolean;
+var
+  Key: String;
+begin
+  Key := 'Software\Classes\' + Extension + '\DefaultIcon';
+  if RegValueExists(HKCU, Key, '') then
+    Result := IconMatches(Key, PreviousAppDir, Icon)
+  else
+    Result := not RegValueExists(HKCR, Extension + '\DefaultIcon', '');
 end;
 
 { The default icon or protocol may have been reassigned since setup. }
 procedure RemoveIcon(const Name, Icon: String);
 var
-  Key, Value: String;
+  Key: String;
 begin
   Key := 'Software\Classes\' + Name + '\DefaultIcon';
-  if RegQueryStringValue(HKCU, Key, '', Value) and
-     (CompareText(Value, ExpandConstant('"{app}\' + Icon + '",0')) = 0) then begin
+  if IconMatches(Key, ExpandConstant('{app}'), Icon) then begin
     RegDeleteValue(HKCU, Key, '');
     RegDeleteKeyIfEmpty(HKCU, Key);
     RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\' + Name);

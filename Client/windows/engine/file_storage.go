@@ -40,7 +40,7 @@ func (f *library) send(path, mime, audience string, epoch uint64, maintenance in
 	if e != nil || !info.Mode().IsRegular() {
 		return "", fileInvalid
 	}
-	source, e := os.Open(path)
+	source, e := openUpload(path, info)
 	if e != nil {
 		return "", noFile
 	}

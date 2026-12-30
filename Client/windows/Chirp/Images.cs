@@ -6,14 +6,27 @@ namespace Chirp;
 
 internal static class Images
 {
-    private const int MaxPreviewBytes = 20 * 1024 * 1024;
+    internal const int MaxPreviewBytes = 20 * 1024 * 1024;
 
-    internal static async Task<byte[]?> Thumbnail(string path)
+    internal static string? MimeType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
     {
-        if (!new[] { ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".pjpeg", ".pjp", ".webp", ".heic", ".heif", ".hif", ".gif" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)) return null;
-        using var file = File.OpenRead(path);
-        if (file.Length > MaxPreviewBytes) return null;
-        using var stream = file.AsRandomAccessStream();
+        ".jpg" or ".jpeg" or ".jpe" or ".jfif" or ".pjp" or ".pjpeg" => "image/jpeg",
+        ".png" => "image/png", ".gif" => "image/gif", ".webp" => "image/webp",
+        ".heif" => "image/heif", ".heic" or ".hif" => "image/heic", _ => null
+    };
+
+    internal static async Task WritePng(IRandomAccessStream input, IRandomAccessStream output)
+    {
+        var decoder = await BitmapDecoder.CreateAsync(input);
+        using var bitmap = await DecodeImage(decoder, int.MaxValue, BitmapAlphaMode.Premultiplied);
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+        encoder.SetSoftwareBitmap(bitmap);
+        await encoder.FlushAsync();
+        output.Seek(0);
+    }
+
+    internal static async Task<byte[]> Thumbnail(IRandomAccessStream stream)
+    {
         var decoder = await BitmapDecoder.CreateAsync(stream);
         foreach (var side in new[] { 256, 192, 128, 96 })
         {

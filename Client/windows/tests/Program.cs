@@ -4,7 +4,9 @@ using System.Text;
 using Chirp;
 using Concentus;
 using Concentus.Enums;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics.Imaging;
+using Windows.Storage;
 using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
@@ -74,6 +76,17 @@ foreach (var keypad in new[] { false, true })
     Check(Enter(modifier: VirtualKey.Shift) == ChatKeyAction.PassThrough, "Shift+Enter should still edit");
 }
 Console.WriteLine("PASS main and keypad Enter, repeats, modified keys and IME composition");
+
+ChatKeyAction PasteKey(VirtualKey key, params VirtualKey[] held) =>
+    ChatKeyboard.KeyDown(key, default, false, held.Contains);
+Check(PasteKey(VirtualKey.V, VirtualKey.Control) == ChatKeyAction.Paste &&
+      PasteKey(VirtualKey.Insert, VirtualKey.Shift) == ChatKeyAction.Paste, "image paste shortcuts");
+Check(PasteKey(VirtualKey.V) == ChatKeyAction.PassThrough &&
+      PasteKey(VirtualKey.Insert, VirtualKey.Control) == ChatKeyAction.PassThrough &&
+      PasteKey(VirtualKey.V, VirtualKey.LeftWindows) == ChatKeyAction.PassThrough &&
+      PasteKey(VirtualKey.V, VirtualKey.Control, VirtualKey.Shift) == ChatKeyAction.PassThrough &&
+      ChatKeyboard.KeyDown(VirtualKey.V, default, true, key => key == VirtualKey.Control) == ChatKeyAction.PassThrough,
+      "typing, clipboard history, paste as text and IME should pass through");
 
 using (var service = new AudioService())
 {
@@ -220,7 +233,8 @@ try
     {
         var path = Path.Combine(temp.FullName, "input." + ext);
         await File.WriteAllBytesAsync(path, bytes);
-        var thumbnail = await Images.Thumbnail(path);
+        using var file = AttachmentSource.Open(path);
+        var (_, thumbnail) = await file.Prepare(imageOnly: true);
         Check(thumbnail is { Length: > 28 and <= 6116 } && thumbnail[0] == 0xff && thumbnail[1] == 0xd8, "wire-sized JPEG thumbnail");
         using var preview = await Images.AttachmentImage(bytes, 2048);
         using var thumbnailPreview = await Images.AttachmentImage(thumbnail!, 256);
@@ -238,9 +252,62 @@ try
     }
     var invalidImage = Path.Combine(temp.FullName, "invalid.jpg");
     await File.WriteAllTextAsync(invalidImage, "not a JPEG");
-    var rejected = false;
-    try { await Images.Thumbnail(invalidImage); } catch { rejected = true; }
-    Check(rejected && await Images.Thumbnail(Path.ChangeExtension(invalidImage, ".txt")) is null, "supported image must decode before upload");
+    async Task RejectPaste(string path, string reason)
+    {
+        using (var file = AttachmentSource.Open(path))
+            Check(await file.Prepare(imageOnly: false) == ("application/octet-stream", null), "manual file fallback");
+        using var pasted = AttachmentSource.Open(path);
+        try { await pasted.Prepare(imageOnly: true); }
+        catch (IOException e) when (e.Message == reason) { return; }
+        throw new InvalidOperationException("pasted image was sent as a generic attachment");
+    }
+    await RejectPaste(invalidImage, "ATTACHMENT_INVALID");
+    using (var file = File.OpenWrite(invalidImage)) file.SetLength(Images.MaxPreviewBytes + 1);
+    await RejectPaste(invalidImage, "FILE_TOO_LARGE");
+
+    // Exercise the WinRT formats without reading or replacing the user's clipboard.
+    using var clipboard = new InMemoryRandomAccessStream();
+    await clipboard.WriteAsync((await Encode(BitmapEncoder.BmpEncoderId)).AsBuffer());
+    clipboard.Seek(0);
+    var bitmap = new DataPackage();
+    bitmap.SetBitmap(RandomAccessStreamReference.CreateFromStream(clipboard));
+    Check(AttachmentSource.IsImageOrFile(bitmap.GetView()), "bitmap-only paste was ignored");
+    var selection = new DataPackage();
+    selection.SetText("leave this in the editor");
+    Check(!AttachmentSource.IsImageOrFile(selection.GetView()), "plain text paste must stay in the editor");
+    selection.SetBitmap(RandomAccessStreamReference.CreateFromStream(clipboard));
+    Check(!AttachmentSource.IsImageOrFile(selection.GetView()), "text with a bitmap representation must not be sent automatically");
+    string staged;
+    using (var file = await AttachmentSource.Paste(bitmap.GetView(), temp.FullName) ?? throw new InvalidOperationException("missing bitmap"))
+    {
+        staged = file.FilePath;
+        Check(File.GetAttributes(staged).HasFlag(System.IO.FileAttributes.Temporary), "missing temporary flag for the engine");
+        var original = await BitmapDecoder.CreateAsync(file.Stream);
+        Check(original.DecoderInformation.CodecId == BitmapDecoder.PngDecoderId &&
+            original.PixelWidth == 100 && original.PixelHeight == 50 && file.Stream.Size > 0, "bitmap paste must keep its full size as PNG");
+        file.Stream.Seek(0);
+        var (mime, thumb) = await file.Prepare(imageOnly: true);
+        Check(mime == "image/png" && thumb is { Length: > 28 and <= 6116 }, "pasted bitmap needs a thumbnail");
+    }
+    Check(!File.Exists(staged), "pasted bitmap leaked after closing the composer");
+    var photo = Path.Combine(temp.FullName, "copied.PNG");
+    await File.WriteAllBytesAsync(photo, await Encode(BitmapEncoder.PngEncoderId));
+    var text = Path.Combine(temp.FullName, "copied.txt");
+    await File.WriteAllTextAsync(text, "not a photo");
+    async Task<string?> PasteFiles(params string[] paths)
+    {
+        var package = new DataPackage();
+        var items = new List<IStorageItem>();
+        foreach (var path in paths) items.Add(await StorageFile.GetFileFromPathAsync(path));
+        package.SetStorageItems(items);
+        var content = package.GetView();
+        if (!AttachmentSource.IsImageOrFile(content)) return null;
+        using var source = await AttachmentSource.Paste(content, temp.FullName);
+        return source?.FilePath;
+    }
+    Check(await PasteFiles(photo) == photo && File.Exists(photo) && await PasteFiles(text) == null && await PasteFiles(photo, text) == null,
+        "only a single copied image file can be sent");
+    Console.WriteLine("PASS bitmap and file pastes, original resolution, thumbnail and temporary file cleanup");
     await CheckAvatar(await Encode(BitmapEncoder.PngEncoderId), "png", false);
     var jpeg = await Encode(BitmapEncoder.JpegEncoderId);
     await CheckAvatar(jpeg, "jfif", false);

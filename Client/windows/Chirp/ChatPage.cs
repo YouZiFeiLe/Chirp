@@ -193,12 +193,22 @@ public sealed partial class MainPage
                 UpdateComposer();
             });
         };
+        input.Paste += (_, args) =>
+        {
+            if (input == composer && !composing && TryPasteImage()) args.Handled = true;
+        };
         input.PreviewKeyDown += async (_, args) =>
         {
             static bool Down(VirtualKey key) => InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
             if (input != composer) return;
             var action = ChatKeyboard.KeyDown(args.Key, args.KeyStatus, composing, Down);
             if (action == ChatKeyAction.PassThrough) return;
+            // A plain TextBox can disable its Paste command for non-text formats.
+            if (action == ChatKeyAction.Paste)
+            {
+                if (TryPasteImage(args.KeyStatus.WasKeyDown)) args.Handled = true;
+                return;
+            }
             args.Handled = true;
             if (action == ChatKeyAction.Send) await Run(PostText);
         };

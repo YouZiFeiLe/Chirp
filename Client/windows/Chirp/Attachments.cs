@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Chirp;
 
@@ -32,22 +33,29 @@ public sealed partial class MainPage
         internal Control? Save;
         internal long LastExpiryTick;
     }
-    private static string MimeType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    private bool TryPasteImage(bool repeated = false)
     {
-        ".jpg" or ".jpeg" or ".jpe" or ".jfif" or ".pjp" or ".pjpeg" => "image/jpeg",
-        ".png" => "image/png", ".gif" => "image/gif", ".webp" => "image/webp",
-        ".heif" => "image/heif", ".heic" or ".hif" => "image/heic", _ => "application/octet-stream"
-    };
-    private static bool LocalSelection(string path) =>
-        Path.IsPathFullyQualified(path) && path.Length > 3 && char.IsAsciiLetter(path[0]) &&
-        path[1] == ':' && path[2] == '\\' && !path.AsSpan(2).Contains(':') &&
-        (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) == 0;
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (!AttachmentSource.IsImageOrFile(content)) return false;
+            if (!repeated) _ = Run(() => SendAttachment(photos: true, paste: content));
+            return true;
+        }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        {
+            Notice(Error("CLIPBOARD_UNAVAILABLE"));
+            return false;
+        }
+    }
+
+    private string AttachmentHint => T("其他成员加入后才能发送附件。", "You can send attachments once another member joins.");
 
     private FlyoutBase AttachmentFlyout(bool hasRecipients)
     {
         if (!hasRecipients)
         {
-            var hint = Identify(Text(T("其他成员加入后才能发送附件。", "You can send attachments once another member joins.")), "AttachmentHint");
+            var hint = Identify(Text(AttachmentHint), "AttachmentHint");
             hint.MaxWidth = 254;
             return new Flyout { Content = hint, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft };
         }
@@ -59,19 +67,25 @@ public sealed partial class MainPage
         void Add(string caption, string glyph, bool photos)
         {
             var item = Identify(new MenuFlyoutItem { Text = caption, Icon = Glyph(glyph), MinHeight = 40 }, photos ? "ChoosePhoto" : "ChooseFile");
-            item.Click += async (_, _) => await Run(() => PickFile(photos));
+            item.Click += async (_, _) => await Run(() => SendAttachment(photos));
             picker.Items.Add(item);
         }
         Add(T("选择照片", "Choose a photo"), "\uEB9F", true);
         Add(T("选择文件", "Choose a file"), "\uE8A5", false);
         return picker;
     }
-    private async Task PickFile(bool photos)
+    private async Task SendAttachment(bool photos, DataPackageView? paste = null)
     {
         // The last peer can leave while the menu is open.
         var access = ChatAccessNow;
-        if (pickingFile || !Online || !access.CanSend || !access.HasRecipients || access.Audience != composerAudience ||
-            chat.Pending != null || chat.SendingFile) return;
+        if (!Online) return;
+        if (!access.CanSend || access.Audience != composerAudience) throw new IOException("CONTENT_PAUSED");
+        if (!access.HasRecipients)
+        {
+            if (paste != null) Notice(AttachmentHint);
+            return;
+        }
+        if (pickingFile || chat.Pending != null || chat.SendingFile) throw new IOException("ATTACHMENT_BUSY");
         var owner = sessionNumber;
         var entry = Entry;
         var audience = access.Audience;
@@ -88,6 +102,16 @@ public sealed partial class MainPage
             if (!current.CanSend) throw new IOException("CONTENT_PAUSED");
             if (chat.SendingFile || chat.Pending != null) throw new IOException("ATTACHMENT_BUSY");
         }
+        async Task<AttachmentSource?> GetSource()
+        {
+            if (paste != null) return await AttachmentSource.Paste(paste, Storage);
+            var path = await Dialogs.Open(Owner, photos
+                ? [".jpg", ".jpeg", ".png", ".heif", ".heic", ".webp", ".gif", ".jpe", ".jfif", ".hif", ".pjp", ".pjpeg"]
+                : ["*"], commitButtonText: T("发送", "Send"));
+            if (path == null) return null;
+            Check();
+            return AttachmentSource.Open(path);
+        }
         pickingFile = true;
         UpdateComposer();
         try
@@ -96,28 +120,15 @@ public sealed partial class MainPage
             var cache = await Rpc("cache", new { entry });
             Check();
             var epoch = cache.Num("epoch");
-            var path = await Dialogs.Open(Owner, photos
-                ? [".jpg", ".jpeg", ".png", ".heif", ".heic", ".webp", ".gif", ".jpe", ".jfif", ".hif", ".pjp", ".pjpeg"]
-                : ["*"], commitButtonText: T("发送", "Send"));
-            if (path == null) return;
+            using var source = await GetSource();
+            if (source == null) return;
             Check();
-            protocol?.Notify("logs", new { action = photos ? "selectPhoto" : "selectFile" });
-            if (!LocalSelection(path)) throw new IOException("ATTACHMENT_INVALID");
-            // Hold a read-only share until the engine opens the selected file.
-            // The thumbnail and the encrypted stream must refer to the same file.
-            using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            long size = source.Length;
-            if (size > 100L * 1024 * 1024) throw new IOException("FILE_TOO_LARGE");
-            var mime = size <= 20L << 20 ? MimeType(path) : "application/octet-stream";
-            byte[]? data = null;
+            var path = source.FilePath;
+            var (mime, data) = await source.Prepare(imageOnly: paste != null);
             try
             {
-                if (mime.StartsWith("image/", StringComparison.Ordinal))
-                {
-                    try { data = await Images.Thumbnail(path); }
-                    catch (Exception e) when (e is not OperationCanceledException) { mime = "application/octet-stream"; }
-                }
                 Check();
+                protocol?.Notify("logs", new { action = photos ? "selectPhoto" : "selectFile" });
                 await Rpc("sendFile", new { entry, audience, epoch, maintenance, path, mime, data });
             }
             finally { if (data != null) CryptographicOperations.ZeroMemory(data); }
