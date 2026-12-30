@@ -1,7 +1,7 @@
 # Read-only check for a clean per-user installation or its removal.
 # No setup/uninstall commands are executed and the profile is never opened.
 [CmdletBinding()]
-param([switch] $Removed)
+param([switch] $Removed, [string] $InstallDir)
 
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess -or [Environment]::OSVersion.Platform -ne 'Win32NT' -or
@@ -9,7 +9,11 @@ if (![Environment]::Is64BitProcess -or [Environment]::OSVersion.Platform -ne 'Wi
     throw 'Run the check from 64-bit PowerShell on the target Windows desktop.'
 }
 $localRoot = [Environment]::GetFolderPath('LocalApplicationData')
-$homeDir = Join-Path $localRoot 'Programs\Chirp'
+$homeDir = if ($InstallDir) {
+    [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+} else {
+    Join-Path $localRoot 'Programs\Chirp'
+}
 $exe = Join-Path $homeDir 'Chirp.exe'
 $classes = 'HKCU:\Software\Classes\chirp'
 $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\cn.youzifeile.chirp.windows_is1'

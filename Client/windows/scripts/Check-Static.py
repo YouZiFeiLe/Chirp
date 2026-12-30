@@ -86,12 +86,15 @@ def check_build():
                 config.findtext(".//SupportedOSPlatformVersion") == "$(TargetPlatformMinVersion)",
                 "Windows runtime minimum drift")
     require(f"MinVersion={MIN[:-2]}\n" in installer, "Installer minimum drift")
+    require({"PrivilegesRequired=lowest", r"DefaultDirName={localappdata}\Programs\Chirp",
+             "DisableDirPage=no"}.issubset(installer.splitlines()),
+            "Setup must offer a directory choice and keep the per-user default")
     require('#define Scheme "chirp"' in installer and '----ms-protocol:%1' in installer,
             "Activation scheme drift")
     for icon in ("ChirpKey", "ChirpLog"):
         ext = "." + icon.lower()
         require(f"{ext}\\DefaultIcon" in installer and f"Assets\\{icon}.ico" in installer and
-                f"NoFileIcon('{ext}')" in installer and f"RemoveIcon('{ext}'" in installer and
+                f"CanSetFileIcon('{ext}', 'Assets\\{icon}.ico')" in installer and f"RemoveIcon('{ext}'" in installer and
                 f"{ext}\\shell" not in installer, f"Expected an icon-only entry for {ext}")
     packages = {node.get("Include") for node in XML.parse(WINDOWS / "Directory.Packages.props").iter("PackageVersion")}
     for config in [project, XML.parse(WINDOWS / "tests/DesktopBehavior.csproj")]:

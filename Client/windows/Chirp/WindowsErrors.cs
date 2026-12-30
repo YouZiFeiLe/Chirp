@@ -21,7 +21,7 @@ public sealed partial class MainPage
         "BACKUP_NOT_CONFIRMED" => T("离线备份未通过校验，申请未提交。请重新注册。", "The offline backup could not be verified. No application was submitted. Please register again."),
         "BACKUP_SAVE_FAILED" => T("无法在「文档」中保存离线备份，申请未提交。请检查文件夹权限和磁盘空间后重试。", "Couldn't save the offline backup in Documents. No application was submitted. Check folder permissions and free space, then try again."),
         "CAMERA_UNAVAILABLE" => T("无法访问摄像头，请检查权限或从图片导入。", "Camera unavailable. Check permissions or import a QR image."),
-        "CLIPBOARD_UNAVAILABLE" => T("无法复制，请先关闭占用剪贴板的应用再试。", "Couldn't copy. Check whether another app is using the clipboard and try again."),
+        "CLIPBOARD_UNAVAILABLE" => T("暂时无法访问剪贴板，请稍后再试。", "Can't access the clipboard right now. Try again in a moment."),
         "CONFIRMATION_EXPIRED" => T("确认已过期。请检查最新状态后重新操作。", "Confirmation expired. Check the current state and start again."),
         "ROOM_CHANGED" => T("房间已更名、密码要求已变更或房间已移除。请核对大厅后重新加入。", "The room name or password requirement changed, or the room was removed. Review it in the lobby before joining again."),
         "CONNECTION_LOST" => T("与服务器的连接已中断，请检查网络、系统时间和服务器状态。", "Couldn't maintain a connection. Check the network, system time and server status."),

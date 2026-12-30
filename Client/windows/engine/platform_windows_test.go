@@ -6,10 +6,44 @@ import (
 	"bytes"
 	"errors"
 	"golang.org/x/sys/windows"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestPastedImageLifetime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Chirp-test.png")
+	name, err := windows.UTF16PtrFromString(path)
+	check(t, err)
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ,
+		nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_TEMPORARY|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+	check(t, err)
+	composer := os.NewFile(uintptr(h), path)
+	defer composer.Close()
+	_, err = composer.WriteString("pasted image")
+	check(t, err)
+	info, err := os.Lstat(path)
+	check(t, err)
+	source, err := openUpload(path, info)
+	check(t, err)
+	defer source.Close()
+	stat, err := source.Stat()
+	check(t, err)
+	if !os.SameFile(info, stat) || stat.Size() != info.Size() {
+		t.Fatal("engine did not open the composer's image")
+	}
+	check(t, composer.Close())
+	data, err := io.ReadAll(source)
+	check(t, err)
+	if string(data) != "pasted image" {
+		t.Fatal("lost the image before encryption")
+	}
+	check(t, source.Close())
+	if _, err = os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("pasted image left a temporary file", err)
+	}
+}
 
 func TestWindowsLocalProtection(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "桌面配置")
