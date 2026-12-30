@@ -97,6 +97,23 @@ class CallMicrophoneTest {
         }
     }
 
+    @Test fun screenOffKeepsConfirmedCaptureAcrossRoundsAndMuteSurvivesWake() {
+        val mic = joined()
+        assertTrue(mic.ready("a", true, true))
+        mic.captured()
+        val revision = mic.revision
+        mic.background(stopped = true)
+        assertTrue(mic.established && mic.ready("a", false, true))
+        assertEquals(revision, mic.revision)
+        mic.roundChanged()
+        assertTrue(mic.ready("b", false, true))
+        mic.stop() // Notification mute while locked.
+        mic.background(stopped = true)
+        assertFalse(mic.ready("b", false, true))
+        assertFalse(mic.ready("b", true, true))
+        assertFalse(mic.established || mic.wanted)
+    }
+
     @Test fun obsoleteManualGestureAndPermissionCannotFollowARoundChange() {
         val mic = joined()
         mic.stop()
@@ -158,7 +175,7 @@ class CallMicrophoneTest {
             assertTrue(request.handingOff)
             assertFalse(request.confirm(original))
             if (stage > 1) assertTrue(request.confirm(next))
-            // System hold, lock, input change and notification mute all stop
+            // System hold, input change and notification mute all stop
             // the choice. A restored runtime permission is not a new gesture.
             if (permissionLost) mic.checkAccess(false) else mic.stop()
             update("new")

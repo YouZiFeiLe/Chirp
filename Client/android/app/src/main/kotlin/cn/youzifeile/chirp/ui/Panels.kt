@@ -34,13 +34,19 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -76,12 +82,15 @@ internal fun RefreshOnEntry(sessionId: Long, refresh: PageRefresh) {
 }
 
 @Composable
-internal fun PageContent(padding: PaddingValues, refresh: PageRefresh?, content: @Composable BoxScope.() -> Unit) {
+internal fun PageContent(
+    padding: PaddingValues, refresh: PageRefresh?, progressInToolbar: Boolean = false,
+    content: @Composable BoxScope.() -> Unit,
+) {
     val area = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()
     if (refresh == null) {
         Box(area, contentAlignment = Alignment.TopCenter, content = content)
     } else {
-        PullToRefreshBox(isRefreshing = refresh.loading, onRefresh = { if (refresh.enabled) refresh.action() },
+        PullToRefreshBox(isRefreshing = refresh.loading && !progressInToolbar, onRefresh = { if (refresh.enabled) refresh.action() },
             enabled = refresh.enabled, contentAlignment = Alignment.TopCenter, content = content,
             modifier = area.onPreviewKeyEvent { event ->
                 if (refresh.enabled && event.key == Key.R && (event.isCtrlPressed || event.isMetaPressed) &&
@@ -111,28 +120,41 @@ internal fun SettingsPage(
     backEnabled: Boolean = true, refresh: PageRefresh? = null,
     subtitle: String? = null,
     largeTitle: Boolean = false,
+    footer: (@Composable () -> Unit)? = null,
+    spacing: Dp = 14.dp,
+    belowTitle: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     BackHandler(enabled = back != null && !backEnabled) {}
     val bar = TopAppBarDefaults.pinnedScrollBehavior()
     val bottomInset = floatingBottomPadding()
-    val behindTabs = LocalBottomOverlay.current.hasNavigation
+    val behindTabs = LocalBottomOverlay.current.hasNavigation && back == null
     FormPane {
         Scaffold(
             Modifier.nestedScroll(bar.nestedScrollConnection),
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
-            topBar = { ScreenBar(title, back, scrollBehavior = bar, subtitle = subtitle,
-                backEnabled = backEnabled, largeTitle = largeTitle, actions = actions) },
+            topBar = {
+                Column {
+                    ScreenBar(title, back, scrollBehavior = bar, subtitle = subtitle,
+                        backEnabled = backEnabled, largeTitle = largeTitle, actions = actions)
+                    belowTitle?.invoke()
+                }
+            },
+            bottomBar = {
+                if (footer != null) Box(Modifier.fillMaxWidth().padding(bottom = bottomInset), contentAlignment = Alignment.Center) {
+                    Box(Modifier.widthIn(max = 664.dp).fillMaxWidth()) { footer() }
+                }
+            },
         ) { padding ->
             PageContent(padding, refresh) {
                 Column(
                     Modifier.widthIn(max = 664.dp).fillMaxWidth()
                         // Forms without tabs keep focused fields and actions above the system and call bars.
-                        .padding(bottom = if (behindTabs) 0.dp else bottomInset)
+                        .padding(bottom = if (behindTabs || footer != null) 0.dp else bottomInset)
                         .verticalScroll(rememberScrollState())
                         .padding(start = 16.dp, end = 16.dp, top = 10.dp,
-                            bottom = if (behindTabs) 16.dp + bottomInset else 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                            bottom = if (behindTabs && footer == null) 16.dp + bottomInset else 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(spacing),
                     content = content,
                 )
             }
@@ -262,8 +284,8 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = accent)
-            IconButton({
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.onSurface)
+            TextButton({
                 try {
                     (context.applicationContext as ChirpApplication).copyReference(label, value)
                     view.chirpHaptic(confirm = true)
@@ -271,11 +293,15 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
                 } catch (_: SecurityException) {
                     Toast.makeText(context, R.string.copy_failed, Toast.LENGTH_SHORT).show()
                 }
-            }) {
+            }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)) {
+                val ink = if (copies == 0) accent else LocalChirpTones.current.mint.ink
                 Glyph(if (copies == 0) R.drawable.ic_copy else R.drawable.ic_check,
-                    Modifier.size(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    Modifier.size(18.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     label = stringResource(if (copies == 0) R.string.copy_value else R.string.copied_value, label),
-                    tint = if (copies == 0) accent else LocalChirpTones.current.mint.ink)
+                    tint = ink)
+                Spacer(Modifier.width(5.dp))
+                Text(stringResource(if (copies == 0) R.string.copy_short else R.string.copied_short),
+                    Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.titleSmall, color = ink)
             }
             if (shareable) IconButton({
                 try {
@@ -290,20 +316,58 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
         Surface(
             Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.small,
-            color = colors.surfaceContainer.copy(alpha = .78f),
+            color = if (LocalChirpPalette.current.dark) colors.surfaceContainerHighest else colors.surfaceContainer.copy(alpha = .84f),
             border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, colors.outlineVariant) else null,
         ) {
-            SensitiveSelection {
-                Text(
-                    if (grouped) value.groupedID() else value,
-                    Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurface,
-                )
+            Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                SensitiveSelection { ReferenceText(value, grouped) }
             }
         }
     }
+}
+
+private val linkIdentifier = Regex("[A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{64}")
+
+/** Keep URL-safe IDs byte-for-byte selectable. Add only typographic spacing after each group. */
+@Composable
+private fun ReferenceText(value: String, grouped: Boolean) {
+    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, lineHeight = 21.sp)
+    val link = !grouped && linkIdentifier.matches(value)
+    val display = remember(value, grouped) {
+        when {
+            grouped -> AnnotatedString(value.groupedID())
+            link -> buildAnnotatedString {
+                append(value)
+                for (end in 8 until value.length step 8) {
+                    addStyle(SpanStyle(letterSpacing = .45.em), end - 1, end)
+                }
+            }
+            else -> AnnotatedString(value)
+        }
+    }
+    val width = if (link) {
+        // A 43-character ID otherwise leaves just one letter on the second line on phones.
+        val split = if (value.length == 43) 24 else 32
+        val measure = rememberTextMeasurer()
+        // Shaping just the prefix loses the extra tracking at the break. Read the
+        // boundary from the complete ID so its final digits never form an orphan line.
+        val pixels = remember(measure, display, style) {
+            val shaped = measure.measure(display, style, softWrap = false, maxLines = 1)
+            // Compose applies tracking at both edges of a span. Validate the layout
+            // with wrapping enabled, leaving all characters intact for selection.
+            val boundary = shaped.getHorizontalPosition(split, usePrimaryDirection = true)
+            val step = (shaped.size.width / display.length / 4).coerceAtLeast(1)
+            var limit = boundary.toInt().coerceAtLeast(1)
+            repeat(10) {
+                val probe = measure.measure(display, style, constraints = androidx.compose.ui.unit.Constraints(maxWidth = limit))
+                if (probe.lineCount <= 2 && probe.getLineEnd(0) >= split) return@remember limit
+                limit += step
+            }
+            limit
+        }
+        Modifier.widthIn(max = with(LocalDensity.current) { pixels.toDp() })
+    } else Modifier
+    Text(display, width, style = style, color = MaterialTheme.colorScheme.onSurface)
 }
 
 @Composable
@@ -345,10 +409,11 @@ internal fun chirpInputColors(onCard: Boolean = true): TextFieldColors {
         unfocusedContainerColor = transparent,
         disabledContainerColor = transparent,
         errorContainerColor = transparent,
-        unfocusedBorderColor = if (highContrast) colors.outline else colors.outlineVariant,
+        unfocusedBorderColor = if (highContrast) colors.outline else colors.outline.copy(alpha = .78f),
         disabledBorderColor = colors.outlineVariant.copy(alpha = .55f),
         focusedBorderColor = colors.primary,
         errorBorderColor = colors.error,
+        errorTrailingIconColor = colors.onSurfaceVariant,
     )
 }
 
@@ -386,7 +451,7 @@ internal fun ChirpSoftButton(
 @Composable
 internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
                         enabled: Boolean = true, danger: Boolean = false,
-                        labelStyle: TextStyle = MaterialTheme.typography.labelLarge, click: () -> Unit) {
+                        labelStyle: TextStyle = MaterialTheme.typography.titleMedium, click: () -> Unit) {
     val view = LocalView.current
     Button(
         onClick = { view.chirpHaptic(); click() },
@@ -394,11 +459,14 @@ internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
         enabled = enabled,
         shape = MaterialTheme.shapes.medium,
         colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
-            contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(),
+            contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(
+                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f),
+                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .76f),
+            ),
     ) {
         Glyph(icon, Modifier.size(20.dp))
         Spacer(Modifier.width(10.dp))
-        Text(label, style = labelStyle, textAlign = TextAlign.Center)
+        Text(label, style = labelStyle, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
     }
 }
 
@@ -406,17 +474,19 @@ internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
  * Only react to focus, IME or layout changes. Leave manual scrolling alone while typing.
  */
 @Composable
-internal fun FieldsWithActions(spacing: Dp = 10.dp, content: @Composable ColumnScope.() -> Unit) {
+internal fun FieldsWithActions(
+    spacing: Dp = 10.dp, keyboardGap: Dp = 10.dp, content: @Composable ColumnScope.() -> Unit,
+) {
     val requester = remember { BringIntoViewRequester() }
     var focused by remember { mutableStateOf(false) }
     var size by remember { mutableStateOf(IntSize.Zero) }
     if (focused) {
         val density = LocalDensity.current
         val bottom = WindowInsets.ime.getBottom(density)
-        if (bottom > 0 && size.height > 0) LaunchedEffect(bottom, size, density) {
+        if (bottom > 0 && size.height > 0) LaunchedEffect(bottom, size, density, keyboardGap) {
             // imePadding is applied during layout. Wait for that frame before requesting the bounds.
             withFrameNanos { }
-            val gap = with(density) { 10.dp.toPx() }
+            val gap = with(density) { keyboardGap.toPx() }
             requester.bringIntoView(Rect(0f, 0f, size.width.toFloat(), size.height + gap))
         }
     }
@@ -438,21 +508,37 @@ internal fun Decision(
     dismissLabel: String = stringResource(R.string.cancel),
     status: (@Composable () -> Unit)? = null,
     gull: GullPose? = null,
+    compactHeader: Boolean = false,
+    confirmation: (@Composable () -> Unit)? = null,
     description: @Composable ColumnScope.() -> Unit,
 ) {
-    ChirpDialog(dismiss, { Text(title) },
+    ChirpDialog(dismiss, {
+        if (status == null) Text(title)
+        else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
+            verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            Text(title)
+            status()
+        }
+    },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = description) },
         confirmButton = {
             Button(confirm, enabled = enabled, shape = RoundedCornerShape(14.dp),
-                colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) { Text(action) }
+                colors = when {
+                    danger -> ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .76f))
+                    confirmation != null -> ButtonDefaults.buttonColors(
+                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .76f))
+                    else -> ButtonDefaults.buttonColors()
+                }) { Text(action) }
         },
         dismissButton = { TextButton(dismiss) { Text(dismissLabel) } },
-        icon = icon, destructive = danger, status = status, gull = gull)
+        icon = icon, destructive = danger, gull = gull, compactHeader = compactHeader || status != null,
+        confirmation = confirmation)
 }
 
 @Composable
-internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false) {
+internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false, confirm: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     if (remaining <= 0L || stale) {
         Text(stringResource(if (remaining <= 0L) R.string.expired_confirmation else R.string.admin_target_changed),
@@ -463,7 +549,7 @@ internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false) {
     // Keep ticking seconds outside a live region. Announce the change to expired once.
     val urgent = remaining <= 30
     StatusPill(
-        text = stringResource(R.string.expires_in, clockDuration(remaining)),
+        text = stringResource(if (confirm) R.string.confirm_window else R.string.expires_in, clockDuration(remaining)),
         tone = if (urgent) ChirpTone.Amber else ChirpTone.Blue,
         icon = R.drawable.ic_clock,
     )
@@ -471,10 +557,13 @@ internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false) {
 
 @Composable
 internal fun ReadOnlyDialog(title: String, dismiss: () -> Unit, icon: Int = R.drawable.ic_info,
-                            gull: GullPose? = null, body: @Composable ColumnScope.() -> Unit) {
+                            gull: GullPose? = null, compactHeader: Boolean = false,
+                            dismissLabel: String = stringResource(R.string.close),
+                            body: @Composable ColumnScope.() -> Unit) {
     ChirpDialog(dismiss, { Text(title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = body)
-    }, confirmButton = { TextButton(dismiss) { Text(stringResource(R.string.close)) } }, icon = icon, gull = gull)
+    }, confirmButton = { TextButton(dismiss) { Text(dismissLabel) } }, icon = icon, gull = gull,
+        compactHeader = compactHeader)
 }
 
 @Composable
@@ -547,7 +636,9 @@ internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, c
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+        Text(title, Modifier.weight(1f).padding(end = 12.dp),
+            style = MaterialTheme.typography.titleMedium.copy(lineBreak = androidx.compose.ui.text.style.LineBreak.Heading),
+            fontWeight = FontWeight.Medium)
         ChirpSwitch(checked = checked, enabled = enabled)
     }
 }

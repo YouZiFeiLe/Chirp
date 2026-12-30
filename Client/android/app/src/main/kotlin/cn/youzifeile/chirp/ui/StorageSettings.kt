@@ -14,6 +14,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.data.AttachmentCache
 import cn.youzifeile.chirp.data.CACHE_LIMIT
 import cn.youzifeile.chirp.data.LogEvent
 import cn.youzifeile.chirp.media.MAX_CHAT_ITEMS
@@ -33,7 +34,7 @@ internal fun StorageSettings(model: MainViewModel, back: () -> Unit) {
         }.distinctUntilChanged()
     }
     val budget by usage.collectAsStateWithLifecycle(null)
-    var bytes by remember { mutableStateOf<Long?>(null) }
+    var measured by remember(model) { mutableStateOf<AttachmentCache.Usage?>(null) }
     var failed by remember { mutableStateOf(false) }
     val busy = state.busy == Operation.ClearingFiles
     LaunchedEffect(model, lifecycle, busy) {
@@ -41,25 +42,28 @@ internal fun StorageSettings(model: MainViewModel, back: () -> Unit) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 try {
-                    bytes = model.calls.cache.bytes()
+                    measured = model.calls.cache.usage()
                     failed = false
                 } catch (e: Exception) {
                     ensureActive()
                     failed = true
-                    bytes = null
+                    measured = null
                 }
                 delay(1_000)
             }
         }
     }
-    StorageSettingsForm(bytes, budget, failed, state.idle, model::clearFiles, back)
+    StorageSettingsForm(measured?.bytes, budget, failed, state.idle, model::clearFiles, back,
+        hasEntries = measured?.hasEntries == true)
 }
 
 @Composable
 internal fun StorageSettingsForm(
     bytes: Long?, budget: Pair<Long, Int>?, failed: Boolean, enabled: Boolean, clear: () -> Unit, back: () -> Unit,
+    hasEntries: Boolean = false,
 ) {
-    var confirm by remember { mutableStateOf(false) }
+    val empty = bytes == 0L && !failed && budget == null && !hasEntries
+    var confirm by remember(empty) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     SettingsPage(stringResource(R.string.storage_cache), back) {
         SettingsCard {
@@ -69,32 +73,69 @@ internal fun StorageSettingsForm(
                     Text(stringResource(R.string.cache_size), style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurfaceVariant)
                     Text(bytes?.let { fileSizeLabel(it) }
-                        ?: stringResource(if (failed) R.string.unknown else R.string.loading),
+                        ?: stringResource(if (failed) R.string.cache_retrying else R.string.loading),
                         style = MaterialTheme.typography.headlineMedium)
+                    Text(stringResource(R.string.cache_auto_clear), style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant)
                 }
+            }
+            if (failed) Note(R.drawable.ic_clock, stringResource(R.string.cache_read_failed))
+            if (empty) {
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                Note(R.drawable.ic_check, stringResource(R.string.cache_empty), color = LocalChirpTones.current.mint.ink)
             }
             budget?.let { (reserved, count) ->
                 HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
-                Text(stringResource(R.string.cache_reserved, fileSizeLabel(reserved),
-                    fileSizeLabel(CACHE_LIMIT)), style = MaterialTheme.typography.titleSmall)
+                val full = when {
+                    reserved >= CACHE_LIMIT -> R.string.cache_storage_full
+                    count >= MAX_CHAT_ITEMS -> R.string.cache_count_full
+                    else -> null
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.cache_reserved), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.cache_reserved_amount, fileSizeLabel(reserved), fileSizeLabel(CACHE_LIMIT)),
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"), color = colors.primary)
+                }
                 LinearProgressIndicator(
-                    progress = { reserved.toFloat() / CACHE_LIMIT },
+                    progress = { (reserved.toFloat() / CACHE_LIMIT).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    color = if (reserved >= CACHE_LIMIT) LocalChirpTones.current.amber.ink else colors.primary,
                     gapSize = 0.dp,
                     drawStopIndicator = {},
                 )
-                Detail(stringResource(R.string.cache_quota_help, count, MAX_CHAT_ITEMS))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.cache_attachment_count, count, MAX_CHAT_ITEMS),
+                        style = MaterialTheme.typography.titleSmall)
+                    Detail(stringResource(if (bytes == 0L && reserved > 0L) R.string.cache_reserved_not_stored
+                        else R.string.cache_quota_help))
+                }
+                if (full != null) Note(R.drawable.ic_notice, stringResource(full), color = LocalChirpTones.current.amber.ink)
             }
-            if (failed) ErrorNote("ATTACHMENT_CACHE_FAILED")
         }
         // A reservation or an encryption key can still exist when disk usage is zero.
-        SettingsGroup {
-            SettingRow(R.drawable.ic_delete, stringResource(R.string.cache_clear), stringResource(R.string.cache_auto_clear),
+        if (!empty && (bytes != null || failed || budget != null)) SettingsGroup {
+            SettingRow(R.drawable.ic_delete, stringResource(R.string.cache_clear), stringResource(R.string.cache_clear_summary),
                 onClick = { confirm = true }, enabled = enabled, destructive = true)
         }
     }
-    if (confirm) ConfirmDestructiveAction(
-        R.string.cache_clear_question, stringResource(R.string.cache_clear_effects), R.string.cache_clear,
-        close = { confirm = false }, action = clear, enabled = enabled,
-    )
+    if (confirm) {
+        val details = listOfNotNull(
+            if (!enabled) stringResource(R.string.wait_before_clearing) else null,
+            stringResource(R.string.cache_clear_effects),
+            when {
+                budget != null && budget.first > 0L -> stringResource(
+                    if (bytes == 0L) R.string.cache_release_unused else R.string.cache_release_reserved,
+                    fileSizeLabel(budget.first),
+                )
+                bytes == 0L -> stringResource(R.string.cache_zero_explained)
+                else -> null
+            },
+        )
+        ConfirmDestructiveAction(
+            if (enabled) R.string.cache_clear_question else R.string.cache_clear_unavailable,
+            details.joinToString("\n\n"), R.string.cache_clear_all,
+            close = { confirm = false }, action = clear, enabled = enabled,
+        )
+    }
 }

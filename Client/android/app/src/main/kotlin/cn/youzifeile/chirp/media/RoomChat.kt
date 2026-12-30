@@ -16,8 +16,9 @@ internal data class ChatMessage(
     fun continues(previous: ChatMessage?) = previous != null && scope == previous.scope &&
         time >= previous.time && time - previous.time < 120_000
 }
+internal fun Char.unsupportedInChat() = isISOControl() && this != '\n' && this != '\t'
 internal fun validChatText(text: String) = text.utf8Length(MAX_CHAT_TEXT) > 0 && text.isNotBlank() &&
-    text.none { it.isISOControl() && it != '\n' && it != '\t' }
+    text.none(Char::unsupportedInChat)
 
 internal data class ChatState(
     val messages: List<ChatMessage> = emptyList(), val unread: Int = 0, val draft: String = "",

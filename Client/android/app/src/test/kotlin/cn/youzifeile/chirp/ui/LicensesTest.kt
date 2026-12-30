@@ -5,6 +5,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LicensesTest {
+    @Test fun readerReflowsHardWrappedTextButKeepsListsAndLinksSeparate() {
+        val line = "These terms apply to the library whenever a copy is redistributed"
+        val link = "https://example.org/a/long/reference/to/an/individual/dependency"
+        val input = "$line\nin binary form.\n\n- $line\nin source form.\n- Third condition.\n$link\nexample 1.0"
+        assertEquals(
+            "$line in binary form.\n\n- $line in source form.\n- Third condition.\n$link\nexample 1.0",
+            readableLicenseText(input),
+        )
+    }
+
+    @Test fun readerPreservesSectionNumbersAndUnicodeContent() {
+        val first = "A SAMPLE NOTICE WHOSE ORIGINAL LINES WRAP AFTER SIXTY CHARACTERS"
+        val second = "WITHOUT A PARAGRAPH BREAK."
+        val input = "                 Notice — 版权\r\n$first\r\n$second\r\n2. Other terms"
+        assertEquals("Notice — 版权\n$first $second\n2. Other terms", readableLicenseText(input))
+        assertEquals("", readableLicenseText(""))
+    }
+
     @Test fun paginatesLongNoticesOnLineBoundariesWithoutDroppingText() {
         assertTrue(paginateLicenseText("").isEmpty())
         val short = "Apache License 2.0\nCopyright example"

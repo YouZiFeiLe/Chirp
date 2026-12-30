@@ -87,16 +87,27 @@ internal class AttachmentCache(cacheDir: File) {
         task.start()
     }
 
-    suspend fun bytes() = withContext(Dispatchers.IO) {
+    data class Usage(val bytes: Long, val hasEntries: Boolean)
+
+    suspend fun bytes() = usage().bytes
+
+    /** A transfer may already own the cache before its first byte is written. */
+    suspend fun usage() = withContext(Dispatchers.IO) {
         startup.join()
         removal.withLock {
             verify(ready, "ATTACHMENT_CACHE_FAILED")
-            if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) return@withLock 0L
+            if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) return@withLock Usage(0L, live.isNotEmpty())
             verify(Files.isDirectory(root.toPath(), NOFOLLOW_LINKS), "ATTACHMENT_CACHE_FAILED")
             var size = 0L
+            var hasEntries = false
             // Transfers can complete, rename or discard partial files during enumeration.
             Files.walkFileTree(root.toPath(), object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir != root.toPath()) hasEntries = true
+                    return FileVisitResult.CONTINUE
+                }
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    hasEntries = true
                     if (attrs.isRegularFile) size += attrs.size()
                     return FileVisitResult.CONTINUE
                 }
@@ -105,7 +116,7 @@ internal class AttachmentCache(cacheDir: File) {
                     return FileVisitResult.CONTINUE
                 }
             })
-            size
+            Usage(size, hasEntries || live.isNotEmpty())
         }
     }
 

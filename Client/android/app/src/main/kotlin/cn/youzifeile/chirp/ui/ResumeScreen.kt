@@ -70,15 +70,17 @@ internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boo
             }
             AnimatedVisibility(
                 visible = slow,
-                modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(32.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
+                    .padding(horizontal = 32.dp, vertical = 64.dp),
                 enter = fadeIn() + slideInVertically { it / 3 },
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest)
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp,
+                            trackColor = MaterialTheme.colorScheme.primary.copy(alpha = .18f))
                         Text(stringResource(if (openingSite) R.string.connecting_site else R.string.restoring_login),
-                            Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (cancellable) ChirpSoftButton(manual) {
                         Text(stringResource(R.string.manual_login))

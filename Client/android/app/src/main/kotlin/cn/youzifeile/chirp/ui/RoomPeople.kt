@@ -58,7 +58,7 @@ internal fun RoomAuthor.platformName() = platformLabel(platform)
 internal fun RoomAuthor.Summary(mutual: Boolean = false) {
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(
-            if (own) stringResource(R.string.you_name, nickname.ifEmpty { account.shortID() }) else shortName(),
+            if (own) nickname.ifEmpty { account.shortID() } else shortName(),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
@@ -70,7 +70,7 @@ internal fun RoomAuthor.Summary(mutual: Boolean = false) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusPill(if (mutual) PairStatus.Complete.label() else statusLabel(), statusTone())
+            StatusPill(if (mutual) stringResource(R.string.identity_mutual) else statusLabel(), statusTone())
             PlatformBadge(platform, showText = true)
         }
     }

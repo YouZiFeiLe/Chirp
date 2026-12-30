@@ -1388,7 +1388,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 notice = state.notice.takeUnless { it == Success.Updated })
         }
     }
-    fun saveProfile(session: Long, draft: ProfileDraft) = perform(Operation.Saving) {
+    fun saveProfile(session: Long, draft: ProfileDraft) = perform(Operation.SavingProfile) {
         val s = active()
         verify(current.sessionId == session && current.profileDraft == draft, "IDENTITY_CHANGED")
         draft.save(s.snapshot().me.name, rename = { name ->
@@ -1522,7 +1522,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             }
         }
     }
-    fun collectPickup(expected: PairingPickupSummary) = perform(Operation.Confirming) {
+    fun collectPickup(expected: PairingPickupSummary) = perform(Operation.CollectingDevice) {
         launchGate.disarm()
         requireClock()
         val api = unsigned()
@@ -1573,7 +1573,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (session != current.sessionId || current.intent != null || current.signed?.admin != true) return
         mutable.update { it.copy(roomDrafts = if (draft == RoomDraft()) it.roomDrafts - room else it.roomDrafts + (room to draft)) }
     }
-    fun prepareAdmin(action: AdminAction) = perform(Operation.Preparing) {
+    fun prepareAdmin(action: AdminAction) = perform(Operation.PreparingAdmin) {
         val s = active()
         val service = s.administration ?: invalid("DENIED")
         verify(current.intent == null && current.comparison == null, "INTENT_EXPIRED")
@@ -1598,7 +1598,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         account?.administration?.close()
         mutable.update { it.copy(intent = null) }
     }
-    fun confirmAdmin(intent: Administration.Intent) = perform(Operation.Confirming) {
+    fun confirmAdmin(intent: Administration.Intent) = perform(Operation.ApplyingAdmin) {
         val s = active()
         verify(current.intent === intent, "INTENT_EXPIRED")
         adminExpiry?.cancel()
@@ -1790,7 +1790,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         mutable.update { it.withRoomReview(choice) }
     }
 
-    fun startVerification(shown: VerificationChoice, decline: Boolean = false) = perform(Operation.Preparing) {
+    fun startVerification(shown: VerificationChoice, decline: Boolean = false) = perform(Operation.PreparingVerification) {
         awaitExchangeClose()
         val session = active()
         val group = calls.group ?: invalid("VERIFICATION_ENDED")
@@ -1858,7 +1858,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         }
     }
 
-    fun requestDevice() = perform(Operation.Preparing) {
+    fun requestDevice() = perform(Operation.PreparingPairing) {
         verify(exchange == null && enrollment == null && current.attempt == null && current.pickup == null, "PENDING_PAIRING")
         requireClock()
         val api = unsigned()
@@ -1872,7 +1872,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         }
         start(candidate, ComparisonKind.Request)
     }
-    fun authorizeDevice(raw: String) = perform(Operation.Preparing) {
+    fun authorizeDevice(raw: String) = perform(Operation.PreparingPairing) {
         awaitExchangeClose()
         val s = active()
         requireClock()

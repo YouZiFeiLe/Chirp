@@ -32,7 +32,8 @@ private fun RoomSecurity.title() = stringResource(when (level) {
     SecurityLevel.Connecting -> R.string.security_connecting
     SecurityLevel.Solo -> R.string.security_solo
     SecurityLevel.Pending -> if (rosterChanged) R.string.security_changed else R.string.security_pending
-    SecurityLevel.Limited -> R.string.security_limited
+    SecurityLevel.Limited -> if (allMine && othersIncomplete > 0) R.string.security_others_unchecked
+        else R.string.security_limited
     SecurityLevel.Verified -> R.string.security_verified
     SecurityLevel.Unsafe -> R.string.security_unsafe
 })
@@ -75,7 +76,7 @@ internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
     val background by animateColorAsState(swatch.container, tween(220), label = "Security bar bg")
     val ink by animateColorAsState(swatch.ink, tween(220), label = "Security bar ink")
     val border by animateColorAsState(swatch.border, tween(220), label = "Security bar border")
-    val action = stringResource(R.string.security_details)
+    val action = stringResource(if (view.level == SecurityLevel.Solo) R.string.security_solo_details else R.string.security_details)
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         Surface(
             onClick = open,
@@ -83,7 +84,7 @@ internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
                 liveRegion = LiveRegionMode.Polite
                 role = Role.Button
             },
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             color = background,
             contentColor = ink,
             border = if (highContrast) BorderStroke(1.dp, border) else null,
@@ -91,12 +92,14 @@ internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
             BoxWithConstraints {
                 val narrow = maxWidth / LocalDensity.current.fontScale < 285.dp
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Glyph(view.icon(), Modifier.size(17.dp))
-                    Text(view.title(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                    Surface(color = ink.copy(alpha = .09f), shape = RoundedCornerShape(10.dp)) {
+                        Glyph(view.icon(), Modifier.padding(6.dp).size(18.dp), tint = ink)
+                    }
+                    Text(view.title(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     if (!narrow) Text(action, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                     Glyph(R.drawable.ic_chevron, Modifier.size(14.dp), label = if (narrow) action else null)
                 }
@@ -106,7 +109,7 @@ internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
 }
 
 @Composable
-private fun CallState.showEncryption(): Boolean {
+internal fun CallState.showEncryption(): Boolean {
     val deadline = permitUntil ?: return false
     var expired by remember(deadline) { mutableStateOf(false) }
     LaunchedEffect(deadline) {
@@ -115,6 +118,11 @@ private fun CallState.showEncryption(): Boolean {
     }
     return !expired && encryptedHere(SystemClock.elapsedRealtime())
 }
+
+@Composable
+internal fun roomSheetScrim() = MaterialTheme.colorScheme.scrim.copy(
+    alpha = if (LocalChirpPalette.current.dark) .54f else .32f,
+)
 
 @Composable
 internal fun SecuritySheet(call: CallState, state: MainState, rows: List<VerificationRow>,
@@ -126,6 +134,10 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
     val (verified, tasks) = rows.filter {
         it.status != null || it.action == CheckAction.Review || it.action == CheckAction.Resume
     }.partition { it.folded }
+    val checkingAgain = tasks.any { it.status == PairStatus.Complete }
+    val pendingPair = view.others.singleOrNull { it.status == PairStatus.Incomplete }
+    val firstPeer = pendingPair?.first?.let(authors::get)?.let(::name)
+    val secondPeer = pendingPair?.second?.let(authors::get)?.let(::name)
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val list = rememberLazyListState()
@@ -138,6 +150,7 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
         sheetState = sheet,
         sheetMaxWidth = 560.dp,
         containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = roomSheetScrim(),
     ) {
         val swatch = view.swatch()
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically,
@@ -153,23 +166,34 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Detail(stringResource(when (view.level) {
+                    val hint = when (view.level) {
                         SecurityLevel.Solo -> R.string.solo_note
                         SecurityLevel.Pending, SecurityLevel.Connecting ->
                             if (view.rosterChanged) R.string.security_changed_hint else R.string.security_pending_hint
-                        SecurityLevel.Limited -> R.string.security_limited_hint
+                        SecurityLevel.Limited -> if (view.allMine && tasks.isEmpty()) R.string.security_all_mine
+                            else R.string.security_limited_hint
                         SecurityLevel.Verified -> R.string.security_verified_hint
                         SecurityLevel.Unsafe -> R.string.security_unsafe_hint
-                    }), error = view.level == SecurityLevel.Unsafe)
-                    if (view.level == SecurityLevel.Limited && call.showEncryption()) {
+                    }
+                    if (view.level == SecurityLevel.Limited && view.allMine && tasks.isNotEmpty() &&
+                        view.othersPending == 0 && firstPeer != null && secondPeer != null &&
+                        firstPeer.length + secondPeer.length <= 32) {
+                        Detail(stringResource(R.string.security_pair_outstanding, firstPeer, secondPeer))
+                    } else Detail(stringResource(hint), error = view.level == SecurityLevel.Unsafe)
+                    if ((view.level == SecurityLevel.Limited || view.level == SecurityLevel.Verified) && call.showEncryption()) {
                         Note(R.drawable.ic_lock, stringResource(R.string.protected_call), color = LocalChirpTones.current.mint.ink)
                     }
                 }
             }
             if (view.level == SecurityLevel.Unsafe) {
                 item {
-                    Button({ close(); leave() }, shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error)) { Text(stringResource(R.string.leave_action)) }
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Detail(stringResource(R.string.leave_effect))
+                        WideButton(stringResource(R.string.leave_action), R.drawable.ic_call_end, danger = true) {
+                            close()
+                            leave()
+                        }
+                    }
                 }
                 return@LazyColumn
             }
@@ -202,12 +226,10 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
                     }
                 }
             }
-            if (tasks.isEmpty() && view.allMine && view.level != SecurityLevel.Verified) item {
-                Text(stringResource(R.string.security_all_mine), style = MaterialTheme.typography.bodyMedium)
-            }
             if (verified.isNotEmpty()) item("verified") {
                 SettingsGroup {
-                    SettingsDisclosure(R.drawable.ic_check, stringResource(R.string.security_completed, verified.size), null, tone = ChirpTone.Mint) {
+                    val groupLabel = if (checkingAgain) R.string.security_other_verified else R.string.security_completed
+                    SettingsDisclosure(R.drawable.ic_check, stringResource(groupLabel, verified.size), null, tone = ChirpTone.Mint) {
                         verified.forEachIndexed { index, row ->
                             if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                             CheckRow(row, name(row.author), state, verify)
@@ -217,8 +239,18 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
             }
             if (view.others.isNotEmpty()) item("others") {
                 SettingsGroup {
+                    val summary = when {
+                        view.others.all { it.status == PairStatus.Complete } ->
+                            stringResource(R.string.security_others_done, view.others.size)
+                        view.othersPending == 0 && view.othersIncomplete > 0 ->
+                            stringResource(R.string.security_others_incomplete, view.othersIncomplete)
+                        view.othersIncomplete == 0 && view.othersPending > 0 ->
+                            stringResource(R.string.security_others_pending, view.othersPending)
+                        else -> stringResource(R.string.security_others_counts, view.othersIncomplete, view.othersPending)
+                    }
                     SettingsDisclosure(R.drawable.ic_group, stringResource(R.string.security_others),
-                        stringResource(R.string.security_others_counts, view.othersIncomplete, view.othersPending), tone = ChirpTone.Neutral) {
+                        summary, tone = ChirpTone.Neutral) {
+                        Detail(stringResource(R.string.pairs_read_only))
                         view.others.sortedBy { it.status == PairStatus.Complete }.forEach { pair ->
                             val a = authors[pair.first] ?: return@forEach
                             val b = authors[pair.second] ?: return@forEach
@@ -256,7 +288,14 @@ private fun CheckRow(row: VerificationRow, name: String, state: MainState, verif
                             fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         PlatformBadge(row.author.platform, subtle = true)
                     }
-                    Text(detail, style = MaterialTheme.typography.bodySmall,
+                    val showPrevious = !row.folded && row.status == PairStatus.Complete &&
+                        (row.action == CheckAction.Review || row.action == CheckAction.Resume)
+                    val caption = when {
+                        showPrevious && row.action == CheckAction.Review -> stringResource(R.string.sas_repeat_invitation)
+                        showPrevious -> row.status.label() + " · " + detail
+                        else -> detail
+                    }
+                    Text(caption, style = MaterialTheme.typography.bodySmall,
                         color = if (row.folded) LocalChirpTones.current.mint.ink else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (!stacked) VerificationAction(row, state, verify)

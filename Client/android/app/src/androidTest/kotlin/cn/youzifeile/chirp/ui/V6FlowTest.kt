@@ -25,6 +25,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.text.intl.LocaleList
@@ -102,23 +104,25 @@ class V6FlowTest {
         button(R.string.sas_decline).assertIsEnabled()
         button(R.string.sas_later).assertIsEnabled().performClick()
         button(R.string.sas_accept).assertDoesNotExist()
-        button(R.string.sas_review).assertIsDisplayed().performClick()
+        button(R.string.sas_revisit).assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(offer, live.value.roomReview?.invitation) }
         button(R.string.sas_later).performClick()
-        button(R.string.security_limited).performClick()
+        button(R.string.security_others_unchecked).performClick()
         val review = compose.onNode(hasText(label(R.string.sas_review)) and hasAnyAncestor(isDialog()))
         review.assertIsDisplayed().assertIsEnabled()
         button(R.string.sas_accept).assertDoesNotExist()
         button(R.string.sas_again).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.security_all_mine)).assertDoesNotExist()
-        compose.onNodeWithText(compose.activity.getString(R.string.security_completed, 1)).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.sas_repeat_invitation)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.security_other_verified, 1)).performScrollTo().performClick()
         button(R.string.sas_again).performScrollTo().assertIsEnabled()
         review.performScrollTo().performClick()
         compose.runOnIdle { assertEquals(offer, live.value.roomReview?.invitation) }
         button(R.string.sas_accept).assertIsDisplayed()
         compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
-        button(R.string.sas_review).assertIsDisplayed()
+        button(R.string.sas_revisit).assertIsDisplayed()
         compose.runOnIdle { live.value = original }
+        button(R.string.sas_revisit).assertDoesNotExist()
         button(R.string.sas_review).assertDoesNotExist()
         button(R.string.sas_accept).assertDoesNotExist()
     }
@@ -143,7 +147,7 @@ class V6FlowTest {
         compose.runOnIdle { assertEquals(offers.last(), live.roomReview?.invitation) }
         button(R.string.sas_later).performClick()
         compose.runOnIdle { live = live.pending(offers.take(1)) }
-        button(R.string.sas_review).performClick()
+        button(R.string.sas_revisit).performClick()
         compose.runOnIdle { assertEquals(offers.first(), live.roomReview?.invitation) }
         compose.runOnIdle { live = live.pending(emptyList()) }
         button(R.string.sas_review).assertDoesNotExist()
@@ -233,7 +237,7 @@ class V6FlowTest {
             action(R.string.leave_action).assertIsDisplayed()
         }
         fun openChat() {
-            val bar = button(R.string.security_limited)
+            val bar = button(R.string.security_others_unchecked)
             val before = bar.fetchSemanticsNode().boundsInRoot
             compose.mainClock.autoAdvance = false
             try {
@@ -249,7 +253,7 @@ class V6FlowTest {
                 action(id).assertDoesNotExist()
             }
             compose.onNodeWithContentDescription(label(R.string.microphone_on)).assertIsDisplayed().assertHasNoClickAction()
-            button(R.string.security_limited).assertIsDisplayed()
+            button(R.string.security_others_unchecked).assertIsDisplayed()
         }
         button(R.string.back_to_room).performClick()
         voiceRoom()
@@ -259,6 +263,30 @@ class V6FlowTest {
         openChat()
         compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
         voiceRoom()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun soloMemberKeepsTheSameTileWhenOtherMembersJoin() {
+        val (session, sample) = previewCall()
+        val call = mutableStateOf(sample.copy(members = sample.members.take(1), speaking = emptySet(),
+            security = RoomSecurity(SecurityLevel.Solo, memberCount = 1), verificationTargets = emptyList()))
+        display { activity, model ->
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(384.dp, 800.dp)) then
+                DeviceConfigurationOverride.FontScale(1f)) {
+                RoomScreen(activity, session, call.value, model, false, {}, {})
+            }
+        }
+        val mine = compose.onNode(hasText(label(R.string.you_name, sample.members.first().author.nickname)) and hasClickAction())
+        val solo = mine.assertIsDisplayed().fetchSemanticsNode().size
+        assertTrue("A solo member should occupy one tile", solo.height >= solo.width)
+        compose.onNodeWithText(label(R.string.solo_room_hint)).assertIsDisplayed()
+        compose.runOnIdle { call.value = sample }
+        val first = mine.assertIsDisplayed().fetchSemanticsNode()
+        val next = compose.onNodeWithText(sample.members[1].author.shortName()).assertIsDisplayed().fetchSemanticsNode()
+        assertEquals(solo.width, first.size.width)
+        assertEquals(first.boundsInRoot.top, next.boundsInRoot.top, 1f)
+        assertTrue(!first.boundsInRoot.overlaps(next.boundsInRoot))
+        compose.onNodeWithText(label(R.string.solo_room_hint)).assertDoesNotExist()
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -273,17 +301,19 @@ class V6FlowTest {
             }
         }
         fun fixed() {
-            val risk = button(R.string.security_limited).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val risk = button(R.string.security_others_unchecked).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             val mute = compose.onNodeWithContentDescription(label(R.string.mute))
                 .assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().boundsInRoot
             check(mute.top >= risk.bottom)
             compose.onNodeWithContentDescription(label(R.string.leave_action)).assertIsDisplayed()
         }
         fixed()
-        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(3)
+        val lastMember = hasText(sample.members.last().author.shortName()) and hasClickAction()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(lastMember)
+        compose.onNode(lastMember).assertIsDisplayed()
         fixed()
         compose.runOnIdle { chat.value = true; size.value = DpSize(360.dp, 330.dp) }
-        button(R.string.security_limited).assertIsDisplayed()
+        button(R.string.security_others_unchecked).assertIsDisplayed()
         compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.leave_action)).assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assertIsDisplayed()
@@ -306,7 +336,7 @@ class V6FlowTest {
                     hinges = listOf(HingeInfo(bounds, false, true, true, true)))
             }
         }
-        val risk = button(R.string.security_limited).assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val risk = button(R.string.security_others_unchecked).assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         val leave = compose.onNodeWithContentDescription(label(R.string.leave_action)).assertIsDisplayed()
             .fetchSemanticsNode().boundsInWindow
         val field = compose.onNode(hasSetTextAction()).assertIsDisplayed().fetchSemanticsNode().boundsInWindow
@@ -325,12 +355,12 @@ class V6FlowTest {
         button(R.string.back_to_room).assertIsDisplayed()
         compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.sas_resume)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.security_limited)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.security_others_unchecked)).assertDoesNotExist()
         compose.onNodeWithContentDescription("0 0 4 2", substring = true).assertDoesNotExist()
         button(R.string.back_to_room).performClick()
         compose.onNodeWithContentDescription(label(R.string.mute)).assertIsEnabled()
         button(R.string.sas_resume).assertIsDisplayed()
-        button(R.string.security_limited).assertIsDisplayed()
+        button(R.string.security_others_unchecked).assertIsDisplayed()
     }
 
     @Test fun roomSecurityFollowsTheCurrentSnapshotOnMembersAndChat() {
@@ -339,14 +369,14 @@ class V6FlowTest {
         val chat = mutableStateOf(false)
         display { activity, model -> RoomScreen(activity, session, call.value, model, chat.value, {}, {}) }
         button(R.string.security_details).assertIsDisplayed()
-        compose.onNodeWithText("2/3").assertDoesNotExist()
-        button(R.string.security_limited).assertIsDisplayed().performClick()
-        compose.onNodeWithText("2/3").assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.security_progress, 2, 3)).assertDoesNotExist()
+        button(R.string.security_others_unchecked).assertIsDisplayed().performClick()
+        compose.onNodeWithText(label(R.string.security_progress, 2, 3)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.protected_call)).assertIsDisplayed()
         compose.runOnIdle { call.value = call.value.copy(permitUntil = SystemClock.elapsedRealtime() - 1) }
         compose.onNodeWithText(label(R.string.protected_call)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.security_all_mine)).assertIsDisplayed()
-        compose.onNodeWithText(compose.activity.getString(R.string.security_others_counts, 1, 0)).assertExists()
+        compose.onNodeWithText(label(R.string.security_others_incomplete, 1)).assertExists()
         compose.onNode(hasContentDescription(label(R.string.close)) and hasClickAction()).performClick()
         val progress = sample.security
         compose.runOnIdle {
@@ -354,18 +384,19 @@ class V6FlowTest {
             call.value = call.value.copy(security = progress.copy(level = SecurityLevel.Verified,
                 others = progress.others.map { it.copy(status = PairStatus.Complete) }))
         }
-        button(R.string.security_verified).assertIsDisplayed()
-        compose.onNodeWithText("3/3").assertDoesNotExist()
+        button(R.string.security_verified).assertIsDisplayed().assert(hasText(label(R.string.security_details)))
+        compose.onNodeWithText(label(R.string.security_progress, 3, 3)).assertDoesNotExist()
         button(R.string.security_verified).performClick()
-        compose.onNodeWithText("3/3").assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.security_progress, 3, 3)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.security_others_done, 1)).assertExists()
         compose.onNode(hasContentDescription(label(R.string.close)) and hasClickAction()).performClick()
         compose.runOnIdle { call.value = call.value.copy(security = RoomSecurity.Pending) }
         button(R.string.security_pending).assertIsDisplayed()
-        compose.onNodeWithText("3/3").assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.security_progress, 3, 3)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.security_changed)).assertDoesNotExist()
         compose.runOnIdle { call.value = call.value.copy(security = RoomSecurity(SecurityLevel.Solo, memberCount = 1)) }
         button(R.string.security_solo).assertIsDisplayed()
-        compose.onNodeWithText("0/0").assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.security_progress, 0, 0)).assertDoesNotExist()
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -426,7 +457,7 @@ class V6FlowTest {
                 val site = Site("https://example.test", "12".repeat(32), "13".repeat(48))
                 session.value = state.copy(connected = true, site = site)
             }
-            compose.onNodeWithText("My account").performClick()
+            compose.onNodeWithText("Me").performClick()
             checkBothLanguages()
         } finally {
             instrumentation.removeMonitor(monitor)
@@ -674,8 +705,11 @@ class V6FlowTest {
         compose.runOnIdle { session.value = session.value.copy(clock = ClockReading(ClockStatus.Unavailable)) }
         confirm.assertIsNotEnabled()
         compose.runOnIdle { session.value = state.copy(comparison = comparison.copy(deadline = 0L)) }
-        button(R.string.numbers_match).assertIsOff().assertIsNotEnabled()
-        confirm.assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.pair_ended)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.numbers_match)).assertDoesNotExist()
+        compose.onNodeWithContentDescription("0 6 8 2", substring = true).assertDoesNotExist()
+        confirm.assertDoesNotExist()
+        button(R.string.close).assertIsEnabled()
     }
 
     @Test fun aReservationNeverOffersVerificationOrAcceptsAnInvitation() {
@@ -701,18 +735,21 @@ class V6FlowTest {
         val confirm = button(R.string.approve)
         val checked = button(R.string.checked_request)
         confirm.assertIsNotEnabled()
-        checked.performScrollTo().performClick()
+        checked.assertIsDisplayed().performClick()
         confirm.assertIsEnabled()
         compose.runOnIdle { session.value = initial.copy(adminData = data.copy(requests = listOf(request.copy(fingerprint = me.fingerprint)))) }
-        confirm.assertIsNotEnabled()
-        checked.assertIsOff().assertIsNotEnabled()
+        confirm.assertDoesNotExist()
+        checked.assertDoesNotExist()
+        compose.onNodeWithText(request.id.groupedID()).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.admin_target_changed)).assertExists()
         compose.runOnIdle { session.value = initial }
         confirm.assertIsNotEnabled()
-        checked.performScrollTo().performClick()
+        checked.assertIsOff()
+        checked.assertIsDisplayed().performClick()
         confirm.assertIsEnabled()
         compose.runOnIdle { session.value = initial.copy(signed = user) }
-        confirm.assertIsNotEnabled()
+        confirm.assertDoesNotExist()
+        checked.assertDoesNotExist()
     }
 
     @Test fun lateDocumentResultsCannotConsumeAnotherChoiceOrCrossAnAdmission() {
@@ -858,7 +895,7 @@ class V6FlowTest {
         val live = mutableStateOf(stage)
         display { activity, model -> RoomScreen(activity, session, live.value, model, false, {}, {}) }
         fun remote(person: RoomAuthor) = hasText(checkNotNull(person.fingerprint).take(12), substring = true) and hasClickAction()
-        val speaker = remote(first) and hasContentDescription(label(R.string.voice_activity)) and
+        val speaker = remote(first) and hasText(label(R.string.room_unverified)) and hasContentDescription(label(R.string.voice_activity)) and
             hasContentDescription(label(R.string.listening_on)) and hasText(compose.activity.getString(R.string.member_volume, 140), substring = true)
         val muted = remote(second) and hasContentDescription(label(R.string.listening_paused)) and
             hasText(label(R.string.member_muted), substring = true)
@@ -1014,7 +1051,7 @@ class V6FlowTest {
         val anchor = compose.onNodeWithText(messages[21].text)
         val before = anchor.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         compose.runOnIdle { current = session.copy(roomReview = session.roomChoices(call).first()) }
-        button(R.string.sas_start).assertIsDisplayed()
+        button(R.string.sas_send_invitation).assertIsDisplayed()
         compose.onNodeWithText(messages[21].text, useUnmergedTree = true).assertExists()
         compose.runOnIdle { current = session.previewComparison(call) }
         button(R.string.sas_match).assertIsDisplayed()
@@ -1331,7 +1368,9 @@ class V6FlowTest {
         val entry = "aa".repeat(32)
         val current = mutableStateOf(CallState(room, CallPhase.Joining, entry))
         display { activity, model -> ChirpApp(activity, state, current.value, model) }
-        compose.onAllNodesWithText(label(R.string.entry_joining)).assertCountEquals(2)
+        compose.onNodeWithText(label(R.string.entry_joining)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.requesting_place)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.directory_applying)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.back_to_room)).assertDoesNotExist()
         compose.runOnIdle { current.value = current.value.copy(phase = CallPhase.Connected, chatVisible = true) }
         compose.onNodeWithText(label(R.string.back_to_room)).assertIsDisplayed()
@@ -1430,20 +1469,20 @@ class V6FlowTest {
         button(R.string.use_active).performScrollTo().assertIsEnabled()
         val approved = request.copy(receipts = mapOf(key to approvedReceipt))
         compose.runOnIdle { current.value = approved.copy(receiptNotice = ReceiptNotice(site, approvedReceipt, slot, true)) }
-        compose.onNodeWithText(label(R.string.confirm_sign_in_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.request_approved)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertExists()
         compose.onNodeWithText(me.fingerprint.groupedID()).assertExists()
         compose.onNodeWithText(peer.fingerprint.groupedID()).assertDoesNotExist()
-        button(R.string.identity_details).performScrollTo().performClick()
+        button(R.string.check_paired_identity).performScrollTo().performClick()
         compose.onNodeWithText(peer.fingerprint.groupedID()).assertExists()
         button(R.string.sign_in_later).assertIsEnabled()
         compose.runOnIdle { current.value = approved }
-        button(R.string.unlock_sign_in).performScrollTo().performClick()
-        button(R.string.identity_details).assert(hasStateDescription(label(R.string.settings_collapsed)))
+        button(R.string.recovered_sign_in).performScrollTo().performClick()
+        button(R.string.check_paired_identity).assert(hasStateDescription(label(R.string.settings_collapsed)))
         compose.onNodeWithText(peer.fingerprint.groupedID()).assertDoesNotExist()
         button(R.string.sign_in_later).performClick()
         compose.runOnIdle { current.value = request.copy(missing = slot) }
-        button(R.string.retry_original).performScrollTo().assertIsEnabled()
+        button(R.string.check_before_resubmit).performScrollTo().assertIsEnabled()
         compose.runOnIdle { current.value = request.copy(accountsUnavailable = true, attempt = PairingAttempt(me.account, peer.id)) }
         button(R.string.reread_accounts).performScrollTo().assertIsEnabled()
         button(R.string.use_active).assertDoesNotExist()
@@ -1476,10 +1515,11 @@ class V6FlowTest {
         display { _, _ ->
             AudioSettingsForm(audio.value, call.value, {}, change = { preset, _, _ -> changes.add(preset) })
         }
-        button(R.string.audio_resume_call).performScrollTo().assertIsEnabled()
+        button(R.string.audio_resume_call).assertIsDisplayed().assertIsEnabled()
         compose.runOnIdle { check(call.value.held && !call.value.wantsMic && !call.value.canChangeOutput) }
         compose.onNodeWithText(label(R.string.preset_webrtc)).performScrollTo().performClick()
-        button(R.string.apply_preset).performScrollTo().assertIsEnabled().performClick()
+        button(R.string.audio_resume_call).assertIsDisplayed().assertIsEnabled()
+        button(R.string.apply_preset).assertIsDisplayed().assertIsEnabled().performClick()
         compose.runOnIdle {
             check(changes == listOf(AudioPreset.WebRTC))
             call.value = call.value.copy(phase = CallPhase.Securing, held = false)
@@ -1578,7 +1618,7 @@ class V6FlowTest {
         compose.onNode(isToggleable()).assertIsOff().performScrollTo().performClick()
         review.assertIsEnabled().performClick()
         compose.onNodeWithText(compose.activity.resources.getQuantityString(R.plurals.released_bytes, 174, 174)).assertIsDisplayed()
-        compose.onNodeWithText(compose.activity.getString(R.string.forget_root, 1)).assertExists()
+        compose.onNodeWithText(compose.activity.resources.getQuantityString(R.plurals.forget_root, 1, 1)).assertExists()
         assertTrue(submitted == null)
         compose.runOnIdle { session.value = state.copy(failure = ClientFailure("TRUST_CHANGED")) }
         confirm.assertDoesNotExist()
@@ -1604,6 +1644,8 @@ class V6FlowTest {
         compose.onNodeWithText(note).performClick()
         compose.onNodeWithText("Android").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(label(R.string.authorized)).assertExists()
+        compose.onNodeWithText(other.fingerprint.groupedID()).assertDoesNotExist()
+        compose.onNodeWithText("Windows").assertIsDisplayed().performClick()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(other.fingerprint.groupedID()))
         compose.onNodeWithText(other.fingerprint.groupedID()).assertIsDisplayed()
         button(R.string.blacklist).performClick()
@@ -1742,10 +1784,10 @@ class V6FlowTest {
         val request = state.copy(ticket = OperationTicket(room), busy = Operation.Joining)
         compose.runOnIdle { session.value = request }
         compose.onNodeWithText(label(R.string.requesting_place)).assertIsDisplayed()
-        button(R.string.cancel).assertIsEnabled()
+        button(R.string.cancel_request).assertIsEnabled()
         compose.runOnIdle { session.value = request.copy(cancellingJoin = true) }
         compose.onNodeWithText(label(R.string.cancelling_join)).assertIsDisplayed()
-        button(R.string.cancel).assertDoesNotExist()
+        button(R.string.cancel_request).assertDoesNotExist()
         compose.runOnIdle { session.value = request.copy(busy = null) }
         join.assertIsNotEnabled()
         compose.onNodeWithContentDescription(label(R.string.password_show)).assertIsEnabled()
@@ -1783,6 +1825,11 @@ class V6FlowTest {
         fun text(id: Int) = compose.onNodeWithText(label(id))
         fun count(id: Int, n: Int, total: Int) = compose.onNode(
             hasText(label(id)) and hasText(label(R.string.keys_report_count, n, total)))
+        val estimates = (1..60).map { label(R.string.keys_estimate, it) }.toSet()
+        val countdown = compose.onNode(SemanticsMatcher("Current rotation countdown") { node ->
+            node.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it in estimates } == true
+        })
+        val zero = compose.onNodeWithContentDescription(label(R.string.key_seconds, 0))
         text(R.string.first_connection).assertIsDisplayed()
         text(R.string.keys_last).assertDoesNotExist()
         text(R.string.keys_ready_reports).assertDoesNotExist()
@@ -1793,29 +1840,43 @@ class V6FlowTest {
         show(joining)
         text(R.string.scheduled_rotation).assertIsDisplayed()
         text(R.string.keys_adding).assertIsDisplayed()
+        countdown.assertIsDisplayed()
         count(R.string.keys_ready_reports, 2, 4).assertIsDisplayed()
         count(R.string.keys_accept_reports, 0, 4).assertIsDisplayed()
         val next = joining.copy(reason = "recovery", kind = RoundKind.rotate, count = 3, ready = 1)
         show(next)
         text(R.string.key_recovery).assertIsDisplayed()
         text(R.string.keys_preparing).assertIsDisplayed()
+        text(R.string.next_rotation).assertIsDisplayed()
+        countdown.assertIsDisplayed()
+        count(R.string.keys_ready_reports, 1, 3).assertIsDisplayed()
+        count(R.string.keys_accept_reports, 0, 3).assertIsDisplayed()
         show(next.copy(ready = 3))
         text(R.string.keys_ready).assertIsDisplayed()
+        countdown.assertIsDisplayed()
         val verifying = next.copy(target = now, verifying = true, ready = 3, accepted = 2)
         show(verifying)
         text(R.string.keys_confirming).assertIsDisplayed()
+        zero.assertIsDisplayed()
+        text(R.string.keys_waiting).assertIsDisplayed()
         count(R.string.keys_ready_reports, 3, 3).assertIsDisplayed()
         count(R.string.keys_accept_reports, 2, 3).assertIsDisplayed()
         show(verifying.copy(accepted = 3))
         text(R.string.keys_confirmed).assertIsDisplayed()
+        zero.assertIsDisplayed()
         for (mode in listOf(ScheduleMode.UpdatingReports, ScheduleMode.Previous)) {
+            show(next, mode)
+            if (mode == ScheduleMode.UpdatingReports) countdown.assertIsDisplayed() else countdown.assertDoesNotExist()
             show(verifying, mode)
             text(R.string.keys_updating).assertIsDisplayed()
+            if (mode == ScheduleMode.UpdatingReports) zero.assertIsDisplayed() else zero.assertDoesNotExist()
             count(R.string.keys_ready_reports, 3, 3).assertDoesNotExist()
             count(R.string.keys_accept_reports, 2, 3).assertDoesNotExist()
         }
         show(verifying.copy(expires = now))
         text(R.string.keys_not_current).assertIsDisplayed()
+        countdown.assertDoesNotExist()
+        zero.assertDoesNotExist()
         text(R.string.keys_last).assertDoesNotExist()
         text(R.string.keys_ready_reports).assertDoesNotExist()
     }
@@ -1878,7 +1939,8 @@ class V6FlowTest {
         compose.onNodeWithText(room.name).performClick()
         val password = compose.onNode(hasText(label(R.string.room_password)) and hasSetTextAction())
         password.performScrollTo().performTextInput("a-passphrase")
-        button(R.string.join_room).performScrollTo().assertIsEnabled().assert(hasStateDescription(room.name))
+        button(R.string.switch_to_room).performScrollTo().assertIsEnabled().assert(hasStateDescription(room.name))
+        button(R.string.join_room).assertDoesNotExist()
         compose.runOnIdle { stage.value = source.leaving() }
         password.assertDoesNotExist()
         compose.onNodeWithText(label(R.string.finish_request_first)).assertDoesNotExist()
@@ -1942,7 +2004,8 @@ class V6FlowTest {
         compose.onNodeWithText(origin.id, substring = true).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.leave_effect)).assertExists()
         compose.onNodeWithText(label(R.string.join_microphone)).assertExists()
-        button(R.string.join_room).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.switch_effects)).assertIsDisplayed()
+        button(R.string.switch_and_leave).assertIsEnabled()
     }
 
     @Test fun originalMemberOnlySeesJoiningAndAlwaysConfirmsAnEmptyCallExit() {
@@ -1952,7 +2015,7 @@ class V6FlowTest {
         val session = original.copy(signed = checkNotNull(original.signed).copy(admin = false))
         val call = active.copy(admitted = true, waiting = listOf(request), files = FilePanel(), chat = ChatState())
         display { activity, model -> RoomScreen(activity, session, call, model, false, {}, {}) }
-        compose.onNodeWithText(label(R.string.someone_joining)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.someone_joining, 1)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.manage_waiting)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.place_expiry)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.leave_action)).performClick()
@@ -2039,7 +2102,10 @@ class V6FlowTest {
                 selected = me.account,
             )
         }
-        registration.assertTextContains(label(R.string.register_hint)).assertIsEnabled()
+        button(R.string.register_new_account).assertDoesNotExist()
+        button(R.string.account_actions).performScrollTo().performClick()
+        button(R.string.register_new_account).assertTextContains(label(R.string.register_hint)).assertIsEnabled()
+        button(R.string.account_actions).performClick()
         compose.onNodeWithText(label(R.string.last_sign_in_badge)).assertExists()
         // First unlock button belongs to Nimbus (prioritized as last login), whose opt-out is preserved.
         compose.onAllNodes(hasText(label(R.string.unlock_sign_in)) and hasClickAction()).onFirst().performScrollTo().performClick()
@@ -2181,9 +2247,12 @@ class V6FlowTest {
             check(positions.zipWithNext().all { (a, b) -> a < b })
             button(R.string.audio_settings).performScrollTo().assertIsEnabled()
             button(R.string.storage_cache).performScrollTo().assertIsEnabled()
-            button(R.string.identity_details).performScrollTo().assertTextContains(label(R.string.identity_details_hint)).performClick()
+            scrollToSetting(hasText(label(R.string.identity_details)) and hasClickAction())
+                .assertTextContains(label(R.string.identity_details_hint)).performClick()
+            compose.onNodeWithText(label(R.string.local_identity)).assertIsDisplayed()
             button(R.string.close).performClick()
-            compose.onNodeWithText(label(R.string.open_source_licenses)).performScrollTo().performClick()
+            scrollToSetting(hasText(label(R.string.open_source_licenses)) and hasClickAction())
+                .assertIsDisplayed().performClick()
             compose.onNodeWithText(label(R.string.license_rnnoise)).performClick()
             compose.waitUntil(5_000) {
                 compose.onAllNodesWithText("Jean-Marc Valin", substring = true).fetchSemanticsNodes().isNotEmpty()

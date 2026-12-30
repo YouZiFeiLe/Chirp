@@ -10,6 +10,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AttachmentCacheTest {
+    @Test fun emptyCacheIsDistinctFromZeroByteTransfersAndLeftovers() = runBlocking {
+        val dir = Files.createTempDirectory("chirp-usage-").toFile()
+        try {
+            val cache = AttachmentCache(dir)
+            val empty = AttachmentCache.Usage(0L, false)
+            val reserved = AttachmentCache.Usage(0L, true)
+            assertEquals(empty, cache.usage())
+            val lease = cache.lease()
+            assertEquals(reserved, cache.usage())
+            cache.prepare(lease)
+            assertEquals(reserved, cache.usage())
+            cache.clean(lease, Job().apply { complete() })
+            cache.clearIdle()
+            assertEquals(empty, cache.usage())
+            File(dir, LocalStorage.ATTACHMENTS + "/partial").createNewFile()
+            assertEquals(reserved, cache.usage())
+            cache.clearIdle()
+            assertEquals(empty, cache.usage())
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun cleanupStaysInsideTheCacheAndSkipsLinkedFilesWhenCounting() = runBlocking {
         val dir = Files.createTempDirectory("chirp-files-").toFile()
         try {

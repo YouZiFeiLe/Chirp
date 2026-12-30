@@ -127,7 +127,10 @@ internal fun WelcomeArtwork(modifier: Modifier) {
         val side = maxOf(size.width * 1.16f, size.height)
         val x = (size.width * .5f - side * .421f).coerceIn(size.width - side, 0f)
         val y = (size.height * .46f - side * .419f).coerceIn(size.height - side, 0f)
-        val fade = Brush.verticalGradient(0f to sky, .12f to sky.copy(alpha = .55f), .33f to Color.Transparent)
+        val fade = Brush.verticalGradient(
+            0f to sky, .045f to sky.copy(alpha = .94f), .16f to sky.copy(alpha = .60f),
+            .30f to sky.copy(alpha = .15f), .43f to sky.copy(alpha = 0f),
+        )
         onDrawBehind {
             if (image != null) clipRect {
                 drawImage(image, dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),

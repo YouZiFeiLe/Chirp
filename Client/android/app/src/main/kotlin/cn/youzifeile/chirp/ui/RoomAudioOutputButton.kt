@@ -16,8 +16,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -28,12 +30,14 @@ import cn.youzifeile.chirp.media.CallState
 
 internal fun CallEndpointCompat.endpointIcon(): Int = when (type) {
     CallEndpointCompat.TYPE_EARPIECE -> R.drawable.ic_earpiece
-    CallEndpointCompat.TYPE_BLUETOOTH, CallEndpointCompat.TYPE_WIRED_HEADSET -> R.drawable.ic_headphones
+    CallEndpointCompat.TYPE_BLUETOOTH -> R.drawable.ic_bluetooth
+    CallEndpointCompat.TYPE_WIRED_HEADSET -> R.drawable.ic_headphones
     else -> R.drawable.ic_speaker
 }
 
 private fun AudioDevice?.outputIcon(): Int = when (this?.type) {
     AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> R.drawable.ic_earpiece
+    AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> R.drawable.ic_bluetooth
     null, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> R.drawable.ic_speaker
     else -> R.drawable.ic_headphones
 }
@@ -44,7 +48,7 @@ internal fun CallOutputOptions(
 ) {
     if (call.endpoints.isEmpty()) {
         val detail = if (call.chatVisible) R.string.audio_managed_detail else R.string.output_pending_detail
-        Detail(stringResource(detail), Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+        Detail(stringResource(detail), Modifier.padding(horizontal = 4.dp, vertical = 4.dp))
         return
     }
     val colors = MaterialTheme.colorScheme
@@ -90,7 +94,7 @@ internal fun CallOutputOptions(
                         )
                         if (ambiguous) Detail(stringResource(R.string.audio_duplicate_endpoint))
                     }
-                    RadioButton(selected, onClick = null, enabled = enabled)
+                    if (!ambiguous) RadioButton(selected, onClick = null, enabled = enabled)
                 }
             }
         }
@@ -150,7 +154,8 @@ internal fun RowScope.RoomAudioOutputButton(
     key(call.entryID, current?.identifier, current?.type, alternate?.identifier, alternate?.type) {
         DeckAction(
             icon = (alternate ?: current)?.endpointIcon() ?: observed.outputIcon(),
-            caption = caption, compact = compact,
+            caption = if (call.routeChanging) R.string.call_switching_output else caption, compact = compact,
+            inkOverride = if (call.routeChanging) scheme.primary else null,
             action = action,
             enabled = enabled,
             busy = call.routeChanging,
@@ -170,6 +175,7 @@ internal fun RowScope.RoomAudioOutputButton(
             onDismissRequest = dismiss,
             sheetState = sheetState,
             sheetMaxWidth = 520.dp,
+            scrimColor = roomSheetScrim(),
             containerColor = scheme.surface,
             contentColor = scheme.onSurface,
         ) {
@@ -183,7 +189,7 @@ internal fun RowScope.RoomAudioOutputButton(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(shape = CircleShape, color = scheme.primaryContainer, contentColor = scheme.primary) {
-                        Glyph(R.drawable.ic_speaker, Modifier.padding(10.dp).size(20.dp))
+                        Glyph(R.drawable.ic_waveform, Modifier.padding(10.dp).size(20.dp))
                     }
                     Text(
                         pickerTitle,
@@ -193,14 +199,33 @@ internal fun RowScope.RoomAudioOutputButton(
                     IconButton(onClick = dismiss) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
                 }
                 if (call.routeChanging) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text(stringResource(R.string.audio_route_changing), style = MaterialTheme.typography.bodyMedium)
+                    val target = call.endpoints.singleOrNull { it.identifier == requested }
+                    ActivityTrack()
+                    Text(if (target == null) stringResource(R.string.audio_route_changing)
+                        else stringResource(R.string.audio_route_target, target.outputLabel()),
+                        style = MaterialTheme.typography.bodyMedium)
                 }
-                if (failed) ErrorNote("AUDIO_ROUTE_UNAVAILABLE")
-                if (call.endpoints.isEmpty() && currentName != null) {
-                    Text(currentName, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
-                } else if (current == null && currentName != null) {
-                    Detail(stringResource(R.string.audio_actual_output, currentName), Modifier.padding(horizontal = 16.dp))
+                val currentSelectable = current != null && call.endpoints.singleOrNull {
+                    it.identifier == current.identifier
+                }?.type == current.type
+                if (failed) {
+                    if (currentName != null && currentSelectable && !call.routeChanging) {
+                        Notice(stringResource(R.string.audio_switch_failed_using, currentName),
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite }, isError = true)
+                    } else ErrorNote("AUDIO_ROUTE_UNAVAILABLE")
+                }
+                if (currentName != null && call.endpoints.isEmpty()) {
+                    // A device reported before the call publishes its routes is informational only.
+                    Surface(shape = MaterialTheme.shapes.large, color = scheme.surfaceContainerLow) {
+                        SettingRow(current?.endpointIcon() ?: observed.outputIcon(), currentName,
+                            stringResource(R.string.audio_actual_label), tone = ChirpTone.Blue)
+                    }
+                } else if (currentName != null && (!currentSelectable || call.routeChanging)) {
+                    Note(current?.endpointIcon() ?: observed.outputIcon(),
+                        stringResource(R.string.audio_actual_output, currentName), Modifier.padding(horizontal = 12.dp),
+                        color = scheme.primary)
+                } else if (currentName == null && call.endpoints.isNotEmpty() && !call.routeChanging) {
+                    Note(R.drawable.ic_info, stringResource(R.string.output_not_reported), Modifier.padding(horizontal = 12.dp))
                 }
                 CallOutputOptions(call, changingPreset, observed) { select(it, null) }
             }

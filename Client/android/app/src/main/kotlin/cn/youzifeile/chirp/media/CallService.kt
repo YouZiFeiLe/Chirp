@@ -44,7 +44,6 @@ class CallService : Service() {
     private val calls get() = (application as ChirpApplication).calls
     private var control: CallControlScope? = null
     private var monitor: RoomAudioMonitor? = null
-    private var telecomHeld = false
     private var routeJob: Job? = null
     private var worker: Job? = null
     private var currentEntry: String? = null
@@ -79,7 +78,7 @@ class CallService : Service() {
             try {
                 val audio = RoomAudioMonitor(this@CallService, calls.audio.state,
                     playbackInterrupted = { calls.interruptAudio(join) },
-                    takenOver = { calls.interruptAudio(join, AUDIO_TAKEN_OVER) },
+                    takenOver = { calls.audioTakenOver(join) },
                     captureSilenced = { calls.captureSilenced(join) })
                 monitor = audio
                 audio.duringCall { openCall(join, audio) }
@@ -92,7 +91,6 @@ class CallService : Service() {
                 error = e.clientFailure("CALL_SERVICE_UNAVAILABLE")
             } finally {
                 monitor = null
-                telecomHeld = false
                 retireNotification(join.admission.entry)
                 foreground = false
                 usingMicrophone = false
@@ -139,15 +137,9 @@ class CallService : Service() {
                             if (current()) calls.leaveEntry(join.admission.entry)
                         }
                     },
-                    onSetActive = { withContext(Dispatchers.Main.immediate) {
-                        // System focus alone must not reopen local playback or the microphone.
-                        if (current()) telecomHeld = false
-                    } },
+                    onSetActive = {},
                     onSetInactive = { withContext(Dispatchers.Main.immediate) {
-                        if (current()) {
-                            telecomHeld = true
-                            calls.interruptAudio(join, AUDIO_TAKEN_OVER)
-                        }
+                        if (current()) calls.audioTakenOver(join)
                     } },
                 ) { ready(this) }
             },
@@ -194,16 +186,6 @@ class CallService : Service() {
     internal fun audioAvailable(entry: String) = currentEntry == entry && control != null &&
         monitor?.available() == true
 
-    internal suspend fun acquireAudio(entry: String): Boolean {
-        val active = control ?: return false
-        if (!audioAvailable(entry)) return false
-        if (telecomHeld) {
-            if (active.setActive() !is CallControlResult.Success || control !== active) return false
-            telecomHeld = false
-        }
-        return audioAvailable(entry)
-    }
-
     internal fun route(endpoint: CallEndpointCompat) {
         val active = control ?: return
         val entryID = currentEntry ?: return
@@ -227,11 +209,11 @@ class CallService : Service() {
         }
     }
 
-    internal fun microphoneActive(call: JoinRequest) = usingMicrophone && foreground && !telecomHeld &&
+    internal fun microphoneActive(call: JoinRequest) = usingMicrophone && foreground &&
         actionId == call.actionId && control != null && !call.releasing
 
     internal fun promoteMicrophone(call: JoinRequest) {
-        if (!foreground || telecomHeld || call.actionId != actionId || call.releasing || control == null)
+        if (!foreground || call.actionId != actionId || call.releasing || control == null)
             throw ChirpException("CALL_SERVICE_UNAVAILABLE")
         if (!usingMicrophone) startCallForeground(microphone = true)
     }

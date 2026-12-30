@@ -142,6 +142,21 @@ class AttachmentDocumentsTest {
         assertEquals("keep", target.original.readText())
     }
 
+    @Test fun queuedNameOnlyReadsDisplayMetadataAndDoesNotSubstituteForReview() = runBlocking {
+        val provider = FixtureDocument(File(root, "source"))
+        val resolver = provider.resolver
+        provider.name = "海边.\u202ewav"
+        assertEquals("海边.wav", resolver.queuedAttachmentName(uri))
+        provider.name = "../folder/file"
+        assertNull(resolver.queuedAttachmentName(uri))
+        provider.name = "\u202e"
+        assertNull(resolver.queuedAttachmentName(uri))
+        provider.name = "updated.wav"
+        assertEquals("updated.wav", resolver.reviewAttachments(listOf(uri)).single().name)
+        assertEquals(0, provider.opens)
+        assertEquals(0L, lease.reservedBytes())
+    }
+
     @Test fun selectionValidatesUriCountAndMetadataAgainBeforeSealing() = runBlocking {
         val provider = FixtureDocument(File(root, "source"))
         val resolver = provider.resolver

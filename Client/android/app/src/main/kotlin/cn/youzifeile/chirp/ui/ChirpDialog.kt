@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -89,10 +90,16 @@ internal fun ChirpDialog(
     destructive: Boolean = false,
     status: (@Composable () -> Unit)? = null,
     gull: GullPose? = null,
+    compactHeader: Boolean = false,
+    confirmation: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val tones = LocalChirpTones.current
-    val iconSwatch = if (destructive) tones.rose else tones.blue
+    val iconSwatch = when {
+        destructive -> tones.rose
+        icon == R.drawable.ic_check -> tones.mint
+        else -> tones.blue
+    }
     val compact = compactWindowHeight()
     BasicAlertDialog(
         onDismissRequest = onDismissRequest,
@@ -108,7 +115,7 @@ internal fun ChirpDialog(
             val actionHeight = maxHeight * .42f
             // The timer and its actions need a full row. Share the preceding
             // row with the icon so the checks below the code stay in view.
-            val inlineTitle = status != null
+            val inlineTitle = compactHeader || status != null
             val symbol: @Composable (Modifier) -> Unit = { modifier ->
                 if (gull != null) {
                     GullIllustration(gull, size = if (inlineTitle) 46.dp else 72.dp, modifier = modifier)
@@ -123,14 +130,14 @@ internal fun ChirpDialog(
             // a long list of fingerprints. The editor stays mounted as the IME opens.
             val body: @Composable (Modifier) -> Unit = { modifier ->
                 Column(modifier,
-                    verticalArrangement = Arrangement.spacedBy(if (condensed) 6.dp else 12.dp)) {
+                    verticalArrangement = Arrangement.spacedBy(if (condensed) 10.dp else 14.dp)) {
                     if (!condensed && !inlineTitle) symbol(Modifier.align(Alignment.CenterHorizontally))
                     Row(Modifier.align(if (condensed || inlineTitle) Alignment.Start else Alignment.CenterHorizontally)
                         .semantics { heading() }, verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (!condensed && inlineTitle) symbol(Modifier)
                         val style = when {
-                            condensed -> MaterialTheme.typography.titleMedium
+                            condensed -> MaterialTheme.typography.titleLarge
                             inlineTitle -> MaterialTheme.typography.titleLarge
                             else -> MaterialTheme.typography.headlineSmall
                         }
@@ -140,6 +147,7 @@ internal fun ChirpDialog(
                     Column(Modifier.weight(1f, fill = false).fillMaxWidth().dialogScroll()) {
                         ProvideTextStyle(MaterialTheme.typography.bodyMedium, text)
                     }
+                    confirmation?.invoke()
                 }
             }
             val actions: @Composable () -> Unit = {
@@ -158,7 +166,7 @@ internal fun ChirpDialog(
                 contentColor = colors.onSurface,
                 border = palette.cardBorder,
             ) {
-                val inset = Modifier.padding(horizontal = if (condensed) 16.dp else 24.dp, vertical = if (condensed) 6.dp else 22.dp)
+                val inset = Modifier.padding(horizontal = if (condensed) 18.dp else 22.dp, vertical = if (condensed) 14.dp else 22.dp)
                 if (side) {
                     Row(inset, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         body(Modifier.weight(1f))
@@ -173,8 +181,9 @@ internal fun ChirpDialog(
                         body(Modifier.fillMaxWidth().weight(1f, fill = false))
                         FlowRow(
                             Modifier.fillMaxWidth().heightIn(max = actionHeight)
-                                .verticalScroll(rememberScrollState()).padding(top = if (condensed) 4.dp else 14.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                .verticalScroll(rememberScrollState())
+                                .padding(top = if (condensed || confirmation != null) 8.dp else 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (destructive) 16.dp else 8.dp, Alignment.End),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) { actions() }
                     }
@@ -188,11 +197,11 @@ internal fun ChirpDialog(
 @Composable
 internal fun Modifier.dialogScroll(
     background: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    scroll: ScrollState = rememberScrollState(),
 ): Modifier {
-    val scroll = rememberScrollState()
     val indicator = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .50f)
     return drawWithCache {
-        val edge = minOf(10.dp.toPx(), size.height / 5)
+        val edge = minOf(6.dp.toPx(), size.height / 5)
         val clear = background.copy(alpha = 0f)
         val top = Brush.verticalGradient(listOf(background, clear), endY = edge)
         val bottom = Brush.verticalGradient(listOf(clear, background), startY = size.height - edge)
@@ -230,7 +239,8 @@ internal fun ConfirmDestructiveAction(
                 onClick = { close(); action() },
                 enabled = enabled,
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError,
+                    disabledContentColor = colors.onSurfaceVariant.copy(alpha = .76f)),
             ) { Text(stringResource(actionLabel)) }
         },
         dismissButton = { TextButton(close) { Text(stringResource(R.string.cancel)) } },

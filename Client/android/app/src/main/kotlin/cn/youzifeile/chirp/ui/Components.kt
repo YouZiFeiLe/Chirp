@@ -23,6 +23,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -132,6 +133,7 @@ internal fun StatusPill(
     modifier: Modifier = Modifier,
     @DrawableRes icon: Int? = null,
     maxLines: Int = 1,
+    emphasize: Boolean = false,
 ) {
     val swatch = LocalChirpTones.current[tone]
     val highContrast = LocalChirpPalette.current.highContrast
@@ -151,7 +153,7 @@ internal fun StatusPill(
             Text(
                 text,
                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (emphasize) FontWeight.Bold else FontWeight.Medium,
                 maxLines = maxLines,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -311,12 +313,7 @@ internal fun Avatar(
         animationSpec = spring(dampingRatio = .68f, stiffness = Spring.StiffnessMediumLow),
         label = "Avatar speaking halo",
     )
-    val textStyle = when {
-        size < 32.dp -> MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-        size < 40.dp -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-        size >= 58.dp -> MaterialTheme.typography.headlineSmall
-        else -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-    }
+    val textStyle = portraitLetterStyle(size)
     val haloModifier = if (!padded) Modifier else Modifier
         .drawWithCache {
             val radius = this.size.minDimension * .5f
@@ -442,7 +439,7 @@ internal fun ScreenBar(
                     if (subtitle != null) {
                         Text(
                             subtitle,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -593,6 +590,19 @@ internal fun SettingIcon(
 }
 
 @Composable
+private fun portraitLetterStyle(size: Dp): TextStyle = with(MaterialTheme.typography) {
+    when {
+        size < 32.dp -> labelMedium
+        size < 40.dp -> titleSmall
+        size < 48.dp -> titleMedium
+        size < 58.dp -> titleLarge
+        size < 74.dp -> headlineSmall
+        size < 84.dp -> headlineMedium
+        else -> headlineLarge
+    }.copy(fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
 internal fun SavedPortrait(
     identity: String,
     name: String,
@@ -610,12 +620,7 @@ internal fun SavedPortrait(
     val mark = remember(name) {
         if (name.isEmpty()) "?" else String(Character.toChars(name.codePointAt(0))).uppercase()
     }
-    val textStyle = when {
-        size < 32.dp -> MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-        size < 40.dp -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-        size >= 58.dp -> MaterialTheme.typography.headlineSmall
-        else -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-    }
+    val textStyle = portraitLetterStyle(size)
     Box(
         Modifier
             .size(size)
@@ -661,15 +666,16 @@ internal fun SettingSwitchRow(
                 view.chirpHaptic()
                 change(it)
             }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = LocalSettingRowPadding.current),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingArtwork(gull, enabled, tone)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
                 title,
                 style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = if (enabled) colors.onSurface else disabledInk,
             )
             Text(
@@ -699,11 +705,16 @@ internal fun SettingRow(
     tone: ChirpTone = ChirpTone.Blue,
     avatar: (@Composable () -> Unit)? = null,
     gull: GullPose? = null,
+    value: String? = null,
+    valueColor: Color = supportingColor,
+    valueBesideTitle: Boolean = false,
+    @DrawableRes navigationIcon: Int = R.drawable.ic_chevron,
 ) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
     val titleColor = if (destructive) colors.error else colors.onSurface
-    val detailColor = if (enabled) supportingColor else disabledInk
+    // Help text can be the only explanation for a disabled action.
+    val detailColor = if (enabled) supportingColor else colors.onSurfaceVariant
     val expansionState = expanded?.let {
         stringResource(if (it) R.string.settings_expanded else R.string.settings_collapsed)
     }
@@ -713,7 +724,7 @@ internal fun SettingRow(
     )
     Row(
         modifier = (if (expansionState == null) clickableRow else clickableRow.semantics { stateDescription = expansionState })
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = LocalSettingRowPadding.current),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -722,28 +733,39 @@ internal fun SettingRow(
         else if (fullColor) Image(painterResource(icon), null, Modifier.size(42.dp))
         else SettingIcon(icon, tone, destructive, enabled)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (enabled) titleColor else disabledInk,
-            )
+            val ink = if (enabled) titleColor else disabledInk
+            if (valueBesideTitle && value != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = ink)
+                    Text(value, style = MaterialTheme.typography.labelLarge, color = if (enabled) valueColor else disabledInk,
+                        modifier = Modifier.widthIn(max = 148.dp))
+                }
+            } else Text(title, style = MaterialTheme.typography.titleMedium, color = ink)
             if (supporting != null) {
                 val detail: @Composable () -> Unit = {
-                    Text(supporting, style = supportingStyle, color = detailColor)
+                    Text(supporting, if (valueBesideTitle) Modifier.fillMaxWidth() else Modifier,
+                        style = supportingStyle, color = detailColor)
                 }
                 if (supportingSelectable) SelectionContainer(content = detail) else detail()
             }
         }
-        if (onClick != null) {
-            val chevronTint = if (enabled) colors.onSurfaceVariant.copy(alpha = .72f) else disabledInk
-            if (expanded == null) Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = chevronTint)
+        if (!valueBesideTitle && value != null) {
+            Text(value, style = MaterialTheme.typography.bodyMedium, color = if (enabled) valueColor else disabledInk,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 148.dp))
+        }
+        if (onClick != null && enabled) {
+            val chevronTint = colors.onSurfaceVariant.copy(alpha = .72f)
+            if (expanded == null) Glyph(navigationIcon, Modifier.size(16.dp), tint = chevronTint)
             else DisclosureArrow(expanded, tint = chevronTint)
         }
     }
 }
 
 @Composable
-internal fun RadioSetting(label: String, selected: Boolean, onSelect: () -> Unit, enabled: Boolean = true) {
+internal fun RadioSetting(
+    label: String, selected: Boolean, onSelect: () -> Unit, enabled: Boolean = true, supporting: String? = null,
+) {
     val view = LocalView.current
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
         .selectable(selected, enabled = enabled, role = Role.RadioButton) {
@@ -753,8 +775,12 @@ internal fun RadioSetting(label: String, selected: Boolean, onSelect: () -> Unit
         .heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
         RadioButton(selected, onClick = null, enabled = enabled)
-        Text(label, style = MaterialTheme.typography.bodyLarge,
-            color = if (enabled) LocalContentColor.current else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) LocalContentColor.current else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f))
+            if (supporting != null) Text(supporting, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -769,8 +795,11 @@ internal fun ErrorNote(failure: ClientFailure) {
     if (failure.code == "MICROPHONE_PERMISSION") MicrophoneSettingsButton()
 }
 
-private fun android.content.Context.openChirpSettings(): Boolean = try {
-    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+private fun android.content.Context.openChirpSettings(): Boolean =
+    trySettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+
+private fun android.content.Context.trySettings(intent: Intent): Boolean = try {
+    startActivity(intent)
     true
 } catch (_: android.content.ActivityNotFoundException) {
     false
@@ -779,23 +808,63 @@ private fun android.content.Context.openChirpSettings(): Boolean = try {
 }
 
 @Composable
-internal fun MicrophoneSettingsDialog(failure: ClientFailure, dismiss: () -> Unit) {
+internal fun microphoneAllowed(): Boolean {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    fun granted() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    var allowed by remember(context) { mutableStateOf(granted()) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(context) {
+        allowed = granted()
+        onPauseOrDispose { }
+    }
+    return allowed
+}
+
+@Composable
+private fun MicrophoneInputHelp(dismiss: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var unavailable by remember { mutableStateOf(false) }
+    val title = stringResource(R.string.microphone_access)
+    val help: @Composable ColumnScope.() -> Unit = {
+        if (unavailable) Text(stringResource(R.string.privacy_settings_unavailable))
+        Text(stringResource(R.string.mic_access_hint))
+        Note(R.drawable.ic_headphones, stringResource(R.string.listen_without_microphone))
+    }
+    if (unavailable) {
+        ReadOnlyDialog(title, dismiss, R.drawable.ic_mic_off, body = help)
+    } else Decision(title, stringResource(R.string.open_privacy_settings), dismiss, {
+        if (context.trySettings(Intent(Settings.ACTION_PRIVACY_SETTINGS))) dismiss() else unavailable = true
+    }, icon = R.drawable.ic_mic_off, dismissLabel = stringResource(R.string.close), description = help)
+}
+
+@Composable
+internal fun MicrophoneSettingsDialog(dismiss: () -> Unit, allowed: Boolean = microphoneAllowed()) {
+    if (allowed) {
+        MicrophoneInputHelp(dismiss)
+        return
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
     var unavailable by remember { mutableStateOf(false) }
     if (unavailable) {
-        PermissionDialog(ChirpPermission.Microphone, PermissionPrompt.Unavailable, dismiss, dismiss)
+        PermissionDialog(ChirpPermission.Microphone, PermissionPrompt.Unavailable, dismiss, confirm = dismiss)
     } else Decision(stringResource(R.string.microphone_access), stringResource(R.string.permission_settings), dismiss, {
         if (context.openChirpSettings()) dismiss() else unavailable = true
     }, icon = R.drawable.ic_mic_off, dismissLabel = stringResource(R.string.close)) {
-        Text(errorMessage(failure))
+        Text(stringResource(R.string.permission_mic_settings_detail))
+        Note(R.drawable.ic_headphones, stringResource(R.string.listen_without_microphone))
     }
 }
 
 @Composable
 internal fun MicrophoneSettingsButton() {
+    if (microphoneAllowed()) {
+        var help by remember { mutableStateOf(false) }
+        TextButton({ help = true }) { Text(stringResource(R.string.mic_input_help)) }
+        if (help) MicrophoneInputHelp { help = false }
+        return
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
     var unavailable by remember { mutableStateOf(false) }
-    if (unavailable) Detail(stringResource(R.string.permission_mic_settings_detail))
+    if (unavailable) ManualPermissionSteps(ChirpPermission.Microphone)
     else TextButton({ unavailable = !context.openChirpSettings() }) { Text(stringResource(R.string.permission_settings)) }
 }
 
@@ -814,6 +883,7 @@ internal fun rememberPermission(
     activity: ComponentActivity,
     request: ChirpPermission,
     onRetryableDenial: () -> Unit = {},
+    importPhoto: (() -> Unit)? = null,
     onGranted: () -> Unit,
 ): () -> Unit {
     val operation = when (request) {
@@ -872,7 +942,10 @@ internal fun rememberPermission(
         }
     }
     prompt?.let { current ->
-        PermissionDialog(request, current, dismiss = { pending = null; prompt = null }) {
+        val close = { pending = null; prompt = null }
+        PermissionDialog(request, current, dismiss = close, importPhoto = importPhoto?.let { choose ->
+            { close(); choose() }
+        }) {
             if (prompt != current) return@PermissionDialog
             prompt = null
             when (current) {
@@ -886,16 +959,70 @@ internal fun rememberPermission(
 }
 
 @Composable
+private fun ManualPermissionSteps(request: ChirpPermission) {
+    val action = when (request) {
+        ChirpPermission.Microphone -> R.string.manual_mic
+        ChirpPermission.Camera -> R.string.manual_camera
+        ChirpPermission.LocalNetwork -> R.string.manual_network
+    }
+    val colors = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        listOf(R.string.permission_manual_path, action).forEachIndexed { step, label ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(24.dp).background(colors.primaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+                    Text((step + 1).toString(), color = colors.onPrimaryContainer,
+                        style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                Text(stringResource(label), color = colors.onSurface, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (request != ChirpPermission.Camera) Detail(stringResource(
+            if (request == ChirpPermission.Microphone) R.string.manual_mic_return else R.string.manual_network_return))
+    }
+}
+
+@Composable
 internal fun PermissionDialog(
-    request: ChirpPermission, prompt: PermissionPrompt, dismiss: () -> Unit, confirm: () -> Unit,
+    request: ChirpPermission, prompt: PermissionPrompt, dismiss: () -> Unit,
+    importPhoto: (() -> Unit)? = null, confirm: () -> Unit,
 ) {
+    val title = when (prompt) {
+        PermissionPrompt.Unavailable -> R.string.settings_unavailable
+        PermissionPrompt.Rationale -> request.title
+        PermissionPrompt.Settings -> when (request) {
+            ChirpPermission.Microphone -> R.string.permission_mic_disabled
+            ChirpPermission.Camera -> R.string.permission_camera_disabled
+            ChirpPermission.LocalNetwork -> R.string.permission_network_disabled
+        }
+    }
+    val offerImage = request == ChirpPermission.Camera && importPhoto != null
+    val imageFirst = offerImage && prompt == PermissionPrompt.Unavailable
     ChirpDialog(
         onDismissRequest = dismiss,
         icon = request.icon,
-        title = { Text(stringResource(if (prompt == PermissionPrompt.Unavailable) R.string.settings_unavailable else request.title)) },
-        text = { Text(stringResource(if (prompt == PermissionPrompt.Rationale) request.rationale else request.settingsHelp)) },
+        title = { Text(stringResource(title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (prompt == PermissionPrompt.Unavailable) {
+                    ManualPermissionSteps(request)
+                } else {
+                    Text(stringResource(if (prompt == PermissionPrompt.Rationale) request.rationale else request.settingsHelp))
+                }
+                if (importPhoto != null && offerImage && !imageFirst) {
+                    ChirpSoftButton(importPhoto, Modifier.fillMaxWidth()) {
+                        Glyph(R.drawable.ic_image, Modifier.size(19.dp))
+                        Text(stringResource(R.string.pair_choose_image), Modifier.padding(start = 8.dp))
+                    }
+                }
+            }
+        },
         confirmButton = {
-            Button(onClick = confirm) {
+            if (imageFirst) {
+                Button(onClick = checkNotNull(importPhoto)) {
+                    Glyph(R.drawable.ic_image, Modifier.size(18.dp))
+                    Text(stringResource(R.string.pair_choose_image), Modifier.padding(start = 8.dp))
+                }
+            } else Button(onClick = confirm) {
                 Text(stringResource(when (prompt) {
                     PermissionPrompt.Unavailable -> R.string.close
                     PermissionPrompt.Settings -> R.string.permission_settings
@@ -904,7 +1031,8 @@ internal fun PermissionDialog(
             }
         },
         dismissButton = {
-            if (prompt != PermissionPrompt.Unavailable) TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) }
+            if (imageFirst) TextButton(onClick = dismiss) { Text(stringResource(R.string.close)) }
+            else if (prompt != PermissionPrompt.Unavailable) TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
 }

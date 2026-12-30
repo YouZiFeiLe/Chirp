@@ -1,8 +1,8 @@
 <resources>
-    <color name="chirp_canvas_light">#EEF2F7</color>
-    <color name="chirp_canvas_dark">#0C1520</color>
-    <color name="chirp_accent_light">#155EB2</color>
-    <color name="chirp_accent_dark">#8AC5FF</color>
+    <color name="chirp_canvas_light">#F3F6FB</color>
+    <color name="chirp_canvas_dark">#0B1521</color>
+    <color name="chirp_accent_light">#0962BB</color>
+    <color name="chirp_accent_dark">#91C9FF</color>
     <color name="chirp_welcome_sky_light">#D8ECFC</color>
     <color name="chirp_welcome_sky_dark">#133550</color>
     <color name="chirp_icon_ink_light">#122338</color>

@@ -128,8 +128,10 @@ class NetworkClockTest {
         clock.check(true) {}
         assertEquals(3, attempts)
         assertFalse(clock.read().canRetry)
+        assertEquals(elapsed + 16_000, clock.read().retryAtElapsed)
         elapsed += 16_000
         assertTrue(clock.read().canRetry)
+        assertEquals(null, clock.read().retryAtElapsed)
         reply = NetworkTimeSample(elapsed, elapsed, 50)
         clock.check(true) {}
         assertEquals(ClockStatus.OutOfSync, clock.read().status)

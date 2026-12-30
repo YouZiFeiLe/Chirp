@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -78,7 +79,10 @@ internal fun scanPairingFrame(plane: ByteBuffer, width: Int, height: Int, rowStr
 }
 
 @Composable
-internal fun PairingScanner(activity: ComponentActivity, purpose: String, close: () -> Unit, chooseImage: () -> Unit, onCode: (String) -> Unit) {
+internal fun PairingScanner(
+    activity: ComponentActivity, purpose: String, importHint: String,
+    close: () -> Unit, chooseImage: () -> Unit, onCode: (String) -> Unit,
+) {
     var attempt by remember(activity) { mutableIntStateOf(0) }
     val previewView = remember(activity, attempt) { PreviewView(activity).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -163,21 +167,23 @@ internal fun PairingScanner(activity: ComponentActivity, purpose: String, close:
             if (!cameraReady) failed = true
         }
     }
-    PairingCameraDialog(purpose, close, chooseImage, failed, cameraReady, if (permitted()) ({ attempt++ }) else null) {
+    PairingCameraDialog(purpose, importHint, close, chooseImage, failed, cameraReady, if (permitted()) ({ attempt++ }) else null) {
         AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
     }
 }
 
 @Composable
 internal fun PairingCameraDialog(
-    purpose: String, close: () -> Unit, chooseImage: () -> Unit, failed: Boolean, ready: Boolean,
+    purpose: String, importHint: String, close: () -> Unit, chooseImage: () -> Unit, failed: Boolean, ready: Boolean,
     retry: (() -> Unit)?, preview: @Composable () -> Unit,
 ) {
     ChirpDialog(icon = R.drawable.ic_camera, gull = if (failed) GullPose.Search else null,
-        onDismissRequest = close, title = { Text(purpose) }, text = {
+        onDismissRequest = close, title = {
+            Text(if (failed) stringResource(R.string.scan_camera_unavailable) else purpose)
+        }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (failed) {
-                Notice(stringResource(R.string.scan_camera_unavailable), icon = R.drawable.ic_camera)
+                Note(R.drawable.ic_image, importHint)
                 if (retry != null) ChirpSoftButton(retry, Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.scan_camera_retry))
                 }
@@ -186,9 +192,16 @@ internal fun PairingCameraDialog(
                     preview()
                     if (!ready) Box(Modifier.fillMaxSize().background(LocalTidePainting.current.sea),
                         contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(Modifier.size(60.dp), color = Color.White,
-                            trackColor = Color.White.copy(alpha = .2f), strokeWidth = 3.dp)
-                        Glyph(R.drawable.ic_qr, Modifier.size(26.dp), tint = Color.White)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Box(contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(60.dp), color = Color.White,
+                                    trackColor = Color.White.copy(alpha = .2f), strokeWidth = 3.dp)
+                                Glyph(R.drawable.ic_scan, Modifier.size(26.dp), tint = Color.White)
+                            }
+                            Text(stringResource(R.string.camera_preparing), color = Color.White,
+                                style = MaterialTheme.typography.titleSmall)
+                        }
                     }
                 }
                 var showTip by remember(ready) { mutableStateOf(false) }
@@ -196,13 +209,14 @@ internal fun PairingCameraDialog(
                     delay(5_000)
                     showTip = true
                 }
-                Text(stringResource(if (ready) R.string.scan_camera_hint else R.string.camera_preparing),
-                    style = MaterialTheme.typography.labelLarge)
-                Text(stringResource(if (showTip) R.string.scan_camera_adjust else R.string.pair_camera_help),
+                if (ready) Text(stringResource(R.string.scan_camera_hint), style = MaterialTheme.typography.titleSmall)
+                Detail(stringResource(if (showTip) R.string.scan_camera_adjust else R.string.pair_camera_help),
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
-    }, confirmButton = { TextButton(chooseImage) { Text(stringResource(R.string.pair_choose_image)) } },
+    }, confirmButton = {
+        Button(chooseImage, shape = MaterialTheme.shapes.medium) { Text(stringResource(R.string.pair_choose_image)) }
+    },
         dismissButton = { TextButton(close) { Text(stringResource(R.string.cancel)) } })
 }
 
