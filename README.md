@@ -6,7 +6,7 @@
 
 # Chirp · V6
 
-**自托管 · 全面后量子端到端加密（PQC E2EE）与可否认性语音房间**
+**为你的声音加上一把锁 · 自托管全链路后量子端到端加密（PQC E2EE）与可否认性语音房间**
 
 <p>
   <strong>简体中文</strong>
@@ -33,23 +33,25 @@
 </p>
 
 <p>
-  <a href="deploy/README.md"><strong>🚀 从零部署 V6</strong></a>
+  <a href="https://getchirp.youzifeile.com/"><strong>📦 下载客户端</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://chirp.youzifeile.com/guide/first-call"><strong>🎙️ 第一次通话</strong></a>
+  <a href="deploy/README.md"><strong>🚀 部署自己的服务器</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://chirp.youzifeile.com/guide/first-call"><strong>🎙️ 用户使用说明</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://chirp.youzifeile.com/changelog/2027-01-01-b1-beta"><strong>📋 Beta 更新日志</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/reference/e2ee-v6"><strong>🔐 V6 后量子加密</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/reference/deniability"><strong>🎭 可否认性设计</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://chirp.youzifeile.com/reference/security-audit"><strong>🛡️ 安全评估报告</strong></a>
 </p>
 
 <picture>
   <source media="(max-width: 600px)" srcset="Client/Branding/chirp-cover-mobile.webp">
-  <img src="Client/Branding/chirp-cover.webp" alt="Chirp V6 海盐主题封面，海鸥掠过浪尖，macOS 端展示六人语音通话与聊天，iOS 端展示房间列表" width="1500">
+  <img src="Client/Branding/chirp-cover.webp" alt="Chirp V6 海盐与海岸主题封面，海鸥掠过浪尖，macOS 端展示六人语音通话与聊天，iOS 端展示房间列表" width="1500">
 </picture>
 
-<sub>Chirp V6「海盐 Salt v1.0.1」macOS 与 iOS 客户端界面实景</sub>
+<sub>Chirp V6「海盐 Salt / 海岸 Coast」macOS 与 iOS 客户端界面实景</sub>
 
 </div>
 
@@ -58,6 +60,14 @@
 > **合规与法律声明**
 >
 > 本项目以技术分享为目的，作者不运营任何公开通信服务、不提供持续技术支持、不获取收入或对价。使用本项目前，请阅读 [`COMPLIANCE.md`](docs/COMPLIANCE.md)，其中包含项目定位、密码学出口管制、GDPR 对接说明及中国法下的使用边界。使用、复制、分发或部署本项目，即表示你已阅读并理解该文件全部内容。
+
+## 🎉 V6 正式进入 Beta：`2027.1.1.B1-beta`
+
+Chirp V6 现已发布首个正式 Beta 版本（[`2027.1.1.B1-beta`](https://github.com/YouZiFeiLe/Chirp/releases/tag/2027.1.1.B1-beta)，客户端 `2027.1.1` 构建号 `1`），同步提供**四端预编译安装包**与**预构建服务端镜像**，已经可以正式投入日常语音开黑与私密交流：
+
+- **开箱即用**：前往 **[官方下载页](https://getchirp.youzifeile.com/)** 或 [GitHub Releases](https://github.com/YouZiFeiLe/Chirp/releases/tag/2027.1.1.B1-beta) 直接获取 macOS、Windows、Android 与 iOS/iPadOS 安装包；服务端使用 `youzifeile/chirp-server:2027.1.1.B1-beta` 与 `livekit/livekit-server:v1.14.1` 即可快速拉起。
+- **更克制的升级节奏**：告别 Alpha 阶段高频破坏性重构，从 `2027.1.1.B1-beta` 起将尽可能降低破坏性更新频率，方便你和朋友按自己的节奏平滑升级（Beta 期间如遇协议或存储格式调整，仍会在对应发布说明中提前标注）。
+- **本版核心落点**：媒体传输层接入 **WebRTC DTLS 1.3 混合后量子 `X25519MLKEM768`**；四端全面焕新 **海盐 Salt / 海岸 Coast** 界面；落地 `chirp-room-security-v1` 房间安全配置、`chirp-voice-tree-v2` 60 秒无缝换钥、全平台自助删除账号与本机内置更新检查。详情见 [Beta 更新日志](https://chirp.youzifeile.com/changelog/2027-01-01-b1-beta) 与 [客户端界面图集](https://chirp.youzifeile.com/guide/gallery)。
 
 ## 👋 开发者的话 & 项目初衷
 
@@ -81,67 +91,71 @@
 
 ## 🔐 E2EE 与后量子隧道
 
-Alice 和 Bob 加入同一房间后，两人的设备通过 OpenMLS `0x0022` 分别派生聊天和语音密钥。**Chirp 服务端和 LiveKit 都不持有这些密钥。**
+Alice 和 Bob 加入同一房间后，两人的设备会通过 **OpenMLS `0x0022`** 分别派生聊天与语音密钥。**无论是 Chirp 服务端还是 LiveKit SFU，从始至终都只搬运密文、不持有任何房间密钥。**
 
 ![Alice 和 Bob 的设备各自与 Chirp 服务端建立后量子隧道，传输信令和聊天密文。加密语音帧单独经 LiveKit 转发。](Client/Branding/chirp-encryption.svg)
 
-- **聊天与信令（青色）**　每台设备通过 `WSS /v6/tunnel` 与 Chirp 服务端建立独立的后量子 TLS 1.3 隧道。服务端能读取房间信令，但 Alice 的消息从一条隧道转入另一条时仍是密文，只有到达 Bob 的设备后才解密。
-- **实时语音（金色）**　Alice 的设备用独立的 AES-256-GCM 密钥加密每一帧 Opus 音频。语音帧不经过上述隧道，由 LiveKit 通过 WebRTC（`7882/UDP`）转发给 Bob 的设备解密和播放。
+- **聊天与信令（青色）**：每台设备通过 `WSS /v6/tunnel` 与 Chirp 服务端建立独立的后量子 TLS 1.3 内层隧道。服务端负责投递房间信令，但聊天正文与附件在穿越服务端时始终保持端到端密文形态，直到抵达接收方设备本地才会解开。
+- **实时语音（金色）**：Alice 的设备按每帧独立密钥用 AES-256-GCM 封装每一帧 Opus 音频，再经 LiveKit 通过 WebRTC（`7882/UDP`）转发给房间成员。两端均支持时，媒体传输层还会优先协商 **DTLS 1.3 与混合后量子密钥交换 `X25519MLKEM768`**，在逐帧端到端语音加密之外再叠加一层传输层后量子防线。
 
 ---
 
 ## ✨ V6 核心技术特性
 
-| 能力维度 | V6 实现说明 | 深入文档 |
+| 能力维度 | V6 架构与密码学实现 | 深入文档 |
 | :--- | :--- | :--- |
-| **全链路原生后量子密码** | 外层 WebSocket `/v6/tunnel` 内嵌自建 **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM TLS 1.3** 隧道与确定性 CBOR；站点离线根、COSE_Sign1 设备证书链（≤8 层）、四包承诺 PQ-SAS、房间内 `pqKK` 与 **OpenMLS `0x0022`** 均无经典算法降级 | [后量子隧道](https://chirp.youzifeile.com/reference/architecture) · [站点 PKI](https://chirp.youzifeile.com/reference/identity-and-pki) |
-| **60 秒重建 × 逐帧语音棘轮** | 即使房间成员不变，每 **60 秒**自动创建全新 OpenMLS 组（120 秒硬截止、减员 0ms 立即截止）；单轮内每位发言者使用 **65,536 槽 16 层二叉树**每帧消耗独立 AES-256-GCM 叶钥并即刻清零，兼顾 32 槽 / 500 ms 乱序容忍与 37B `audio_boxes` 静音清理 | [V6 后量子 E2EE](https://chirp.youzifeile.com/reference/e2ee-v6) |
-| **密码学消息来源可否认性** | 长期 ML-DSA-87 私钥从不签发聊天、语音、登录或管理确认；每轮 OpenMLS 叶钥临时生成且无长期绑定证书；群聊采用基于 `pqKK` 的**逐接收人对称 HMAC-SHA384**，内置 3 人边界测试与 **10 人离线可否认性模拟**（`TestRoomDeniabilitySimulation`） | [可否认性设计](https://chirp.youzifeile.com/reference/deniability) |
-| **极小公网暴露与原生治理** | 彻底移除 Passkeys、独立 `authorization.db` 与公网 Web 管理台（外层 `/rtc`、`/admin` 固定返回 `404`）；单库 SQLite **`schema 101`**、`scratch` 非特权只读容器、`logging: { driver: none }` + 7 日 JSONL 日志；所有治理收归应用内 **428 二次确认空间管理** | [应用内空间管理](https://chirp.youzifeile.com/hosting/admin-console) · [安全评估](https://chirp.youzifeile.com/reference/security-audit) |
-| **多端原生 + 海盐 Salt 设计** | Apple（iOS / iPadOS / macOS `27+`）、Android（`15+` Jetpack Compose M3）、Windows（Win10 `1809+` / Win11 `x64`，`.NET 11` WinUI 3 + Go IPC）共用同一份 Rust `1.100.1` 核心（`CHIRP_FRAME_ABI = 2`）与海盐视觉语言 | [海盐设计与共享内核](https://chirp.youzifeile.com/clients/shared-and-design) |
+| **全链路后量子密码** | 外层 `WSS /v6/tunnel` 内嵌零降级 **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM TLS 1.3** 隧道、HTTP/2 与确定性 CBOR；离线站点根（`.chirproot`）、COSE_Sign1 设备证书链（≤8 层）、房内四包承诺-揭示 `ML-KEM-1024` PQ-SAS、两两 `pqKK` 与 **OpenMLS `0x0022`** 全链路无经典降级，并在 WebRTC 媒体层叠加 **DTLS 1.3 `X25519MLKEM768`** | [系统架构与隧道](https://chirp.youzifeile.com/reference/architecture) · [站点 PKI](https://chirp.youzifeile.com/reference/identity-and-pki) |
+| **60 秒无缝换钥 × 16 层二叉树语音棘轮** | 遵循 `chirp-voice-tree-v2`：哪怕房间成员纹丝不动，也每 **60 秒**自动重建 OpenMLS 群组——提前约 12 秒在后台预建下一轮、首份发言许可随 `switch` 捎带交付，正常换钥零断音（120 秒硬截止，减员或吊销 **0 ms** 立即止付）；单轮内每位发言者使用 **65,536 槽 16 层二叉树**（内存仅驻留 ≤17 个前沿节点）逐帧派生并原地清零 AES-256-GCM 叶钥，兼顾 32 槽 / 500 ms 乱序容忍与 37 字节 `audio_boxes` 静音清理 | [V6 后量子 E2EE](https://chirp.youzifeile.com/reference/e2ee-v6) |
+| **密码学消息来源可否认性** | 长期 `ML-DSA-87` 私钥绝不签发聊天、语音、登录或管理确认；每轮 OpenMLS 叶钥临时生成且不绑定长期证书；群聊基于 `pqKK` 为每位接收人计算独立对称 **`HMAC-SHA384`**，并内置 3 人边界测试与 **10 人离线可否认性模拟**（`TestRoomDeniabilitySimulation`） | [可否认性设计](https://chirp.youzifeile.com/reference/deniability) |
+| **极小公网暴露、Room Security v1 与原生治理** | 彻底移除 Passkeys、独立 `authorization.db` 与公网 Web 管理台（外层 `/rtc`、`/admin` 固定返回 `404`）；单库 SQLite **`schema 102`**（目标 `3.54.1`），落地 `chirp-room-security-v1` 首包锁、有界 `CBOR-seq` 授权目录、资格自动准入与房内加密核验回报，支持全平台自助删除账号（`409 LAST_ADMIN` 保护 + CBOR `null` `0xf6`）；服务端运行在无 Shell `scratch` 非特权只读容器（`65532:65532`、`logging: { driver: none }` + 7 日 JSONL），全部治理收归应用内 **HTTP 428 二次确认空间管理** | [应用内空间管理](https://chirp.youzifeile.com/hosting/admin-console) · [安全评估](https://chirp.youzifeile.com/reference/security-audit) |
+| **四端原生 + 海盐 / 海岸设计** | Apple（macOS / iOS / iPadOS `27+`）、Android（`15+` Jetpack Compose M3）与 Windows（Win10 `1809+` / Win11 `x64`，`.NET 11` WinUI 3 + Go IPC）共用同一份 **Rust `1.101.0`** 核心（`CHIRP_FRAME_ABI = 2`，调用未修改上游 `openmls`）、**海盐 Salt / 海岸 Coast** 视觉体系与本机内置更新检查 | [海盐设计与共享内核](https://chirp.youzifeile.com/clients/shared-and-design) · [实机界面图集](https://chirp.youzifeile.com/guide/gallery) |
 
 ---
 
-## 🚀 V6 快速部署与兼容性
+## 🚀 下载客户端与部署服务器
 
 > [!CAUTION]
-> **V5 / Schema 100 无就地升级路径**：V6 采用全新的单库 SQLite `schema 101` 与 Format v2 备份（`.chirpkey` / `.chirproot`）。请保留并隔离原有 V5 数据，在全新目录、新卷与独立站点地址上部署 V6，所有成员需使用 V6 客户端重新注册并核验设备。
+> **升级与兼容性提示**
+> - **从 V5（`schema 100`）或早期 V6 Alpha（`schema 101`）升级**：无就地升级路径。请保留并隔离旧数据，在全新目录、新卷与独立站点地址上纯净部署 `2027.1.1.B1-beta`，所有成员使用 V6 Beta 客户端重新注册并核验设备。
+> - **从 2026-12-24 源码预览版（`2026.12.24.B1-alpha`，`schema 102`）升级**：请先阅读[升级、备份与迁移指南](https://chirp.youzifeile.com/hosting/maintenance)（先备份 → 同步升级服务端与 LiveKit `v1.14.1` → 更新客户端），并留意 Android `versionCode` 由 `51` 调整为 `7` 可能触发的降级拦截。
 
-### 服务端部署（Linux x86_64 · Docker Compose）
+### 获取客户端（`2027.1.1` 构建号 `1`）
 
-对外仅需开放 **`443/TCP`**（HTTPS / WSS `/v6/tunnel` / 1 MiB 附件分块，HTTP-01 另开 `80/TCP`）与双向 **`7882/UDP`**（LiveKit 加密语音直连）。
+想直接加入朋友的站点，前往 **[Chirp 官方下载页](https://getchirp.youzifeile.com/)** 或 [GitHub Releases](https://github.com/YouZiFeiLe/Chirp/releases/tag/2027.1.1.B1-beta) 下载对应安装包，安装校验步骤见[安装与更新指南](https://chirp.youzifeile.com/guide/clients)：
 
-- **预构建镜像快速部署（推荐）**：配置根目录 [`compose.yaml`](compose.yaml) 配套 `.env` 后执行：
+| 平台 | 系统要求 | 核心实现与依赖 | 分发形式与说明 |
+| :--- | :--- | :--- | :--- |
+| **Apple**（[`Client/apple/`](Client/apple/)） | macOS / iOS / iPadOS `27.0+`（Mac 仅 Apple 芯片） | Swift 6 + 5 份 LiveKit Swift `2.21.0` 补丁 + WebRTC `150.7871.10` + `ChirpVoiceReceiver.mm` + RNNoise `0.2` | macOS 提供 DMG 安装包（官网直装版支持内置更新检查）；iOS / iPadOS 下载页为未签名 IPA，需经商店、Ad Hoc 或自行签名安装 |
+| **Android**（[`Client/android/`](Client/android/)） | Android `15+`（API `35–37`，Release 仅 `arm64-v8a`） | Jetpack Compose M3 + `libchirp_mls.so` + LiveKit Android `2.32.0` + WebRTC `150.7871.10` + Core-Telecom | 签名 APK（`versionCode: 7`，可用 `apksigner` 核对签名指纹），内置本机更新检查 |
+| **Windows**（[`Client/windows/`](Client/windows/)） | Windows 10 `1809 (17763)+`（含 LTSC 2019）/ Win11 `x64` | `.NET 11` WinUI 3 + `Chirp.Protocol.exe` + `chirp_mls_native.dll` + LiveKit Go `2.20.1` / Pion DTLS `4.0.4` + Sonora AEC3/AGC2 + RNNoise + Inno Setup 7 | 自包含 EXE 安装程序（未内嵌代码签名，运行前请按文档核对 SHA-256），支持自定义安装目录与内置更新检查 |
+
+### 部署服务端（Linux `x86_64` · Docker Compose `≥ 2.23.1`）
+
+服务端基于 **Go `1.27.5`** 构建，预构建镜像为 `youzifeile/chirp-server:2027.1.1.B1-beta`（配套 `livekit/livekit-server:v1.14.1`）。公网仅需开放 **`443/TCP`**（HTTPS / WSS `/v6/tunnel` / 1 MiB 附件分块，使用 HTTP-01 自动签发证书时另开 `80/TCP`）与双向 **`7882/UDP`**（LiveKit 加密语音直连）。
+
+- **预构建镜像快速部署（推荐）**：按根目录 [`compose.yaml`](compose.yaml) 配好 `.env` 后执行：
   ```sh
   sh deploy/start.sh
   ```
-- **从源码构建部署**：使用 [`deploy/compose.yaml`](deploy/compose.yaml) 并在 `deploy/` 目录执行 `sh start.sh`（或按手工手册挂载离线介质运行 `chirp init`）。
-- **首次建站必做**：空站点自动初始化后，请**立即下载、核对 SHA-256 并分开离线保存** `root-backup/server-root.chirproot` 与 `root-backup/root-password.txt`，随后**删除服务器上的 `root-backup/`**。
-- **引导首位管理员**：运行 `docker compose exec app chirp invite` 获取连接码 → 客户端注册并校验 `.chirpkey` → 主机执行 `docker compose exec app chirp admin bootstrap --request <64位申请编号>` 核对 96 位指纹批准 → 回原设备激活进入「空间管理」。详见 [V6 部署指南](deploy/README.md) 与 [在线部署手册](https://chirp.youzifeile.com/hosting/)。
-
-### 各平台 V6 客户端状态
-
-| 平台 | 运行要求 | 核心实现 | 当前状态 |
-| :--- | :--- | :--- | :--- |
-| **Apple**（[`Client/apple/`](Client/apple/)） | iOS / iPadOS / macOS `27.0+`（Mac 面向 Apple Silicon） | Swift 6 + 5 份 LiveKit `2.21.0` 补丁 + `ChirpVoiceReceiver.mm` + RNNoise `0.2` | V6 参考实现，已完成宿主与双端联调 |
-| **Android**（[`Client/android/`](Client/android/)） | Android `15+`（API `35–37`，`arm64-v8a` / `x86_64`） | Jetpack Compose M3 + `libchirp_mls.so` + LiveKit `2.31.0` 补丁 + Core-Telecom | 已接入 V6 并通过 API 35/37 模拟器与联调，真机音频/蓝牙持续实测 |
-| **Windows**（[`Client/windows/`](Client/windows/)） | Windows 10 `1809 (17763)+`（含 LTSC 2019）/ Win11 `x64` | `.NET 11` WinUI 3 + `Chirp.Protocol.exe` + `chirp_mls_native.dll` + Sonora AEC3/AGC2 + Inno Setup 7 | 已接入 V6 并通过 Win11 自动化测试，LTSC 2019 与硬件实测持续完善 |
+- **从源码构建部署**：使用 [`deploy/compose.yaml`](deploy/compose.yaml) 并在 `deploy/` 目录执行 `sh start.sh`（或按手工部署文档在离线介质上执行 `chirp init`）。
+- **首次建站必做**：空站点自动初始化完成后，请**立即下载、核对 SHA-256 并分开离线妥善保存** `root-backup/server-root.chirproot` 与 `root-backup/root-password.txt`，确认无误后**删除服务器上的 `root-backup/`**。
+- **引导首位管理员**：执行 `docker compose exec app chirp invite` 生成邀请码 → 在客户端完成注册并回读校验 `.chirpkey` → 回到服务器执行 `docker compose exec app chirp admin bootstrap --request <64位申请编号>`，核对 96 位指纹后批准 → 回到原设备激活进入「空间管理」。后续每年在线证书续期流程见[每年更换在线证书](https://chirp.youzifeile.com/hosting/renewal)，完整步骤见 [V6 部署指南](deploy/README.md) 与 [在线部署手册](https://chirp.youzifeile.com/hosting/)。
 
 ---
 
-## 📚 官方知识库（80 篇双语文档 · 17 个交互式组件）
+## 📚 官方知识库（104 篇双语文档 · 25+ 交互式图解）
 
-完整的成员教程、Docker 自托管运维、在线证书离线轮换、V6 后量子密码公式、可否认性验证实验、`.chirpkey` / `.chirplog` 规范、83 项客户端错误码检索与源码构建指南均收录在独立文档站：
+无论是第一次受邀加入语音房，还是自己从零搭站、排查错误码、查阅后量子密码公式与源码构建流程，都可以直接在知识库里按图索骥；也可以直接复制首页的 **[AI 助手提示词](https://chirp.youzifeile.com/#ask-ai)** 或让联网 AI 读取 **[`llms.txt`](https://chirp.youzifeile.com/llms.txt)** 帮你精准查文档：
 
 - 📖 **中文知识库**：**[https://chirp.youzifeile.com](https://chirp.youzifeile.com)**
 - 📖 **English Docs**：**[https://chirp.youzifeile.com/en/](https://chirp.youzifeile.com/en/)**
 
 | 想做什么？ | 推荐直达页面 |
 | :--- | :--- |
-| 🎙️ **加入朋友的 V6 服务器** | [第一次通话](https://chirp.youzifeile.com/guide/first-call) · [客户端安装与平台](https://chirp.youzifeile.com/guide/clients) · [设备配对与身份恢复](https://chirp.youzifeile.com/guide/devices) |
-| 🖥️ **在自己的服务器部署与运维** | [从零部署 V6](https://chirp.youzifeile.com/hosting/) · [应用内空间管理](https://chirp.youzifeile.com/hosting/admin-console) · [升级、换证与灾备恢复](https://chirp.youzifeile.com/hosting/maintenance) · [故障排查](https://chirp.youzifeile.com/hosting/troubleshooting) |
-| 🔐 **审阅后量子加密与可否认性** | [V6 后量子端到端加密](https://chirp.youzifeile.com/reference/e2ee-v6) · [可否认性设计](https://chirp.youzifeile.com/reference/deniability) · [系统架构与后量子隧道](https://chirp.youzifeile.com/reference/architecture) · [安全扫描与加密链路评估](https://chirp.youzifeile.com/reference/security-audit) |
-| 🛠️ **从源码构建或参与开发** | [服务端构建与协议回归](https://chirp.youzifeile.com/development/building) · [各平台客户端构建](https://chirp.youzifeile.com/development/clients) · [V6 接口与原生 ABI](https://chirp.youzifeile.com/reference/api) · [V6 更新日志](https://chirp.youzifeile.com/changelog/2026-12-13-v6) |
+| 🎙️ **加入朋友的服务器** | [第一次通话](https://chirp.youzifeile.com/guide/first-call) · [安装与更新](https://chirp.youzifeile.com/guide/clients) · [实机界面图集](https://chirp.youzifeile.com/guide/gallery) · [换设备、恢复与注销](https://chirp.youzifeile.com/guide/devices) |
+| 🖥️ **部署与维护自己的站点** | [用 Docker 快速部署](https://chirp.youzifeile.com/hosting/) · [审批、房间与维护](https://chirp.youzifeile.com/hosting/admin-console) · [每年更换在线证书](https://chirp.youzifeile.com/hosting/renewal) · [升级、备份与迁移](https://chirp.youzifeile.com/hosting/maintenance) |
+| 🔐 **审阅后量子架构与安全** | [V6 后量子端到端加密](https://chirp.youzifeile.com/reference/e2ee-v6) · [可否认性设计](https://chirp.youzifeile.com/reference/deniability) · [系统架构与隧道](https://chirp.youzifeile.com/reference/architecture) · [安全评估报告](https://chirp.youzifeile.com/reference/security-audit) |
+| 🛠️ **排错、查接口与源码构建** | [全端错误码检索](https://chirp.youzifeile.com/reference/error-codes) · [让 AI 帮我查](https://chirp.youzifeile.com/#ask-ai) · [V6 接口与原生 ABI](https://chirp.youzifeile.com/reference/api) · [服务端与客户端构建](https://chirp.youzifeile.com/development/building) · [`2027.1.1.B1-beta` 更新日志](https://chirp.youzifeile.com/changelog/2027-01-01-b1-beta) |
 
 ---
 
