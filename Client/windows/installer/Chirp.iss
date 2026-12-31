@@ -44,6 +44,8 @@ english.UninstallAppRunningError=%1 is running. Exit Chirp from the tray, then c
 chinesesimp.UninstallAppRunningError=%1 正在运行。请从托盘退出 Chirp，再点“确定”继续卸载。
 
 [CustomMessages]
+english.DesktopShortcutFailed=Chirp is installed, but the desktop shortcut could not be created. Open Chirp from the Start menu or run %1.
+chinesesimp.DesktopShortcutFailed=Chirp 已安装，但未能创建桌面快捷方式。请从开始菜单打开 Chirp，或运行 %1。
 english.CleanupFailed=Chirp could not finish removing its Windows Hello key and local data. Close Chirp and retry, or cancel the uninstall.
 chinesesimp.CleanupFailed=未能完整清除 Chirp 的 Windows Hello 密钥和本机数据。请关闭 Chirp 后重试，或取消卸载。
 
@@ -59,6 +61,8 @@ Source: "{#ChirpSourceDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignor
 Name: "{userdesktop}\Chirp"; Filename: "{app}\Chirp.exe"; WorkingDir: "{app}"
 Name: "{group}\Chirp"; Filename: "{app}\Chirp.exe"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,Chirp}"; Filename: "{uninstallexe}"; Flags: preventpinning
+; Retry through [Icons] so Setup notifies Explorer and records only links it created.
+Name: "{userdesktop}\Chirp"; Filename: "{app}\Chirp.exe"; WorkingDir: "{app}"; Check: DesktopShortcutMissing
 
 [Registry]
 ; Update only missing icons or icons owned by the previous Chirp installation.
@@ -85,6 +89,31 @@ procedure InitializeWizard;
 begin
   RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1',
                       'InstallLocation', PreviousAppDir);
+end;
+
+function DesktopShortcutMissing: Boolean;
+begin
+  try
+    Result := not FileExists(ExpandConstant('{userdesktop}\Chirp.lnk'));
+  except
+    Result := False;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Link: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  try
+    Link := ExpandConstant('{userdesktop}\Chirp.lnk');
+    if not FileExists(Link) then RaiseException('Missing desktop shortcut: ' + Link);
+    Log('Desktop shortcut verified: ' + Link);
+  except
+    Log('Desktop shortcut failed: ' + GetExceptionMessage);
+    if not WizardSilent then
+      MsgBox(FmtMessage(CustomMessage('DesktopShortcutFailed'), [ExpandConstant('{app}\Chirp.exe')]), mbInformation, MB_OK);
+  end;
 end;
 
 function IconMatches(const Key, Directory, Icon: String): Boolean;

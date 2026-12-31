@@ -19,6 +19,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
+// All three operations run on the export IO dispatcher, outside the log writer.
+// A provider can finalize the filename only when the output stream closes.
+internal fun interface LogDestination {
+    fun open(): OutputStream
+    fun commit() {}
+    fun abort() {}
+}
+
 internal class ClientLog(
     private val store: ChirpLogStore,
     private val prefs: SharedPreferences,
@@ -271,17 +279,19 @@ internal class ClientLog(
 
     // Once the user has chosen a destination, transfer ownership of the descriptor.
     // A cloud provider can stall. It must not block retention, clears or new records.
-    suspend fun finishExport(name: String, destination: (() -> OutputStream)?) = withContext(NonCancellable + Dispatchers.IO) {
+    suspend fun finishExport(name: String, destination: LogDestination?) = withContext(NonCancellable + Dispatchers.IO) {
         deliver(submit { takeSnapshot(name) }.await(), destination)
     }
 
-    private fun deliver(snapshot: Snapshot, destination: (() -> OutputStream)?) {
+    private fun deliver(snapshot: Snapshot, destination: LogDestination?) {
         try {
             if (destination != null) {
-                destination().use { snapshot.input.copyTo(it) }
+                destination.open().use { snapshot.input.copyTo(it) }
+                destination.commit()
                 snapshot.span?.finish()
             } else snapshot.span?.finish(kotlinx.coroutines.CancellationException())
         } catch (e: Exception) {
+            try { destination?.abort() } catch (_: Exception) { /* Preserve the export failure. */ }
             snapshot.span?.finish(e)
             throw e
         } finally {

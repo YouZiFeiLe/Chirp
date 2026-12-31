@@ -71,6 +71,22 @@ class PackagingTests(unittest.TestCase):
             os.environ["CHIRP_MACOS_TEAM_ID"] = "2222222222"
             self.assertEqual(store["signing_team"](), ("2222222222", {"B" * 40}))
 
+    def test_store_rejects_direct_updates(self):
+        executable = self.root / "MacOS/Chirp"
+        executable.parent.mkdir()
+        executable.write_bytes(b"Chirp")
+        verify = store["verify_no_direct_updates"]
+        verify(self.root.parent)
+        executable.write_bytes(b"https://getchirp.youzifeile.com/")
+        with self.assertRaisesRegex(SystemExit, "direct download"):
+            verify(self.root.parent)
+        executable.write_bytes(b"Chirp")
+        table = self.resources / "en.lproj/MacUpdates.strings"
+        table.parent.mkdir()
+        table.touch()
+        with self.assertRaisesRegex(SystemExit, "direct download"):
+            verify(self.root.parent)
+
 
 if __name__ == "__main__":
     unittest.main()

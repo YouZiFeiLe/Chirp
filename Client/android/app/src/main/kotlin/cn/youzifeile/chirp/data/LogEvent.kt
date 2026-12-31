@@ -6,8 +6,19 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+internal const val LOG_EXPORT_MIME = "application/vnd.chirp.chirplog"
+internal const val LOG_EXTENSION = ".chirplog"
 private val exportTime = DateTimeFormatter.ofPattern("uuuu-MM-dd_HHmmss'Z'", Locale.ROOT).withZone(ZoneOffset.UTC)
-internal fun logExportFilename(time: Instant = Instant.now()) = "Android_${exportTime.format(time)}.chirplog"
+internal fun logExportFilename(time: Instant = Instant.now()) = "Android_${exportTime.format(time)}$LOG_EXTENSION"
+
+// Some pickers replace the extension, append .bin or put a collision counter
+// after an unrecognized extension. Keep the user's title and the counter.
+private val logSuffix = Regex("""(?:\.(?:chirplog|bin))+(?:( ?\([0-9]+\))(?:\.(?:chirplog|bin))*)?$""", RegexOption.IGNORE_CASE)
+internal fun correctedLogFilename(displayName: String): String? {
+    if (displayName.any { it == '/' || it == '\\' || it.isISOControl() }) return null
+    val stem = displayName.trimEnd(' ', '.').replace(logSuffix, "$1").trimEnd(' ', '.')
+    return stem.takeIf { it.isNotBlank() }?.plus(LOG_EXTENSION)
+}
 
 private val releaseVersion = Regex("""(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}""")
 internal fun validDiagnosticVersion(version: String, build: Int) =
@@ -43,9 +54,9 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     attachmentCatalog(LogTable.network), attachmentReserve(LogTable.network), attachmentStatus(LogTable.network),
     attachmentTicket(LogTable.network), attachmentCancel(LogTable.network), attachmentPause(LogTable.network),
     attachmentComplete(LogTable.network), attachmentReceived(LogTable.network),
-    uploadChunk(LogTable.network), downloadChunk(LogTable.network),
+    uploadChunk(LogTable.network), downloadChunk(LogTable.network), automaticUpdateCheck(LogTable.network),
     join(LogTable.room), leave(LogTable.room),
-    lifecycle(LogTable.call), trackSample(LogTable.call),
+    lifecycle(LogTable.call), trackSample(LogTable.call), microphone(LogTable.call), microphoneSender(LogTable.call),
     selectInput(LogTable.audio), preferOutput(LogTable.audio), selectPreset(LogTable.audio),
     enableVoiceActivation(LogTable.audio), disableVoiceActivation(LogTable.audio),
     changeActivationThreshold(LogTable.audio), microphoneTestStarted(LogTable.audio),

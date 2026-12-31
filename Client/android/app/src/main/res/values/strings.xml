@@ -71,6 +71,7 @@
     <string name="more_rooms">Other rooms</string>
     <string name="track_index">Audio track %1$d</string>
     <string name="mic_return_notice">Your mic will turn on when you reconnect.</string>
+    <string name="mic_retry">Your mic is still off. Tap Mic again to retry.</string>
     <string name="entry_joining">Return to admission progress</string>
     <string name="scan_camera_retry">Retry camera</string>
     <string name="qr_image_too_large">Image too large. Crop to the whole QR code.\nMaximum 4096 pixels per side and 8 MiB.</string>
@@ -210,6 +211,12 @@
     <string name="clear_search">Clear search</string>
     <string name="clearing">Clearing local data…</string>
     <string name="client_version">Chirp version</string>
+    <string name="check_for_updates">Check for updates</string>
+    <string name="checking_updates">Checking…</string>
+    <string name="up_to_date">Chirp is up to date.</string>
+    <string name="update_check_failed">Couldn’t check for updates. Try again later.</string>
+    <string name="update_available">Chirp %1$s is available.\nDownload and install the Android APK to update.</string>
+    <string name="open_download_page">Open download page</string>
     <string name="clock_ahead">Your clock is about %1$s fast.\nTurn on automatic time to verify your identity.</string>
     <string name="clock_behind">Your clock is about %1$s slow.\nTurn on automatic time to verify your identity.</string>
     <string name="clock_checking">Checking time…</string>
@@ -440,6 +447,9 @@
     <string name="logs_empty">No logs to export</string>
     <string name="logs_export_failed">Couldn’t save the file. Tap “Export logs” to try again.</string>
     <string name="logs_exported">Logs saved as a .chirplog file</string>
+    <string name="logs_name_unavailable">Couldn’t verify the .chirplog extension here. Choose a different location or save to Downloads on this device.</string>
+    <string name="logs_save_downloads">Save to Downloads on this device</string>
+    <string name="logs_downloaded">Saved the .chirplog file to Downloads on this device</string>
     <string name="maintenance">Maintenance · Rooms closed to entry</string>
     <string name="maintenance_control">Maintenance window</string>
     <string name="maintenance_detail">Expected end %1$s\nAn admin must end maintenance.\nNew attachments are paused. Calls and transfers can continue.</string>

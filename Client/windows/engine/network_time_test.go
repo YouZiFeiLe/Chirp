@@ -15,7 +15,7 @@ import (
 func fixtureClock() *networkClock {
 	c := newNetworkClock()
 	now := ticks()
-	c.begin(now, false)
+	c.begin(now, time.Now())
 	c.finish([]timeSample{{time.Now().UTC(), now, 0}}, now)
 	return c
 }
@@ -75,12 +75,16 @@ func TestNetworkClock(t *testing.T) {
 	c := newNetworkClock()
 	now := int64(1000)
 	wall := time.Unix(1777777777, 0).UTC()
-	if c.readAt(now, wall).status != "checking" || !c.begin(now, false) || c.begin(now+100000, true) {
+	if c.readAt(now, wall).status != "checking" || !c.begin(now, wall) || c.begin(now+100000, wall) {
 		t.Fatal("overlapping query")
 	}
 	c.finish(nil, now)
-	if c.readAt(now, wall).status != "unavailable" || c.begin(now+59999, false) || c.begin(now+15999, true) || !c.begin(now+16000, true) {
-		t.Fatal("retry intervals")
+	if r := c.readAt(now, wall); r.status != "unavailable" || !r.retry || c.begin(now+59999, wall) {
+		t.Fatal("failed query retry", r)
+	}
+	c.manual()
+	if c.begin(now+15999, wall) || !c.begin(now+16000, wall) {
+		t.Fatal("manual retry interval")
 	}
 	now += 16000
 	c.finish([]timeSample{{wall.Add(-time.Second), now - 1000, time.Millisecond}, {wall.Add(time.Minute), now, 10 * time.Millisecond}}, now)
@@ -91,7 +95,7 @@ func TestNetworkClock(t *testing.T) {
 		c.readAt(now, wall.Add(2120*time.Millisecond)).view()["offsetTenths"] != int64(21) {
 		t.Fatal("offset sign or display precision")
 	}
-	if c.begin(now+599999, false) || !c.begin(now+600000, false) {
+	if c.begin(now+599999, wall) || !c.begin(now+600000, wall) {
 		t.Fatal("automatic refresh interval")
 	}
 	c.finish(nil, now+600000)
@@ -103,6 +107,40 @@ func TestNetworkClock(t *testing.T) {
 	c.finish([]timeSample{{wall.Add(-time.Hour), now, 1}, {wall.Add(time.Hour), now, 2}, {wall, now, 3}}, now)
 	if c.readAt(now, wall).status != "ready" {
 		t.Fatal("median time selection")
+	}
+}
+
+func TestClockRetryAfterTimeChange(t *testing.T) {
+	t.Parallel()
+	const start = int64(1000)
+	utc := time.Unix(1777777777, 0).UTC()
+	ahead := utc.Add(time.Hour)
+	c := newNetworkClock()
+	c.begin(start, ahead)
+	c.finish([]timeSample{{utc, start, 0}}, start)
+	if r := c.readAt(start, ahead); r.status != "offset" || !r.retry {
+		t.Fatal("must allow a recheck immediately after detecting skew", r)
+	}
+	c.manual()
+	c.manual()
+	if r := c.readAt(start+1501, ahead); r.retry || r.view()["retrySeconds"] != int64(15) || c.begin(start+1501, ahead) {
+		t.Fatal("duplicate requests must share one network countdown", r)
+	}
+	// Correcting the wall clock does not move the monotonic deadline.
+	if c.begin(start+2000, utc.Add(2*time.Second)) || c.readAt(start+2000, utc.Add(2*time.Second)).status != "ready" {
+		t.Fatal("local correction should pass before the network cooldown ends")
+	}
+	if c.begin(start+clockManual, ahead) {
+		t.Fatal("a completed check must cancel its queued query")
+	}
+	c.manual()
+	if !c.begin(start+clockManual, ahead) || c.readAt(start+clockManual, ahead).retry {
+		t.Fatal("manual retry after the interval should start immediately")
+	}
+	c.manual()
+	c.finish(nil, start+clockManual)
+	if r := c.readAt(start+clockManual, ahead); !r.retry || r.retrySeconds != 0 || c.begin(start+2*clockManual, ahead) {
+		t.Fatal("clicks during a query must not queue another one", r)
 	}
 }
 

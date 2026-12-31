@@ -51,6 +51,7 @@ def verify(package, team, fingerprints):
         expanded = Path(scratch) / "expanded"
         subprocess.run(["pkgutil", "--expand-full", package, expanded], check=True)
         app = expanded / f"{APP_ID}.pkg/Payload/Chirp.app"
+        verify_no_direct_updates(app)
         leaves = " or ".join(f'certificate leaf = H"{fp}"' for fp in sorted(fingerprints))
         requirement = f"anchor apple generic and ({leaves})"
         subprocess.run(["codesign", "--verify", "--deep", "--strict",
@@ -67,6 +68,13 @@ def verify(package, team, fingerprints):
             raise SystemExit("Unexpected signing team, sandbox or debugger entitlement.")
 
 
+def verify_no_direct_updates(app):
+    executable = app / "Contents/MacOS/Chirp"
+    if (b"getchirp.youzifeile.com" in executable.read_bytes()
+            or any((app / "Contents/Resources").glob("*.lproj/MacUpdates.strings"))):
+        raise SystemExit("Mac App Store package contains direct download update checks.")
+
+
 def main():
     os.chdir(ROOT)
     team, fingerprints = signing_team()
@@ -80,7 +88,7 @@ def main():
                "-derivedDataPath", BUILD / "DerivedData-mac-store",
                "-clonedSourcePackagesDirPath", BUILD / "apple-packages",
                "-disableAutomaticPackageResolution", "-onlyUsePackageVersionsFromResolvedFile",
-               f"DEVELOPMENT_TEAM={team}", "CODE_SIGN_STYLE=Automatic",
+               f"DEVELOPMENT_TEAM={team}", "CODE_SIGN_STYLE=Automatic", "CHIRP_MAC_CHANNEL=store",
                "ENABLE_CODE_COVERAGE=NO", "SWIFT_OPTIMIZATION_LEVEL=-Osize", "archive")
     options = run / "ExportOptions.plist"
     options.write_bytes(plistlib.dumps({

@@ -10,8 +10,29 @@ import cn.youzifeile.chirp.data.DiagnosticRoute
 import cn.youzifeile.chirp.data.DiagnosticTrack
 import cn.youzifeile.chirp.data.LogDetails
 import cn.youzifeile.chirp.data.LogEvent
+import cn.youzifeile.chirp.data.MicAction
 import cn.youzifeile.chirp.data.TrackEncryption
 import cn.youzifeile.chirp.data.TrackQuality
+
+// Compare counters only within one consent period, capture attempt and RTP stream.
+// WebRTC IDs stay in memory. A missing baseline or a reset is different from zero.
+internal class SenderPackets {
+    private var generation = 0L
+    private var owner: MicrophoneRequest.Attempt? = null
+    private var stream: String? = null
+    private var sent = 0L
+
+    fun delta(epoch: Long, attempt: MicrophoneRequest.Attempt, id: String?, count: Long?): Long? {
+        val valid = epoch != 0L && id != null && count != null && count >= 0
+        val result = if (valid && epoch == generation && attempt === owner && stream == id && count >= sent)
+            count - sent else null
+        generation = epoch
+        owner = attempt.takeIf { valid }
+        stream = id.takeIf { valid }
+        sent = count ?: 0L
+        return result
+    }
+}
 
 internal class CallDiagnostics {
     var transport = 0L
@@ -23,6 +44,8 @@ internal class CallDiagnostics {
     private var verifiedTransport = -1L
     private var sampled = 0L
     private var lastState: SampleState? = null
+    private var microphoneGeneration = 0L
+    private var lastMicrophone: LogDetails.Microphone? = null
 
     private data class TrackState(val id: String, val muted: Boolean, val subscribed: Boolean, val failed: Boolean,
         val encryption: TrackEncryption, val quality: TrackQuality)
@@ -42,6 +65,24 @@ internal class CallDiagnostics {
         val details = LogDetails.Lifecycle(stage, state.diagnosticPhase(), ++sequence, now - started,
             transport, keyRevision, state.audio(preset))
         log.record(LogEvent.lifecycle, error = failure, details = details, expected = expected)
+    }
+
+    fun microphone(call: JoinRequest, state: CallState, foreground: Boolean, serviceActive: Boolean,
+        action: MicAction, block: MicBlock? = null, bridge: MicrophoneBridge = MicrophoneBridge.None) {
+        val log = ClientLog.current ?: return
+        val expected = log.generation
+        if (expected == 0L) return
+        val mic = call.microphone
+        val details = LogDetails.Microphone(action, block, state.diagnosticPhase(), mic.revision,
+            keyRevision, call.group.activeKind, call.group.permitted, foreground, serviceActive, bridge,
+            mic.wanted, mic.established, state.micChanging, state.micOn, state.held, state.systemMuted)
+        // Permit renewals often leave all microphone state unchanged. Never coalesce taps.
+        if (action == MicAction.state) {
+            if (expected == microphoneGeneration && lastMicrophone == details) return
+            microphoneGeneration = expected
+            lastMicrophone = details
+        }
+        log.record(LogEvent.microphone, details = details, expected = expected)
     }
 
     fun sample(state: CallState, preset: AudioPreset, lease: Long?, tracks: List<TrackDiagnostic>, expected: Long) {
@@ -73,6 +114,7 @@ internal class CallDiagnostics {
         transport = 0
         keyRevision = 0
         lastState = null
+        lastMicrophone = null
         verifiedTransport = -1L
     }
 }

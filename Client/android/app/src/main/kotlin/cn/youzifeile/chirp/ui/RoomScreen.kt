@@ -478,7 +478,8 @@ private fun CallHelp(call: CallState) {
 
 @Composable
 private fun MicrophoneNotice(call: CallState, modifier: Modifier) {
-    val risk = call.microphoneNotice ?: return
+    val risk = call.microphoneNotice ?: if (call.micRetry && !call.wantsMic && call.canToggleMic)
+        R.string.mic_retry else return
     Text(stringResource(risk), modifier.semantics { liveRegion = LiveRegionMode.Polite },
         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
 }

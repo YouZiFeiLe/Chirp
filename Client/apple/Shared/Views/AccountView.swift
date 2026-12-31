@@ -182,19 +182,27 @@ struct SettingsVersionRow: View {
     #endif
 
     var body: some View {
-        let version = ClientVersion().map { Text(verbatim: "\($0.version) (\($0.build))") }
-        let heading = HStack(spacing: 12) {
-            Image(.chirpBrandMark)
-                .resizable().scaledToFit()
-                .frame(width: markSize, height: markSize)
-                .background(ChirpTheme.markBackground)
-                .clipShape(.rect(cornerRadius: markRadius, style: .continuous))
-                .frame(width: SettingsArt.compactSize)
-                .accessibilityHidden(true)
-            Text("关于 Chirp")
-                .settingsRowTitle()
-                .accessibilityAddTraits(.isHeader)
+        #if os(macOS) && CHIRP_DIRECT_UPDATES
+        HStack(spacing: 12) {
+            versionInfo
+            MacUpdateButton()
         }
+        #else
+        versionInfo
+        #endif
+    }
+
+    @ViewBuilder private var versionInfo: some View {
+        let version = ClientVersion().map { Text(verbatim: "\($0.version) (\($0.build))") }
+        let mark = Image(.chirpBrandMark)
+            .resizable().scaledToFit()
+            .frame(width: markSize, height: markSize)
+            .background(ChirpTheme.markBackground)
+            .clipShape(.rect(cornerRadius: markRadius, style: .continuous))
+            .frame(width: SettingsArt.compactSize)
+            .accessibilityHidden(true)
+        let title = Text("关于 Chirp").settingsRowTitle().accessibilityAddTraits(.isHeader)
+        let heading = HStack(spacing: 12) { mark; title }
         if let version {
             let value = version.monospacedDigit().textSelection(.enabled)
                 .foregroundStyle(ChirpTheme.secondary)
@@ -205,11 +213,22 @@ struct SettingsVersionRow: View {
                     Spacer(minLength: 0)
                     value.fixedSize()
                 }
+                #if os(macOS) && CHIRP_DIRECT_UPDATES
+                HStack(spacing: 12) {
+                    mark
+                    VStack(alignment: .leading, spacing: 2) {
+                        title
+                        value.font(.callout)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #else
                 VStack(alignment: .leading, spacing: 6) {
                     heading
                     value.font(.subheadline)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
             }
         } else {
             heading

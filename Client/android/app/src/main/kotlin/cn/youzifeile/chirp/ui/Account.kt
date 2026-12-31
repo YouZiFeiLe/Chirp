@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -27,11 +28,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
@@ -40,7 +43,7 @@ import kotlinx.coroutines.launch
 private const val PROJECT_REPOSITORY_URL = "https://github.com/YouZiFeiLe/Chirp"
 private const val PRIVACY_URL = "$PROJECT_REPOSITORY_URL/blob/main/PRIVACY.md"
 
-private fun ComponentActivity.openProjectPage(url: String, model: MainViewModel) {
+internal fun ComponentActivity.openProjectPage(url: String, model: MainViewModel) {
     try {
         startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE))
     } catch (_: ActivityNotFoundException) {
@@ -414,10 +417,17 @@ private fun PreferenceGroups(
         }
     }
     SettingsGroup(stringResource(R.string.about)) {
+        val status by model.updates.status.collectAsStateWithLifecycle()
+        val checking = status == UpdateStatus.Checking
+        val checkLabel = stringResource(R.string.check_for_updates)
         SettingRow(
             R.drawable.ic_chirp_avatar,
             stringResource(R.string.client_version),
             "${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})",
+            onClick = { model.updates.check(automatic = false) },
+            enabled = !checking,
+            onClickLabel = checkLabel,
+            action = { UpdateAction(checkLabel, checking) },
             titleWeight = FontWeight.Normal,
             supportingSelectable = true,
             fullColor = true,
@@ -445,6 +455,28 @@ private fun PreferenceGroups(
             navigationIcon = R.drawable.ic_open_external,
             tone = ChirpTone.Mint, gull = GullPose.Privacy,
         )
+    }
+}
+
+@Composable
+private fun UpdateAction(label: String, checking: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodyMedium
+    BoxWithConstraints {
+        // Reserve the resting label's size while checking, including wrapped lines at large font scales.
+        val size = rememberTextMeasurer().measure(label, style, constraints = constraints).size
+        val width = with(LocalDensity.current) { size.width.toDp() }
+        val height = with(LocalDensity.current) { size.height.toDp() }
+        val showIcon = width + 28.dp <= maxWidth
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.sizeIn(minWidth = width, minHeight = height), contentAlignment = Alignment.CenterStart) {
+                Text(if (checking) stringResource(R.string.checking_updates) else label, style = style, color = colors.primary)
+            }
+            if (showIcon) {
+                if (checking) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Glyph(R.drawable.ic_refresh, Modifier.size(16.dp), tint = colors.onSurfaceVariant.copy(alpha = .72f))
+            }
+        }
     }
 }
 

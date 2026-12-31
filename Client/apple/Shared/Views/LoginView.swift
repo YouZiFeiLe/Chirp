@@ -1620,7 +1620,12 @@ private struct MacClearLocalData: View {
 }
 #endif
 
-#Preview("Login settings") { LoginSettingsView(app: ApplicationSession(savedInvite: "")) }
+#Preview("Login settings") {
+    LoginSettingsView(app: ApplicationSession(savedInvite: ""))
+        #if os(macOS) && CHIRP_DIRECT_UPDATES
+        .environment(MacReleaseChecker())
+        #endif
+}
 
 #if os(iOS)
 /// Avoid clearing the only sign-in method by accident. The acknowledgement

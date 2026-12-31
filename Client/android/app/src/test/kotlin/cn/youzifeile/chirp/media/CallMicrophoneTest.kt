@@ -14,6 +14,7 @@ class CallMicrophoneTest {
 
     @Test fun onlyTheOriginalLoginTargetAndReceiptCanBindOnce() {
         val mic = CallMicrophone(api, place.room)
+        assertFalse(mic.boundTo(api, place, null))
         assertFalse(mic.ready("a", true, true))
         for ((owner, target) in listOf(TestGateway() to place, api to place.copy(room = "studio"))) {
             assertThrows(ChirpException::class.java) { mic.bind(owner, target) }
@@ -22,6 +23,12 @@ class CallMicrophoneTest {
         assertThrows(ChirpException::class.java) { mic.bind(api, place) }
         assertFalse(mic.ready("a", true, true))
         assertTrue(mic.observe(api, place, "session"))
+        assertTrue(mic.boundTo(api, place, "session"))
+        assertFalse(mic.boundTo(TestGateway(), place, "session"))
+        assertFalse(mic.boundTo(api, place.copy(entry = hexId(6)), "session"))
+        assertFalse(mic.boundTo(api, place, null))
+        assertFalse(mic.boundTo(api, place, "replacement"))
+        assertTrue(mic.wanted)
         assertTrue(mic.ready("a", true, true))
         for (invalid in listOf<(CallMicrophone) -> Boolean>(
             { it.observe(TestGateway(), place, "session") },
@@ -155,6 +162,46 @@ class CallMicrophoneTest {
                 update(null, false)
                 assertNull(request.current)
             }
+        }
+    }
+
+    @Test fun removalKeepsOnlyAnExistingServiceUntilTheNextPermittedRound() {
+        val mic = joined()
+        val request = MicrophoneRequest()
+        assertTrue(mic.ready("a", true, true))
+        assertEquals(MicrophoneBridge.None, mic.bridge(null, false, true))
+        mic.captured()
+        mic.background(stopped = false)
+        for (round in listOf("b", "c", "d")) {
+            mic.roundChanged()
+            request.update(mic.ready(null, false, true), null, false)
+            assertNull(request.current)
+            assertEquals(MicrophoneBridge.None, mic.bridge(null, false, false))
+            assertEquals(MicrophoneBridge.Service, mic.bridge(null, false, true))
+            mic.roundChanged()
+            assertFalse(mic.ready(null, false, true))
+            assertEquals(MicrophoneBridge.Publication, mic.bridge(round, true, true))
+            request.update(mic.ready(round, false, true), round, true)
+            assertTrue(request.confirm(checkNotNull(request.current)))
+            assertEquals(MicrophoneBridge.None, mic.bridge(round, false, true))
+        }
+    }
+
+    @Test fun removalCannotReviveAnInterruptedOrUnboundChoice() {
+        for (stop in listOf<(CallMicrophone) -> Unit>(
+            { it.stop() }, { it.checkAccess(false) }, { it.observe(api, place, null) },
+            { it.observe(api, place, "replacement") },
+        )) {
+            val mic = joined()
+            assertTrue(mic.ready("before", true, true))
+            mic.captured()
+            mic.background(stopped = true)
+            mic.roundChanged()
+            stop(mic)
+            assertEquals(MicrophoneBridge.None, mic.bridge(null, false, true))
+            assertEquals(MicrophoneBridge.None, mic.bridge("after", true, true))
+            assertFalse(mic.ready("after", false, true))
+            assertFalse(mic.ready("after", true, true))
         }
     }
 

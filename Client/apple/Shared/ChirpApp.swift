@@ -21,6 +21,7 @@ extension FocusedValues {
 }
 
 private struct WorkspaceCommands: Commands {
+    let delegate: ChirpAppDelegate
     @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.chirpDestination) private var destination
     @FocusedValue(\.chirpLoginSettings) private var loginSettings
@@ -36,6 +37,13 @@ private struct WorkspaceCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
             Button(title("关于 Chirp")) { openWindow(id: MacAppInstance.aboutID) }
+            #if CHIRP_DIRECT_UPDATES
+            let updates = delegate.updates
+            Button(MacUpdatePrompt.actionTitle(checking: updates.checkingManually, locale: language.locale)) {
+                delegate.checkForUpdates()
+            }
+            .disabled(updates.checkingManually)
+            #endif
         }
         CommandGroup(replacing: .appSettings) {
             Button(title("设置…")) {
@@ -151,6 +159,28 @@ enum MacAppInstance {
 
 @MainActor final class ChirpAppDelegate: NSObject, NSApplicationDelegate {
     let navigation = MacWindowNavigation()
+    #if CHIRP_DIRECT_UPDATES
+    let updates = MacReleaseChecker()
+    private var presentingUpdate = false
+
+    func checkForUpdates() {
+        // The app menu also works when the main window has been closed.
+        if mainWindow?.isVisible != true || mainWindow?.isMiniaturized == true { showMainWindow() }
+        updates.check()
+    }
+
+    func presentUpdateIfNeeded() {
+        guard !presentingUpdate, let notice = updates.notice, let window = mainWindow,
+              window.isVisible, !window.isMiniaturized else { return }
+        // Never interrupt a sheet or raise a background window for an automatic result.
+        guard updates.requestedManually || window.isKeyWindow && window.attachedSheet == nil else { return }
+        presentingUpdate = true
+        MacUpdatePrompt(notice: notice).present(in: window) { [weak self] in
+            self?.updates.dismiss()
+            self?.presentingUpdate = false
+        }
+    }
+    #endif
     private var menuBar: MacMenuBar?
     private var openWindow: OpenWindowAction?
     weak var mainWindow: NSWindow?
@@ -204,6 +234,9 @@ enum MacAppInstance {
     func prepareToQuit(within limit: Duration = .seconds(3), reply: @escaping @MainActor () -> Void)
         -> NSApplication.TerminateReply {
         guard quitDeadline == nil else { return .terminateLater }
+        #if CHIRP_DIRECT_UPDATES
+        updates.pending?.cancel()
+        #endif
         let room = session?.leaveForTermination()
         let microphone = audio?.cancelTest()
         guard room != nil || microphone != nil else { return .terminateNow }
@@ -239,6 +272,11 @@ enum MacAppInstance {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(reopenMainWindow), name: MacAppInstance.reopenNotification, object: nil
         )
+        #if CHIRP_DIRECT_UPDATES
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            updates.check(automatic: true)
+        }
+        #endif
     }
 }
 #endif
@@ -267,6 +305,14 @@ enum MacAppInstance {
         #if os(macOS)
         Window("Chirp", id: MacAppInstance.windowID) {
             root.environment(delegate.navigation)
+                #if CHIRP_DIRECT_UPDATES
+                .environment(delegate.updates)
+                .onChange(of: delegate.updates.notice, initial: true) { delegate.presentUpdateIfNeeded() }
+                .onChange(of: delegate.updates.requestedManually) { delegate.presentUpdateIfNeeded() }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                    if note.object as? NSWindow === delegate.mainWindow { delegate.presentUpdateIfNeeded() }
+                }
+                #endif
                 .background(MainWindowCloseObserver(delegate: delegate))
                 .onAppear {
                     delegate.connect(session: application, audio: audio, openWindow: openWindow)
@@ -274,7 +320,7 @@ enum MacAppInstance {
         }
         .defaultSize(MacWorkspace.initial)
         .windowResizability(.contentMinSize)
-        .commands { WorkspaceCommands() }
+        .commands { WorkspaceCommands(delegate: delegate) }
         Window("关于 Chirp", id: MacAppInstance.aboutID) {
             MacAboutView().withPresentationPreferences()
                 .windowMinimizeBehavior(.disabled)

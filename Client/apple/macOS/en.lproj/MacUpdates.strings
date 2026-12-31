@@ -1,0 +1,7 @@
+"检查更新" = "Check for Updates";
+"检查中…" = "Checking…";
+"检查到新版本" = "Update Available";
+"Chirp %@ 已发布。\n请下载 macOS 版，退出 Chirp 后替换原来的应用。" = "Chirp %@ has been released.\nDownload the macOS version, quit Chirp, then replace the existing app.";
+"前往下载页" = "Open Download Page";
+"Chirp 已是最新版本。" = "Chirp is up to date.";
+"无法检查更新，请稍后重试。" = "Couldn’t check for updates. Try again later.";

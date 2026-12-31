@@ -1,5 +1,5 @@
 # Local, unlocked Windows desktop. Uses only a disposable test project.
-param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account, [switch]$Updates)
+param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account, [switch]$Updates, [switch]$Desktop)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $before = $env:WINAPP_UI_WORKFLOW_ID
@@ -102,6 +102,10 @@ try {
     dotnet build $project -c Debug -p:Platform=x64
     if ($LASTEXITCODE) { throw 'Build failed' }
     Start-RoomFixture
+    if ($Desktop) {
+        . "$PSScriptRoot/Test-Desktop.ps1"
+        return
+    }
     if ($Updates) {
         . "$PSScriptRoot/Test-Updates.ps1"
         return

@@ -53,7 +53,7 @@ func TestWindowsProtocolProcesses(t *testing.T) {
 					case <-ctx.Done():
 						return
 					case <-tick.C:
-						if now := ticks(); app.clock.begin(now, false) {
+						if now := ticks(); app.clock.begin(now, time.Now()) {
 							app.clock.finish([]timeSample{{time.Now().UTC(), now, 0}}, now)
 						}
 					}

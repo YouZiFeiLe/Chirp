@@ -191,6 +191,17 @@ class CallStateTest {
         assertFalse(held.copy(phase = CallPhase.Securing, held = false).live)
     }
 
+    @Test fun openButtonReportsWhyTheCurrentGestureCannotStartCapture() {
+        val call = CallState(phase = CallPhase.Connected, microphoneRevision = 3)
+        assertNull(call.openBlock(3))
+        assertEquals(MicBlock.staleButton, call.openBlock(2))
+        assertEquals(MicBlock.held, call.copy(held = true).openBlock(3))
+        assertEquals(MicBlock.systemMuted, call.copy(systemMuted = true).openBlock(3))
+        assertEquals(MicBlock.changingRoute, call.copy(routeChanging = true).openBlock(3))
+        assertEquals(MicBlock.starting, call.copy(phase = CallPhase.Securing).openBlock(3))
+        assertEquals(MicBlock.alreadyRequested, call.copy(micRequested = true).openBlock(3))
+    }
+
     @Test fun aLatePermissionGrantCannotOutliveASystemMuteOrInterruption() {
         val call = CallState(phase = CallPhase.Connected, chatVisible = true)
         val pending = call.microphoneRevision

@@ -159,7 +159,7 @@ class AndroidCheckTest(unittest.TestCase):
             ("StatusDirectory", "request(ChirpProtocol.directoryPath,", "finite Apple POST /status/targets"),
             ("StatusDirectory", "return try directory.finish()", "finite Apple POST /status/targets"),
             ("ApplicationSession", "api.statusTargets(own: own)", "finite Apple POST /status/targets"),
-            ("ClientLogin", 'request("/account/delete/challenge")', "Apple call sites missing.*account/delete/challenge"),
+            ("ClientLogin", 'post("/account/delete/challenge")', "Apple call sites missing.*account/delete/challenge"),
             ("NativeAdministration", 'adminList("/admin/rooms",', "Apple call sites missing.*admin/rooms"),
         ):
             with self.subTest(file=file, call=call):

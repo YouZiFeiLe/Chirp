@@ -134,11 +134,16 @@ public sealed partial class MainPage : Page
             };
     }
 
-    private void ApplyAppearance(string siteDraft = "")
+    internal void ApplyWindowLanguage()
     {
         english = DesktopText.English(DesktopStorage.GetInt("language", 0), Windows.System.UserProfile.GlobalizationPreferences.Languages);
-        Language = english ? "en-US" : "zh-Hans";
         Owner.SetPreviewCaption(T("已隐藏窗口内容", "Preview hidden"));
+    }
+
+    private void ApplyAppearance(string siteDraft = "")
+    {
+        ApplyWindowLanguage();
+        Language = english ? "en-US" : "zh-Hans";
         if (XamlRoot?.Content is FrameworkElement root) root.Language = Language;
         ApplyTheme();
         BrandLine.Text = T("为你的声音加一把锁。", "Talk freely with friends.");

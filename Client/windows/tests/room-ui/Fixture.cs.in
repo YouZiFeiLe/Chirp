@@ -21,6 +21,18 @@ public sealed partial class MainWindow
     }
 
     internal void FixtureTrayMenu() => ShowTrayMenu();
+
+    private bool hadPreviewBeforeActivation;
+    internal void CapturePreviewState() => hadPreviewBeforeActivation = previewCaption != null && previewArt != null;
+
+    internal void CheckPreview(string caption, string name)
+    {
+        if (!hadPreviewBeforeActivation || previewCaption != caption || previewArt == null ||
+            !TrySetWindowPreview(true, new SizeInt32(197, 113)))
+            throw new Exception("DWM did not accept the localized privacy thumbnail");
+        previewArt.Save(Path.Combine(Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!, "evidence", name + ".png"),
+            System.Drawing.Imaging.ImageFormat.Png);
+    }
 }
 
 public sealed partial class MainPage
@@ -29,6 +41,24 @@ public sealed partial class MainPage
     private Version? fixtureRelease = AppVersion;
     internal int FixtureWarnings;
     private string fixtureResponse = "";
+    private bool fixturePanelBlocked, fixtureSettingsAttempted;
+    private Task<bool> FixtureLaunchSettings(Uri uri)
+    {
+        if (uri.OriginalString != "ms-settings:dateandtime") throw new Exception("Wrong settings URI");
+        fixtureSettingsAttempted = true;
+        if (fixturePanelBlocked) throw new UnauthorizedAccessException();
+        return Task.FromResult(false);
+    }
+    private System.Diagnostics.Process? FixtureLaunchPanel(System.Diagnostics.ProcessStartInfo info)
+    {
+        if (!fixtureSettingsAttempted || info.FileName != Path.Combine(Environment.SystemDirectory, "control.exe") ||
+            info.ArgumentList.Single() != Path.Combine(Environment.SystemDirectory, "timedate.cpl"))
+            throw new Exception("Wrong date and time applet");
+        fixtureSettingsAttempted = false;
+        if (fixturePanelBlocked) throw new System.ComponentModel.Win32Exception(5);
+        Notice("Test panel opened");
+        return System.Diagnostics.Process.GetCurrentProcess();
+    }
     private readonly DispatcherTimer fixtureClock = new() { Interval = TimeSpan.FromMilliseconds(75) };
     private static JsonNode FixtureRow(object value) => JsonNode.Parse(JsonSerializer.Serialize(value))!;
     private static JsonNode FixtureInvite() => JsonNode.Parse("""
@@ -293,6 +323,10 @@ public sealed partial class MainPage
                     case "checkShortcut": CheckShortcut(); break;
                     case "fixtureWarning": MicrophoneIssue(); break;
                     case "clockBehind": ShowClock(FixtureRow(new {status="offset", offsetTenths=-44L, retry=true})); break;
+                    case "clockOffline": ShowClock(FixtureRow(new {status="unavailable", retry=true})); break;
+                    case "clockBusy": ShowClock(FixtureRow(new {status="offset", offsetTenths=-44L, retry=false})); break;
+                    case "blockPanel": fixturePanelBlocked = true; break;
+                    case "preview": Owner.CheckPreview(T("已隐藏窗口内容", "Preview hidden"), english ? "preview-en" : "preview-zh"); break;
                     case "clockOK": ShowClock(FixtureRow(new {status="ready"})); break;
                     case "invite": case "both":
                         var incoming = new JsonArray(FixtureInvite());
@@ -500,6 +534,9 @@ public sealed partial class MainPage
         switch (op)
         {
             case "refresh": return null;
+            case "retryClock":
+                ShowClock(FixtureRow(new {status=clockStatus.Str("status"), offsetTenths=clockStatus.Num("offsetTenths"), retry=false, retrySeconds=12L}));
+                return null;
             case "deleteAccount":
                 var deletion = FixtureRow(args!);
                 if (deletion.Str("action") != "delete-my-site-account" || !deletion.Bool("confirmed") ||
