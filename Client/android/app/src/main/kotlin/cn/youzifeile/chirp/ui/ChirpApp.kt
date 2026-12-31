@@ -294,6 +294,7 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                                                 else Modifier.navigationBarsPadding().padding(bottom = 8.dp),
                                         ) { data ->
                                             Snackbar(data, modifier = Modifier.onSizeChanged { noticeHeightPx = it.height },
+                                                actionOnNewLine = data.visuals.actionLabel == stringResource(R.string.open_download_page),
                                                 shape = RoundedCornerShape(16.dp))
                                         }
                                     }
@@ -367,6 +368,10 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                     (page == Page.Profile && state.failure?.avatarErrorTitle() != null)
                 val failure = if (inlineError) null else state.failure ?:
                     call.failure?.takeUnless { retryInPicker && it.code == "AUDIO_ROUTE_UNAVAILABLE" }
+                UpdateFeedback(activity, model, host,
+                    inSettings = if (signed == null) page == Page.LocalSettings else page == Page.Home && section == Home.Account,
+                    ready = !page.isRoom && state.idle && failure == null && state.deletionNotice == null &&
+                        state.intent == null && state.switching == null && (comparison == null || minimized))
                 if (state.deletionNotice != null && state.idle) {
                     AccountDeletionFeedback(state.deletionNotice, model::dismissDeletionNotice)
                 } else if (failure != null && state.idle && state.reviewTarget == null) {
@@ -432,6 +437,32 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                 ResumeScreen(activity, state.busy == null || restoring, { model.signInManually(state.ticket) },
                     openingSite = state.busy == Operation.OpeningSavedSite)
         }
+    }
+}
+
+@Composable
+private fun UpdateFeedback(
+    activity: ComponentActivity, model: MainViewModel, host: SnackbarHostState, inSettings: Boolean, ready: Boolean,
+) {
+    val result = model.updates.status.collectAsStateWithLifecycle().value ?: return
+    // Drop a manual result when its settings page closes, even if the request is still running.
+    if (!inSettings && !(result is UpdateStatus.Available && result.automatic)) {
+        LaunchedEffect(result) { model.updates.dismiss(result) }
+        return
+    }
+    if (!ready) return
+    val message = when (result) {
+        UpdateStatus.Checking -> return
+        UpdateStatus.Current -> stringResource(R.string.up_to_date)
+        UpdateStatus.Failed -> stringResource(R.string.update_check_failed)
+        is UpdateStatus.Available -> stringResource(R.string.update_available, result.version.display)
+    }
+    val action = if (result is UpdateStatus.Available) stringResource(R.string.open_download_page) else null
+    LaunchedEffect(result, message) {
+        val response = host.showSnackbar(message, actionLabel = action, withDismissAction = true,
+            duration = if (action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+        model.updates.dismiss(result)
+        if (response == SnackbarResult.ActionPerformed) activity.openProjectPage(DOWNLOAD_PAGE, model)
     }
 }
 

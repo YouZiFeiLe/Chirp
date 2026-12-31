@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -690,6 +691,7 @@ internal fun SettingSwitchRow(
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 internal fun SettingRow(
     @DrawableRes icon: Int,
     title: String,
@@ -711,6 +713,7 @@ internal fun SettingRow(
     valueBesideTitle: Boolean = false,
     @DrawableRes navigationIcon: Int = R.drawable.ic_chevron,
     titleWeight: FontWeight? = null,
+    action: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
@@ -734,7 +737,7 @@ internal fun SettingRow(
         else if (gull != null) SettingArtwork(gull, enabled, if (destructive) ChirpTone.Rose else tone)
         else if (fullColor) Image(painterResource(icon), null, Modifier.size(42.dp))
         else SettingIcon(icon, tone, destructive, enabled)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        val labels: @Composable ColumnScope.() -> Unit = {
             val ink = if (enabled) titleColor else disabledInk
             if (valueBesideTitle && value != null) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -753,11 +756,19 @@ internal fun SettingRow(
                 if (supportingSelectable) SelectionContainer(content = detail) else detail()
             }
         }
+        val spacing = Arrangement.spacedBy(2.dp)
+        if (action == null) Column(Modifier.weight(1f), verticalArrangement = spacing, content = labels)
+        else FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = spacing, itemVerticalAlignment = Alignment.CenterVertically) {
+            // Move the action below the labels before either side has to wrap or truncate.
+            Column(Modifier.padding(end = 12.dp), verticalArrangement = spacing, content = labels)
+            action()
+        }
         if (!valueBesideTitle && value != null) {
             Text(value, style = MaterialTheme.typography.bodyMedium, color = if (enabled) valueColor else disabledInk,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 148.dp))
         }
-        if (onClick != null && enabled) {
+        if (onClick != null && enabled && action == null) {
             val chevronTint = colors.onSurfaceVariant.copy(alpha = .72f)
             if (expanded == null) Glyph(navigationIcon, Modifier.size(16.dp), tint = chevronTint)
             else DisclosureArrow(expanded, tint = chevronTint)

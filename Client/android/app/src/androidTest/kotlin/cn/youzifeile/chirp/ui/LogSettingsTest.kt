@@ -40,6 +40,7 @@ class LogSettingsTest {
             override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
                 if (intent.action != Intent.ACTION_CREATE_DOCUMENT) return null
                 val title = intent.getStringExtra(Intent.EXTRA_TITLE).orEmpty()
+                assertEquals("application/vnd.chirp.chirplog", intent.type)
                 assertTrue(title.matches(Regex("""Android_\d{4}-\d{2}-\d{2}_\d{6}Z\.chirplog""")))
                 return if (++picks == 1) Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
                 else Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(uri))
@@ -80,6 +81,39 @@ class LogSettingsTest {
             logs.close()
             directory.delete()
             document.delete()
+            activity.deleteSharedPreferences(id)
+        }
+    }
+
+    @Test fun anUnrenamableBinIsNeverOverwrittenOrReportedAsExported() = fixtureFile(".bin") { file, uri ->
+        val activity = compose.activity
+        val id = UUID.randomUUID().toString()
+        val directory = File(activity.noBackupFilesDir, "log-name-$id")
+        val logs = ClientLog(ChirpLogStore(directory), activity.getSharedPreferences(id, Context.MODE_PRIVATE), emptySet())
+        val original = "existing document".encodeToByteArray()
+        file.writeBytes(original)
+        var picks = 0
+        val registry = TestDocumentPicker { picks++; uri }
+        try {
+            logs.start()
+            logs.setEnabled(true)
+            compose.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
+                    ChirpTheme { LogSettings(activity, logs) {} }
+                }
+            }
+            val export = hasText(activity.getString(R.string.export_logs)) and hasClickAction()
+            compose.onNode(export).performScrollTo().performClick()
+            compose.waitUntil(5_000) { picks == 1 && compose.onAllNodes(export and isEnabled())
+                .fetchSemanticsNodes().isNotEmpty() }
+            assertArrayEquals(original, file.readBytes())
+            compose.onNodeWithText(activity.getString(R.string.logs_name_unavailable)).assertExists()
+            compose.onNodeWithText(activity.getString(R.string.logs_save_downloads)).assertIsEnabled()
+            compose.onNodeWithText(activity.getString(R.string.logs_exported)).assertDoesNotExist()
+        } finally {
+            runBlocking { logs.clear() }
+            logs.close()
+            directory.delete()
             activity.deleteSharedPreferences(id)
         }
     }

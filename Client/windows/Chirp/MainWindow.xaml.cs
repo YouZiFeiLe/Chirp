@@ -67,6 +67,7 @@ public sealed partial class MainWindow : Window
         windowProcedure = HandleWindowMessage;
         subclassed = SetWindowSubclass(hwnd, windowProcedure, WindowSubclass, 0);
         ProtectWindowPreview();
+        Page.ApplyWindowLanguage(); // Supply the mask before the first Activate, before Page.Loaded.
         if (subclassed)
         {
             sessionNotifications = WTSRegisterSessionNotification(hwnd, 0);
@@ -199,6 +200,8 @@ public sealed partial class MainWindow : Window
             return 0;
         }
         if (message != 0 && message == TaskbarCreated) ShowTrayIcon();
+        if (message == 0x031E /* WM_DWMCOMPOSITIONCHANGED */ || (message != 0 && message == TaskbarButtonCreated))
+            ProtectWindowPreview();
 
         // Ignore non-client right clicks on the caption and its buttons. Alt+Space still works.
         const uint wmNcRButtonDown = 0x00A4, wmNcRButtonUp = 0x00A5, wmNcRButtonDoubleClick = 0x00A6;

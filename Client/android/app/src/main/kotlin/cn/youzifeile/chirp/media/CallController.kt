@@ -31,7 +31,7 @@ internal data class CallState(
     val recoveringVoice: Boolean = false,
     val speaking: Set<String> = emptySet(), val micOn: Boolean = false, val micRequested: Boolean = false,
     val micChanging: Boolean = false, val systemMuted: Boolean = false, val held: Boolean = false,
-    val microphoneRevision: Long = 0,
+    val microphoneRevision: Long = 0, val micRetry: Boolean = false,
     val permission: CallMicrophone.Permission? = null,
     val resumingAudio: Boolean = false,
     val routeChanging: Boolean = false, val endpoints: List<CallEndpointCompat> = emptyList(), val endpoint: CallEndpointCompat? = null,
@@ -100,7 +100,16 @@ internal data class CallState(
     val wantsMic get() = micRequested || micOn
     val canToggleMic get() = wantsMic ||
         (live && !systemMuted && !micChanging && !routeChanging)
-    fun canOpenMicrophone(revision: Long) = revision == microphoneRevision && !wantsMic && canToggleMic
+    fun openBlock(revision: Long) = when {
+        revision != microphoneRevision -> MicBlock.staleButton
+        wantsMic -> MicBlock.alreadyRequested
+        held -> MicBlock.held
+        systemMuted -> MicBlock.systemMuted
+        routeChanging -> MicBlock.changingRoute
+        !canToggleMic -> MicBlock.starting
+        else -> null
+    }
+    fun canOpenMicrophone(revision: Long) = openBlock(revision) == null
     // Never present a partial review as a smaller audience or a solo room.
     val recipients: List<RoomAuthor>? get() {
         if (audience == null || entryID == null || members.any { !it.author.confirmed } ||
@@ -260,6 +269,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     private fun stage(event: CallStage, failure: String? = null) =
         diagnostics.lifecycle(event, current, audio.settings.preset, failure)
+
+    private fun logMic(call: JoinRequest, action: MicAction, block: MicBlock? = null,
+        bridge: MicrophoneBridge = MicrophoneBridge.None) =
+        diagnostics.microphone(call, current, foreground, service?.microphoneActive(call) == true, action, block, bridge)
 
     private fun granted() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
@@ -478,17 +491,28 @@ internal class CallController(private val context: Context, settings: LocalSetti
         cues?.update(current.security, if (ready) active.mapTo(mutableSetOf()) { it.entry } else null,
             !current.held)
     }
-    private fun bound(call: JoinRequest): Boolean {
+    private fun bindingBlock(call: JoinRequest): MicBlock? {
         val g = call.group
         val s = current
-        return request === call && !call.releasing && presentationOwner === g.api &&
-            s.entryID == g.place.entry && s.room?.id == g.place.room && s.admitted && s.live &&
-            call.microphone.observe(g.api, g.place, g.formalSession) && g.permitted &&
-            media?.available == true && !s.systemMuted && call.muteKnown &&
+        return when {
+            request !== call || call.releasing || presentationOwner !== g.api ||
+                s.entryID != g.place.entry || s.room?.id != g.place.room || !s.admitted -> MicBlock.wrongCall
+            s.held -> MicBlock.held
+            !call.microphone.boundTo(g.api, g.place, g.formalSession) -> MicBlock.noSession
+            g.active == null -> MicBlock.noRound
+            !g.permitted -> MicBlock.noPermit
+            !s.live || media?.available != true -> MicBlock.disconnected
+            s.systemMuted -> MicBlock.systemMuted
+            !call.muteKnown -> MicBlock.unknownMute
             // Only an already-open recorder can continue during an output switch.
-            (!s.routeChanging || s.micOn && call.microphone.established) &&
-            !call.initialOutputPending && s.endpoint?.let { s.resolveOutput(it, null) } != null
+            s.routeChanging && !(s.micOn && call.microphone.established) -> MicBlock.changingRoute
+            call.initialOutputPending -> MicBlock.initialRoute
+            s.endpoint?.let { s.resolveOutput(it, null) } == null -> MicBlock.endpoint
+            else -> null
+        }
     }
+
+    private fun bound(call: JoinRequest) = bindingBlock(call) == null
 
     private fun allowed(call: JoinRequest): Boolean {
         val mic = call.microphone
@@ -504,38 +528,59 @@ internal class CallController(private val context: Context, settings: LocalSetti
             (current.endpoint?.type != CallEndpointCompat.TYPE_BLUETOOTH || output.isBluetooth())
     }
 
-    private fun prepareCapture(call: JoinRequest): Boolean {
+    // Only a null result authorizes the media layer to start a capture attempt.
+    private fun prepareCapture(call: JoinRequest): MicBlock? {
         val mic = call.microphone
-        if (!mic.wanted) return false
-        if (!protection.allows(mic) || current.held || current.systemMuted) {
-            mic.stop()
-            return false
+        if (!mic.wanted) return MicBlock.off
+        val protectionBlock = when {
+            current.held -> MicBlock.held
+            current.systemMuted -> MicBlock.systemMuted
+            !protection.allows(mic) -> MicBlock.protection
+            else -> null
         }
-        val round = call.group.active?.takeIf { bound(call) }
+        if (protectionBlock != null) {
+            mic.stop()
+            return protectionBlock
+        }
+        val block = bindingBlock(call)
+        if (block == MicBlock.noSession) {
+            mic.stop()
+            return block
+        }
+        val round = call.group.active?.takeIf { block == null }
         val owner = service
         if (round != null && (owner == null || !owner.audioAvailable(call.admission.entry) || !routeAvailable())) {
             mic.stop()
             showError("MICROPHONE_UNAVAILABLE")
-            return false
+            return if (owner == null) MicBlock.service else MicBlock.device
         }
         val granted = granted()
         if (granted) permissionDenied = false
         if (!mic.ready(round, foreground, granted)) {
             if (permissionDenied && mic.permission?.automatic == true) mic.stop()
-            return false
+            return when {
+                mic.permission != null -> MicBlock.permissionPending
+                !granted && !mic.wanted -> MicBlock.permission
+                block != null -> block
+                !foreground -> MicBlock.background
+                else -> MicBlock.changed
+            }
         }
         if (owner == null || !foreground && !owner.microphoneActive(call)) {
+            if (mic.established) mutable.update { it.copy(micRetry = true) }
             mic.stop()
-            return false
+            return MicBlock.service
         }
         try {
-            owner.promoteMicrophone(call)
-            if (allowed(call) && round == call.group.active) return true
+            if (foreground) owner.promoteMicrophone(call)
+            if (allowed(call) && round == call.group.active) return null
         } catch (_: Exception) {
+            mic.stop()
             showError("MICROPHONE_UNAVAILABLE")
+            return MicBlock.service
         }
         mic.stop()
-        return false
+        return MicBlock.changed
     }
 
     // Only coalesce wakeups here. Every 64/75 samples the live controls again.
@@ -552,19 +597,24 @@ internal class CallController(private val context: Context, settings: LocalSetti
         if (call.releasing) return
         try {
             val mic = call.microphone
-            val capture = prepareCapture(call)
+            val block = prepareCapture(call)
+            val capture = block == null
             val s = current
             // Until admission the only action is withdrawing the reservation.
             val on = capture && s.micOn
-            mutable.value = s.copy(micRequested = s.admitted && mic.wanted, micOn = on,
+            mutable.value = s.copy(micRequested = s.admitted && mic.wanted, micOn = on, micRetry = s.micRetry && !mic.wanted,
                 micChanging = capture && !on, permission = mic.permission, microphoneRevision = mic.revision)
-            val bridge = mic.established && call.group.active != null &&
-                (call.group.awaitingSwitch || call.group.waitingForPermit)
-            media?.update(capture, s.held, s.systemMuted, s.volumes, keepTrack = bridge, routeChanging = s.routeChanging)
+            val group = call.group
+            // Both cases have already passed the admission and formal session checks.
+            val bridge = if (block == MicBlock.noRound || block == MicBlock.noPermit)
+                mic.bridge(group.active, group.awaitingSwitch || group.waitingForPermit,
+                    s.chatVisible && service?.microphoneActive(call) == true)
+            else MicrophoneBridge.None
+            media?.update(capture, s.held, s.systemMuted, s.volumes,
+                keepTrack = bridge == MicrophoneBridge.Publication, routeChanging = s.routeChanging)
             reportAudio(call)
-            // Keep an existing service type across a short adjacent cutover.
-            // No recorder or sender is enabled by that service type alone.
-            if (!capture && !bridge) service?.demoteMicrophone()
+            if (!capture && bridge == MicrophoneBridge.None) service?.demoteMicrophone()
+            logMic(call, MicAction.state, block, bridge)
             files?.update(s.maintenance)
         } catch (e: Exception) { fail(call, e.clientFailure("AUDIO_ENCRYPTION_FAILED")) }
     }
@@ -613,10 +663,13 @@ internal class CallController(private val context: Context, settings: LocalSetti
                     if (on && allowed(join)) {
                         join.microphone.captured()
                         mutable.update { it.copy(micOn = true, micChanging = false) }
+                        logMic(join, MicAction.captured)
                         reportAudio(join)
                     } else {
+                        logMic(join, MicAction.stopped, bindingBlock(join))
                         join.microphone.stop()
                         if (error != null) showError(error)
+                        else mutable.update { it.copy(micRetry = true) }
                         updateMedia()
                     }
                     stage(CallStage.microphoneChanged, error)
@@ -673,6 +726,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     private fun beginRelease(call: JoinRequest) {
         if (call.releasing) return
+        logMic(call, MicAction.leaving)
         call.releasing = true
         call.microphone.stop()
         stage(CallStage.leaving)
@@ -756,13 +810,18 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     private fun backgroundMicrophones(stopped: Boolean) {
         pending?.background(stopped)
-        request?.microphone?.background(stopped)
+        request?.let { call ->
+            val wanted = call.microphone.wanted
+            call.microphone.background(stopped)
+            if (wanted && !call.microphone.wanted) logMic(call, MicAction.backgroundStop, MicBlock.background)
+        }
         updateMedia()
     }
 
     private fun protect() {
         pending?.stop()
         val call = request?.takeUnless { it.releasing } ?: return
+        logMic(call, MicAction.protectedInput)
         call.microphone.stop()
         updateMedia()
     }
@@ -770,6 +829,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     fun mute(entry: String) {
         val call = request ?: return
         if (entry != current.entryID || call.releasing || !current.wantsMic) return
+        logMic(call, if (current.micOn) MicAction.mute else MicAction.cancel)
         call.microphone.stop()
         updateMedia()
         stage(CallStage.microphoneChanged)
@@ -777,8 +837,23 @@ internal class CallController(private val context: Context, settings: LocalSetti
 
     fun openMicrophone(entry: String, revision: Long) {
         val call = request ?: return
-        if (entry != current.entryID || !foreground || !current.canOpenMicrophone(revision) ||
-            audio.state.value.changingPreset || !bound(call) || !call.microphone.manual(revision)) return
+        val s = current
+        val block = when {
+            entry != s.entryID || call.releasing -> MicBlock.wrongCall
+            !foreground -> MicBlock.background
+            revision != call.microphone.revision -> MicBlock.staleButton
+            else -> s.openBlock(revision) ?: if (audio.state.value.changingPreset) MicBlock.changingPreset else bindingBlock(call)
+        }
+        if (block != null || !call.microphone.manual(revision)) {
+            logMic(call, MicAction.rejected, block ?: MicBlock.noSession)
+            // Never replay a rejected gesture against a different round. Repair a
+            // stale button and let the user explicitly retry in the same room.
+            if (block != MicBlock.wrongCall && !s.wantsMic) {
+                mutable.update { it.copy(microphoneRevision = call.microphone.revision, micRetry = true) }
+            }
+            return
+        }
+        logMic(call, MicAction.open)
         stage(CallStage.microphoneRequested)
         updateMedia()
     }
@@ -793,7 +868,9 @@ internal class CallController(private val context: Context, settings: LocalSetti
         val call = request ?: return
         if (call.releasing || call.microphone.permission !== ticket) return
         if (result == MicrophoneAccess.Denied || result == MicrophoneAccess.Settings) permissionDenied = true
-        call.microphone.result(ticket, result == MicrophoneAccess.Granted && mayAsk(ticket) && granted())
+        val accepted = result == MicrophoneAccess.Granted && mayAsk(ticket) && granted()
+        logMic(call, MicAction.permissionResult, if (accepted) null else MicBlock.permission)
+        call.microphone.result(ticket, accepted)
         updateMedia()
         if (!ticket.automatic && result == MicrophoneAccess.Settings) showError("MICROPHONE_PERMISSION")
     }
@@ -802,6 +879,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         if (request !== call || call.releasing) return
         call.muteKnown = true
         if (value) {
+            logMic(call, MicAction.systemMute)
             pending?.stop()
             call.microphone.stop()
         }
@@ -811,15 +889,18 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
     fun captureSilenced(call: JoinRequest) {
         if (request !== call || call.releasing) return
+        logMic(call, MicAction.silenced)
         pending?.stop()
         call.microphone.stop()
         val next = current.captureSilenced()
-        if (next === current) return
+        // A late callback invalidates queued gestures even after a mute. Publish
+        // the new revision immediately so the next tap can use it.
+        val changed = next !== current
         mutable.value = next
         // Close the native transmit gate before releasing microphone foreground
         // status. Playback continues unless the system also interrupts it.
         updateMedia()
-        stage(CallStage.microphoneChanged, CAPTURE_SILENCED)
+        if (changed) stage(CallStage.microphoneChanged, CAPTURE_SILENCED)
     }
     fun audioTakenOver(call: JoinRequest) {
         if (request !== call || call.releasing) return
@@ -829,6 +910,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
     fun interruptAudio(call: JoinRequest) {
         if (request !== call || call.releasing || current.held && !current.resumingAudio) return
+        logMic(call, MicAction.interrupted)
         call.resumeAudio?.cancel()
         call.resumeAudio = null
         pending?.stop()

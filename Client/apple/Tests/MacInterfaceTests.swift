@@ -433,10 +433,85 @@ import Testing
         #expect(submissions == 1)
     }
 
+    #if CHIRP_DIRECT_UPDATES
+    @Test(arguments: ["zh-Hans", "en"], [400.0, 564.0, 760.0])
+    func checkForUpdatesBesideTheVersion(language: String, width: CGFloat) async throws {
+        let updates = MacReleaseChecker { ClientVersion() }
+        let form = ChirpForm { AboutChirpSection() }
+            .environment(updates)
+            .environment(\.locale, Locale(identifier: language))
+            .environment(\.colorScheme, language == "en" ? .dark : .light)
+        let host = NSHostingView(rootView: form)
+        let window = showWindow(host, size: CGSize(width: width, height: 260))
+        defer { window.orderOut(nil) }
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+        // The compact button sits in the same row as the app icon.
+        try click(CGPoint(x: width - 68, y: 212), in: window)
+        try #require(updates.checkingManually)
+        await updates.pending?.value
+        #expect(updates.notice == .current)
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
+    func onlyNewerVersionsOfferAnExplicitDownload(language: String) throws {
+        let locale = Locale(identifier: language)
+        let english = language == "en"
+        #expect(MacUpdatePrompt.actionTitle(checking: false, locale: locale) == (english ? "Check for Updates" : "检查更新"))
+        let prompt = MacUpdatePrompt(notice: .available("2027.1.1 (12)"))
+        let alert = prompt.alert(locale: locale)
+        #expect(alert.messageText == (english ? "Update Available" : "检查到新版本"))
+        #expect(alert.informativeText.hasPrefix("Chirp 2027.1.1 (12)"))
+        #expect(alert.informativeText.contains("macOS"))
+        try #require(alert.buttons.count == 2)
+        #expect(alert.buttons[0].title == (english ? "Open Download Page" : "前往下载页"))
+        #expect(alert.buttons[0].keyEquivalent.isEmpty)
+        #expect(alert.buttons[1].keyEquivalent == "\u{1b}")
+        for notice in [MacReleaseChecker.Notice.current, .failed] {
+            let other = MacUpdatePrompt(notice: notice).alert(locale: locale)
+            #expect(other.buttons.map(\.title) == [english ? "Close" : "关闭"])
+        }
+    }
+
+    @Test func checkForUpdatesIsInTheAppMenu() throws {
+        let appMenu = try #require(NSApp.mainMenu?.items.first?.submenu)
+        let locale = AppLanguage.load().locale
+        let about: LocalizedMessage = "关于 Chirp"
+        let index = try #require(appMenu.items.firstIndex { $0.title == about.localized(in: locale) })
+        try #require(index + 1 < appMenu.items.count)
+        #expect(appMenu.items[index + 1].title == MacUpdatePrompt.actionTitle(checking: false, locale: locale))
+    }
+
+    @Test func updatePromptPreservesLoginSettingsAndOnlyOpensThePageOnRequest() async throws {
+        let window = showWindow(NSView(), size: MacWorkspace.initial)
+        let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 564, height: 590),
+                                styleMask: [.titled], backing: .buffered, defer: false)
+        window.beginSheet(settings, completionHandler: nil)
+        defer { window.endSheet(settings); window.orderOut(nil) }
+        var opened = [URL]()
+        for response in [NSApplication.ModalResponse.alertSecondButtonReturn, .alertFirstButtonReturn] {
+            var dismissed = false
+            MacUpdatePrompt(notice: .available("2027.1.1 (12)")).present(in: window, open: { opened.append($0) }) {
+                dismissed = true
+            }
+            try await wait { settings.attachedSheet != nil }
+            let prompt = try #require(settings.attachedSheet)
+            #expect(opened.isEmpty)
+            settings.endSheet(prompt, returnCode: response)
+            try await wait { dismissed && settings.attachedSheet == nil }
+            #expect(window.attachedSheet === settings)
+        }
+        #expect(opened == [MacReleaseFeed.downloadPage])
+    }
+    #endif
+
     @Test(arguments: ["zh-Hans", "en"], [400.0, 564.0, 760.0])
     func projectAndPrivacyLinksOpenOnGitHub(language: String, width: CGFloat) throws {
         var opened = [URL]()
         let host = NSHostingView(rootView: ChirpForm { AboutChirpSection() }
+            #if CHIRP_DIRECT_UPDATES
+            .environment(MacReleaseChecker())
+            #endif
             .environment(\.locale, Locale(identifier: language))
             .environment(\.colorScheme, language == "en" ? .dark : .light)
             .environment(\.openURL, OpenURLAction { url in

@@ -1282,6 +1282,19 @@ class V6FlowTest {
         compose.runOnIdle { check(activated == listOf(2)) }
     }
 
+    @Test fun aRejectedMicrophoneTapLeavesAnEnabledRetryWithoutObscuringTheCall() {
+        val (session, sample) = previewCall()
+        val call = mutableStateOf(sample.copy(micOn = false, micRequested = false, micRetry = true))
+        display { activity, model ->
+            RoomScreen(activity, session, call.value, model, false, {}, {})
+        }
+        compose.onNodeWithText(label(R.string.mic_retry)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.unmute)).assertIsDisplayed().assertIsEnabled()
+        compose.runOnIdle { call.value = call.value.copy(micRequested = true, micChanging = true) }
+        compose.onNodeWithText(label(R.string.mic_retry)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.cancel_microphone)).assertIsEnabled()
+    }
+
     @Test fun aSystemMuteOrHoldDismissesTheOriginalMicrophoneExplanation() {
         val host = compose.runOnIdle { RationaleHost() }
         val value = mutableStateOf(CallState(phase = CallPhase.Connected))

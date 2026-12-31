@@ -39,27 +39,35 @@ func (s timeSample) estimate(now int64) time.Time {
 type clockReading struct {
 	status       string
 	retry        bool
+	retrySeconds int64
 	offsetTenths int64
 }
 
 func (r clockReading) view() obj {
-	return obj{"status": r.status, "retry": r.retry, "offsetTenths": r.offsetTenths}
+	return obj{"status": r.status, "retry": r.retry, "retrySeconds": r.retrySeconds, "offsetTenths": r.offsetTenths}
 }
 
 type networkClock struct {
-	mu                        sync.Mutex
-	sample                    timeSample
-	started, running, success bool
-	last                      int64
-	retry                     chan struct{}
+	mu                                sync.Mutex
+	sample                            timeSample
+	started, running, success, queued bool
+	last                              int64
+	wake                              chan struct{}
 }
 
-func newNetworkClock() *networkClock { return &networkClock{retry: make(chan struct{}, 1)} }
+func newNetworkClock() *networkClock { return &networkClock{wake: make(chan struct{}, 1)} }
 
 func (c *networkClock) readAt(now int64, wall time.Time) clockReading {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r := clockReading{status: "checking", retry: c.started && !c.running && now-c.last >= clockManual}
+	return c.readLocked(now, wall)
+}
+
+func (c *networkClock) readLocked(now int64, wall time.Time) clockReading {
+	r := clockReading{status: "checking", retry: c.started && !c.running && !c.queued}
+	if c.queued {
+		r.retrySeconds = (max(0, c.last+clockManual-now) + 999) / 1000
+	}
 	if s := c.sample; !s.utc.IsZero() && now >= s.at && now-s.at < clockLifetime {
 		diff := wall.Sub(s.estimate(now))
 		r.status = "ready"
@@ -79,11 +87,16 @@ func (c *networkClock) require() error {
 	}
 	return nil
 }
-func (c *networkClock) begin(now int64, manual bool) bool {
+func (c *networkClock) begin(now int64, wall time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A corrected system clock can pass against the existing sample immediately.
+	// Only network traffic is rate limited, and one click survives the cooldown.
+	if c.queued && c.readLocked(now, wall).status == "ready" {
+		c.queued = false
+	}
 	interval := int64(clockRetry)
-	if manual {
+	if c.queued {
 		interval = clockManual
 	} else if c.success {
 		interval = clockRefresh
@@ -93,6 +106,7 @@ func (c *networkClock) begin(now int64, manual bool) bool {
 	}
 	c.started = true
 	c.running = true
+	c.queued = false
 	c.last = now
 	return true
 }
@@ -114,11 +128,14 @@ func (c *networkClock) finish(samples []timeSample, now int64) {
 	c.sample = samples[len(samples)/2]
 }
 func (c *networkClock) manual() {
-	if !c.read().retry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started || c.running || c.queued {
 		return
 	}
+	c.queued = true
 	select {
-	case c.retry <- struct{}{}:
+	case c.wake <- struct{}{}:
 	default:
 	}
 }
@@ -132,9 +149,8 @@ func (c *networkClock) monitor(ctx context.Context, notify eventSink) {
 			notify("clock", reading.view())
 		}
 	}
-	manual := false
 	for ctx.Err() == nil {
-		if c.begin(ticks(), manual) {
+		if c.begin(ticks(), time.Now()) {
 			publish()
 			samples := queryTime(ctx)
 			c.finish(samples, ticks())
@@ -144,9 +160,7 @@ func (c *networkClock) monitor(ctx context.Context, notify eventSink) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			manual = false
-		case <-c.retry:
-			manual = true
+		case <-c.wake:
 		}
 	}
 }

@@ -48,6 +48,21 @@ class LogEventTest {
         assertEquals(LogEvent.administration, networkEvent("/admin/private-input"))
     }
 
+    @Test fun logNamesKeepCustomTitlesAndCollisionCountersWithOneCanonicalSuffix() {
+        val timestamp = "Android_2026-12-30_162402Z"
+        for (ending in listOf("", ".bin", ".BIN", ".chirplog", ".CHIRPLOG", ".chirplog.bin",
+            ".bin.chirplog", ".chirplog.chirplog", ".bin.bin", ".chirplog. ")) {
+            assertEquals(ending, "$timestamp.chirplog", correctedLogFilename(timestamp + ending))
+        }
+        for (name in listOf("日志 (1).bin", "日志.chirplog (1)", "日志 (1).chirplog.bin", "日志.chirplog (1).bin")) {
+            assertEquals("日志 (1).chirplog", correctedLogFilename(name))
+        }
+        assertEquals("my.session.v1.chirplog", correctedLogFilename("my.session.v1"))
+        for (invalid in listOf("", "  ", ".", "..", ".bin", ".chirplog", "../log.bin", "a\\b.bin", "log\n.bin")) {
+            assertNull(correctedLogFilename(invalid))
+        }
+    }
+
     @Test fun draftEventsAreOnlyTransitionsAndHaveNoUserPayload() {
         val events = mutableListOf<LogEvent>()
         val previous = EventRecorder.current

@@ -54,8 +54,13 @@ internal static class PairingImages
     private static string? Decode(RGBLuminanceSource source)
     {
         var reader = new BarcodeReaderGeneric { AutoRotate = true, Options = new DecodingOptions { TryHarder = true, PossibleFormats = [BarcodeFormat.QR_CODE] } };
-        var results = reader.DecodeMultiple(source);
-        var result = results?.Length == 1 ? results[0].Text : null;
+        // Dark-mode screenshots can put light modules on a dark background.
+        // Count both polarities before accepting a code, even for identical payloads.
+        var normal = reader.DecodeMultiple(source);
+        if (normal is { Length: > 1 }) return null;
+        var inverted = reader.DecodeMultiple(source.invert());
+        if ((normal?.Length ?? 0) + (inverted?.Length ?? 0) != 1) return null;
+        var result = normal is { Length: 1 } ? normal[0].Text : inverted![0].Text;
         return result is { Length: > 0 and <= 4096 } && (result.StartsWith("chirp://connect?", StringComparison.Ordinal) ||
             result.StartsWith("chirp://pair?", StringComparison.Ordinal)) ? result : null;
     }

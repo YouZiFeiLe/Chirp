@@ -79,6 +79,7 @@ if ((Get-Item -LiteralPath $classes).GetValue('URL Protocol') -cne '' -or
 $shell = New-Object -ComObject WScript.Shell
 foreach ($link in $desktopIcon, $menuIcon) {
     if (!(Test-Path -LiteralPath $link -PathType Leaf)) { throw "Missing shortcut: $link" }
+    if ((Get-Item -Force -LiteralPath $link).Attributes -band [IO.FileAttributes]::Hidden) { throw "Hidden shortcut: $link" }
     $shortcut = $shell.CreateShortcut($link)
     if ($shortcut.TargetPath -ne $exe -or $shortcut.WorkingDirectory -ne $homeDir -or $shortcut.Arguments) {
         throw "Unexpected shortcut target: $link"

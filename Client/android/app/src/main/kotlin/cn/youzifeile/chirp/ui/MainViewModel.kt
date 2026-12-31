@@ -34,7 +34,11 @@ internal suspend fun clearLocalData(
 }
 
 /** Owned by the task, even when Android recreates its windows during a live call. */
-internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
+internal class MainViewModel(
+    private val app: ChirpApplication,
+    fetchRelease: suspend () -> ReleaseVersion? = { withContext(Dispatchers.IO) { app.http.outer.androidRelease() } },
+) : ViewModel() {
+    val updates = ReleaseChecker(viewModelScope, fetchRelease)
     private val mutable = MutableStateFlow(MainState())
     val state = mutable.asStateFlow()
     private val current get() = state.value

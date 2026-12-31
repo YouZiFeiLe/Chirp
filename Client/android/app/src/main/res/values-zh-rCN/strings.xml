@@ -71,6 +71,7 @@
     <string name="more_rooms">其他房间</string>
     <string name="track_index">音轨 %1$d</string>
     <string name="mic_return_notice">连接恢复后会自动开麦。</string>
+    <string name="mic_retry">麦克风未开启，请再点一次「开麦」。</string>
     <string name="entry_joining">返回入房进度</string>
     <string name="scan_camera_retry">重试相机</string>
     <string name="qr_image_too_large">图片太大，请裁剪并保留完整二维码。\n每边最多 4096 像素，文件不超过 8 MiB。</string>
@@ -210,6 +211,12 @@
     <string name="clear_search">清空搜索</string>
     <string name="clearing">正在清理本机记录…</string>
     <string name="client_version">Chirp 版本</string>
+    <string name="check_for_updates">检查更新</string>
+    <string name="checking_updates">检查中…</string>
+    <string name="up_to_date">Chirp 已是最新版本。</string>
+    <string name="update_check_failed">无法检查更新，请稍后重试。</string>
+    <string name="update_available">Chirp %1$s 已发布。\n请下载 Android 版并覆盖安装。</string>
+    <string name="open_download_page">前往下载页</string>
     <string name="clock_ahead">手机时间快了约 %1$s，暂时无法验证身份。\n请开启自动设置时间。</string>
     <string name="clock_behind">手机时间慢了约 %1$s，暂时无法验证身份。\n请开启自动设置时间。</string>
     <string name="clock_checking">正在校准时间…</string>
@@ -433,6 +440,9 @@
     <string name="logs_empty">暂无可导出的日志</string>
     <string name="logs_export_failed">未能保存文件，请再点“导出日志”。</string>
     <string name="logs_exported">日志已导出为 .chirplog 文件</string>
+    <string name="logs_name_unavailable">无法在此位置确认 .chirplog 后缀。请重新选择保存位置，或保存到本机的“下载”文件夹。</string>
+    <string name="logs_save_downloads">保存到本机“下载”文件夹</string>
+    <string name="logs_downloaded">已将 .chirplog 日志保存到本机“下载”文件夹</string>
     <string name="maintenance">维护中，暂停入房</string>
     <string name="maintenance_control">维护窗口</string>
     <string name="maintenance_detail">预计结束时间 %1$s\n需管理员手动结束维护。\n暂停发送新附件，通话和传输可继续。</string>

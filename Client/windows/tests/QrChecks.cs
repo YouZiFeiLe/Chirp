@@ -12,6 +12,12 @@ internal static class QrChecks
     {
         await Check("single pairing QR", BitmapEncoder.PngEncoderId, true, true, [Value]);
         await Check("connection QR", BitmapEncoder.PngEncoderId, true, true, ["chirp://connect?site=abc"]);
+        await Check("light connection QR on dark background", BitmapEncoder.PngEncoderId, true, true,
+            ["chirp://connect?site=" + new string('a', 157)], invertFrom: 0, scale: 15);
+        await Check("light pairing QR on dark background", BitmapEncoder.JpegEncoderId, true, true, [Value], invertFrom: 0);
+        await Check("two light QRs", BitmapEncoder.PngEncoderId, true, false, [Value, Value], invertFrom: 0);
+        await Check("identical QRs with opposite colors", BitmapEncoder.PngEncoderId, true, false, [Value, Value], invertFrom: 1);
+        await Check("unrelated light QR beside pairing QR", BitmapEncoder.PngEncoderId, true, false, [Value, "unrelated QR"], invertFrom: 1);
         await Check("reject out-of-room verification QR", BitmapEncoder.PngEncoderId, true, false, ["chirp://verify?site=abc"]);
         await Check("wrong purpose", BitmapEncoder.PngEncoderId, true, false, ["chirp://transfer?site=abc"]);
         await Check("two different pairing QRs", BitmapEncoder.PngEncoderId, true, false, [Value, "chirp://pair?site=abc&device=1234567890abcdef"]);
@@ -37,21 +43,26 @@ internal static class QrChecks
         await Verify("animated pairing PNG", animated, true, false);
     }
 
-    private static async Task Check(string name, Guid format, bool imported, bool accepted, string[] values, int frames = 1)
+    private static async Task Check(string name, Guid format, bool imported, bool accepted, string[] values,
+        int frames = 1, int invertFrom = int.MaxValue, int scale = 5)
     {
-        const int scale = 5;
         var codes = values.Select(v => QRCodeGenerator.GenerateQrCode(v, QRCodeGenerator.ECCLevel.M)).ToArray();
         var width = codes.Sum(q => q.ModuleMatrix.Count) * scale;
         var height = codes.Max(q => q.ModuleMatrix.Count) * scale;
         var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
         var left = 0;
-        foreach (var qr in codes)
+        for (var i = 0; i < codes.Length; i++)
         {
+            var qr = codes[i];
             var matrix = qr.ModuleMatrix;
             for (var y = 0; y < matrix.Count * scale; y++)
                 for (var x = 0; x < matrix.Count * scale; x++)
-                    if (matrix[y / scale][x / scale])
-                        pixels.AsSpan(((left + x) + y * width) * 4, 3).Clear();
+                {
+                    var ink = matrix[y / scale][x / scale];
+                    var pixel = pixels.AsSpan(((left + x) + y * width) * 4, 3);
+                    if (i >= invertFrom) pixel.Fill(ink ? (byte)241 : (byte)79);
+                    else if (ink) pixel.Clear();
+                }
             left += matrix.Count * scale;
             qr.Dispose();
         }

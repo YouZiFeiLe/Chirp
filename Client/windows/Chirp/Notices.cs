@@ -39,7 +39,8 @@ public sealed partial class MainPage
         {
             clockFolded = false;
             RefreshClock();
-            ClockRetry(ClockNotice)?.Focus(FocusState.Programmatic);
+            (ClockNotice.Content as ActionWrapPanel)?.Children.OfType<ButtonBase>()
+                .FirstOrDefault(b => b.Visibility == Visibility.Visible)?.Focus(FocusState.Programmatic);
         };
         bool hovering = false, focused = false;
         Banner.PointerEntered += (_, _) => hovering = true;

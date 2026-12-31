@@ -1,0 +1,8 @@
+// Normal builds (including the DMG) use the build action.
+// Keep the updater opt-in so an archive from Xcode also defaults to the store.
+CHIRP_CHANNEL_build = direct
+CHIRP_MAC_CHANNEL = $(CHIRP_CHANNEL_$(ACTION):default=store)
+CHIRP_UPDATES_direct = CHIRP_DIRECT_UPDATES
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(CHIRP_UPDATES_$(CHIRP_MAC_CHANNEL))
+CHIRP_EXCLUDE_store = MacUpdates.strings
+EXCLUDED_SOURCE_FILE_NAMES = $(inherited) $(CHIRP_EXCLUDE_$(CHIRP_MAC_CHANNEL))

@@ -128,7 +128,15 @@ class GatewayIntegrationTest {
                                             receive(event)
                                         }
                                 }
-                                verifyGatewayRecording(context, alice, bob, ::report, captureRotation) { reserve(bob, endpoint) }
+                                if (captureRotation) {
+                                    verifyGatewayRecording(context, alice, bob, ::report, true) { reserve(bob, endpoint) }
+                                } else account(http, site, clock, "Cirrus", admin) { carol ->
+                                    verifyMicrophoneLog(context) {
+                                        verifyGatewayRecording(context, alice, bob, ::report, false,
+                                            transfer = { call, live -> recordingTransfer(alice, bob, carol, call, live) }
+                                        ) { reserve(bob, endpoint) }
+                                    }
+                                }
                                 return@second
                             }
                             profile(alice, bob)
@@ -657,6 +665,63 @@ class GatewayIntegrationTest {
             group.received = { _, _, _ -> }
             files.close()
             chat.clear()
+        }
+    }
+
+    private suspend fun recordingTransfer(alice: User, bob: User, carol: User, calls: CallController,
+        transmitting: () -> Boolean) = coroutineScope {
+        val a = checkNotNull(calls.group)
+        val dir = Files.createTempDirectory(context.cacheDir.toPath(), "mic-transfer-").toFile()
+        val cache = AttachmentCache(dir)
+        try {
+            reserve(carol).use { c ->
+                c.start()
+                until("upload peer") { c.permitted && c.active == a.active && transmitting() }
+                val renewal = launch {
+                    while (isActive) {
+                        delay(15_000)
+                        alice.refreshTrust(a)
+                        carol.refreshTrust(c)
+                    }
+                }
+                try {
+                    Conversation(c, cache, this, Dispatchers.Main.immediate).use { from ->
+                        c.changed = { from.files.update(false) }
+                        val size = 16 * 1024 * 1024
+                        val source = AttachmentSource { id, audience, place, lease ->
+                            val info = AttachmentInfo(audience, id, place.room, place.entry, "load.bin",
+                                "application/octet-stream", size.toLong(), "0".repeat(96), false)
+                            randomBytes().using { lease.register(AttachmentDescriptor(info, it, null), incoming = false) }
+                            AttachmentCrypto.encrypt(info, lease, ByteArray(size).inputStream()) {}
+                        }
+                        from.files.send(listOf(source), from.files.selection())
+                        suspend fun churn() {
+                            reserve(bob).use { b ->
+                                b.start()
+                                until("transfer add") { b.permitted && a.active == b.active && transmitting() }
+                                calls.foreground(false)
+                                b.withdraw()
+                                until("transfer removal") { a.activeMembers.size == 2 && a.permitted && transmitting() }
+                                calls.foreground(true)
+                            }
+                        }
+                        until("online upload") { (from.panel.upload?.progress ?: 0) in 1..99 }
+                        churn()
+                        until("online download") { calls.state.value.files.items.values.any {
+                            it.phase == TransferPhase.Downloading && it.progress in 1..99
+                        } }
+                        churn()
+                        until("upload receipt") { from.panel.items.values.singleOrNull()?.remote == FileState.delivered }
+                        check(calls.state.value.files.items.values.single().cached && calls.group === a && transmitting())
+                        c.changed = {}
+                    }
+                } finally { renewal.cancelAndJoin() }
+                c.withdraw()
+            }
+            until("post-transfer") { a.activeMembers.size == 1 && a.permitted && transmitting() }
+            alice.refreshTrust(a)
+        } finally {
+            withContext(NonCancellable) { cache.clearIdle(); check(dir.deleteRecursively()) }
         }
     }
 

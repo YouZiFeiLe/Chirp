@@ -4,6 +4,12 @@ import cn.youzifeile.chirp.data.Gateway
 import cn.youzifeile.chirp.data.verify
 
 internal enum class MicrophoneAccess { Granted, Denied, Settings, Cancelled }
+internal enum class MicrophoneBridge { None, Service, Publication }
+internal enum class MicBlock {
+    off, wrongCall, staleButton, alreadyRequested, background, held, systemMuted, protection,
+    changingPreset, changingRoute, starting, noSession, noRound, noPermit, disconnected,
+    unknownMute, initialRoute, endpoint, device, service, permission, permissionPending, changed
+}
 
 /** Main dispatcher. One object per Join tap, including both switch checks.
  * Only the reservation owner may bind it, and only an ordered activation
@@ -47,6 +53,9 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
         return true
     }
 
+    fun boundTo(owner: Gateway, place: Admission, formalSession: String?) =
+        owner === login && place == receipt && session != null && session == formalSession
+
     fun manual(expected: Long): Boolean {
         if (wanted || session == null || revision != expected) return false
         revision++
@@ -71,6 +80,16 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
 
     fun background(stopped: Boolean) {
         if (!established && (stopped || permission?.launched != true)) stop()
+    }
+
+    // A removal retires the entire publication. Keep the existing service type
+    // so the same confirmed choice can resume after a new grant, even onPause.
+    // Neither bridge grants capture or starts a service in the background.
+    fun bridge(round: String?, switching: Boolean, serviceActive: Boolean) = when {
+        !established || !serviceActive -> MicrophoneBridge.None
+        round == null -> MicrophoneBridge.Service
+        switching -> MicrophoneBridge.Publication
+        else -> MicrophoneBridge.None
     }
 
     fun result(ticket: Permission, granted: Boolean) {

@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         model = app.modelForTask(taskId)
+        model.updates.check(automatic = true)
         val defaultStream = volumeControlStream
         lifecycleScope.launch {
             val calls = model.calls

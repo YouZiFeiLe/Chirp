@@ -238,10 +238,12 @@ internal class RoomMedia(
     }
     private fun recordingFailed() {
         val attempt = publishing ?: return
-        guarded { revokeMicrophone(attempt, "MICROPHONE_UNAVAILABLE") }
+        guarded { revokeMicrophone(attempt, "MICROPHONE_UNAVAILABLE", SenderStep.recordingError) }
     }
-    private fun revokeMicrophone(attempt: MicrophoneRequest.Attempt, reason: String? = null) {
+    private fun revokeMicrophone(attempt: MicrophoneRequest.Attempt, reason: String? = null,
+        step: SenderStep = SenderStep.accessLost) {
         if (retired || !request.reject(attempt)) return
+        recordSender(step)
         stopRecording()
         intent()
         // Clear both owners before a conflated update can retry a failed open.
@@ -329,13 +331,13 @@ internal class RoomMedia(
                     is RoomEvent.TrackMuted -> {
                         if (event.participant === room.localParticipant && event.publication.muted &&
                             event.publication === room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)) {
-                            publishing?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE") }
+                            publishing?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.publicationMuted) }
                         }
                     }
                     is RoomEvent.TrackUnpublished -> {
                         if (event.participant === room.localParticipant && event.publication.source == Track.Source.MICROPHONE &&
                             request.confirmed && microphone() == null) {
-                            request.current?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE") }
+                            request.current?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.unpublished) }
                         }
                     }
                     is RoomEvent.TrackSubscriptionFailed -> {
@@ -400,9 +402,10 @@ internal class RoomMedia(
                 request.current?.let {
                     if (!microphonePermitted) revokeMicrophone(it, "MICROPHONE_PERMISSION")
                     else if (!captureAllowed()) revokeMicrophone(it)
-                    else if (request.confirmed && (!inputMatches() ||
-                            !audio.state.value.changingPreset && !micOn))
-                        revokeMicrophone(it, "MICROPHONE_UNAVAILABLE")
+                    else if (request.confirmed && !inputMatches())
+                        revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.inputLost)
+                    else if (request.confirmed && !audio.state.value.changingPreset && !micOn)
+                        revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.captureStalled)
                 }
                 // A live preset change temporarily clears the meter. Restore
                 // the native intent as soon as fresh processing resumes.
@@ -413,10 +416,12 @@ internal class RoomMedia(
         }
         guarded {
             var generation = 0L
+            val packets = SenderPackets()
             while (isActive) {
                 val expected = ClientLog.current?.generation ?: 0L
                 if (expected != 0L || generation != 0L) recordVoice(expected, generation)
                 generation = expected
+                if (expected != 0L && request.confirmed) launch { sampleSender(packets, expected) }
                 val sender = synchronized(txLock) { tx?.sample() to txRound }
                 sender.first?.first?.let(warning::firstFrame)
                 if (sender.first?.failed == true) invalid("AUDIO_ENCRYPTION_FAILED")
@@ -441,6 +446,40 @@ internal class RoomMedia(
             }
         }
     }
+    private suspend fun sampleSender(packets: SenderPackets, expected: Long) {
+        val attempt = request.current ?: return
+        val track = microphone() ?: return
+        val sender = synchronized(txLock) { tx }
+        // Stats are optional. Slow or unavailable WebRTC reports must never
+        // delay the capture worker, the permit watchdog or receiver recovery.
+        val outbound = try {
+            withTimeoutOrNull(500) { track.getRTCStats() }?.statsMap?.values?.singleOrNull {
+                it.type == "outbound-rtp" && (it.members["kind"] == "audio" || it.members["mediaType"] == "audio")
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+        if (retired || request.current !== attempt || !request.confirmed || !group.permitted ||
+            group.active != attempt.round || track !== microphone() || synchronized(txLock) { tx !== sender } ||
+            ClientLog.current?.generation != expected) return
+        val count = (outbound?.members?.get("packetsSent") as? Number)?.toLong()
+        recordSender(SenderStep.sample, expected, packets.delta(expected, attempt, outbound?.id, count))
+    }
+
+    private fun recordSender(step: SenderStep, expected: Long = ClientLog.current?.generation ?: 0, delta: Long? = null) {
+        val log = ClientLog.current ?: return
+        if (expected == 0L || expected != log.generation) return
+        val publication = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
+        val sample = synchronized(txLock) { tx?.takeIf { txRound == group.active }?.sample() }
+        val now = SystemClock.elapsedRealtime()
+        fun age(time: Long?) = time?.takeIf { it <= now }?.let { now - it }
+        val details = LogDetails.MicrophoneSender(step, publication?.track != null, publication?.muted == true,
+            recording, capture.receivingFreshAudio, denoiser.reading.processing, sample != null,
+            age(sample?.first), age(sample?.last), delta)
+        log.record(LogEvent.microphoneSender, details = details, expected = expected)
+    }
+
     private fun recordVoice(epoch: Long, previous: Long) {
         val log = ClientLog.current ?: return
         val drops = voice.switchDrops(epoch != 0L)
@@ -633,6 +672,7 @@ internal class RoomMedia(
             intent()
             return
         }
+        var startingCapture = false
         try {
             val continuing = plan != null
             if (continuing && (!recording || !request.handingOff)) return revokeMicrophone(attempt)
@@ -650,9 +690,11 @@ internal class RoomMedia(
             if (old == null) {
                 if (continuing) return revokeMicrophone(attempt)
                 publishing = attempt
+                recordSender(SenderStep.publishing)
                 denoiser.resetCapture()
                 publishMicrophone()
             } else {
+                recordSender(SenderStep.rebinding)
                 fun bind(sender: RtpSender) {
                     verify(authorized(), "GROUP_STATE_CHANGED")
                     publishing = attempt
@@ -724,6 +766,8 @@ internal class RoomMedia(
             if (track.options != options) track.applyOptions(options).getOrThrow()
             audio.resetObservation(denoiser)
             if (!audioMonitor.checkCapture() || !authorized()) return revokeMicrophone(attempt)
+            startingCapture = true
+            recordSender(SenderStep.startingCapture)
             withTimeout(3_000) {
                 // Publication can finish between WebRTC's initRecording and startRecording.
                 // Keep both in empty-input mode until the reader actually runs.
@@ -754,11 +798,16 @@ internal class RoomMedia(
             currentCoroutineContext().ensureActive()
             if (request.current !== attempt) return
             if (e is ChirpException && e.code in setOf("INVALID_MEDIA_IDENTITY", "AUDIO_ENCRYPTION_FAILED")) throw e
+            val step = when {
+                e !is TimeoutCancellationException -> SenderStep.failed
+                startingCapture -> SenderStep.captureTimeout
+                else -> SenderStep.publishTimeout
+            }
             revokeMicrophone(attempt, when {
                 !microphonePermitted -> "MICROPHONE_PERMISSION"
                 audio.state.value.unconfirmed -> "AUDIO_PRESET_FAILED"
                 else -> "MICROPHONE_UNAVAILABLE"
-            })
+            }, step)
         } finally {
             // The worker serializes publication. Drain a stale completion
             // before the next attempt may use this module, even in one round.

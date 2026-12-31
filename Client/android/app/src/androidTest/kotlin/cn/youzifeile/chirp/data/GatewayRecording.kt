@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.database.DatabaseUtils
+import android.database.sqlite.SQLiteDatabase
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -28,15 +30,59 @@ import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.media.*
 import cn.youzifeile.chirp.ui.hasLocalAccess
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 
+/** Exercise the exported log on the disposable AVD without changing the app's log settings. */
+internal suspend fun verifyMicrophoneLog(context: Context, run: suspend () -> Unit) {
+    val previous = EventRecorder.current
+    val id = "mic-test-${UUID.randomUUID()}"
+    val directory = File(context.noBackupFilesDir, id)
+    val prefs = context.getSharedPreferences(id, Context.MODE_PRIVATE)
+    val log = ClientLog(ChirpLogStore(directory), prefs, emptySet())
+    val file = File(context.cacheDir, "$id.chirplog")
+    try {
+        log.start()
+        log.setEnabled(true)
+        EventRecorder.current = log
+        run()
+        log.setEnabled(false)
+        log.finishExport(checkNotNull(log.prepareExport())) { file.outputStream() }
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            fun contains(event: String, condition: String) {
+                val sql = "SELECT count(*) FROM [call] WHERE event=? AND $condition"
+                check(DatabaseUtils.longForQuery(db, sql, arrayOf(event)) > 0) { "Missing $event: $condition" }
+            }
+            contains("microphone", "json_extract(details,'$.bridge')='Service' AND " +
+                "json_extract(details,'$.foreground')=0 AND json_extract(details,'$.microphoneService')=1 AND " +
+                "json_extract(details,'$.wanted')=1 AND json_extract(details,'$.on')=0")
+            for (reason in listOf("background", "staleButton", "endpoint")) {
+                contains("microphone", "json_extract(details,'$.action')='rejected' AND json_extract(details,'$.reason')='$reason'")
+            }
+            contains("microphone", "json_extract(details,'$.action')='captured'")
+            contains("microphoneSender", "json_extract(details,'$.step')='sample' AND " +
+                "json_extract(details,'$.packetsSentDelta')>0 AND json_extract(details,'$.lastEncryptedFrameAgeMS')>=0")
+        }
+    } finally {
+        EventRecorder.current = previous
+        withContext(NonCancellable) {
+            log.clear()
+            log.close()
+            file.delete()
+            directory.delete()
+            context.deleteSharedPreferences(id)
+        }
+    }
+}
+
 /** Opt-in, loopback gateway and a disposable AVD only. Never read, log or persist PCM. */
 internal suspend fun verifyGatewayRecording(
     context: Context, user: GatewayIntegrationTest.User, listener: GatewayIntegrationTest.User?,
     report: (String) -> Unit, rotation: Boolean, mixed: TrioLink? = null,
+    transfer: (suspend (CallController, () -> Boolean) -> Unit)? = null,
     peer: suspend CoroutineScope.() -> GroupSession,
 ) {
     check(context.hasLocalAccess() &&
@@ -205,13 +251,46 @@ internal suspend fun verifyGatewayRecording(
                 check(calls.state.value.members.single().author.own)
                 check(calls.state.value.microphoneNotice == null && transmitting())
                 checkOutputs(place)
-                val initial = checkNotNull(calls.group?.active)
-                peer().use { b ->
-                    b.start()
-                    await("pair") { check(!b.stopped); b.permitted && calls.group?.active == b.active && b.active != initial && transmitting() }
-                    b.withdraw()
+                val group = checkNotNull(calls.group)
+                suspend fun rebuild(dropService: Boolean = false) {
+                    val initial = checkNotNull(group.active)
+                    peer().use { b ->
+                        b.start()
+                        await("pair") { check(!b.stopped); b.permitted && group.active == b.active && b.active != initial && transmitting() }
+                        // The system picker can pause the activity during a member removal.
+                        calls.foreground(false)
+                        val changed = group.changed
+                        var paused = false
+                        group.changed = {
+                            changed()
+                            if (!paused && group.active == null && !group.stopped) {
+                                paused = true
+                                check(!group.permitted && !media().micOn && media().field("recording") == false)
+                                check(calls.state.value.wantsMic && !calls.state.value.micOn)
+                                check(service().foregroundServiceType == (phone or microphone))
+                                if (dropService) service().demoteMicrophone()
+                            }
+                        }
+                        try {
+                            b.withdraw()
+                            await("rebuild") {
+                                group.permitted && group.activeMembers.size == 1 && group.active != initial &&
+                                    if (dropService) stopped() else transmitting()
+                            }
+                            check(paused)
+                        } finally { group.changed = changed }
+                    }
                 }
-                await("rebuild") { calls.group?.activeMembers?.size == 1 && calls.group?.active != initial && transmitting() }
+                repeat(2) { rebuild() }
+                // If the service really is lost, no background promotion or delayed
+                // click may reopen capture. A fresh tap works in the same admission.
+                rebuild(dropService = true)
+                check(calls.state.value.micRetry)
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                calls.foreground(true)
+                check(stopped())
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                await("foreground retry", ::transmitting)
                 check(calls.state.value.entryID == place.entry && calls.state.value.live)
                 report("recording-rebuild")
                 val action = app.getSystemService(NotificationManager::class.java).activeNotifications
@@ -235,12 +314,40 @@ internal suspend fun verifyGatewayRecording(
                 calls.setSystemMute(owner, true)
                 calls.setSystemMute(owner, false)
                 await("system", ::stopped)
+                // A late silencing callback after stop must not leave the displayed
+                // button one revision behind the command owner until another refresh.
+                val beforeSilence = calls.state.value.microphoneRevision
+                calls.captureSilenced(owner)
+                check(calls.state.value.microphoneRevision == owner.microphone.revision) {
+                    "Muted button is stale after a late recording callback"
+                }
+                calls.openMicrophone(place.entry, beforeSilence)
+                check(stopped() && calls.state.value.micRetry)
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                await("manual after late silence", ::transmitting)
+                check(!calls.state.value.micRetry)
+                calls.captureSilenced(owner)
+                check(calls.state.value.failure?.code == CAPTURE_SILENCED && !calls.state.value.wantsMic)
+                calls.clearError()
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                await("immediate retry after silencing", ::transmitting)
+                calls.mute(place.entry)
+                await("after late silence", ::stopped)
+                val endpoints = calls.state.value.endpoints
+                calls.setEndpoints(owner, emptyList())
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                check(stopped() && calls.state.value.micRetry)
+                calls.setEndpoints(owner, endpoints)
+                check(stopped())
                 val cancelled = calls.state.value.microphoneRevision
                 calls.openMicrophone(place.entry, cancelled)
                 calls.mute(place.entry)
                 calls.openMicrophone(place.entry, cancelled)
                 delay(800)
                 await("cancel", ::stopped)
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                calls.mute(place.entry)
+                // Retry while the previous publication may still be in flight.
                 calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
                 await("before-input", ::transmitting)
                 calls.audio.chooseInput(checkNotNull(input()?.routedDevice).id)
@@ -270,6 +377,7 @@ internal suspend fun verifyGatewayRecording(
                 action.actionIntent.send()
                 delay(500)
                 check(calls.state.value.entryID == newPlace.entry && transmitting())
+                transfer?.invoke(calls, ::transmitting)
                 report("recording-manual")
             }
             if (rotation || mixed != null) return

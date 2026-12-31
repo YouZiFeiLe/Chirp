@@ -169,6 +169,7 @@ internal class GroupSession(
     val permitted get() = !awaitingSwitch && authorizedRound && elapsed() < (lease ?: 0L)
     fun mayReceive(entry: String) = authorizedRound && (permitted || entry in gracePeers && elapsed() < graceUntil)
     val waitingForPermit get() = active != null && lease == null && !permitDenied
+    val activeKind get() = activeInput?.kind
     // Unlike the current key, formal membership can survive a removal rebuild.
     // A reservation or a candidate never supplies this binding.
     val formalSession get() = state?.takeIf { snapshot ->

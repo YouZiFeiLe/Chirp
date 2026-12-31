@@ -2,11 +2,13 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using Windows.Graphics;
 
 namespace Chirp;
 
 public sealed partial class MainWindow
 {
+    private static readonly uint TaskbarButtonCreated = RegisterWindowMessage("TaskbarButtonCreated");
     private const uint WmDwmSendIconicThumbnail = 0x0323, WmDwmSendIconicLivePreviewBitmap = 0x0326;
     private const uint ForceIconicRepresentation = 7, HasIconicBitmap = 10, DisallowPeek = 11;
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint hwnd, uint attribute, in int value, int size);
@@ -23,6 +25,7 @@ public sealed partial class MainWindow
         // Keep the system icon as the fallback, even if the subclass or artwork is unavailable.
         DwmSetWindowAttribute(hwnd, ForceIconicRepresentation, 1, sizeof(int));
         DwmSetWindowAttribute(hwnd, DisallowPeek, 1, sizeof(int));
+        if (previewCaption != null) PublishWindowPreview();
     }
 
     internal void SetPreviewCaption(string caption)
@@ -52,17 +55,35 @@ public sealed partial class MainWindow
             System.Diagnostics.Debug.WriteLine(e.Message);
             return;
         }
-        DwmSetWindowAttribute(hwnd, HasIconicBitmap, 1, sizeof(int));
+        PublishWindowPreview();
+    }
+
+    private void PublishWindowPreview()
+    {
+        if (DwmSetWindowAttribute(hwnd, HasIconicBitmap, 1, sizeof(int)) < 0) return;
         DwmInvalidateIconicBitmaps(hwnd);
+        // Seed the cache before the first hover and when Explorer recreates
+        // our button. DWM can still request a different size or evict the copy.
+        var width = Math.Clamp((int)GetDpiForWindow(hwnd) * 2, 192, 640);
+        TrySetWindowPreview(true, new SizeInt32(width, width * 9 / 16));
     }
 
     private void SendWindowPreview(uint message, nint lParam)
     {
-        if (previewArt is not { } art) return;
         var thumbnail = message == WmDwmSendIconicThumbnail;
         // WM_DWMSENDICONICTHUMBNAIL packs maximum width in HIWORD and height in LOWORD.
-        var limit = thumbnail ? new Windows.Graphics.SizeInt32((ushort)(lParam >> 16), (ushort)lParam) : AppWindow.ClientSize;
-        if (limit.Width == 0 || limit.Height == 0) return;
+        var limit = thumbnail ? new SizeInt32((ushort)(lParam >> 16), (ushort)lParam) : AppWindow.ClientSize;
+        if (!TrySetWindowPreview(thumbnail, limit) && thumbnail)
+        {
+            // Don't leave Explorer waiting for a thumbnail we cannot supply.
+            // FORCE_ICONIC_REPRESENTATION and DISALLOW_PEEK stay on.
+            DwmSetWindowAttribute(hwnd, HasIconicBitmap, 0, sizeof(int));
+        }
+    }
+
+    private bool TrySetWindowPreview(bool thumbnail, SizeInt32 limit)
+    {
+        if (previewArt is not { } art || limit.Width <= 0 || limit.Height <= 0) return false;
         var scale = Math.Min(1, Math.Min((double)limit.Width / art.Width, (double)limit.Height / art.Height));
         try
         {
@@ -72,12 +93,14 @@ public sealed partial class MainWindow
             {
                 var result = thumbnail ? DwmSetIconicThumbnail(hwnd, bitmap, 0) : DwmSetIconicLivePreviewBitmap(hwnd, bitmap, 0, 0);
                 if (result < 0) System.Diagnostics.Debug.WriteLine($"DWM preview failed: {result:X8}");
+                return result >= 0;
             }
             finally { DeleteObject(bitmap); }
         }
         catch (Exception e) when (e is ArgumentException or ExternalException or OutOfMemoryException)
         {
             System.Diagnostics.Debug.WriteLine(e.Message);
+            return false;
         }
     }
 }

@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml.Controls;
 
@@ -55,8 +58,37 @@ public sealed partial class MainPage
         FitNotices();
         if (pairingTime?.TryGetTarget(out var notice) == true) UpdateClockNotice(notice, true);
     }
-    private static Button? ClockRetry(InfoBar bar) =>
-        (bar.Content as ActionWrapPanel)?.Children.OfType<Button>().FirstOrDefault();
+
+    private async Task OpenTimeSettings()
+    {
+        var owner = sessionNumber;
+        try
+        {
+            if (await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:dateandtime"))) return;
+        }
+        catch (Exception e) when (e is COMException or Win32Exception or UnauthorizedAccessException
+            or IOException or InvalidOperationException or NotSupportedException or ArgumentException)
+        {
+            Debug.WriteLine(e.Message);
+        }
+
+        // Some Windows 10 installations cannot activate the Settings URI.
+        RequireSession(owner);
+        try
+        {
+            using var panel = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "control.exe"))
+            {
+                ArgumentList = { Path.Combine(Environment.SystemDirectory, "timedate.cpl") }
+            });
+            if (panel != null) return;
+        }
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            Debug.WriteLine(e.Message);
+        }
+        Notice(T("无法自动打开日期和时间设置。请按 Win + I，选择「时间和语言」→「日期和时间」。",
+            "Couldn't open date and time settings. Press Win + I and go to Time & language → Date & time."), InfoBarSeverity.Warning);
+    }
 
     private void UpdateClockNotice(InfoBar bar, bool visible)
     {
@@ -67,8 +99,8 @@ public sealed partial class MainPage
         bar.Severity = status is "offset" or "unavailable" ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
         bar.Message = status switch
         {
-            "offset" => T($"本机时间比网络时间{(tenths < 0 ? "慢" : "快")}约 {seconds} 秒。请先同步时钟，再回来核对。\n登录或授权设备时，时间偏差需在 2 秒内。",
-                $"Your clock is about {seconds} s {(tenths < 0 ? "behind" : "ahead")}. Sync it to within 2 seconds to sign in or pair devices."),
+            "offset" => T($"本机时间比网络时间{(tenths < 0 ? "慢" : "快")}约 {seconds} 秒。\n请在「设置 → 时间和语言 → 日期和时间」同步时钟。\n登录或授权设备时，时间偏差需在 2 秒内。",
+                $"Your clock is about {seconds} s {(tenths < 0 ? "behind" : "ahead")}. Go to Settings → Time & language → Date & time and sync it to within 2 seconds to sign in or pair devices."),
             "unavailable" => T("暂时无法核对时间。请检查网络，Chirp 会自动重试。时间核对成功后才能登录或授权设备。",
                 "Check your connection. Chirp will retry the time check automatically. Sign-in and pairing will be available once it succeeds."),
             _ => T("正在核对系统时间…", "Checking system time…")
@@ -77,23 +109,38 @@ public sealed partial class MainPage
         if (!Equals(bar.Tag, key))
         {
             bar.Tag = key;
-            if (status == "checking") bar.Content = null;
+            if (status is not ("offset" or "unavailable")) bar.Content = null;
             else
             {
                 var actions = Row();
                 actions.Margin = new Microsoft.UI.Xaml.Thickness(0, 0, 0, 12);
                 if (status == "offset")
-                    actions.Children.Add(Identify(new HyperlinkButton
+                {
+                    var settings = Identify(new HyperlinkButton
                     {
-                        Content = T("打开日期和时间设置", "Date & time settings"),
-                        NavigateUri = new Uri("ms-settings:dateandtime")
-                    }, "OpenTimeSettings"));
+                        Content = T("打开日期和时间设置", "Date & time settings")
+                    }, "OpenTimeSettings");
+                    settings.Click += async (_, _) => await Run(OpenTimeSettings, false);
+                    actions.Children.Add(settings);
+                }
                 actions.Children.Add(Identify(ActionButton(T("重新核对时间", "Check time again"),
                     async () => await Rpc("retryClock")), "RetryNetworkClock"));
+                var hint = Identify(Secondary(""), "ClockRetryStatus");
+                hint.Margin = new Microsoft.UI.Xaml.Thickness(0, 8, 0, 8);
+                actions.Children.Add(hint);
                 bar.Content = actions;
             }
         }
-        if (ClockRetry(bar) is { } retry) retry.IsEnabled = clockStatus.Bool("retry");
+        if (bar.Content is ActionWrapPanel row)
+        {
+            var canRetry = clockStatus.Bool("retry");
+            var remaining = clockStatus.Num("retrySeconds");
+            row.Children.OfType<Button>().Single().Visibility = Visible(canRetry);
+            var progress = row.Children.OfType<TextBlock>().Single();
+            progress.Visibility = Visible(!canRetry);
+            progress.Text = remaining > 0 ? T($"{remaining} 秒后联网核对", $"Checking online in {remaining} s")
+                : T("正在联网核对时间…", "Checking network time…");
+        }
         bar.IsOpen = true;
     }
 }

@@ -3,6 +3,9 @@ package cn.youzifeile.chirp.data
 import android.os.Build
 import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.media.AudioPreset
+import cn.youzifeile.chirp.media.MicBlock
+import cn.youzifeile.chirp.media.MicrophoneBridge
+import cn.youzifeile.chirp.media.RoundKind
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -17,6 +20,14 @@ internal enum class DiagnosticPhase { idle, connecting, securing, active, recove
 internal enum class DiagnosticRoute { unknown, speaker, earpiece, wired, bluetooth, streaming }
 internal enum class TrackEncryption { waiting, verified, decryptionFailed, failed }
 internal enum class TrackQuality { unknown, excellent, good, poor, lost }
+internal enum class MicAction {
+    state, open, rejected, mute, cancel, protectedInput, systemMute, silenced, interrupted,
+    backgroundStop, permissionResult, captured, stopped, leaving
+}
+internal enum class SenderStep {
+    publishing, rebinding, startingCapture, sample, recordingError, publicationMuted,
+    unpublished, accessLost, inputLost, captureStalled, publishTimeout, captureTimeout, failed
+}
 
 internal data class DiagnosticAudio(val muted: Boolean, val listening: Boolean, val preset: AudioPreset, val route: DiagnosticRoute)
 internal data class DiagnosticTrack(val muted: Boolean, val subscribed: Boolean, val subscriptionFailed: Boolean,
@@ -52,6 +63,32 @@ internal sealed interface LogDetails {
     }
     data class Voice(val frames: Long, val total: Long, val maximum: Long) : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject { put("frames", frames); put("total_ns", total); put("max_ns", maximum) }
+    }
+    data class Microphone(val action: MicAction, val block: MicBlock?, val phase: DiagnosticPhase,
+        val revision: Long, val keys: Long, val round: RoundKind?, val permitted: Boolean,
+        val foreground: Boolean, val service: Boolean, val bridge: MicrophoneBridge,
+        val wanted: Boolean, val established: Boolean, val changing: Boolean, val on: Boolean,
+        val held: Boolean, val systemMuted: Boolean) : LogDetails {
+        override fun json(errorCode: String?) = buildJsonObject {
+            put("action", action.name); block?.let { put("reason", it.name) }
+            put("phase", phase.name); put("microphoneRevision", revision); put("keyRevision", keys)
+            put("activeRound", round != null); round?.let { put("roundKind", it.name) }
+            put("mediaLeaseValid", permitted); put("foreground", foreground); put("microphoneService", service)
+            put("bridge", bridge.name); put("wanted", wanted); put("established", established)
+            put("changing", changing); put("on", on); put("held", held); put("systemMuted", systemMuted)
+        }
+    }
+    data class MicrophoneSender(val step: SenderStep, val published: Boolean, val muted: Boolean,
+        val recording: Boolean, val fresh: Boolean, val processing: Boolean, val bound: Boolean,
+        val firstFrameAgeMS: Long?, val lastFrameAgeMS: Long?, val packetsDelta: Long? = null) : LogDetails {
+        override fun json(errorCode: String?) = buildJsonObject {
+            put("step", step.name); put("published", published); put("muted", muted)
+            put("recording", recording); put("freshAudio", fresh); put("processing", processing)
+            put("senderBound", bound)
+            firstFrameAgeMS?.let { put("firstEncryptedFrameAgeMS", it) }
+            lastFrameAgeMS?.let { put("lastEncryptedFrameAgeMS", it) }
+            packetsDelta?.let { put("packetsSentDelta", it) }
+        }
     }
     data class Lifecycle(val stage: CallStage, val phase: DiagnosticPhase, val sequence: Long, val elapsed: Long,
         val transport: Long, val keys: Long, val audio: DiagnosticAudio) : LogDetails {

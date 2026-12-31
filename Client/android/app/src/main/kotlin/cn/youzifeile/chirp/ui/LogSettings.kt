@@ -23,7 +23,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
-import java.io.IOException
 import kotlinx.coroutines.*
 
 @Composable
@@ -51,14 +50,15 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
     var notice by mutableStateOf<Int?>(null)
         private set
     private var preparation: Job? = null
-    private var snapshot: String? = null
+    private class Pending(val token: String, val title: String = logExportFilename())
+    private var snapshot: Pending? = null
 
     fun toggle(enabled: Boolean) {
         notice = null
         logs.setEnabled(enabled)
     }
 
-    fun prepare() {
+    fun prepare(downloads: ContentResolver? = null) {
         if (busy) return
         step = Step.Preparing
         notice = null
@@ -69,11 +69,15 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
                     result?.let(logs::abandonExport)
                     return@launch
                 }
-                snapshot = result
                 if (result == null) {
                     notice = R.string.logs_empty
                     step = Step.Idle
-                } else step = Step.Ready
+                } else if (downloads != null) {
+                    write(result, DownloadedLog(downloads))
+                } else {
+                    snapshot = Pending(result)
+                    step = Step.Ready
+                }
             } catch (e: Exception) {
                 ensureActive()
                 notice = R.string.logs_export_failed
@@ -84,10 +88,11 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
 
     fun choose(open: (String) -> Unit) {
         if (step != Step.Ready) return
+        val pending = snapshot ?: return
         step = Step.Choosing
-        try { open(logExportFilename()) }
+        try { open(pending.title) }
         catch (_: Exception) {
-            snapshot?.let { logs.abandonExport(it, failed = true) }
+            logs.abandonExport(pending.token, failed = true)
             snapshot = null
             step = Step.Idle
             notice = R.string.logs_picker_failed
@@ -96,21 +101,25 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
 
     fun result(resolver: ContentResolver, uri: Uri?) {
         if (step != Step.Choosing) return
-        val name = snapshot ?: return
+        val pending = snapshot ?: return
         snapshot = null
+        write(pending.token, uri?.let { PickedLogDocument(resolver, it, pending.title) })
+    }
+
+    private fun write(name: String, destination: LogDestination?) {
         step = Step.Writing
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                logs.finishExport(name, uri?.let { target ->
-                    {
-                        if (target.scheme != ContentResolver.SCHEME_CONTENT) throw IOException()
-                        resolver.openOutputStream(target, "wt") ?: throw IOException()
-                    }
-                })
-                if (uri != null) notice = R.string.logs_exported
+                logs.finishExport(name, destination)
+                notice = when (destination) {
+                    null -> null
+                    is DownloadedLog -> R.string.logs_downloaded
+                    else -> R.string.logs_exported
+                }
             } catch (e: Exception) {
                 ensureActive()
-                notice = R.string.logs_export_failed
+                notice = if (e is LogFilenameUnavailable && destination is PickedLogDocument)
+                    R.string.logs_name_unavailable else R.string.logs_export_failed
             } finally { step = Step.Idle }
         }
     }
@@ -129,7 +138,7 @@ private class LogActions(private val logs: ClientLog) : ViewModel() {
     fun leave() {
         preparation?.cancel()
         preparation = null
-        snapshot?.let(logs::abandonExport)
+        snapshot?.let { logs.abandonExport(it.token) }
         snapshot = null
         notice = null
         if (step != Step.Writing && step != Step.Clearing) step = Step.Idle
@@ -144,8 +153,9 @@ internal fun LogSettings(activity: ComponentActivity, logs: ClientLog = (activit
     val enabled by logs.enabled.collectAsStateWithLifecycle()
     val actions = viewModel { LogActions(logs) }
     var confirm by remember { mutableStateOf(false) }
-    val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        actions.result(activity.applicationContext.contentResolver, uri)
+    val resolver = activity.applicationContext.contentResolver
+    val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(LOG_EXPORT_MIME)) { uri ->
+        actions.result(resolver, uri)
     }
     DisposableEffect(activity, actions) {
         onDispose { if (!activity.isChangingConfigurations) actions.leave() }
@@ -165,15 +175,20 @@ internal fun LogSettings(activity: ComponentActivity, logs: ClientLog = (activit
             .semantics { liveRegion = LiveRegionMode.Polite }
         SettingsGroup {
             SettingRow(R.drawable.ic_share, stringResource(R.string.export_logs), stringResource(R.string.log_export_detail),
-                enabled = !actions.busy, onClick = actions::prepare)
+                enabled = !actions.busy, onClick = { actions.prepare() })
             when (message) {
-                R.string.logs_exported -> Note(R.drawable.ic_check, stringResource(message), feedback,
+                R.string.logs_exported, R.string.logs_downloaded -> Note(R.drawable.ic_check, stringResource(message), feedback,
                     color = LocalChirpTones.current.mint.ink)
                 R.string.logs_empty -> Column(feedback, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Note(R.drawable.ic_info, stringResource(message), color = MaterialTheme.colorScheme.primary)
                     Detail(stringResource(if (enabled) R.string.log_repeat_problem else R.string.log_empty_help))
                 }
-                R.string.logs_export_failed, R.string.logs_picker_failed ->
+                R.string.logs_name_unavailable, R.string.logs_picker_failed -> {
+                    Notice(stringResource(message), feedback, isError = true)
+                    SettingRow(R.drawable.ic_download_file, stringResource(R.string.logs_save_downloads),
+                        enabled = !actions.busy, onClick = { actions.prepare(resolver) })
+                }
+                R.string.logs_export_failed ->
                     Notice(stringResource(message), feedback, isError = true)
             }
             SettingsDivider()

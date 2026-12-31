@@ -43,8 +43,10 @@ for library in ("chirp_windows_audio.dll", "Chirp.RNNoise.dll"):
     shutil.copy(dll, app)
     project = project.replace("</Project>", f'  <ItemGroup><Content Include="{library}" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>\n</Project>')
 (app / "Chirp.csproj").write_text(project, encoding="utf-8")
-edit("App.xaml.cs", [('FindOrRegisterForKey("Chirp.RoomSecurityV1")', None,
-                     f'FindOrRegisterForKey("Chirp.Test.{work.name}")')])
+edit("App.xaml.cs", [
+    ('FindOrRegisterForKey("Chirp.RoomSecurityV1")', None, f'FindOrRegisterForKey("Chirp.Test.{work.name}")'),
+    ("window ??= new MainWindow();", None, "window ??= new MainWindow(); window.CapturePreviewState();")
+])
 edit("MainPage.xaml.cs", [
     ("            await Run(Start);", None, "            FixtureStart();"),
     ('        var reply = await (protocol ??', '        RequireSession(owner);',
@@ -54,6 +56,11 @@ edit("MainPage.xaml.cs", [
 # server. Exercise the real confirmation, target checks and result handling.
 edit("SettingsPage.cs", [
     ("ReleaseChecker.Windows.CheckAsync(automatic, stopUpdates.Token)", None, "Task.FromResult(fixtureRelease)")
+])
+# Exercise the click handler and fallback without opening OS settings.
+edit("NetworkTime.cs", [
+    ("Windows.System.Launcher.LaunchUriAsync(", None, "FixtureLaunchSettings("),
+    ("Process.Start(", None, "FixtureLaunchPanel("),
 ])
 edit("LocalProtection.cs", [
     ("await VerifyWindowsUser(hwnd, prompt);", None, "await Task.Yield();")

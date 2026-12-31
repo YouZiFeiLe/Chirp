@@ -15,7 +15,8 @@ PLACEHOLDER = re.compile(r'%(?:\d+\$)?(lld|ld|d|@)')
 
 
 def read_table(language, table):
-    source = RESOURCES / f"{language}.lproj" / f"{table}.strings"
+    directory = APPLE / "macOS" if table == "MacUpdates" else RESOURCES
+    source = directory / f"{language}.lproj" / f"{table}.strings"
     values = {}
     for line in source.read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("//"):
@@ -55,7 +56,7 @@ def swift_key(value):
 
 
 tables = {}
-for table in ("Localizable", "Errors", "InfoPlist"):
+for table in ("Localizable", "MacUpdates", "Errors", "InfoPlist"):
     chinese = read_table("zh-Hans", table)
     english = read_table("en", table)
     tables[table] = chinese
@@ -99,13 +100,15 @@ for source in sorted(SHARED.rglob("*.swift")):
                     FAILURES.append(f"{source.relative_to(APPLE)}:{number}: invalid UI literal {value!r}")
                 continue
             referenced.add(key)
-            if requires_translation and key not in tables["Localizable"]:
+            mac_update = source.name == "MacUpdatePrompt.swift" and key in tables["MacUpdates"]
+            if requires_translation and key not in tables["Localizable"] and not mac_update:
                 FAILURES.append(f"{source.relative_to(APPLE)}:{number}: missing UI key {key!r}")
 
-unused = tables["Localizable"].keys() - referenced
+ui_keys = tables["Localizable"].keys() | tables["MacUpdates"].keys()
+unused = ui_keys - referenced
 if unused:
     FAILURES.append(f"Unreferenced UI keys: {sorted(unused)}")
 
 if FAILURES:
     raise SystemExit("\n".join(FAILURES))
-print(f"Localization checks passed: {len(tables['Localizable'])} UI keys, {len(codes)} localized error codes, 2 languages.")
+print(f"Localization checks passed: {len(ui_keys)} UI keys, {len(codes)} localized error codes, 2 languages.")
