@@ -48,7 +48,7 @@
 
 <picture>
   <source media="(max-width: 600px)" srcset="../Client/Branding/chirp-cover-mobile.webp">
-  <img src="../Client/Branding/chirp-cover.webp" alt="Chirp V6 Salt and Coast cover with a gull over sunlit waves, a three-person voice call and chat panel on macOS, and the room list on iOS" width="1500">
+  <img src="../Client/Branding/chirp-cover.webp" alt="Chirp V6 Salt and Coast cover with a gull over sunlit waves, a six-person voice call and chat messages on macOS, and the room list on iOS" width="1500">
 </picture>
 
 <sub>Chirp V6 "Salt / Coast" native macOS & iOS interfaces</sub>
