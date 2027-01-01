@@ -5,6 +5,9 @@ mod frame;
 mod secret;
 use secret::Secret;
 mod progress;
+#[cfg(any(test, kani))]
+#[path = "../../../../../../verification/mls/ratchet.rs"]
+mod ratchet;
 mod tree;
 pub(crate) use progress::status_key;
 mod session;

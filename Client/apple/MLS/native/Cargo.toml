@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dependencies]
 openmls = { git = "https://github.com/openmls/openmls.git", rev = "a5570bdc75b07a8a35a870eceea53704c1d5bc1b", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "a5570bdc75b07a8a35a870eceea53704c1d5bc1b", features = ["draft-ietf-mls-pq-ciphersuites"] }

@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(kani)]
+mod proofs;
+
 pub fn boxes(v: &V, count: usize, request: bool) -> Result<&[V]> {
     let a = v.as_array().ok_or(INVALID)?;
     if a.len() != count
@@ -189,21 +192,28 @@ impl Fresh {
 
 #[test]
 fn status_sequence_never_wraps() {
+    use crate::tests::trace_seals;
     let mut channel = Channel::new(&crate::security::Pair {
         send: Zeroizing::new([1; 32]),
         recv: Zeroizing::new([2; 32]),
     });
     channel.fresh.set_penultimate_sequence();
     let (c, a, b) = ([3; 48], [4; 32], [5; 32]);
-    let last = channel.packet(0, 1, &c, &a, &b, || 42).unwrap();
+    let (last, attempts) = trace_seals(None, || channel.packet(0, 1, &c, &a, &b, || 42).unwrap());
+    assert_eq!(attempts, [(13, u64::MAX)]);
     assert!(channel.send.bytes() == [0; 32]);
     assert!(channel.recv.bytes() == [2; 32]);
     assert_eq!(channel.fresh.send(1), None);
     assert_eq!(channel.fresh.sent, u64::MAX);
-    assert_eq!(
-        channel.packet(4 * SECOND, 4, &c, &a, &b, || 99).unwrap(),
-        last
-    );
+    let saved = channel.fresh.recent;
+    let (cached, attempts) = trace_seals(None, || {
+        channel
+            .packet(4 * SECOND, 4, &c, &a, &b, || panic!("sampled a new frame"))
+            .unwrap()
+    });
+    assert_eq!(cached, last);
+    assert!(attempts.is_empty());
+    assert_eq!(channel.fresh.recent, saved);
     let reply = Report {
         seq: u64::MAX,
         echo: u64::MAX,

@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(test)]
+mod rollover;
+
 // The media book owns these values. All comparisons at activation run under
 // the same writer as PERMIT_FINISH and TRUST_SET. Retirement keeps only the
 // current roster's high-water marks. No old keys or echo windows survive.
@@ -28,6 +33,16 @@ struct Floor {
     conflict: bool,
 }
 impl Floor {
+    fn display(&self, visible_ms: Option<u64>) -> (Option<u16>, u64, &'static str) {
+        if self.conflict {
+            (None, 0, "conflict")
+        } else if let Some(left_ms @ 1..) = visible_ms {
+            (Some(self.row.mask), left_ms, "fresh")
+        } else {
+            (None, 0, "pending")
+        }
+    }
+
     // Mandatory ready rows use compare directly and reject disagreement.
     // Authenticated supplements and normal reports share the active rule.
     fn accept(&mut self, row: Row) -> bool {
@@ -49,6 +64,26 @@ struct Active {
     id: Id,
     peers: Vec<Peer>,
 }
+impl Active {
+    // Commit a direction's counter before handing it to the encoder. On
+    // partial failure only the remaining directions are still untouched.
+    fn send<T>(
+        &mut self,
+        now: u64,
+        mut seal: impl FnMut(&Direction, u64, u64) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(self.peers.len());
+        for peer in &mut self.peers {
+            let seq = peer.window.reserve(now)?;
+            let packet = seal(&peer.keys.send, seq, peer.window.received)?;
+            if seq == u64::MAX {
+                peer.keys.send.key.zeroize();
+            }
+            out.push(packet);
+        }
+        Ok(out)
+    }
+}
 struct Peer {
     keys: Directions,
     window: Window,
@@ -63,6 +98,10 @@ struct Window {
     initial: u64,
 }
 impl Window {
+    fn evidence_end(&self) -> u64 {
+        self.until.max(self.initial)
+    }
+
     fn reserve(&mut self, now: u64) -> Result<u64> {
         self.sent = self.sent.checked_add(1).ok_or(STATE)?;
         self.recent[self.sent as usize % 8] = (self.sent, now);
@@ -254,16 +293,10 @@ impl Ledger {
         let c = self.current.as_ref().ok_or(STATE)?;
         let a = self.active.as_mut().filter(|a| a.id == id).ok_or(STATE)?;
         let row = c.rows[c.scope.me].row;
-        let mut out = Vec::with_capacity(a.peers.len());
-        for peer in &mut a.peers {
-            let seq = peer.window.reserve(now)?;
-            let packet = peer.keys.send.seal(row, seq, peer.window.received)?;
-            if seq == u64::MAX {
-                peer.keys.send.key.zeroize();
-            }
-            out.push(V::Bytes(packet));
-        }
-        Ok(V::Array(out))
+        a.send(now, |direction, seq, echo| {
+            direction.seal(row, seq, echo).map(V::Bytes)
+        })
+        .map(V::Array)
     }
     pub fn authenticate(&self, packets: &[V]) -> Result<Vec<Option<(Row, u64, u64)>>> {
         let scope = self.current.as_ref().ok_or(STATE)?.scope;
@@ -306,22 +339,14 @@ impl Ledger {
         for (i, floor) in c.rows.iter().enumerate() {
             let row = floor.row;
             let (mask, ms, status) = if i == c.scope.me {
-                (row.mask.into(), 0, "local")
+                (Some(row.mask), 0, "local")
             } else {
                 let window = &peers.next().ok_or(STATE)?.window;
-                let until = window.until.max(window.initial);
-                let left = until.saturating_sub(now) / 1_000_000;
-                if floor.conflict {
-                    (V::Null, 0, "conflict")
-                } else if left > 0 {
-                    (row.mask.into(), left, "fresh")
-                } else {
-                    (V::Null, 0, "pending")
-                }
+                floor.display(crate::clock::visible_ms(window.evidence_end(), now))
             };
             rows.push(V::Array(vec![
                 row.rev.into(),
-                mask,
+                mask.map_or(V::Null, V::from),
                 ms.into(),
                 status.into(),
             ]));
@@ -519,6 +544,7 @@ mod tests {
 
     #[test]
     fn last_active_packet_is_spent_even_if_the_request_is_lost() {
+        use crate::tests::trace_seals;
         let id = [5; 32];
         let mut book = Ledger::default();
         let ready = Prepared::for_audio_test([1; 32], vec![[2; 32]], id);
@@ -526,13 +552,17 @@ mod tests {
         book.set(id, 0, 0).unwrap();
         book.activate(id, ready, 0, 120 * SECOND, None).unwrap();
         book.active.as_mut().unwrap().peers[0].window.sent = u64::MAX - 1;
-        let final_packet = book.send(id, 0).unwrap();
+        let (final_packet, seals) = trace_seals(None, || book.send(id, 0).unwrap());
+        assert_eq!(seals, [(18, u64::MAX)]);
         assert_eq!(
             &bytes(&fields::<1>(&final_packet).unwrap()[0]).unwrap()[..8],
             &[0xff; 8]
         );
-        assert!(book.send(id, 0).is_err());
-        assert!(book.send(id, SECOND).is_err());
+        let ((), seals) = trace_seals(None, || {
+            assert!(book.send(id, 0).is_err());
+            assert!(book.send(id, SECOND).is_err());
+        });
+        assert!(seals.is_empty());
         let channel = &book.active.as_ref().unwrap().peers[0];
         assert_eq!(channel.window.sent, u64::MAX);
         assert!(channel.keys.send.key.iter().all(|x| *x == 0));

@@ -33,6 +33,107 @@ impl Prepared {
 
 use serde_json::Value as Json;
 
+#[test]
+fn target_history_matrix() {
+    // Entry 1 is local. Change one continuing peer's fingerprint at a time
+    // while retaining its entry, account and device.
+    fn members(entries: &[u8], changed: u8) -> Roster {
+        entries
+            .iter()
+            .map(|&e| {
+                let identity = Identity {
+                    account: [e; 32],
+                    device: [e; 32],
+                    fingerprint: [if changed == e { e + 10 } else { e }; 48],
+                };
+                ([e; 32], identity)
+            })
+            .collect()
+    }
+    type Accepted = (Vec<u8>, bool, Vec<u8>, String, Vec<u64>);
+    let data: Json = serde_json::from_str(include_str!(
+        "../../../../../../verification/mls/target-traces.json"
+    ))
+    .unwrap();
+    let rosters: Vec<Vec<u8>> = serde_json::from_value(data["rosters"].clone()).unwrap();
+    let accepted: Vec<Accepted> = serde_json::from_value(data["accepted"].clone()).unwrap();
+    let old = data["oldRevision"].as_u64().unwrap();
+    let mut cases = 0;
+    let mut allowed = 0;
+    for before in std::iter::once(&Vec::new()).chain(&rosters) {
+        let previous = (!before.is_empty()).then(|| (old, members(before, 0)));
+        for live in [false, true] {
+            if live && previous.is_none() {
+                continue;
+            }
+            for after in &rosters {
+                let common = before
+                    .iter()
+                    .copied()
+                    .filter(|e| *e != 1 && after.contains(e));
+                for changed in std::iter::once(0).chain(common) {
+                    let roster = members(after, changed);
+                    for name in data["kinds"].as_array().unwrap() {
+                        let name = name.as_str().unwrap();
+                        let kind = match name {
+                            "first" => Kind::First,
+                            "add" => Kind::Add,
+                            "rotate" => Kind::Rotate([7; 32]),
+                            "wrongBase" => Kind::Rotate([8; 32]),
+                            "rebuild" => Kind::Rebuild,
+                            _ => panic!("unknown target {name}"),
+                        };
+                        for r in data["revisions"].as_array().unwrap() {
+                            let revision = r.as_u64().unwrap();
+                            let target = Target::parse(&Target { kind, revision }.value()).unwrap();
+                            let expected = changed == 0
+                                && accepted.iter().any(|(p, l, t, k, rs)| {
+                                    p == before
+                                        && *l == live
+                                        && t == after
+                                        && k == name
+                                        && rs.contains(&revision)
+                                });
+                            let result = target.validate(
+                                &roster,
+                                previous.as_ref(),
+                                live.then_some([7; 32]),
+                            );
+                            assert_eq!(
+                                result,
+                                if expected { Ok(()) } else { Err(AUTH) },
+                                "{before:?}/{live} -> {after:?}/{changed}, {name}/{revision}"
+                            );
+                            cases += 1;
+                            allowed += usize::from(expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((cases, allowed), (1560, 34));
+    // The finite matrix uses mathematical integers. Check the production
+    // machine boundary separately, including the legal unchanged revision.
+    let last = (u64::MAX, members(&[1], 0));
+    let active = Some([7; 32]);
+    for revision in [1, u64::MAX] {
+        let add = Target {
+            kind: Kind::Add,
+            revision,
+        };
+        assert_eq!(
+            add.validate(&members(&[1, 2], 0), Some(&last), active),
+            Err(AUTH)
+        );
+    }
+    let rotate = Target {
+        kind: Kind::Rotate([7; 32]),
+        revision: u64::MAX,
+    };
+    rotate.validate(&last.1, Some(&last), active).unwrap();
+}
+
 pub(super) fn unhex(v: &Json) -> Vec<u8> {
     v.as_str()
         .unwrap()

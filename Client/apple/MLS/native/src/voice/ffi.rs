@@ -7,6 +7,13 @@ use std::{
     sync::Arc,
 };
 
+// A control writer can run once process_for_round releases the read guard.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_FRAME_RECHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// # Safety
 /// ctx must be live for this call. Release the returned strong reference once.
 #[unsafe(no_mangle)]
@@ -227,6 +234,10 @@ pub unsafe extern "C" fn chirp_voice_frame(
             unsafe { captured_round.as_ref() },
         ) {
             Ok((len, r)) => {
+                #[cfg(test)]
+                if let Some(interrupt) = BEFORE_FRAME_RECHECK.take() {
+                    interrupt();
+                }
                 if let Err(e) = b.check_receipt(r) {
                     return e as i32;
                 }
