@@ -39,7 +39,7 @@
   <a href="../deploy/README.md"><strong>🚀 Deploy Your Server</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/en/guide/first-call"><strong>🎙️ User Guide</strong></a>
-  &nbsp;·&nbsp;
+  <br>
   <a href="https://chirp.youzifeile.com/en/changelog/2027-01-01-b1-beta"><strong>📋 Beta Changelog</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/en/reference/e2ee-v6"><strong>🔐 V6 Post-Quantum E2EE</strong></a>

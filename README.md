@@ -39,7 +39,7 @@
   <a href="deploy/README.md"><strong>🚀 部署自己的服务器</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/guide/first-call"><strong>🎙️ 用户使用说明</strong></a>
-  &nbsp;·&nbsp;
+  <br>
   <a href="https://chirp.youzifeile.com/changelog/2027-01-01-b1-beta"><strong>📋 Beta 更新日志</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/reference/e2ee-v6"><strong>🔐 V6 后量子加密</strong></a>
