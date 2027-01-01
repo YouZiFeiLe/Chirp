@@ -20,11 +20,11 @@ InitialBook(mode) ==
                     [] mode = "short" -> 250 * Ms [] OTHER -> 3 * Second,
         hard |-> 120 * Second, auth |-> 120 * Second, sender |-> TRUE,
         mic |-> TRUE, listen |-> TRUE, bound |-> Dirs, waiting |-> FALSE,
-        gen |-> [d \in Dirs |-> 1]]
+        gen |-> [d \in Dirs |-> 1], cuts |-> <<>>]
 Call(mode) ==
     [pc |-> "process", dir |-> IF mode \in {"tx","gapTx","staleTx"} THEN "tx" ELSE "rx",
      packet |-> IF mode \in {"gapTx","current"} THEN 2 ELSE 1, newcomer |-> mode = "newPeer",
-     gen |-> 0, prev |-> FALSE, until |-> 0, spent |-> 0, code |-> -1, written |-> 0,
+     gen |-> 0, stamp |-> 0, prev |-> FALSE, until |-> 0, spent |-> 0, code |-> -1, written |-> 0,
      valid |-> -1, status |-> -1, source |-> 0, left |-> 0,
      \* Observer fields. No decision below reads either one.
      invalid |-> FALSE, ceiling |-> 0]
@@ -50,13 +50,16 @@ Change(b, op, d) ==
     CASE op \in {"pass","stale"} -> b
       [] op = "announce" -> [b EXCEPT !.waiting = TRUE]
       [] op \in {"renew", "shorten"} ->
-           [b EXCEPT !.grant = Min(Min(b.auth, b.hard),
-                         b.now + (IF op = "renew" THEN 3000 ELSE 250) * Ms)]
+           LET end == Min(Min(b.auth, b.hard),
+                          b.now + (IF op = "renew" THEN 3000 ELSE 250) * Ms)
+           IN [b EXCEPT !.grant = end,
+                        !.cuts = IF end < ActiveEnd(b) THEN Append(@, end) ELSE @]
       [] op = "unbind" -> [b EXCEPT !.bound = @ \ {d}]
       [] op = "rebind" -> [b EXCEPT !.bound = @ \cup {d}, !.gen[d] = @ + 1]
       [] op = "other" -> [b EXCEPT !.gen[Other(d)] = @ + 1]
       [] OTHER ->
-           LET r == [b EXCEPT !.waiting = FALSE, !.gen = [x \in Dirs |-> b.gen[x] + 1]]
+           LET r == [b EXCEPT !.waiting = FALSE, !.gen = [x \in Dirs |-> b.gen[x] + 1],
+                             !.cuts = <<>>]
            IN CASE op = "switch" -> Switch(r)
                 [] op = "twice" -> Switch(Switch(r))
                 [] op = "auth" -> [r EXCEPT !.auth = b.now + 2 * Second,
@@ -76,9 +79,15 @@ Invalidates(op, d, dir) ==
       [] op = "other" -> d # dir
       [] OTHER -> TRUE
 Control(s, op, d) ==
-    LET affected(c) == c.pc \in {"commit","post","ffi","host"} /\ Invalidates(op, d, c.dir)
-        update(c) == IF affected(c) THEN [c EXCEPT !.invalid = TRUE] ELSE c
-    IN [b |-> Change(s.b, op, d), calls |-> [i \in DOMAIN s.calls |-> update(s.calls[i])]]
+    LET b == Change(s.b, op, d)
+        \* The observer follows every grant, independently of the cut log.
+        update(c) ==
+            CASE c.pc \in {"commit","post","ffi","host"} /\ Invalidates(op, d, c.dir) ->
+                     [c EXCEPT !.invalid = TRUE]
+              [] c.pc \in {"ffi","host"} /\ op \in {"renew","shorten"} ->
+                     [c EXCEPT !.ceiling = Min(@, b.grant)]
+              [] OTHER -> c
+    IN [b |-> b, calls |-> [i \in DOMAIN s.calls |-> update(s.calls[i])]]
 
 Direction(b, c, prev) ==
     IF c.dir = "tx" THEN ~prev /\ b.mic /\ b.sender
@@ -87,7 +96,9 @@ CanStart(b, c) ==
     LET prev == c.packet # b.active
     IN ~b.waiting /\ Live(b) /\ c.dir \in b.bound /\ Direction(b, c, prev)
        /\ c.packet = Source(b, prev) /\ b.now < Until(b, prev)
-Limit(b, c) == Min(Min(c.until, b.auth), Min(ActiveEnd(b), Until(b, c.prev)))
+Limit(b, c) ==
+    LET cuts == {b.cuts[j] : j \in (c.stamp + 1)..Len(b.cuts)}
+    IN Earliest({c.until, b.auth, ActiveEnd(b), Until(b, c.prev)} \cup cuts)
 Current(b, c) ==
     /\ ~b.waiting /\ c.dir \in b.bound /\ b.gen[c.dir] = c.gen
     /\ Direction(b, c, c.prev) /\ b.now < Limit(b, c)
@@ -97,6 +108,7 @@ Process(b, c) ==
     IF ~CanStart(b, c) THEN Fail(c, 2)
     ELSE LET prev == c.packet # b.active
          IN [c EXCEPT !.pc = "commit", !.gen = b.gen[c.dir], !.prev = prev,
+                      !.stamp = Len(b.cuts),
                       !.until = Min(b.auth, Until(b, prev)),
                       !.ceiling = Earliest({b.auth, b.hard, Until(b, prev)}
                                        \cup (IF b.grant = 0 THEN {} ELSE {b.grant}))]
@@ -121,8 +133,8 @@ Advance(b, c) ==
           ELSE Fail(c, 2)
       [] c.pc = "host" -> Host(b, c)
 
-\* Independent observer uses the original packet's round, the issue ceiling
-\* and the history of invalidations, never the receipt's generation or tag.
+\* Independent observer uses the original packet's round, the tightest
+\* ceiling and invalidations, never the receipt's generation, stamp or tag.
 LiveBounds(b, c) ==
     {b.auth, b.hard, IF c.packet = b.active THEN b.grant ELSE b.grace}
     \cup (IF b.grant = 0 THEN {} ELSE {b.grant})

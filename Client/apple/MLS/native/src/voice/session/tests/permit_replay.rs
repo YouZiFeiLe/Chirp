@@ -41,8 +41,9 @@ fn trace_round(step: &Json) -> Id {
     }
 }
 
-fn request(ctx: &mut ChirpMLSContext, round: Id, tickets: &mut Vec<(Id, u64)>) -> i32 {
-    let (code, data) = call(ctx, 64, &[&round, &[0]]);
+fn request(ctx: &mut ChirpMLSContext, step: &Json, tickets: &mut Vec<(Id, u64)>) -> i32 {
+    let state = u8::try_from(step["state"].as_u64().unwrap_or(0)).unwrap();
+    let (code, data) = call(ctx, 64, &[&trace_round(step), &[state]]);
     if code == 0 {
         let v = decode(&data).unwrap();
         let [ticket, audio, trust] = fields(&v).unwrap();
@@ -164,13 +165,22 @@ fn shared_traces() {
                     .unwrap();
                     0
                 }
-                "begin" => request(&mut ctx, trace_round(step), &mut tickets),
+                "begin" => request(&mut ctx, step, &mut tickets),
                 "finish" | "decode" => {
                     let token = tickets[u(&step["ticket"]) as usize - 1].0;
                     response(&mut ctx, step, token)
                 }
-                "authBegin" => call(&mut ctx, 66, &[]).0,
+                "authBegin" => {
+                    let code = call(&mut ctx, 66, &[]).0;
+                    assert_eq!(s.book.read().unwrap().auth_start, Some(at));
+                    code
+                }
                 "authFinish" => call(&mut ctx, 67, &[&u(&step["ms"]).to_be_bytes()]).0,
+                "sweep" => match s.expire() {
+                    Ok(_) => 0,
+                    Err(STATE) => -1,
+                    Err(e) => panic!("unexpected sweep error at {label}: {e}"),
+                },
                 "suspend" => call(&mut ctx, 69, &[&trace_round(step), &[0]]).0,
                 "revoke" => {
                     // SAFETY: the session stays alive for the call.
@@ -272,6 +282,47 @@ fn commit_and_display_nanoseconds() {
 }
 
 #[test]
+fn rejected_short_permit_does_not_apply_audio() {
+    for packet in [incoming(2, 2, 40, 3), V::Array(vec![V::Null])] {
+        let (tx, rx) = pair();
+        let s = &rx.session;
+        let first = send(&tx);
+        let local = s.bind(B, true).unwrap();
+        let (_, held) = local.process(&P, &mut [0; 33]).unwrap();
+        let (ticket, _) = begin(s, ROUND);
+        TIME.set(100 * MS);
+        assert_eq!(
+            finish_one(s, ticket, 3000, &incoming(1, 1, 1, 4)),
+            V::Array(vec![4.into(), 2900.into()])
+        );
+        let (ticket, _) = begin(s, ROUND);
+        TIME.set(400 * MS - 1);
+        ON_READ.set(Some((3, Box::new(|| TIME.set(400 * MS)))));
+        assert_eq!(s.finish(ROUND, ticket, 300, 1000, &packet), Err(STATE));
+        assert!(ON_READ.take().is_none());
+        assert!(local.valid(held));
+        {
+            let book = s.book.read().unwrap();
+            assert!(book.ticket.is_none());
+            let active = book.active.as_ref().unwrap();
+            assert_eq!(active.grant, Some(3000 * MS));
+            let direction = active.rx[&A].lock().unwrap();
+            let fresh = &direction.channel.as_ref().unwrap().fresh;
+            assert_eq!(fresh.received, 1);
+            assert_eq!(fresh.display(), Some((4, 3000 * MS)));
+            assert_eq!(direction.tree.next, 1);
+            assert_eq!(direction.tree.inspect(), [(0, 600 * MS)]);
+        }
+        transform(&rx, &first, &mut [0; 3]);
+        let (ticket, _) = begin(s, ROUND);
+        assert_eq!(
+            finish_one(s, ticket, 3000, &incoming(2, 2, 40, 3)),
+            V::Array(vec![3.into(), 3000.into()])
+        );
+    }
+}
+
+#[test]
 fn malformed_replies_consume_only_identifiable_tickets() {
     let (s, mut ctx) = setup(7000);
     s.activate(round(B, ROUND, 3), None, 0).unwrap();
@@ -357,6 +408,16 @@ fn authorization_consumes_anchor_and_cannot_revive() {
                 (-1, 0)
             }
         );
+    }
+
+    for ms in [u64::MAX, u64::MAX / MS] {
+        let (s, mut ctx) = setup(1000);
+        TIME.set(500 * MS);
+        assert_eq!(call(&mut ctx, 66, &[]).0, 0);
+        TIME.set(SECOND);
+        assert_eq!(call(&mut ctx, 67, &[&ms.to_be_bytes()]).0, -1);
+        assert!(s.closed.load(SeqCst));
+        assert_eq!(s.book.read().unwrap().auth, 0);
     }
 }
 

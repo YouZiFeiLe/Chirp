@@ -166,14 +166,14 @@ struct Book {
     ticket: Option<(Id, u64)>,
     auth: u64,
     auth_start: Option<u64>,
-    bindings: BTreeMap<Id, Arc<AtomicU64>>,
+    bindings: BTreeMap<Id, Registration>,
     mic: bool,
     listen: bool,
 }
 impl Book {
     fn clear(&mut self) {
-        for token in self.bindings.values() {
-            token.store(0, SeqCst)
+        for binding in self.bindings.values() {
+            binding.token.store(0, SeqCst)
         }
         self.bindings.clear();
         self.mic = false;
@@ -214,6 +214,10 @@ pub struct Binding {
     entry: Id,
     token: Arc<AtomicU64>,
 }
+struct Registration {
+    token: Arc<AtomicU64>,
+    receipts: ReceiptHistory,
+}
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -245,6 +249,13 @@ pub struct Receipt {
 // for the final check without exposing any room or key identifier to the host.
 const PREVIOUS: u64 = 1;
 impl Receipt {
+    fn with_generation(self, generation: u64) -> Self {
+        Self {
+            generation: generation | (self.generation & PREVIOUS),
+            ..self
+        }
+    }
+
     // A previous source may outlive the active permit. Freeze the earlier
     // limit before releasing the reader, even if op 65 renews before the
     // frame ABI or the host rechecks this particular receipt.
@@ -288,6 +299,53 @@ impl Receipt {
         Ok(())
     }
 }
+
+// A binding survives ordinary permit changes. Its public receipts need a
+// separate stamp so a cut followed by an extension cannot restore time to an
+// older frame. Only a cut costs a slot. Even an excessive stream of cuts
+// uses bounded storage and an evicted stamp is denied, never recycled.
+const RECEIPT_HISTORY: usize = 32;
+struct ReceiptHistory {
+    current: u64,
+    earlier: [Receipt; RECEIPT_HISTORY],
+}
+impl ReceiptHistory {
+    fn new(generation: u64) -> Self {
+        Self {
+            current: generation,
+            earlier: [Receipt::default(); RECEIPT_HISTORY],
+        }
+    }
+
+    fn shorten(&mut self, until: u64, fresh: u64) {
+        let mut prior = Receipt {
+            generation: self.current,
+            until,
+        };
+        self.current = fresh;
+        for slot in &mut self.earlier {
+            prior = std::mem::replace(slot, prior).for_delivery(until);
+        }
+    }
+
+    // Resolve a public stamp back to the binding generation while holding
+    // the book reader. The ordinary final generation check still applies.
+    fn resolve(&self, r: Receipt, generation: u64) -> MediaResult<Receipt> {
+        let stamp = r.generation & !PREVIOUS;
+        let capped = if stamp == self.current {
+            r
+        } else {
+            let bound = self
+                .earlier
+                .iter()
+                .find(|slot| stamp != 0 && slot.generation == stamp)
+                .ok_or(Failure::Denied)?;
+            r.for_delivery(bound.until)
+        };
+        Ok(capped.with_generation(generation))
+    }
+}
+
 fn fresh_token() -> Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(2);
     NEXT.try_update(Relaxed, Relaxed, |n| n.checked_add(2))
@@ -420,10 +478,12 @@ impl Session {
         }
         self.changing.store(true, SeqCst);
         let result = self.edit(|book| {
-            for token in book.bindings.values() {
-                let old = token.load(SeqCst);
+            for binding in book.bindings.values_mut() {
+                let old = binding.token.load(SeqCst);
                 if old != 0 {
-                    let _ = token.compare_exchange(old, fresh_token()?, SeqCst, SeqCst);
+                    let fresh = fresh_token()?;
+                    let _ = binding.token.compare_exchange(old, fresh, SeqCst, SeqCst);
+                    binding.receipts = ReceiptHistory::new(fresh);
                 }
             }
             f(book)
@@ -691,9 +751,14 @@ impl Session {
             if tx != (entry == self.me) || (!tx && !r.rx.contains_key(&entry)) {
                 return Err(AUTH);
             }
-            let token = Arc::new(AtomicU64::new(fresh_token()?));
-            if let Some(old) = b.bindings.insert(entry, token.clone()) {
-                old.store(0, SeqCst)
+            let generation = fresh_token()?;
+            let token = Arc::new(AtomicU64::new(generation));
+            let registration = Registration {
+                token: token.clone(),
+                receipts: ReceiptHistory::new(generation),
+            };
+            if let Some(old) = b.bindings.insert(entry, registration) {
+                old.token.store(0, SeqCst)
             }
             Ok(token)
         })?;
@@ -708,6 +773,8 @@ impl Session {
             let now = self.sample()?;
             book.expire(now)?;
             let r = book.active.as_mut().filter(|r| r.id == id).ok_or(STATE)?;
+            // A replacement request for this active round supersedes its
+            // outstanding ticket, even if its state byte is invalid.
             book.ticket = None;
             if state > 4 {
                 return Err(INVALID);
@@ -780,43 +847,54 @@ impl Session {
                 });
             }
             let checked = self.sample()?;
-            if !permit::can_commit(checked, end, r.deadline()) {
+            let previous = r.deadline();
+            if !permit::can_commit(checked, end, previous) {
                 book.expire(checked)?;
                 return Err(STATE);
             }
-            let mut visible = Vec::with_capacity(packets.len());
+            // Applying even a valid report can permanently advance the tree.
+            // Prepare only metadata until the last sample admits the whole
+            // response. Neither a missing packet nor a shorter offer may
+            // change existing evidence on a rejected renewal.
+            let mut updates = Vec::with_capacity(packets.len());
             for ((rx, packet), report) in r.rx.values_mut().zip(packets).zip(reports) {
                 let rx = rx.get_mut().map_err(|_| VOICE_INTERNAL)?;
-                let fresh = &mut rx.channel.as_mut().ok_or(VOICE_INTERNAL)?.fresh;
-                if matches!(packet, V::Null) {
+                let current = &mut rx.channel.as_mut().ok_or(VOICE_INTERNAL)?.fresh;
+                let mut fresh = current.clone();
+                let advance = if matches!(packet, V::Null) {
                     fresh.visible = None;
-                } else if let Some(p) = report
-                    && let Some(next) = fresh.receive(p, now, end)
-                {
-                    rx.tree.progress(next, checked);
-                }
-                // A shorter permit also caps previously accepted UI state.
+                    None
+                } else {
+                    report.and_then(|p| fresh.receive(p, now, end))
+                };
                 fresh.cap(end);
-                visible.push(fresh.display());
+                updates.push((current, fresh, &mut rx.tree, advance));
             }
             let done = self.sample()?;
-            if !permit::can_commit(done, end, r.deadline()) {
+            if !permit::can_commit(done, end, previous) {
                 book.expire(done)?;
                 return Err(STATE);
             }
             book.trust.receive(verified, now, end)?;
+            if end < previous {
+                for binding in book.bindings.values_mut() {
+                    binding.receipts.shorten(end, fresh_token()?);
+                }
+            }
             r.grant = Some(end);
+            let mut states = Vec::with_capacity(updates.len());
+            for (current, fresh, tree, advance) in updates {
+                if let Some(next) = advance {
+                    tree.progress(next, checked);
+                }
+                *current = fresh;
+                let state = current.display().and_then(|(state, until)| {
+                    crate::clock::visible_ms(until, done)
+                        .map(|ms| V::Array(vec![state.into(), ms.into()]))
+                });
+                states.push(state.unwrap_or(V::Null));
+            }
             self.notify();
-            let states = visible
-                .into_iter()
-                .map(|item| {
-                    item.and_then(|(state, until)| {
-                        crate::clock::visible_ms(until, done)
-                            .map(|ms| V::Array(vec![state.into(), ms.into()]))
-                    })
-                    .unwrap_or(V::Null)
-                })
-                .collect();
             // Preserve the two reserved positions in the op 65 response.
             Ok(array([V::Array(states), V::Bool(false), V::Array(vec![])]))
         })
@@ -864,16 +942,25 @@ impl Binding {
         )?;
         Ok((source.id, left / MS))
     }
+    fn delivery(&self, r: Receipt, book: &Book) -> MediaResult<(Id, u64)> {
+        let binding = book
+            .bindings
+            .get(&self.entry)
+            .filter(|b| Arc::ptr_eq(&b.token, &self.token))
+            .ok_or(Failure::Denied)?;
+        let receipt = binding.receipts.resolve(r, self.generation()?)?;
+        self.current(receipt, book)
+    }
     pub(super) fn check_receipt(&self, r: Receipt) -> MediaResult<()> {
         self.session
-            .with_media(|book| self.current(r, book).map(|_| ()))
+            .with_media(|book| self.delivery(r, book).map(|_| ()))
     }
     pub(super) fn valid_source(&self, receipt: Receipt) -> MediaResult<(Id, u64)> {
         if self.tx() {
             return Err(Failure::Denied);
         }
         self.session.with_media(|book| {
-            let source = self.current(receipt, book)?;
+            let source = self.delivery(receipt, book)?;
             if source.1 == 0 {
                 return Err(Failure::Denied);
             }
@@ -952,7 +1039,14 @@ impl Binding {
                 {
                     return Err(Failure::Denied);
                 }
-                self.process_frame(book, generation, input, out)
+                let stamp = book
+                    .bindings
+                    .get(&self.entry)
+                    .ok_or(Failure::Denied)?
+                    .receipts
+                    .current;
+                let (len, receipt) = self.process_frame(book, generation, input, out)?;
+                Ok((len, receipt.with_generation(stamp)))
             })
         });
         if staged && result.is_err() {

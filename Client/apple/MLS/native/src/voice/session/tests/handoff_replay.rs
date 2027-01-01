@@ -34,6 +34,72 @@ fn previous_frame_keeps_the_active_limit_at_issue() {
     assert_eq!(source(&*rx, newer), (0, ROUND, 750));
 }
 
+#[test]
+fn every_receipt_keeps_only_the_cuts_since_its_issue() {
+    let (tx, rx) = pair();
+    let s = &rx.session;
+    s.activate(round(B, SECOND_ROUND, 4), Some(ROUND), SECOND)
+        .unwrap();
+    grant(s, SECOND_ROUND);
+    let receive = || rx.process(&send(&tx), &mut [0; 3]).unwrap().1;
+    let first = receive();
+    renew(s, SECOND_ROUND, 250);
+    assert_eq!(source(&*rx, first), (0, ROUND, 250));
+    TIME.set(100 * MS);
+    grant(s, SECOND_ROUND);
+    let second = receive();
+    assert_eq!(source(&*rx, first), (0, ROUND, 150));
+    assert_eq!(source(&*rx, second), (0, ROUND, 900));
+
+    // A later cut may be looser than the first, or stricter than both.
+    renew(s, SECOND_ROUND, 300);
+    TIME.set(200 * MS);
+    grant(s, SECOND_ROUND);
+    let third = receive();
+    assert_eq!(source(&*rx, first), (0, ROUND, 50));
+    assert_eq!(source(&*rx, second), (0, ROUND, 200));
+    assert_eq!(source(&*rx, third), (0, ROUND, 800));
+    renew(s, SECOND_ROUND, 30);
+    grant(s, SECOND_ROUND);
+    for receipt in [first, second, third] {
+        assert_eq!(source(&*rx, receipt), (0, ROUND, 30));
+    }
+    TIME.set(230 * MS);
+    for receipt in [first, second, third] {
+        assert_eq!(source(&*rx, receipt), (2, [0; 32], 0));
+    }
+    assert_eq!(source(&*rx, receive()), (0, ROUND, 770));
+}
+
+#[test]
+fn shortened_receipts_cannot_survive_eviction_or_invalidation() {
+    let (tx, rx) = pair();
+    let s = &rx.session;
+    let receive = || rx.process(&send(&tx), &mut [0; 3]).unwrap().1;
+    let first = receive();
+    let denied = (2, [0; 32], 0);
+    let token = rx.generation().unwrap();
+    for _ in 0..RECEIPT_HISTORY {
+        renew(s, ROUND, 250);
+        grant(s, ROUND);
+        assert_eq!(source(&*rx, first), (0, ROUND, 250));
+    }
+    let last = receive();
+    renew(s, ROUND, 500);
+    grant(s, ROUND);
+    assert_eq!(rx.generation().unwrap(), token);
+    assert_eq!(source(&*rx, first), denied);
+    assert_eq!(source(&*rx, last), (0, ROUND, 500));
+    assert_eq!(source(&*rx, receive()), (0, ROUND, 3000));
+    s.intent(true, true).unwrap();
+    assert_eq!(source(&*rx, last), denied);
+    let latest = receive();
+    renew(s, ROUND, 200);
+    let other = s.bind(A, false).unwrap();
+    assert_eq!(source(&*rx, latest), denied);
+    assert_eq!(source(&*other, latest), denied);
+}
+
 const CORPUS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../../verification/mls/handoff-traces.json"
@@ -189,14 +255,21 @@ fn replay(mode: &str, cut: &str, event: &str, at: u64, done: u64, expected: Expe
             };
             ON_READ.set(Some((commit + usize::from(cut == "post"), interrupt)));
         }
-        "ffi" => {
+        "ffi" | "afterShorten" => {
+            // afterShorten cuts at the frame recheck and applies the
+            // specified second control only after the ABI has returned.
+            let cut_first = cut == "afterShorten";
             let action = event.to_owned();
             BEFORE_FRAME_RECHECK.set(Some(Box::new(move || {
                 // The direction is still present even if the next writer
                 // will remove the entire book.
                 assert_eq!(progress(&hook, previous), 1);
-                TIME.set(at * 1000);
-                control(&hook, &action);
+                if cut_first {
+                    control(&hook, "shorten");
+                } else {
+                    TIME.set(at * 1000);
+                    control(&hook, &action);
+                }
             })));
         }
         "host" | "start" => (),
@@ -258,7 +331,7 @@ fn replay(mode: &str, cut: &str, event: &str, at: u64, done: u64, expected: Expe
         } else {
             assert!(out[..written] == P);
         }
-        if cut == "host" {
+        if matches!(cut, "host" | "afterShorten") {
             TIME.set(at * 1000);
             control(&binding, event);
         }
@@ -313,7 +386,7 @@ fn shared_handoff_matrix() {
         replay(&mode, &cut, &event, at, done, expected);
         count += 1;
     }
-    assert_eq!(count, 120);
+    assert_eq!(count, 126);
 }
 
 // Both readers have committed, but neither ABI call has validated its

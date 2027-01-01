@@ -12,35 +12,41 @@ VERSION = "1.8.0"
 JAR = f"tla2tools-{VERSION}.jar"
 URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{VERSION}/tla2tools.jar"
 SHA256 = "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c"
-WITNESSES = {"activation", "cancellation", "revocation", "late", "grace", "renewal", "expiry"}
+WITNESSES = {
+    "activation", "cancellation", "revocation", "late", "grace", "renewal", "expiry",
+    "sweepAuth", "sweepRound", "sweepGrace", "cutReceipt", "invalidReplacement",
+}
 SWITCH = {
     "anchor", "baseExpiry", "earlyFailure", "expiry", "foreign", "formal", "grace",
     "inFlight", "isolation", "lateFailure", "lateReply", "ordinary", "revocation", "unverified",
+    "earlierBase", "pastBase",
 }
 HANDOFF = {
     "active", "ffiDrop", "fraction", "gap", "hostDrop", "issueExpiry", "postDrop", "preDrop",
     "rebind", "revocation", "staleCapture", "transmit", "twoSwitches", "writerAfter", "writerBefore",
+    "cutThenRenew", "graceJump",
 }
 MODULES = {"PermitAuth": "PermitMC", "SwitchRotate": "SwitchMC", "HandoffPair": "HandoffMC"}
 # Configuration -> initial states, generated, distinct, BFS depth, required paths.
 # Replay has one initial state and one terminal self-loop per case.
 MODELS = {
-    "PermitReplay": (8, 81, 73, 13, set()),
-    "PermitMC": (1, 2744228, 106702, 13, WITNESSES),
-    "PermitAuth": (1, 8506038, 358977, 18, WITNESSES | {"shortening"}),
+    "PermitReplay": (12, 121, 109, 13, set()),
+    "PermitMC": (1, 2636206, 99693, 13, WITNESSES),
+    "PermitAuth": (1, 8307721, 340549, 18, WITNESSES | {"shortening", "replaceAnchor"}),
     "Delivery": (86, 563, 477, 8, {
         "active", "previous", "ambiguous", "failedCleanup", "lastSample",
         "shortActiveLive", "shortActiveEnd", "lateExpiry", "postDrop", "ffiDrop", "txDrop",
     }),
     "Targets": (1560, 3120, 1560, 1, set()),
     "SwitchReplay": (29, 299, 270, 15, set()),
-    "SwitchMC": (10, 46416, 3299, 11, SWITCH | {"first", "join", "add", "recover", "shrink", "pending"}),
-    "SwitchRotate": (6, 660904, 43149, 12, SWITCH | {
+    "SwitchMC": (12, 217333, 12766, 12, SWITCH | {"first", "join", "add", "recover", "shrink", "pending"}),
+    "SwitchRotate": (12, 12349951, 627274, 15, SWITCH | {
         "rotate", "gapAtFreeze", "suspended", "proof", "grantOnly", "left999", "left1000", "left1001",
+        "fourSamples", "installedExpiry",
     }),
-    "HandoffReplay": (120, 748, 628, 6, set()),
-    "HandoffMC": (9, 271404, 131374, 10, HANDOFF | {"newPeer", "newSource"}),
-    "HandoffPair": (2, 701268, 324024, 15, HANDOFF | {"overlap", "drainBoth", "pairRenewal"}),
+    "HandoffReplay": (126, 790, 664, 6, set()),
+    "HandoffMC": (9, 1436132, 447683, 11, HANDOFF | {"newPeer", "newSource"}),
+    "HandoffPair": (2, 1054183, 431856, 17, HANDOFF | {"overlap", "drainBoth", "pairRenewal"}),
 }
 
 

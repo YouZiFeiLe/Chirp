@@ -5,7 +5,8 @@ import json
 import unittest
 
 import tlc
-from verify import REPLAY, REPORT, TESTS, WORK, Z3_HARNESS, check_replay, check_report
+from verify import (MUTATIONS, REPLAY, REPORT, TESTS, WORK, Z3_HARNESS,
+                    check_mutation, check_replay, check_report)
 
 
 class VerificationResults(unittest.TestCase):
@@ -71,6 +72,47 @@ class VerificationResults(unittest.TestCase):
         checks["unreachable"][0] = "alloc::raw_vec::RawVecInner::grow_amortized.panic.1"
         with self.assertRaisesRegex(ValueError, "unexpected unreachable checks"):
             check_report(report)
+
+    def test_tree_controls_require_the_expected_failed_assertions(self):
+        for name, (proof, _, _, expected) in MUTATIONS.items():
+            with self.subTest(mutation=name):
+                report = copy.deepcopy(self.report)
+                h = next(h for h in report["harnesses"] if h["name"].endswith("::" + proof))
+                report["harnesses"] = [h]
+                report["harness_selection"].update(requested_filters=[proof], matched_count=1)
+                # Neither a successful proof nor an unrelated failure suffices.
+                with self.assertRaisesRegex(ValueError, "expected the tree assertions"):
+                    check_mutation(report, name)
+                h["outcome"]["verdict"] = "FAILURE"
+                h["n_failed"] = len(expected)
+                h["checks"]["success"] -= len(expected)
+                h["failed_properties"] = [
+                    {"id": f"test.{i}", "file": "src/voice/tree/proofs.rs",
+                     "status": "FAILURE", "description": "assertion failed: " + message}
+                    for i, message in enumerate(sorted(expected))
+                ]
+                h["checks"]["failure"] = [p["id"] for p in h["failed_properties"]]
+                h["covers"]["unsatisfiable"].append(h["covers"]["satisfied"].pop())
+                report["summary"].update(total=1, successful=0, failed=1, checks_total=h["checks"]["total"],
+                                         checks_success=h["checks"]["success"], covers_total=h["covers"]["total"],
+                                         covers_satisfied=len(h["covers"]["satisfied"]))
+                check_mutation(report, name)
+                for target, key, invalid, error in [
+                    (h["failed_properties"][0], "description", "unwinding assertion", "expected the tree assertions"),
+                    (h["failed_properties"][0], "file", "src/other.rs", "expected the tree assertions"),
+                    (h["attributes"], "stubs", [], "unexpected stubs"),
+                    (h, "resolved_solver", "other", "unexpected proof configuration"),
+                    (h["covers"], "unknown", ["unexpected"], "incomplete control covers"),
+                    (report["summary"], "failed", 0, "inconsistent control summary"),
+                ]:
+                    original = target[key]
+                    target[key] = invalid
+                    with self.assertRaisesRegex(ValueError, error):
+                        check_mutation(report, name)
+                    target[key] = original
+                report["configuration"]["checks"]["unwinding"] = False
+                with self.assertRaisesRegex(ValueError, "disabled check"):
+                    check_mutation(report, name)
 
     def test_model_completion_and_witnesses(self):
         for name, (initial, generated, distinct, depth, witnesses) in tlc.MODELS.items():
@@ -155,6 +197,30 @@ class VerificationResults(unittest.TestCase):
             self.assertEqual(cases["short", cut, "renew", 100000, 250000], [0, 1, 3, 0, 2, 0, 0])
         self.assertEqual(cases["current", "ffi", "renew", 100000, 250000], [0, 1, 3, 1, 0, 2, 2750])
         self.assertEqual(cases["gap", "host", "renew", 500000, 999001], [0, 1, 3, 1, 2, 0, 0])
+        self.assertEqual(cases["old", "afterShorten", "renew", 100000, 100000], [0, 1, 3, 1, 0, 1, 150])
+        self.assertEqual(cases["rx", "afterShorten", "renew", 100000, 249999], [0, 1, 3, 1, 2, 0, 0])
+        for mode in ("old", "gap", "rx"):
+            self.assertEqual(cases[mode, "afterShorten", "renew", 100000, 250000], [0, 1, 3, 0, 2, 0, 0])
+        self.assertEqual(cases["tx", "afterShorten", "renew", 100000, 250000], [0, 1, 33, 0, -1, 0, 0])
+
+    def test_permit_cleanup_and_receipt_boundaries(self):
+        corpus = json.loads((tlc.HERE / "permit-traces.json").read_text(encoding="utf-8"))
+        cases = {c["name"]: c["steps"] for c in corpus["cases"]}
+        self.assertEqual((len(cases), sum(map(len, cases.values()))), (12, 97))
+        sweep = cases["sweep-and-replace-anchor"]
+        self.assertEqual([r["at"] for r in sweep if r["op"] == "authBegin"], [500, 600])
+        self.assertEqual([(r["at"], r["expect"]) for r in sweep if r["op"] == "sweep"], [
+            (1499, [0, 1, 2, 1500, 0, 2600]),
+            (1500, [0, 0, 0, 0, 0, 2600]),
+            (2600, [-1, 0, 0, 0, 0, 0]),
+        ])
+        self.assertEqual(cases["sweep-grace-only"][-1],
+                         {"at": 1500, "op": "sweep", "expect": [0, 2, 2, 0, 0, 7000]})
+        self.assertEqual([(row["at"], row["source"]) for row in cases["cut-then-renew"] if row["op"] == "check"],
+                         [(100, [1, 150]), (250, [0, 0])])
+        invalid = cases["invalid-replacement"]
+        self.assertEqual([(row["round"], row["expect"][:3]) for row in invalid if row.get("state") == 5],
+                         [(2, [-1, 1, 1]), (1, [-1, 1, 0])])
 
     def test_unbinding_at_sample_and_after_commit(self):
         corpus = json.loads((tlc.HERE / "delivery-traces.json").read_text(encoding="utf-8"))

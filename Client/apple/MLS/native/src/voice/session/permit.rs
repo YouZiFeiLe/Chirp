@@ -11,12 +11,16 @@ pub(super) fn sample(last: &mut u64, reading: Result<u64>) -> Result<u64> {
     }
 }
 
-// Overflow rejects the duration. Expiry additionally closes the session.
+// Expired authorization closes the session even if the new duration is
+// malformed. Overflow alone only rejects the duration.
 pub(super) fn authorization(start: u64, ms: u64, now: u64, previous: u64) -> Result<Option<u64>> {
+    if previous != 0 && now >= previous {
+        return Ok(None);
+    }
     let end = start
         .checked_add(ms.checked_mul(MS).ok_or(STATE)?)
         .ok_or(STATE)?;
-    Ok((now < end && (previous == 0 || now < previous)).then_some(end))
+    Ok((now < end).then_some(end))
 }
 
 pub(super) fn cap(grant: Option<u64>, end: u64) -> Option<u64> {

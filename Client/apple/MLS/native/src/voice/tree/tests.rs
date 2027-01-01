@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn late_commit_preserves_all_other_slots() {
+    // Fill the ring containing the symbolic-index diagnostic using real
+    // derivation. Try each slot as the first winner in an otherwise full ring.
+    let (base, deadline) = (43008, 2_203_463_450_880);
+    let new = || Tree::new([1; 48], [2; 32], &[3; 32]);
+    let mut reference = new();
+    for winner in base..base + 32 {
+        let mut tree = new();
+        assert!(tree.progress(base + 32, deadline - 500 * MS));
+        let expected = reference.trial(winner, 0).unwrap();
+        assert!(tree.trial(winner, deadline - 2).unwrap().bytes() == expected.bytes());
+        tree.cancel();
+        assert!(tree.trial(winner, deadline - 2).unwrap().bytes() == expected.bytes());
+        assert!(tree.admissible(winner, deadline - 1));
+        tree.commit(winner, deadline - 1, true, false);
+        assert_eq!(tree.inspect().len(), 31);
+        for (pos, slot) in tree.late.iter().enumerate() {
+            let n = base + pos as u32;
+            assert_eq!(tree.admissible(n, deadline - 1), n != winner);
+            assert!(!tree.admissible(n, deadline));
+            if n == winner {
+                assert!(slot.base.is_none() && slot.until == 0 && slot.key.bytes() == [0; 32]);
+            } else {
+                assert_eq!((slot.base, slot.until), (Some(n), deadline));
+                assert!(slot.key.bytes() == reference.trial(n, 0).unwrap().bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn distinct_deadlines_across_ring_wrap() {
     // Fill the actual ring through progress reports, with the oldest gap
     // near the end of the array. Stay inside Session::sample's time bound.

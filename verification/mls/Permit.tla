@@ -37,9 +37,10 @@ Activate(s, r) ==
         ELSE Reply([b EXCEPT !.latest = r, !.active = r, !.tx = TRUE,
                              !.hard = Hard, !.grant = 0, !.grace = until], 0)
 
-Begin(s, r) ==
+Begin(s, r, state) ==
     LET b == Expire(s)
-    IN  IF b.active # r \/ ~b.tx THEN Reply(b, -1)
+    IN  IF b.active # r THEN Reply(b, -1)
+        ELSE IF state \notin 0..4 \/ ~b.tx THEN Reply(Forget(b), -1)
         ELSE Reply([b EXCEPT !.issued = @ + 1, !.ticket = b.issued + 1,
                              !.since = b.now], 0)
 
@@ -56,7 +57,8 @@ Finish(s, r, token, ttl, refresh, done) ==
         THEN Reply(c, -1)
         ELSE IF done >= until \/ done >= Deadline(b)
              THEN Reply(Expire(d), -1)
-             ELSE Reply([d EXCEPT !.grant = until, !.used = @ \cup {token}], 0)
+             ELSE Reply([d EXCEPT !.grant = until, !.used = @ \cup {token},
+                                   !.bound = Min(@, until)], 0)
 
 AuthFinish(s, ms) ==
     LET b == [Invalidate(s) EXCEPT !.anchor = -1]
@@ -74,8 +76,8 @@ Suspend(s, r, keep) ==
              ELSE IF keep THEN Reply(c, 0)
                   ELSE Reply([c EXCEPT !.hard = Deadline(b), !.grant = 0], 0)
 
-\* A frame that has passed all local checks can leave a single receipt in
-\* flight. Delivery checks may repeat. Permissions never extend its bound.
+\* bound is the effective limit of the single outstanding receipt. A2
+\* separately checks immutable stamps and the history of intervening cuts.
 ReceiveEnd(s, r) == IF r = s.active THEN s.grant ELSE s.grace
 Capture(s, r) ==
     LET until == Min(ReceiveEnd(s, r), Min(s.auth, Deadline(s)))
@@ -93,7 +95,7 @@ Run(s, m) ==
       [] m.op = "revoke"      -> Reply(Shutdown(s), 0)
       [] OTHER -> IF s.auth = 0 THEN Reply(s, -1)
         ELSE CASE m.op = "activate"   -> Activate(s, m.round)
-               [] m.op = "begin"      -> Begin(s, m.round)
+               [] m.op = "begin"      -> Begin(s, m.round, Field(m, "state", 0))
                [] m.op = "decode"     -> Reply(Cancel(s, m.ticket), -1)
                [] m.op = "finish"     -> Finish(s, m.round, m.ticket, m.ttl,
                                                 Field(m, "refresh", 1000), Field(m, "done", s.now))

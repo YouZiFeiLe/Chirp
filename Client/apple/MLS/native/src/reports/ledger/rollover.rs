@@ -64,6 +64,57 @@ fn supplement(row: Row) -> Activation {
 }
 
 #[test]
+fn activation_keeps_peer_order_across_the_local_row() {
+    let prepare_pair = |book: &mut Ledger, id, last| {
+        let mut ready = Prepared::for_audio_test([2; 32], vec![[1; 32], [3; 32]], id);
+        ready.verified.as_mut().unwrap().rows[2] = last;
+        book.prepare(id, ready.scope, 120 * SECOND);
+        book.set(id, 0, 0).unwrap();
+        ready
+    };
+    for supplied in 0..2 {
+        let mut book = Ledger::default();
+        let first = prepare_pair(&mut book, OLD, FLOOR);
+        book.activate(OLD, first, 0, 120 * SECOND, None).unwrap();
+        let mut rotation = supplement(HIGH);
+        rotation.rows.insert(1 - supplied, None);
+
+        // A conflict on the last mandatory row rejects the whole plan,
+        // including a valid higher row for either direction.
+        let bad = prepare_pair(&mut book, NEXT, DIFFERENT);
+        assert_eq!(
+            book.activate(NEXT, bad, 0, 3 * MS, Some((&rotation, SECOND))),
+            Err(AUTH)
+        );
+        assert!(book.live(OLD) && !book.live(NEXT));
+        let before = &book.current.as_ref().unwrap().rows;
+        assert!(before[0].row == LOW && before[2].row == FLOOR);
+
+        let good = prepare_pair(&mut book, NEXT, FLOOR);
+        assert!(
+            book.activate(NEXT, good, 0, 3 * MS, Some((&rotation, SECOND)))
+                .unwrap()
+        );
+        assert!(book.live(NEXT) && book.next.is_none());
+        let rows = &book.current.as_ref().unwrap().rows;
+        assert!(rows[1].row == LOW);
+        let peers = &book.active.as_ref().unwrap().peers;
+        assert_eq!(peers.len(), 2);
+        for (slot, (index, prior)) in [(0, LOW), (2, FLOOR)].into_iter().enumerate() {
+            let peer = &peers[slot];
+            let [_, to] = fields(&peer.keys.send.x).unwrap();
+            assert_eq!(crate::id(to).unwrap(), [(index + 1) as u8; 32]);
+            assert!(rows[index].row == if slot == supplied { HIGH } else { prior });
+            assert_eq!(peer.window.until, 0);
+            assert_eq!(
+                peer.window.initial,
+                if slot == supplied { 3 * MS } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
 fn mandatory_conflict_after_check_precedes_even_a_higher_supplement() {
     let mut book = base();
     let ready = prepare(&mut book, NEXT, DIFFERENT, false);

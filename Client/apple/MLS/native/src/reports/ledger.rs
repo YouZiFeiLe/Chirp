@@ -75,11 +75,12 @@ impl Active {
         let mut out = Vec::with_capacity(self.peers.len());
         for peer in &mut self.peers {
             let seq = peer.window.reserve(now)?;
-            let packet = seal(&peer.keys.send, seq, peer.window.received)?;
+            let packet = seal(&peer.keys.send, seq, peer.window.received);
             if seq == u64::MAX {
+                // Even a failed seal spent the last sequence.
                 peer.keys.send.key.zeroize();
             }
-            out.push(packet);
+            out.push(packet?);
         }
         Ok(out)
     }
@@ -236,6 +237,40 @@ impl Ledger {
     pub fn check(&self, id: Id, ready: &Prepared, now: u64) -> Result<()> {
         self.merge(id, ready, now).map(|_| ())
     }
+    fn activation_plan(
+        &self,
+        id: Id,
+        ready: &Prepared,
+        now: u64,
+        end: u64,
+        rotation: Option<(&Activation, u64)>,
+    ) -> Result<(Baseline, Vec<Window>, bool)> {
+        // Check *all* mandatory rows against the live floors first. Even a
+        // higher supplement must never hide a conflicting ready.
+        let (mut current, deadlines) = self.merge(id, ready, now)?;
+        if rotation.is_some_and(|(decision, _)| decision.rows.len() != deadlines.len()) {
+            return Err(STATE);
+        }
+        let mut windows = Vec::with_capacity(ready.active.len());
+        let mut fresh = false;
+        for (slot, i) in ready.scope.peers().enumerate() {
+            // Rotation starts with no ready evidence, even for missing
+            // supplements. Only ordinary activation can keep that deadline.
+            let mut window = Window::default();
+            if let Some((decision, until)) = rotation {
+                if let Some(p) = &decision.rows[slot]
+                    && current.rows[i].accept(p.row)
+                {
+                    window.initial = until.min(end);
+                    fresh |= window.initial > now;
+                }
+            } else {
+                window.until = deadlines[slot].min(end);
+            }
+            windows.push(window);
+        }
+        Ok((current, windows, fresh))
+    }
     pub fn activate(
         &mut self,
         id: Id,
@@ -244,37 +279,12 @@ impl Ledger {
         end: u64,
         rotation: Option<(&Activation, u64)>,
     ) -> Result<bool> {
-        // Check *all* mandatory rows against the live floors first. Even a
-        // higher supplement must never hide a conflicting ready.
-        let (mut current, mut deadlines) = self.merge(id, &ready, now)?;
-        let mut initial = vec![0; deadlines.len()];
-        if let Some((decision, until)) = rotation {
-            if decision.rows.len() != deadlines.len() {
-                return Err(STATE);
-            }
-            deadlines.fill(0);
-            for ((i, packet), slot) in current.scope.peers().zip(&decision.rows).zip(&mut initial) {
-                if let Some(p) = packet
-                    && current.rows[i].accept(p.row)
-                {
-                    *slot = until.min(end);
-                }
-            }
-        }
-        let fresh = initial.iter().any(|&t| t > now);
+        let (current, windows, fresh) = self.activation_plan(id, &ready, now, end, rotation)?;
         let peers = ready
             .active
             .into_iter()
-            .zip(deadlines)
-            .zip(initial)
-            .map(|((keys, until), initial)| Peer {
-                keys,
-                window: Window {
-                    initial,
-                    until: until.min(end),
-                    ..Window::default()
-                },
-            })
+            .zip(windows)
+            .map(|(keys, window)| Peer { keys, window })
             .collect();
         self.current = Some(current);
         self.active = Some(Active { id, peers });
@@ -566,6 +576,32 @@ mod tests {
         let channel = &book.active.as_ref().unwrap().peers[0];
         assert_eq!(channel.window.sent, u64::MAX);
         assert!(channel.keys.send.key.iter().all(|x| *x == 0));
+    }
+
+    #[test]
+    fn failed_final_seal_retires_only_the_spent_direction() {
+        use crate::tests::trace_seals;
+        let id = [5; 32];
+        let mut book = Ledger::default();
+        let ready = Prepared::for_audio_test([1; 32], vec![[2; 32], [3; 32]], id);
+        book.prepare(id, ready.scope, 120 * SECOND);
+        book.set(id, 0, 0).unwrap();
+        book.activate(id, ready, 0, 120 * SECOND, None).unwrap();
+        let peers = &mut book.active.as_mut().unwrap().peers;
+        peers[0].window.sent = u64::MAX - 1;
+        assert!(peers[0].keys.send.key.iter().any(|&x| x != 0));
+        let (failed, attempts) = trace_seals(Some(1), || book.send(id, 42));
+        assert_eq!(failed, Err(AUTH));
+        assert_eq!(attempts, [(18, u64::MAX)]);
+        let (retry, attempts) = trace_seals(None, || book.send(id, 43));
+        assert_eq!(retry, Err(STATE));
+        assert!(attempts.is_empty());
+        let peers = &book.active.as_ref().unwrap().peers;
+        assert_eq!(peers[0].window.recent[7], (u64::MAX, 42));
+        assert!(peers[0].keys.send.key.iter().all(|&x| x == 0));
+        assert!(peers[0].keys.recv.key.iter().any(|&x| x != 0));
+        assert_eq!(peers[1].window.sent, 0);
+        assert!(peers[1].keys.send.key.iter().any(|&x| x != 0));
     }
 
     #[test]

@@ -48,9 +48,27 @@ PermitLaw(s, m, reply) ==
         /\ IF reply.code = 0
            THEN /\ m.ticket \notin s.used /\ p.used = s.used \cup {m.ticket}
                 /\ p.now = done /\ p.active = s.active /\ p.grant = end
+                /\ p.held = s.held /\ p.bound = Earliest({s.bound, end})
            ELSE /\ p.used = s.used
                 /\ IF LiveAt(s, p.now) THEN p.grant = s.grant /\ p.active = s.active
+                                             /\ p.bound = s.bound /\ p.held = s.held
                    ELSE p.active = 0
+
+\* A clock jump can leave a stale round in the book. Check the actual
+\* cleanup step, including what must survive it, without calling Expire.
+SweepLaw(s, reply) ==
+    LET p == reply.post
+        closed == s.now >= s.auth
+        retire == closed \/ (s.active # 0 /\ ~LiveAt(s, s.now))
+    IN  /\ reply.code = IF closed THEN -1 ELSE 0
+        /\ p.now = s.now /\ p.latest = s.latest
+        /\ p.auth = IF closed THEN 0 ELSE s.auth
+        /\ p.anchor = IF closed THEN -1 ELSE s.anchor
+        /\ IF retire
+           THEN /\ p.active = 0 /\ ~p.tx /\ p.ticket = 0 /\ p.since = 0
+                /\ p.hard = 0 /\ p.grant = 0 /\ p.grace = 0 /\ p.bound = 0
+                /\ p.held = IF s.held = 0 THEN 0 ELSE -1
+           ELSE p = [s EXCEPT !.grace = IF s.grace <= s.now THEN 0 ELSE s.grace]
 
 Transition(s, m, reply) ==
     LET p == reply.post
@@ -62,13 +80,23 @@ Transition(s, m, reply) ==
         /\ (m.op # "activate" => p.grace <= s.grace)
         /\ CASE m.op = "finish" -> PermitLaw(s, m, reply)
              [] m.op = "begin" ->
-                /\ (reply.code = 0 <=> LiveAt(s, s.now) /\ m.round = s.active /\ s.tx)
-                /\ (reply.code = 0 => p.ticket = s.issued + 1 /\ p.since = s.now
-                                      /\ p.active = s.active /\ p.grant = s.grant)
+                LET live == LiveAt(s, s.now)
+                    right == m.round = s.active
+                IN /\ (reply.code = 0 <=> live /\ right /\ s.tx /\ Field(m, "state", 0) \in 0..4)
+                   /\ (live => p.active = s.active /\ p.grant = s.grant)
+                   /\ IF reply.code = 0
+                      THEN p.ticket = s.issued + 1 /\ p.since = s.now
+                      ELSE /\ p.issued = s.issued
+                           /\ IF live /\ ~right THEN p.ticket = s.ticket /\ p.since = s.since
+                              ELSE p.ticket = 0 /\ p.since = 0
              [] m.op = "decode" ->
                 /\ reply.code = -1 /\ p.active = s.active /\ p.grant = s.grant
                 /\ IF s.ticket = m.ticket THEN p.ticket = 0
                    ELSE p.ticket = s.ticket /\ p.since = s.since
+             [] m.op = "sweep" -> SweepLaw(s, reply)
+             [] m.op = "authBegin" ->
+                IF s.auth = 0 THEN reply.code = -1 /\ p = s
+                ELSE reply.code = 0 /\ p = [s EXCEPT !.anchor = s.now]
              [] m.op = "activate" /\ reply.code = 0 ->
                 /\ p.active = s.latest + 1 /\ p.grant = 0 /\ p.ticket = 0
                 /\ p.held <= 0
@@ -92,5 +120,8 @@ Transition(s, m, reply) ==
              [] m.op = "revoke" -> p.auth = 0 /\ reply.code = 0
              [] m.op \in {"backwards", "unavailable", "rng"} ->
                 p.auth = 0 /\ reply.code = (IF s.auth = 0 THEN -1 ELSE -2)
-             [] OTHER -> TRUE
+             [] m.op = "check" -> p = s
+             [] m.op = "capture" -> p = s /\ reply.code = (IF s.auth = 0 THEN -1 ELSE 2)
+             [] m.op \in {"activate","suspend"} -> reply.code = -1
+             [] OTHER -> FALSE
 =============================================================================

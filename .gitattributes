@@ -5,3 +5,22 @@ scripts/room-join-timing.patch whitespace=-blank-at-eol,-blank-at-eof,-space-bef
 scripts/*.sh text eol=lf
 # Go compares these shared V6 wire samples byte for byte with json.MarshalIndent.
 internal/group/testdata/*.json text eol=lf
+# The MLS verifier hashes the exact source and fixture bytes on disk.
+rust-toolchain.toml text eol=lf
+Client/apple/MLS/native/Cargo.toml text eol=lf
+Client/apple/MLS/native/Cargo.lock text eol=lf
+Client/apple/MLS/native/include/ChirpMLSNative.h text eol=lf
+Client/apple/MLS/native/src/**/*.rs text eol=lf
+docs/voice-frame-ratchet-vectors.json text eol=lf
+docs/voice-frame-state-vectors.json text eol=lf
+internal/identity/testdata/nist.cbor -text
+internal/identity/testdata/v6.cbor -text
+internal/testv6/testdata/room-security-v1/reports.json text eol=lf
+internal/testv6/testdata/room-security-v1/three.json text eol=lf
+internal/testv6/testdata/room-security-v1/rotation.json text eol=lf
+internal/testv6/testdata/room-security-v1/rotation-clock.json text eol=lf
+verification/mls/*.rs text eol=lf
+verification/mls/*-traces.json text eol=lf
+verification/mls/*.tla text eol=lf
+verification/mls/*.cfg text eol=lf
+verification/mls/*.py text eol=lf

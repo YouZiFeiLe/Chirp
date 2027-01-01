@@ -428,11 +428,20 @@ fn v1_cache_induction() {
     if h != 0 {
         assert!(effect == expected);
     }
+    // Keep readback independent of the production subscript. Check the
+    // entire copied label, including bytes outside the path and tags.
+    let retained = if h == 0 { expected.or(old) } else { old };
+    let mut observed = false;
     for (pos, slot) in late.iter().enumerate() {
         if pos == j as usize {
-            check_slot(slot, if h == 0 { expected.or(old) } else { old });
+            observed = true;
+            check_slot(slot, retained);
+            if let Some((n, _)) = retained {
+                assert!(slot.key.bytes() == node(n, 0));
+            }
         }
     }
+    assert!(observed);
     kani::cover!(
         h == 0 && write && old.is_some_and(|(n, _)| n != b),
         "leaf overwrite"
@@ -440,6 +449,10 @@ fn v1_cache_induction() {
     kani::cover!(h > 0 && end == floor && old.is_some(), "pruned subtree");
     kani::cover!(h == 16 && j == 31 && write, "last leaf of full tree");
     kani::cover!(h == 5 && write && j == 0, "full window");
+    kani::cover!(
+        h == 0 && b == 43016 && floor == 43008 && j == 8 && until == 2_203_463_450_880 && write,
+        "symbolic index regression"
+    );
 }
 
 #[kani::proof]
@@ -737,18 +750,24 @@ fn v1_tree_operations() {
     if let Some(key) = trial {
         check_node(key.bytes(), i, 0);
     }
-    let p = if eligible && accept {
-        tree.commit(i, now, true, false);
-        before.step(k, now, Action::Media(i))
+    // The receive path samples again while still holding the direction lock.
+    // V2 separately checks the authorization and binding at this point.
+    let checked = tick();
+    kani::assume(checked >= now);
+    let live = tree.admissible(i, checked);
+    assert!(live == target.eligible(i, checked));
+    let p = if eligible && accept && live {
+        tree.commit(i, checked, true, false);
+        before.step(k, checked, Action::Media(i))
     } else {
         tree.cancel();
-        before.live(now)
+        before.live(checked)
     };
-    check_point(&tree, k, now, p);
+    check_point(&tree, k, checked, p);
     kani::cover!(k == i && i < next && p.spent, "late consumed");
     kani::cover!(k == i && i < next && eligible && !accept, "late cancelled");
     kani::cover!(
-        k != i && i < next && eligible && accept && p.late.is_some(),
+        k != i && i < next && live && accept && p.late.is_some(),
         "only winner removed"
     );
     kani::cover!(
@@ -756,8 +775,12 @@ fn v1_tree_operations() {
         "expired trial"
     );
     kani::cover!(
-        accept && i == 65535 && k == 65503 && p.late.is_some(),
+        accept && next == 0 && i == 65535 && k == 65503 && p.late.is_some(),
         "maximum jump"
+    );
+    kani::cover!(
+        k == i && eligible && accept && before.late == Some(checked) && !live && !p.spent,
+        "expires between trial and commit"
     );
     kani::cover!(accept && k == i && i == next && p.spent, "in order");
     kani::cover!(i == LIMIT && !eligible, "past end");
