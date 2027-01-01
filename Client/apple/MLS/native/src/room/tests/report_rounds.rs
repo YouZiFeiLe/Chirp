@@ -1,4 +1,5 @@
 use super::*;
+mod switch_replay;
 
 const SEC: u64 = 1_000_000_000;
 const MS: u64 = 1_000_000;

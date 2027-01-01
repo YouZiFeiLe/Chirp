@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(test)]
+mod tests;
+
 // Keys never move with metadata. Allocate the empty tree first, then fill its
 // slots in place. A vacant slot is always zero. At most one future subtree of
 // each height exists in the canonical decomposition of [next, END).
@@ -16,10 +21,60 @@ impl Slot {
         }
         self.until = 0;
     }
+    fn expire(&mut self, now: u64, earliest: u64) -> u64 {
+        if self.base.is_some() {
+            if now < self.until {
+                return earliest.min(self.until);
+            }
+            self.clear();
+        }
+        earliest
+    }
     fn put(&mut self, base: u32, k: &[u8], until: u64) {
         self.key.write(k);
         self.base = Some(base);
         self.until = until;
+    }
+    fn descend(
+        &mut self,
+        c: &Hash,
+        s: &Id,
+        i: u32,
+        depth: usize,
+        base: u32,
+        sibling: &mut Slot,
+    ) -> u32 {
+        let mut children = Zeroizing::new([0; 64]);
+        split(c, s, self.key.bytes(), depth, base, &mut children);
+        let half = 1 << (depth - 1);
+        let (l, r) = children.split_at(32);
+        if i < base + half {
+            sibling.put(base + half, r, 0);
+            self.put(base, l, 0);
+            base
+        } else {
+            sibling.put(base, l, 0);
+            self.put(base + half, r, 0);
+            base + half
+        }
+    }
+    // At the covering height there is no sibling. Lower old blocks and
+    // left siblings precede the target, right siblings remain in the future.
+    fn advance(&mut self, i: u32, sibling: Option<&Slot>, mut skip: impl FnMut(u32, &[u8])) {
+        if sibling.is_some()
+            && let Some(b) = self.base
+        {
+            skip(b, self.key.bytes());
+        }
+        self.clear();
+        if let Some(k) = sibling {
+            let b = k.base.expect("trial sibling");
+            if b > i {
+                self.put(b, k.key.bytes(), 0)
+            } else {
+                skip(b, k.key.bytes())
+            }
+        }
     }
 }
 
@@ -73,19 +128,16 @@ impl Tree {
     pub fn expire(&mut self, now: u64) -> u64 {
         let mut next = u64::MAX;
         for slot in &mut self.late {
-            if slot.base.is_some() {
-                if now >= slot.until {
-                    slot.clear()
-                } else {
-                    next = next.min(slot.until)
-                }
-            }
+            next = slot.expire(now, next);
         }
         next
     }
     pub fn cancel(&mut self) {
         self.leaf.clear();
-        for slot in &mut self.siblings[..self.height] {
+        for (level, slot) in self.siblings.iter_mut().enumerate() {
+            if level >= self.height {
+                break;
+            }
             slot.clear()
         }
         self.height = 0;
@@ -102,6 +154,9 @@ impl Tree {
         if i < self.next {
             return Some(&self.late[i as usize % 32].key);
         }
+        self.trial_future(i)
+    }
+    fn trial_future(&mut self, i: u32) -> Option<&Secret> {
         let (h, node) = self
             .future
             .iter()
@@ -110,26 +165,11 @@ impl Tree {
         self.height = h;
         let mut base = node.base?;
         self.leaf.put(base, node.key.bytes(), 0);
-        for depth in (1..=h).rev() {
-            let mut children = Zeroizing::new([0; 64]);
-            split(
-                &self.c,
-                &self.s,
-                self.leaf.key.bytes(),
-                depth,
-                base,
-                &mut children,
-            );
-            let half = 1 << (depth - 1);
-            let (l, r) = children.split_at(32);
-            let sibling = &mut self.siblings[depth - 1];
-            if i < base + half {
-                sibling.put(base + half, r, 0);
-                self.leaf.put(base, l, 0);
-            } else {
-                sibling.put(base, l, 0);
-                base += half;
-                self.leaf.put(base, r, 0);
+        for (level, sibling) in self.siblings.iter_mut().enumerate().rev() {
+            if level < h {
+                base = self
+                    .leaf
+                    .descend(&self.c, &self.s, i, level + 1, base, sibling);
             }
         }
         Some(&self.leaf.key)
@@ -150,48 +190,32 @@ impl Tree {
                 }
             }
         }
-        for h in 0..=self.height {
-            let old = &mut self.future[h];
-            if receive
-                && h < self.height
-                && let Some(b) = old.base
-            {
-                cache(
-                    &self.c,
-                    &self.s,
-                    &mut self.late,
-                    floor,
-                    until,
-                    b,
-                    h,
-                    old.key.bytes(),
-                );
-            }
-            old.clear();
-            if h < self.height {
-                let k = &self.siblings[h];
-                let b = k.base.expect("trial sibling");
-                if b > i {
-                    old.put(b, k.key.bytes(), 0)
-                } else if receive {
-                    cache(
-                        &self.c,
-                        &self.s,
-                        &mut self.late,
-                        floor,
-                        until,
-                        b,
-                        h,
-                        k.key.bytes(),
-                    )
-                }
-            }
-        }
+        self.advance_future(i, receive, floor, until);
         if include_target {
             self.late[i as usize % 32].put(i, self.leaf.key.bytes(), until)
         }
         self.next = i + 1;
         self.cancel();
+    }
+    fn advance_future(&mut self, i: u32, receive: bool, floor: u32, until: u64) {
+        let mut window = Cache {
+            c: &self.c,
+            s: &self.s,
+            late: &mut self.late,
+            floor,
+            until,
+        };
+        for (h, old) in self.future.iter_mut().enumerate() {
+            if h > self.height {
+                break;
+            }
+            let sibling = (h < self.height).then(|| &self.siblings[h]);
+            old.advance(i, sibling, |b, key| {
+                if receive {
+                    window.cache(b, h, key)
+                }
+            });
+        }
     }
     pub fn progress(&mut self, f: u32, now: u64) -> bool {
         if f <= self.next || f > END {
@@ -215,6 +239,7 @@ impl Tree {
     pub fn inspect(&self) -> Vec<(u32, u64)> {
         let mut cursor = self.next;
         for (h, k) in self.future.iter().enumerate() {
+            assert_eq!(k.until, 0);
             if let Some(b) = k.base {
                 assert_eq!(b, cursor);
                 assert_eq!(b % (1 << h), 0);
@@ -224,16 +249,20 @@ impl Tree {
             }
         }
         assert_eq!(cursor, END);
+        assert_eq!(self.height, 0);
         for k in self.siblings.iter().chain([&self.leaf]) {
             assert!(k.base.is_none());
+            assert_eq!(k.until, 0);
             assert!(k.key.bytes() == [0; 32])
         }
         let mut out = vec![];
-        for k in &self.late {
+        for (index, k) in self.late.iter().enumerate() {
             if let Some(n) = k.base {
                 assert!(n < self.next);
+                assert_eq!(index, n as usize % 32);
                 out.push((n, k.until))
             } else {
+                assert_eq!(k.until, 0);
                 assert!(k.key.bytes() == [0; 32])
             }
         }
@@ -241,38 +270,39 @@ impl Tree {
         out
     }
 }
-// Depth is bounded by 16. Discard entire prefixes without expanding them.
-#[allow(clippy::too_many_arguments)]
-fn cache(
-    c: &Hash,
-    s: &Id,
-    late: &mut [Slot; 32],
+// All subtrees skipped by the same commit share this window and deadline.
+struct Cache<'a> {
+    c: &'a Hash,
+    s: &'a Id,
+    late: &'a mut [Slot; 32],
     floor: u32,
     until: u64,
-    b: u32,
-    h: usize,
-    key: &[u8],
-) {
-    if b + (1 << h) <= floor {
-        return;
+}
+impl Cache<'_> {
+    fn cache(&mut self, b: u32, h: usize, key: &[u8]) {
+        self.visit(b, h, key, Self::cache);
     }
-    if h == 0 {
-        late[b as usize % 32].put(b, key, until);
-        return;
+    // Depth is bounded by 16. Isolate one level so the induction check
+    // can supply the contract for the two strictly smaller children.
+    fn visit(
+        &mut self,
+        b: u32,
+        h: usize,
+        key: &[u8],
+        mut descend: impl FnMut(&mut Self, u32, usize, &[u8]),
+    ) {
+        if b + (1 << h) <= self.floor {
+            return;
+        }
+        if h == 0 {
+            self.late[b as usize % 32].put(b, key, self.until);
+            return;
+        }
+        let mut k = Zeroizing::new([0; 64]);
+        split(self.c, self.s, key, h, b, &mut k);
+        descend(self, b, h - 1, &k[..32]);
+        descend(self, b + (1 << (h - 1)), h - 1, &k[32..]);
     }
-    let mut k = Zeroizing::new([0; 64]);
-    split(c, s, key, h, b, &mut k);
-    cache(c, s, late, floor, until, b, h - 1, &k[..32]);
-    cache(
-        c,
-        s,
-        late,
-        floor,
-        until,
-        b + (1 << (h - 1)),
-        h - 1,
-        &k[32..],
-    );
 }
 
 #[test]

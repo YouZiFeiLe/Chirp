@@ -19,6 +19,86 @@ pub(super) fn device(n: u8) -> Device {
     .unwrap();
     chain(&site(), [n; 32], &root, &[c]).unwrap()
 }
+// Shared by control-ABI replays. Return the original allocation exactly
+// once, including nonempty diagnostic buffers on a rejected call.
+pub(super) fn control_call(ctx: &mut ChirpMLSContext, op: u32, args: &[&[u8]]) -> (i32, Vec<u8>) {
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| ChirpBytes {
+            ptr: a.as_ptr(),
+            len: a.len(),
+        })
+        .collect();
+    let mut out = ChirpBuffer {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+        capacity: 0,
+    };
+    // SAFETY: the context and input slices live through the call, disjoint
+    // from the exclusive output descriptor.
+    let code = unsafe { chirp_mls_call(ctx, op, args.as_ptr(), args.len(), &mut out) };
+    let data = if out.len == 0 {
+        assert!(out.ptr.is_null() && out.capacity == 0);
+        vec![]
+    } else {
+        assert!(!out.ptr.is_null() && out.len <= out.capacity);
+        // SAFETY: copy only the initialized prefix of the owned result.
+        unsafe { std::slice::from_raw_parts(out.ptr, out.len) }.to_vec()
+    };
+    // SAFETY: no borrowed view survives. This consumes the unmodified result.
+    unsafe { chirp_mls_buffer_free(out) };
+    (code, data)
+}
+
+// K1. Record only the packet class (fixed payload size) and counter in a
+// synchronous synthetic report trace. No keys, AAD or payload are retained.
+#[derive(Default)]
+struct SealTrace {
+    attempts: Vec<(usize, u64)>,
+    fail_at: Option<usize>,
+}
+thread_local! {
+    static SEALS: std::cell::RefCell<Option<SealTrace>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn seal_event(len: usize, nonce: [u8; 12]) -> Result<()> {
+    SEALS.with_borrow_mut(|slot| {
+        if let Some(trace) = slot {
+            assert!(nonce[..4] == [0; 4]);
+            trace
+                .attempts
+                .push((len, u64::from_be_bytes(fixed(&nonce[4..])?)));
+            if trace.fail_at == Some(trace.attempts.len()) {
+                return Err(AUTH);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn trace_seals<T>(
+    fail_at: Option<usize>,
+    f: impl FnOnce() -> T,
+) -> (T, Vec<(usize, u64)>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SEALS.take();
+        }
+    }
+    assert!(
+        SEALS
+            .replace(Some(SealTrace {
+                fail_at,
+                ..SealTrace::default()
+            }))
+            .is_none()
+    );
+    let _reset = Reset;
+    let result = f();
+    (result, SEALS.take().unwrap().attempts)
+}
+
 fn flip(mut v: Vec<u8>) -> Vec<u8> {
     *v.last_mut().unwrap() ^= 1;
     v

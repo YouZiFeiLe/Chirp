@@ -48,6 +48,8 @@ pub fn derive<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing
     out
 }
 pub fn seal(key: &[u8], nonce: [u8; 12], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    crate::tests::seal_event(msg.len(), nonce)?;
     Aes256Gcm::new_from_slice(key)
         .map_err(|_| INVALID)?
         .encrypt(&Nonce::from(nonce), Payload { msg, aad })

@@ -1,5 +1,6 @@
 use super::*;
 use progress::*;
+use ratchet::{Action, Point};
 use serde_json::Value as J;
 use tree::Tree;
 fn vectors() -> J {
@@ -158,17 +159,40 @@ fn media_and_control_bytes() {
         assert!(Report::decode(&key, &c, &r, &s, &wire).is_err());
     }
 }
+// Check all 65,536 projections of the same set specification used in Kani,
+// including the original deadline of every retained frame.
+fn check_points(points: &mut [Point], tree: &Tree, now: u64, action: Option<Action>) {
+    let mut gaps = Vec::new();
+    for (frame, p) in points.iter_mut().enumerate() {
+        let frame = frame as u32;
+        *p = match action {
+            Some(event) => p.step(frame, now, event),
+            None => p.live(now),
+        };
+        assert_eq!(p.next, tree.next);
+        let eligible = tree.admissible(frame, now);
+        assert_eq!(eligible, p.eligible(frame, now));
+        assert!(!p.spent || !eligible);
+        if let Some(until) = p.late {
+            gaps.push((frame, until));
+        }
+    }
+    assert_eq!(tree.inspect(), gaps);
+}
+
 #[test]
 fn state_traces() {
     let v = states();
     let mut steps = 0;
     for trace in list(&v["receive_model"]["traces"]) {
         let mut t = Tree::new([1; 48], [2; 32], &[3; 32]);
+        let mut points = vec![Point::default(); END as usize];
         for step in list(&trace["steps"]) {
             let now = n(&step[0]) * MS;
             let i = step[2].as_u64().unwrap_or_default() as u32;
             t.expire(now);
-            let result = match step[1].as_str().unwrap() {
+            let event = step[1].as_str().unwrap();
+            let result = match event {
                 "tick" => "expire",
                 "progress" => {
                     if t.progress(i, now) {
@@ -196,16 +220,25 @@ fn state_traces() {
                 }
             }
             assert_eq!(t.inspect(), cache, "{step}");
+            let action = match event {
+                "progress" => Some(Action::Progress(i)),
+                "media" => Some(Action::Media(i)),
+                "tick" | "reject_auth" => None,
+                _ => unreachable!(),
+            };
+            check_points(&mut points, &t, now, action);
             steps += 1;
         }
     }
     for trace in list(&v["freshness_model"]["traces"]) {
         let mut f = Fresh::default();
         let mut tree = Tree::new([1; 48], [2; 32], &[3; 32]);
+        let mut points = vec![Point::default(); END as usize];
         for step in list(&trace["steps"]) {
             let now = n(&step[0]) * MS;
             f.expire(now);
             tree.expire(now);
+            let mut action = None;
             match step[1].as_str().unwrap() {
                 "local_send" => assert_eq!(f.send(now).unwrap(), n(&step[2])),
                 "report" => {
@@ -217,6 +250,7 @@ fn state_traces() {
                         state: n(&x[3]) as u8,
                     };
                     if let Some(next) = f.receive(p, now, n(&x[4]) * MS) {
+                        action = Some(Action::Progress(next));
                         tree.progress(next, now);
                     }
                 }
@@ -228,6 +262,7 @@ fn state_traces() {
             assert!(tree.inspect().len() <= 32);
             let ui = step[5].as_array().map(|x| (n(&x[0]) as u8, n(&x[1]) * MS));
             assert_eq!(f.visible, ui, "{step}");
+            check_points(&mut points, &tree, now, action);
             steps += 1;
         }
     }
@@ -306,10 +341,16 @@ fn exhaustive_four_leaf_orders_and_mixed_full_depth() {
 fn every_leaf_once_and_terminal_late_cache() {
     let mut tx = Tree::new([1; 48], [2; 32], &[3; 32]);
     let mut rx = Tree::new([1; 48], [2; 32], &[3; 32]);
+    let mut points = [0, 31, 32, 32768, END - 1].map(|frame| (frame, Point::default()));
     for i in 0..END {
         let mut k = Secret::default();
         let n = tx.allocate(&mut k).unwrap();
         assert_eq!(n, i);
+        for (frame, p) in &mut points {
+            *p = p.allocate(*frame);
+            assert_eq!(p.next, tx.next);
+            assert_eq!(p.spent, *frame <= n);
+        }
         assert!(k.bytes() == rx.trial(i, 0).unwrap().bytes());
         rx.commit(i, 0, true, false);
         assert!(tx.inspect().is_empty() && rx.inspect().is_empty());

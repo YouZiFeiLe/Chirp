@@ -14,6 +14,10 @@ use std::{
 
 pub(crate) const VOICE_INTERNAL: &str = "internal voice failure";
 
+mod permit;
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 thread_local! { static FAIL_RANDOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
@@ -87,7 +91,7 @@ impl MediaRound {
         debug_assert!(t < self.hard);
     }
     fn deadline(&self) -> u64 {
-        self.grant.unwrap_or(self.hard).min(self.hard)
+        permit::round_deadline(self.grant, self.hard)
     }
     fn allowed(&self, now: u64) -> bool {
         self.grant.is_some() && now < self.deadline()
@@ -240,6 +244,50 @@ pub struct Receipt {
 // Zero cancels a binding permanently. The low bit selects the previous Rx
 // for the final check without exposing any room or key identifier to the host.
 const PREVIOUS: u64 = 1;
+impl Receipt {
+    // A previous source may outlive the active permit. Freeze the earlier
+    // limit before releasing the reader, even if op 65 renews before the
+    // frame ABI or the host rechecks this particular receipt.
+    fn for_delivery(self, active_until: u64) -> Self {
+        Self {
+            until: self.until.min(active_until),
+            ..self
+        }
+    }
+
+    fn remaining_ns(
+        self,
+        now: u64,
+        auth: u64,
+        source_until: u64,
+        generation: MediaResult<u64>,
+    ) -> MediaResult<u64> {
+        let end = self.until.min(auth).min(source_until);
+        if now >= end || generation? != (self.generation & !PREVIOUS) {
+            return Err(Failure::Denied);
+        }
+        Ok(end - now)
+    }
+
+    // The book read guard fixes the source and authorization deadlines in
+    // 'until'. For a previous source the active round can end even earlier.
+    // Unbinding can also invalidate the token during the final clock read.
+    fn check_receive_commit(
+        self,
+        now: u64,
+        active_until: u64,
+        admissible: bool,
+        generation: MediaResult<u64>,
+    ) -> MediaResult<()> {
+        if now >= self.until || !admissible {
+            return Err(Failure::Stale);
+        }
+        if now >= active_until || generation? != (self.generation & !PREVIOUS) {
+            return Err(Failure::Denied);
+        }
+        Ok(())
+    }
+}
 fn fresh_token() -> Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(2);
     NEXT.try_update(Relaxed, Relaxed, |n| n.checked_add(2))
@@ -290,16 +338,7 @@ impl Session {
         if self.closed.load(SeqCst) {
             return Err(STATE);
         }
-        match (self.read)() {
-            Ok(t) if t >= *last && t <= u64::MAX - 121 * SECOND => {
-                *last = t;
-                Ok(t)
-            }
-            _ => {
-                self.closed.store(true, SeqCst);
-                Err(VOICE_INTERNAL)
-            }
-        }
+        permit::sample(&mut last, (self.read)()).inspect_err(|_| self.closed.store(true, SeqCst))
     }
     fn read_book(&self) -> MediaResult<std::sync::RwLockReadGuard<'_, Book>> {
         // A timer sweep can briefly hold the writer lock. Retry only lock
@@ -483,18 +522,15 @@ impl Session {
         self.change(|b| {
             let now = self.sample()?;
             let start = b.auth_start.take().ok_or(STATE)?;
-            let end = start
-                .checked_add(ms.checked_mul(MS).ok_or(STATE)?)
-                .ok_or(STATE)?;
-            if end <= now || (b.auth != 0 && now >= b.auth) {
+            let Some(end) = permit::authorization(start, ms, now, b.auth)? else {
                 self.closed.store(true, SeqCst);
                 return Err(STATE);
-            }
+            };
             b.auth = end;
             b.trust.cap(end);
             self.notify();
             for r in b.active.iter_mut().chain(&mut b.old) {
-                r.grant = r.grant.map(|d| d.min(end))
+                r.grant = permit::cap(r.grant, end)
             }
             Ok(())
         })
@@ -605,14 +641,13 @@ impl Session {
                 }
                 // A matching 409 consumed the sender but can leave a valid
                 // receive-only grant. It cannot authorize the new round.
-                let grant = init.grant_until.min(end);
-                if prev.tx.is_some() && prev.allowed(now) && grant.saturating_sub(now) / MS > 1000 {
-                    r.grant = Some(grant);
-                    let until = init.proof_until.min(grant);
-                    if until.saturating_sub(now) >= MS {
-                        proof = until;
-                    }
-                }
+                (r.grant, proof) = permit::initial_rotation(
+                    prev.tx.is_some() && prev.allowed(now),
+                    now,
+                    end,
+                    init.grant_until,
+                    init.proof_until,
+                );
             }
             // Re-read every floor with renewals excluded. Failure after
             // the ordered decision must not leave an old sender running.
@@ -707,9 +742,7 @@ impl Session {
     }
     pub(crate) fn cancel_ticket(&self, token: Id) {
         let _ = self.edit(|b| {
-            if b.ticket.is_some_and(|(t, _)| t == token) {
-                b.ticket = None;
-            }
+            permit::consume(&mut b.ticket, token);
             Ok(())
         });
     }
@@ -725,18 +758,11 @@ impl Session {
         self.edit(|book| {
             let now = self.sample()?;
             book.expire(now)?;
-            let (expected, t) = book.ticket.ok_or(STATE)?;
-            if expected != token || book.active.as_ref().is_none_or(|r| r.id != id) {
-                return Err(STATE);
-            }
-            book.ticket = None;
-            if !(1..=3000).contains(&ttl) || refresh != 1000 {
-                return Err(INVALID);
-            }
             let r = book.active.as_mut().ok_or(STATE)?;
+            let t = permit::claim(&mut book.ticket, token, id, r.id)?;
+            let end = permit::deadline(t, ttl, refresh, book.auth, r.hard)?;
             let packets = boxes(values, r.rx.len(), false)?;
             let trust = reports::packets(trust, r.rx.len())?;
-            let end = (t + ttl * MS).min(book.auth).min(r.hard);
             if now >= end {
                 return Err(STATE);
             }
@@ -754,7 +780,7 @@ impl Session {
                 });
             }
             let checked = self.sample()?;
-            if checked >= end || checked >= r.deadline() {
+            if !permit::can_commit(checked, end, r.deadline()) {
                 book.expire(checked)?;
                 return Err(STATE);
             }
@@ -774,7 +800,7 @@ impl Session {
                 visible.push(fresh.display());
             }
             let done = self.sample()?;
-            if done >= end || done >= r.deadline() {
+            if !permit::can_commit(done, end, r.deadline()) {
                 book.expire(done)?;
                 return Err(STATE);
             }
@@ -783,11 +809,12 @@ impl Session {
             self.notify();
             let states = visible
                 .into_iter()
-                .map(|item| match item {
-                    Some((state, until)) if until.saturating_sub(done) >= MS => {
-                        V::Array(vec![state.into(), ((until - done) / MS).into()])
-                    }
-                    _ => V::Null,
+                .map(|item| {
+                    item.and_then(|(state, until)| {
+                        crate::clock::visible_ms(until, done)
+                            .map(|ms| V::Array(vec![state.into(), ms.into()]))
+                    })
+                    .unwrap_or(V::Null)
                 })
                 .collect();
             // Preserve the two reserved positions in the op 65 response.
@@ -823,22 +850,19 @@ impl Binding {
         } else {
             active
         };
-        if now >= r.until
-            || now >= book.auth
-            || now >= active.deadline()
-            || !source.allowed(now)
+        if source.grant.is_none()
             || (self.tx() && (previous || !book.mic || active.tx.is_none()))
             || (!self.tx() && (!book.listen || !source.rx.contains_key(&self.entry)))
-            || self.generation()? != (r.generation & !PREVIOUS)
         {
             return Err(Failure::Denied);
         }
-        let end = r
-            .until
-            .min(book.auth)
-            .min(active.deadline())
-            .min(source.deadline());
-        Ok((source.id, (end - now) / MS))
+        let left = r.for_delivery(active.deadline()).remaining_ns(
+            now,
+            book.auth,
+            source.deadline(),
+            self.generation(),
+        )?;
+        Ok((source.id, left / MS))
     }
     pub(super) fn check_receipt(&self, r: Receipt) -> MediaResult<()> {
         self.session
@@ -1066,9 +1090,12 @@ impl Binding {
         self.current(trial.receipt, book)?;
         let tree = &mut trial.rx.tree;
         let now = self.time()?;
-        if now >= trial.receipt.until || !tree.admissible(i, now) {
-            return Err(Failure::Stale);
-        }
+        trial.receipt.check_receive_commit(
+            now,
+            active.deadline(),
+            tree.admissible(i, now),
+            self.generation(),
+        )?;
         let gap = i > tree.next;
         tree.commit(i, now, true, false);
         if gap {
@@ -1076,7 +1103,7 @@ impl Binding {
         }
         self.current(trial.receipt, book)?;
         out.copy_from_slice(&trial.rx.plain[..len]);
-        Ok((len, trial.receipt))
+        Ok((len, trial.receipt.for_delivery(active.deadline())))
     }
 }
 // Holds the direction lock through uniqueness and commit. Every exit wipes

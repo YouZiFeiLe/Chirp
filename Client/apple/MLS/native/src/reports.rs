@@ -8,6 +8,8 @@ pub(crate) use context::Kind;
 pub(crate) use context::{Context, Identity, Roster, Target, roster};
 mod ledger;
 pub(crate) use ledger::Ledger;
+#[cfg(kani)]
+mod proofs;
 mod rotation;
 pub(crate) use rotation::{Activation, Freeze, ROTATE_EXPORT, Rotation};
 #[cfg(test)]

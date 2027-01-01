@@ -565,6 +565,21 @@ pub(crate) fn with_expiry_worker(room: Room) -> impl Drop {
     Hosted::new(room).unwrap()
 }
 
+#[cfg(test)]
+pub(crate) fn without_expiry_worker(room: Room) -> ChirpMLSContext {
+    // A scripted clock advances only at the replay's explicit checkpoints.
+    ChirpMLSContext(Mutex::new(Client {
+        site: crate::tests::site(),
+        tls: None,
+        sas: None,
+        room: Some(Hosted {
+            media: room.media.clone(),
+            chat: room.chat.clone(),
+            room: Arc::new(Mutex::new(room)),
+        }),
+    }))
+}
+
 #[test]
 fn pair_calls_guard_the_round_and_reuse_only_live_links() {
     let v = crate::tests::vectors();

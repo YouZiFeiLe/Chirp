@@ -2,6 +2,8 @@
 //! state. No MLS group, send key or pair copy is needed after freezing.
 use super::*;
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +46,68 @@ pub(crate) struct Activation {
     pub proof_until: u64,
     pub grace_until: u64,
     pub rows: Vec<Option<Supplement>>,
+}
+
+// Absolute native samples, in ns. Host ages are durations at the first
+// SWITCH_BEGIN. Never subtract an absolute host time from a native sample.
+struct Anchors {
+    challenge: u64,
+    freeze: u64,
+    start: u64,
+}
+
+struct Limits {
+    host: u64,
+    grant: u64,
+    proof: u64,
+    grace: u64,
+}
+
+impl Anchors {
+    fn limits(
+        &self,
+        [qa, aa, sa]: [u64; 3],
+        cap: u64,
+        grace_ms: u64,
+        continuous: u64,
+        granted: bool,
+        grant: Option<(u64, u64)>,
+    ) -> Result<Limits> {
+        if self.challenge > self.freeze
+            || self.freeze > self.start
+            || grace_ms > 1000
+            || qa > 120000
+            || qa < aa
+            || aa < sa
+            || !(1..=3000).contains(&cap)
+            || continuous > 1
+        {
+            return Err(INVALID);
+        }
+        let host_until = self.start + cap * MS;
+        let mut grant_until = 0;
+        if let Some((ttl, refresh)) = grant {
+            if !(1..=3000).contains(&ttl) || refresh != 1000 {
+                return Err(INVALID);
+            }
+            if continuous == 1 && granted {
+                grant_until = (self.freeze + ttl * MS)
+                    .min(self.start + ttl.saturating_sub(aa) * MS)
+                    .min(host_until);
+            }
+        }
+        let switch_end = self.start + 1000u64.saturating_sub(sa) * MS;
+        Ok(Limits {
+            // A cap below the wire ceiling identifies a real host deadline,
+            // even when there is no bundled grant.
+            host: if cap < 3000 { host_until } else { u64::MAX },
+            grant: grant_until,
+            proof: (self.challenge + 5 * SECOND)
+                .min(self.start + 5000u64.saturating_sub(qa) * MS)
+                .min(switch_end),
+            grace: switch_end.min(self.start + grace_ms * MS),
+        })
+    }
 }
 
 struct Direction {
@@ -199,7 +263,7 @@ impl Rotation {
     pub fn decide(&self, me: Id, start: u64, grace_ms: u64, wire: &[u8]) -> Result<Activation> {
         let (own, tq) = self.challenge.ok_or(STATE)?;
         let frozen = self.frozen.as_ref().ok_or(STATE)?;
-        if wire.len() > 512 || grace_ms > 1000 || tq > frozen.at || frozen.at > start {
+        if wire.len() > 512 {
             return Err(INVALID);
         }
         let init = decode(wire)?;
@@ -214,43 +278,29 @@ impl Rotation {
             cap,
             continuous,
         ] = fields(&init)?;
-        let (qa, aa, sa, cap, continuous) = (
-            num(q_age)?,
-            num(a_age)?,
-            num(s_age)?,
-            num(cap)?,
-            num(continuous)?,
-        );
         let boxes = packets.as_array().ok_or(INVALID)?;
-        if id(entry)? != me
-            || id(q)? != own
-            || boxes.len() != frozen.receivers.len()
-            || qa > 120000
-            || qa < aa
-            || aa < sa
-            || !(1..=3000).contains(&cap)
-            || continuous > 1
-        {
+        if id(entry)? != me || id(q)? != own || boxes.len() != frozen.receivers.len() {
             return Err(INVALID);
         }
-        let host_until = start + cap * MS;
-        let mut grant_until = 0;
-        if !matches!(grant, V::Null) {
+        let grant = if matches!(grant, V::Null) {
+            None
+        } else {
             let [ttl, refresh] = fields(grant)?;
-            let ttl = num(ttl)?;
-            if !(1..=3000).contains(&ttl) || num(refresh)? != 1000 {
-                return Err(INVALID);
-            }
-            if continuous == 1 && frozen.granted {
-                grant_until = (frozen.at + ttl * MS)
-                    .min(start + ttl.saturating_sub(aa) * MS)
-                    .min(host_until);
-            }
+            Some((num(ttl)?, num(refresh)?))
+        };
+        let limits = Anchors {
+            challenge: tq,
+            freeze: frozen.at,
+            start,
         }
-        let switch_end = start + 1000u64.saturating_sub(sa) * MS;
-        let proof_until = (tq + 5 * SECOND)
-            .min(start + 5000u64.saturating_sub(qa) * MS)
-            .min(switch_end);
+        .limits(
+            [num(q_age)?, num(a_age)?, num(s_age)?],
+            num(cap)?,
+            grace_ms,
+            num(continuous)?,
+            frozen.granted,
+            grant,
+        )?;
         let mut rows = Vec::with_capacity(boxes.len());
         for (direction, packet) in frozen.receivers.iter().zip(boxes) {
             let packet = bytes(packet)?.try_into().map_err(|_| INVALID)?;
@@ -258,12 +308,10 @@ impl Rotation {
         }
         Ok(Activation {
             base: self.base,
-            grant_until,
-            proof_until,
-            // 3000 is also the wire ceiling. A smaller cap identifies a
-            // real host authorization or hard limit, even with a null grant.
-            host_until: if cap < 3000 { host_until } else { u64::MAX },
-            grace_until: switch_end.min(start + grace_ms * MS),
+            grant_until: limits.grant,
+            proof_until: limits.proof,
+            host_until: limits.host,
+            grace_until: limits.grace,
             rows,
         })
     }

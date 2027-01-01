@@ -1,5 +1,11 @@
 use super::Result;
 
+// Audio and trust displays expose only whole, positive milliseconds.
+pub(crate) fn visible_ms(until: u64, done: u64) -> Option<u64> {
+    let ms = until.saturating_sub(done) / 1_000_000;
+    (ms > 0).then_some(ms)
+}
+
 // Apple media authorization includes device sleep, unlike uptime-only timers.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn continuous_ns() -> Result<u64> {

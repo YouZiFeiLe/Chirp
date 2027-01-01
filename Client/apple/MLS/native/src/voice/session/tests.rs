@@ -60,6 +60,28 @@ fn host(me: Id) -> Arc<Session> {
     s
 }
 impl Session {
+    // Observe the book without allocating a new ticket or consuming a frame.
+    pub(crate) fn check_cutover(
+        &self,
+        active: Option<Id>,
+        grant: u64,
+        grace: u64,
+        ticket: Option<(Id, u64)>,
+    ) {
+        let book = self.book.read().unwrap();
+        assert!(book.active.as_ref().map(|r| r.id) == active);
+        assert_eq!(
+            book.active.as_ref().and_then(|r| r.grant),
+            (grant > 0).then_some(grant)
+        );
+        assert_eq!(
+            book.old.as_ref().map(MediaRound::deadline),
+            (grace > 0).then_some(grace)
+        );
+        assert!(book.old.as_ref().is_none_or(|old| old.tx.is_none()));
+        assert!(book.ticket == ticket, "unexpected ticket or request anchor");
+    }
+
     fn activate(&self, r: MediaRound, base: Option<Id>, until: u64) -> Result<()> {
         let ready =
             reports::Prepared::for_audio_test(self.me, r.rx.keys().copied().collect(), r.id);
@@ -1073,6 +1095,62 @@ fn activation_rechecks_the_base_under_the_media_lock() {
 }
 
 #[test]
+fn activation_samples_each_deadline_inside_the_writer() {
+    let next = [8; 32];
+    let end = 2 * SECOND;
+    for bound in ["authorization", "base", "candidate", "host"] {
+        for commit in [end - 1, end, end + 1] {
+            let s = host(A);
+            let mut media = round(A, next, 4);
+            match bound {
+                "authorization" => {
+                    s.auth_begin().unwrap();
+                    s.auth_finish(2000).unwrap();
+                }
+                "base" => {
+                    let (ticket, _) = begin(&s, ROUND);
+                    finish_one(&s, ticket, 2000, &V::Array(vec![V::Null]));
+                }
+                "candidate" => media.hard = end,
+                "host" => (),
+                _ => unreachable!(),
+            }
+            let ready = reports::Prepared::for_audio_test(A, vec![B], next);
+            let init = reports::Activation {
+                base: ROUND,
+                host_until: if bound == "host" { end } else { u64::MAX },
+                grant_until: 0,
+                proof_until: 0,
+                grace_until: 0,
+                rows: vec![None],
+            };
+            s.edit(|b| {
+                b.trust.prepare(next, ready.scope_for_test(), media.hard);
+                b.trust.set(next, 0, 0)?;
+                b.trust.check(next, &ready, 0)
+            })
+            .unwrap();
+            let _old_request = begin(&s, ROUND);
+            TIME.set(end - 2);
+            assert!(s.check_chat(ROUND, true).is_ok());
+            let observed = s.clone();
+            ON_READ.set(Some((
+                1,
+                Box::new(move || {
+                    assert!(observed.changing.load(SeqCst));
+                    assert!(observed.book.try_read().is_err());
+                    TIME.set(commit);
+                }),
+            )));
+            let result = s.activate_verified(media, Some(ROUND), 0, ready, Some(init));
+            assert!(ON_READ.take().is_none());
+            assert_eq!(result.is_ok(), commit < end, "{bound} at {commit}");
+            s.check_cutover((commit < end).then_some(next), 0, 0, None);
+        }
+    }
+}
+
+#[test]
 fn grace_ends_at_the_earliest_bound_even_after_renewal_or_sleep() {
     let new = [8; 32];
     for bound in ["grace", "permit", "authorization", "hard", "sleep"] {
@@ -1633,3 +1711,7 @@ fn encoded_size_extremes_and_authentication_budget() {
     transform(&rx, &good, &mut out);
     assert_eq!(out, P);
 }
+
+mod delivery_replay;
+mod handoff_replay;
+mod permit_replay;
