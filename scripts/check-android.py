@@ -412,7 +412,9 @@ def onboarding_safety():
     resume = setup_login.partition("fun resumeAfterUnlock(")[2].partition("internal class ConditionalLoginDenied")[0]
     require("vault.savedLoginMarker(saved, device)" in saved
             and "resumeAfterUnlock(previous) { mode -> api.login(device, mode, ::requireClock) }" in saved
-            and "attempt(LoginMode.Resume(previous))" in resume and 'e.code != "REUNLOCK_IDLE"' in resume
+            and "attempt(LoginMode.Resume(previous))" in resume and "catch (_: ConditionalLoginExpired)" in resume
+            and 'mode is LoginMode.Resume && e.status == 409 && e.code == "LOGIN_EXPIRED"' in setup_login
+            and setup_login.count("throw ConditionalLoginExpired()") == 1
             and "attempt(LoginMode.OnlyIfIdle)" in resume and "LoginMode.Manual" not in saved + resume,
             "cold-launch saved login must stay conditional (Resume or OnlyIfIdle)")
     print("PASS onboarding password isolation and conditional saved-login guards")
@@ -556,7 +558,7 @@ def icons(path):
 def room_sounds():
     originals = {
         f"sounds/{language}/{name}{language}.mp3": ROOT / "Client/VoiceFiles" / language / f"{name}{language}.mp3"
-        for language in ("CN", "EN") for name in ("Join", "Left", "Warning", "SecurityRestored")
+        for language in ("CN", "EN") for name in ("Join", "Left", "Discon", "Warning", "SecurityRestored")
     }
     originals["sounds/verification_needed.m4a"] = ROOT / "Client/apple/Shared/Resources/Sounds/VerificationNeeded.m4a"
     manifest = (PROJECT / "app/room-sounds.sha256").read_text(encoding="utf-8").splitlines()
@@ -635,7 +637,7 @@ def shared_media(packages):
         files["assets/artwork/" + name] = (folder.parent / (sheet + ".imageset") / name).read_bytes()
     print("PASS day and night panoramas, welcome and coastal paintings, and five gull sheets")
     cues = room_sounds()
-    print("PASS eight original CN/EN room sounds and the verification invitation")
+    print("PASS ten original CN/EN room sounds and the verification invitation")
     notices = license_sources()
     print(f"PASS {len(notices)} third-party license notice sources")
     for package, machines in packages:

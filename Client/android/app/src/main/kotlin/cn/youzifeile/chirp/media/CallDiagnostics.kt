@@ -67,15 +67,26 @@ internal class CallDiagnostics {
         log.record(LogEvent.lifecycle, error = failure, details = details, expected = expected)
     }
 
+    fun pending(mic: CallMicrophone, foreground: Boolean, action: MicAction, source: MicProtection? = null) {
+        val log = ClientLog.current ?: return
+        val expected = log.generation
+        if (expected == 0L) return
+        log.record(LogEvent.microphone, details = LogDetails.Microphone(action, null, DiagnosticPhase.connecting,
+            mic.revision, 0, null, false, foreground, false, MicrophoneBridge.None,
+            mic.wanted, mic.established, false, false, false, false, source), expected = expected)
+    }
+
     fun microphone(call: JoinRequest, state: CallState, foreground: Boolean, serviceActive: Boolean,
-        action: MicAction, block: MicBlock? = null, bridge: MicrophoneBridge = MicrophoneBridge.None) {
+        action: MicAction, block: MicBlock? = null, bridge: MicrophoneBridge = MicrophoneBridge.None,
+        source: MicProtection? = null) {
         val log = ClientLog.current ?: return
         val expected = log.generation
         if (expected == 0L) return
         val mic = call.microphone
         val details = LogDetails.Microphone(action, block, state.diagnosticPhase(), mic.revision,
             keyRevision, call.group.activeKind, call.group.permitted, foreground, serviceActive, bridge,
-            mic.wanted, mic.established, state.micChanging, state.micOn, state.held, state.systemMuted)
+            mic.wanted, mic.established, state.micChanging, state.micOn, state.held, state.systemMuted,
+            source, state.diagnosticRoute(), call.muteKnown, call.initialOutputPending, state.endpoints.size)
         // Permit renewals often leave all microphone state unchanged. Never coalesce taps.
         if (action == MicAction.state) {
             if (expected == microphoneGeneration && lastMicrophone == details) return
@@ -146,11 +157,23 @@ internal fun CallState.diagnosticPhase() = when (phase) {
     CallPhase.Leaving -> DiagnosticPhase.leaving
 }
 
-private fun CallState.audio(preset: AudioPreset) = DiagnosticAudio(!micOn, !held, preset, when (endpoint?.type) {
+private fun CallState.audio(preset: AudioPreset) = DiagnosticAudio(!micOn, !held, preset, diagnosticRoute())
+
+private fun CallState.diagnosticRoute() = when (endpoint?.type) {
     CallEndpointCompat.TYPE_SPEAKER -> DiagnosticRoute.speaker
     CallEndpointCompat.TYPE_EARPIECE -> DiagnosticRoute.earpiece
     CallEndpointCompat.TYPE_BLUETOOTH -> DiagnosticRoute.bluetooth
     CallEndpointCompat.TYPE_WIRED_HEADSET -> DiagnosticRoute.wired
     CallEndpointCompat.TYPE_STREAMING -> DiagnosticRoute.streaming
     else -> DiagnosticRoute.unknown
-})
+}
+
+internal fun AudioDevice?.diagnosticRoute() = when {
+    this == null -> DiagnosticRoute.unknown
+    isBluetooth() -> DiagnosticRoute.bluetooth
+    type == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> DiagnosticRoute.earpiece
+    type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> DiagnosticRoute.speaker
+    type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET || type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ->
+        DiagnosticRoute.wired
+    else -> DiagnosticRoute.unknown
+}

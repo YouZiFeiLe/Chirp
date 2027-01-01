@@ -404,6 +404,14 @@
     <string name="leave_now">Leave</string>
     <string name="leave_room">Leave room?</string>
     <string name="leaving_room">Leaving room…</string>
+    <string name="confirming_exit">Confirming exit…</string>
+    <string name="exit_confirmed">You left the room</string>
+    <string name="exit_unconfirmed">Exit not confirmed</string>
+    <string name="checking_exit">Checking your previous exit…</string>
+    <string name="check_exit">Check exit first</string>
+    <string name="check_exit_and_join">Check exit and join</string>
+    <string name="check_before_password">Once confirmed, enter the room password.</string>
+    <string name="rejoin_muted">You’ll rejoin muted. Tap Mic to speak.</string>
     <string name="listen_volume">Listening volume</string>
     <string name="listening_on">Listening</string>
     <string name="listening_paused">Audio muted</string>
@@ -420,7 +428,7 @@
     <string name="log_recording">Record diagnostics</string>
     <string name="log_retention">Kept on this device for 24 hours</string>
     <string name="login_new_device">Pairing details saved on this device. Confirm sign-in to start using it.</string>
-    <string name="login_restored">Signed in again. Join a room when ready.</string>
+    <string name="login_restored">You’re signed back in. Please rejoin the room.</string>
     <string name="logout">Sign out</string>
     <string name="logout_confirm">Signing out leaves the room and clears this call’s chat. Your saved account stays on this device.</string>
     <string name="logout_info">Sign out while keeping your saved account on this device</string>
@@ -669,7 +677,8 @@
     <string name="reset_volume">Reset to 100%</string>
     <string name="restore_draft_hint">Empty the composer to restore the message, then send it manually.</string>
     <string name="restore_message">Restore draft</string>
-    <string name="restoring_login">Restoring your sign-in…</string>
+    <string name="restoring_login">Connection lost. Signing you back in…</string>
+    <string name="checking_sign_in">Checking your sign-in…</string>
     <string name="resume_audio">Resume listening</string>
     <string name="resume_download">Resume download</string>
     <string name="resume_explain">Listening was interrupted. Your microphone will stay off when you resume.</string>
@@ -968,9 +977,12 @@
         <item>MAINTENANCE=The server is under maintenance. New joins and attachment reservations are paused.</item>
         <item>FINISH_REQUEST_FIRST=Finish or cancel the current request before changing rooms.</item>
         <item>ROOM_FULL=The room is full, including members waiting to join.</item>
-        <item>LEAVE_FAILED=We cannot confirm you left the previous room. Refresh the room list to check.</item>
-        <item>ROOM_RELEASE_UNKNOWN=Your place may still be held. Refresh the room list to check.</item>
-        <item>RESERVATION_RELEASE_UNKNOWN=Your reserved place may still be held. Refresh the room list before trying again.</item>
+        <item>LEAVE_FAILED=We couldn’t confirm you left the previous room. Check before joining.</item>
+        <item>ROOM_RENEWAL_EXPIRED=Call ended before renewal.</item>
+        <item>ROOM_CONNECTION_LOST=The room connection was lost. The call has ended.</item>
+        <item>LOGIN_RECOVERY_DENIED=Couldn’t restore your sign-in. Please sign in manually.</item>
+        <item>ROOM_RELEASE_UNKNOWN=Your place may still be held. We’ll check before you join again.</item>
+        <item>RESERVATION_RELEASE_UNKNOWN=Your reservation may still be active. We’ll check before you join again.</item>
         <item>GROUP_STATE_CHANGED=The room or membership changed. Check the room before trying again.</item>
         <item>GROUP_UNAVAILABLE=The room or membership changed. Check the room before trying again.</item>
         <item>GROUP_LEASE_EXPIRED=Voice session expired. Rejoin once your connection is stable.</item>
@@ -994,6 +1006,7 @@
         <item>AUDIO_TEST_CLEANUP_FAILED=Chirp could not confirm that the microphone test stopped. Restart the app before testing again or joining a room.</item>
         <item>MICROPHONE_NO_SAMPLE=No playable audio was captured. Try the microphone test again.</item>
         <item>MICROPHONE_PERMISSION=Check microphone permission, system privacy controls and input devices.</item>
+        <item>MICROPHONE_CONFIRM_INPUT=Mic is off. Check input, then tap Mic.</item>
         <item>MICROPHONE_UNAVAILABLE=Check microphone permission, system privacy controls and input devices.</item>
         <item>CHAT_NOT_READY=Wait for the call and the recipient list to be ready.</item>
         <item>CHAT_FAILED=Delivery is uncertain. Check the room before sending again.</item>
@@ -1242,7 +1255,7 @@
     <string name="preset_saved">Current setting</string>
     <string name="preset_pending_name">Pending · %1$s</string>
     <string name="preset_retry_name">Retry · %1$s</string>
-    <string name="independent_alerts">Verification requests and safety alerts play separately.</string>
+    <string name="independent_alerts">With chimes off, you’ll still hear alerts for your own departure, verification requests, and changes to room security.</string>
     <string name="microphone_test_guide">Speak, then tap Stop and listen within 10 seconds to hear your recording. It stays on this device and is deleted after the test.</string>
     <string name="other_login_options">Register, pair or recover</string>
     <string name="other_login_options_limited">Register or recover</string>
@@ -1320,7 +1333,7 @@
     <string name="avatar_cannot_open_detail">Check if the original opens in your gallery, or choose a different photo.</string>
     <string name="mic_access_hint">Mic permission is on. Make sure your mic is connected.\nAlso check microphone access in your phone’s privacy settings.</string>
     <string name="space_at">Space · %1$s</string>
-    <string name="leave_in_background">You can go back to the list while you disconnect.</string>
+    <string name="leave_in_background">You can go back while we finish.</string>
     <string name="kick_member">Remove “%1$s” from the room</string>
     <string name="call_switching_output">Switching</string>
     <string name="new_room_password">New room password</string>

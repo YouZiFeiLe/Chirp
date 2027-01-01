@@ -380,7 +380,7 @@ class VisualReviewTest {
         compose.onAllNodes(hasText(label(R.string.unlock_sign_in)) and hasClickAction()).onFirst().performScrollTo().performClick()
         capture("09-sign-in")
         home("10-interrupted", saved.copy(interrupted = true))
-        show("11-resume") { ResumeContent(true, true, false) {} }
+        show("11-resume") { ResumeContent(true, true, false, recovering = true) {} }
         home("12-busy", ready.copy(busy = Operation.Connecting))
         home("13-error", ready.copy(failure = ClientFailure("CLOCK_UNAVAILABLE"), clock = ClockReading(ClockStatus.Unavailable, canRetry = true)))
         compose.onNode(hasText(label(R.string.clock_retry)) and hasAnyAncestor(isDialog())).assertIsEnabled()
@@ -3217,10 +3217,55 @@ class VisualReviewTest {
         room("557-accepted-before-voice", connecting.leaving())
     }
 
+    @Test fun compactExitFeedback() {
+        val reason = ClientFailure("ROOM_RENEWAL_EXPIRED")
+        val exit = Departure(reason, ExitStatus.Confirming)
+        room("exit-early", call.leaving(exit))
+        compose.mainClock.advanceTimeBy(1_100)
+        capture("exit-late")
+        home("exit-receipt", active, CallState(failure = reason, departure = exit.copy(status = ExitStatus.Unknown)))
+        home("exit-input", inRoom.copy(openedEntry = call.entryID), call.copy(failure = ClientFailure("MICROPHONE_CONFIRM_INPUT")))
+    }
+
+    @Test fun roomDepartureAndRecheck() {
+        val reason = ClientFailure("ROOM_RENEWAL_EXPIRED")
+        val exit = Departure(reason, ExitStatus.Confirming, studio.id)
+        val unknown = exit.copy(status = ExitStatus.Unknown)
+        val confirmed = exit.copy(status = ExitStatus.Confirmed)
+        room("exit-reason", call.leaving(exit))
+        home("exit-background", inRoom, call.leaving(exit))
+        home("exit-failure", active, CallState(departure = unknown, failure = reason))
+        home("exit-pending", active, CallState(departure = unknown))
+        tap(rooms.last().name)
+        scroll(R.string.check_exit_and_join)
+        capture("exit-check-and-join")
+        var stage by mutableStateOf(CallState(departure = unknown))
+        compose.runOnIdle { scene = { ChirpApp(activity, active, stage, it) } }
+        tap(studio.name)
+        scroll(R.string.check_exit)
+        capture("exit-before-password")
+        compose.runOnIdle { stage = CallState(departure = confirmed) }
+        scroll(R.string.join_room)
+        capture("exit-muted")
+        home("exit-confirmed", active, CallState(departure = Departure(null, ExitStatus.Confirmed)))
+        home("exit-checking", active.copy(busy = Operation.CheckingExit, ticket = OperationTicket(studio)),
+            CallState(departure = exit))
+        home("exit-input", inRoom.copy(openedEntry = call.entryID), call.copy(failure = ClientFailure("MICROPHONE_CONFIRM_INPUT")))
+    }
+
+    @Test fun connectionLossAndInputFeedback() {
+        show("network-wake") { ResumeContent(true, true, false) {} }
+        show("network-resume") { ResumeContent(false, true, false, recovering = true) {} }
+        home("network-restored", active.copy(notice = Success.LoginRestored))
+        home("network-denied", connected.copy(failure = ClientFailure("LOGIN_RECOVERY_DENIED")))
+        home("network-room", active, CallState(failure = ClientFailure("ROOM_CONNECTION_LOST")))
+        home("network-input", inRoom.copy(openedEntry = call.entryID), call.copy(failure = ClientFailure("MICROPHONE_CONFIRM_INPUT")))
+    }
+
     @Test fun openingAndCompletionMessages() {
         show("558-opening") { ResumeContent(false, true, false) {} }
         show("559-opening-saved-site") { ResumeContent(true, true, true) {} }
-        show("560-restoring-without-action") { ResumeContent(true, false, false) {} }
+        show("560-restoring-without-action") { ResumeContent(true, false, false, recovering = true) {} }
         home("561-device-saved", saved.copy(notice = Success.Paired))
         home("562-signed-out", saved.copy(notice = Success.SignedOut))
         home("563-local-accounts-cleared", ready.copy(notice = Success.Cleared))

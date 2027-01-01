@@ -3,6 +3,10 @@ package cn.youzifeile.chirp.media
 import cn.youzifeile.chirp.data.Gateway
 import cn.youzifeile.chirp.data.verify
 
+internal enum class MicProtection {
+    inputList, manualInput, managerMute, systemMode, manualOutput, actualOutput, failedRoute, endpointList, currentEndpoint,
+    initialHandsetInputs, initialHandsetEndpoints
+}
 internal enum class MicrophoneAccess { Granted, Denied, Settings, Cancelled }
 internal enum class MicrophoneBridge { None, Service, Publication }
 internal enum class MicBlock {
@@ -28,6 +32,7 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
     private var receipt: Admission? = null
     private var session: String? = null
     private var automatic = true
+    private var started = false
     private var authorized = false
     var permission: Permission? = null
         private set
@@ -37,6 +42,25 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
         private set
     var revision = 0L
         private set
+
+    // Initial device discovery can only preserve an unconsumed Join choice.
+    // There is no timer that re-opens a microphone after a stop.
+    val awaitingInitialRoute get() = automatic && wanted && !started && !established
+    fun acceptsRefresh(source: MicProtection) = awaitingInitialRoute &&
+        (source == MicProtection.initialHandsetInputs || source == MicProtection.initialHandsetEndpoints)
+    fun captureRequested() { started = true }
+
+    var confirmInput = false
+        private set
+
+    fun revoke(source: MicProtection) {
+        if (wanted) confirmInput = when (source) {
+            MicProtection.inputList, MicProtection.actualOutput, MicProtection.failedRoute,
+            MicProtection.endpointList, MicProtection.currentEndpoint -> true
+            else -> false
+        }
+        stop()
+    }
 
     fun bind(owner: Gateway, place: Admission) {
         verify(owner === login && place.room == room && receipt == null, "GROUP_STATE_CHANGED")
@@ -60,6 +84,7 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
         if (wanted || session == null || revision != expected) return false
         revision++
         automatic = false
+        confirmInput = false
         wanted = true
         return true
     }

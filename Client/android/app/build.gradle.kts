@@ -39,7 +39,7 @@ val prepareTide = tasks.register<Sync>("prepareTide") {
 val soundAssets = layout.buildDirectory.dir("generated/room-sounds")
 val prepareRoomSounds = tasks.register<Sync>("prepareRoomSounds") {
     for (language in listOf("CN", "EN")) {
-        for (name in listOf("Join", "Left", "Warning", "SecurityRestored")) {
+        for (name in listOf("Join", "Left", "Discon", "Warning", "SecurityRestored")) {
             val clip = rootProject.file("../VoiceFiles/$language/$name$language.mp3")
             inputs.file(clip)
             from(clip) { into("sounds/$language") }
@@ -99,9 +99,9 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 7
-        versionName = "2027.1.1"
-        buildConfigField("int", "CLIENT_BUILD", "1")
+        versionCode = 10
+        versionName = "2027.1.2"
+        buildConfigField("int", "CLIENT_BUILD", "3")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }
@@ -116,6 +116,7 @@ android {
     sourceSets["test"].resources.directories.add(identityVectors)
     sourceSets["test"].resources.directories.add(rootProject.file("../../internal/group/testdata").absolutePath)
     sourceSets["test"].resources.directories.add(rootProject.file("../../internal/testv6/testdata").absolutePath)
+    sourceSets["test"].resources.directories.add(rootProject.file("../../docs/weak-network").absolutePath)
     sourceSets["androidTest"].assets.directories.add(identityVectors)
 
     signingConfigs {

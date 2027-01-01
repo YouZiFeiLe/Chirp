@@ -411,6 +411,20 @@ internal suspend fun roomFailures(account: ActiveAccount) = coroutineScope {
                     if (cause == "CLIENT_NETWORK_FAILURE") disconnect.complete(Unit)
                     check(withTimeout(6000) { ended.await() } == cause)
                     if (cause == "GROUP_LEASE_EXPIRED") check(clock() >= deadline)
+                    val first = checkNotNull(room.ending.cause)
+                    check(first.code == cause)
+                    check(first.source == when (cause) {
+                        "GROUP_LEASE_EXPIRED" -> EndSource.leaseExpired
+                        "AUTHORIZATION_STALE" -> EndSource.authorization
+                        "CLIENT_NETWORK_FAILURE" -> EndSource.roomStream
+                        else -> EndSource.permit
+                    })
+                    room.observeEnd(EndSource.user, local = true)
+                    check(room.ending.cause === first)
+                    if (cause == "CLIENT_NETWORK_FAILURE") {
+                        check(account.ending.cause == null && relay.isOpen)
+                        check(relay.currentIdentity(account.local.ref).admin == account.login.admin)
+                    }
                     check(room.stopped && !room.permitted && room.audience == null && FrameProbe.apply(tx, true, frame) == null)
                 }
             }
@@ -418,4 +432,52 @@ internal suspend fun roomFailures(account: ActiveAccount) = coroutineScope {
         }
     }
     println("PASS permit expiry, elapsed authorization, interrupted stream, expired login and permit denial disable live bindings")
+    permitBoundaries(account, actor)
+}
+
+/** Only advance the Android session clock. Keep the real V6 exchange, ticket,
+ * JNI installation, actor and ordered stream. Never fabricate a successful grant. */
+private suspend fun permitBoundaries(account: ActiveAccount, actor: CoroutineDispatcher) = coroutineScope {
+    val relay = account.api
+    for (step in listOf(ControlStep.dispatch, ControlStep.nativeInstall, ControlStep.commit)) {
+        for (offset in listOf(-1L, 0L, 1L)) {
+            account.refreshTrust()
+            val place = relay.reserve(relay.preflight("friends", ""))
+            var frozen: Long? = null
+            var old: Long? = null
+            fun clock() = frozen ?: System.nanoTime() / 1_000_000
+            fun inject(point: ControlStep) {
+                if (point == step && frozen == null) frozen = old?.plus(offset)
+            }
+            val api = object : Gateway by relay {
+                override suspend fun request(path: String, wire: ByteArray, intent: String?): Reply {
+                    val result = relay.request(path, wire, intent)
+                    if (path == "/room/group/permit" && result.status == 200) inject(ControlStep.dispatch)
+                    return result
+                }
+            }
+            val result = CompletableDeferred<String>()
+            GroupSession(api, place, account.local, account.trust(), ::clock, this, actor).use { room ->
+                account.roomDevices = room::protectedDevices
+                account.trustChanged = room::updateTrust
+                room.permitCheckpoint = ::inject
+                room.changed = {
+                    if (room.permitted && old == null) old = room.lease
+                    if (frozen != null && room.permitted && room.lease != old) result.complete("accepted")
+                }
+                room.failed = { result.complete(it.clientFailure().code) }
+                room.start()
+                val observed = withTimeout(10_000) { result.await() }
+                check(frozen == checkNotNull(old) + offset)
+                if (offset < 0) {
+                    check(observed == "accepted" && room.permitted && checkNotNull(room.lease) > checkNotNull(old))
+                } else {
+                    check(observed == "GROUP_LEASE_EXPIRED" && room.stopped && !room.permitted && room.lease == null)
+                    check(room.ending.cause?.source == EndSource.leaseExpired)
+                }
+                room.withdraw()
+            }
+        }
+    }
+    println("PASS dispatch, JNI and final publication at the old lease boundary (-1 / 0 / +1 ms)")
 }

@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import cn.youzifeile.chirp.data.verify
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +26,7 @@ internal const val AUDIO_TAKEN_OVER = "CLIENT_AUDIO_TAKEN_OVER"
 internal const val CAPTURE_SILENCED = "MICROPHONE_SILENCED"
 
 /** Application lifetime, including checks and release before a CallService exists. */
-internal class MicrophoneProtection(context: Context, stop: () -> Unit, screenOff: () -> Unit) {
+internal class MicrophoneProtection(context: Context, stop: (MicProtection) -> Unit, screenOff: () -> Unit) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
@@ -38,14 +39,14 @@ internal class MicrophoneProtection(context: Context, stop: () -> Unit, screenOf
     init {
         context.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (manager.isMicrophoneMute) stop()
+                if (manager.isMicrophoneMute) stop(MicProtection.managerMute)
                 else if (intent.action == Intent.ACTION_SCREEN_OFF) screenOff()
             }
         }, IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
             addAction(AudioManager.ACTION_MICROPHONE_MUTE_CHANGED)
         }, Context.RECEIVER_NOT_EXPORTED)
         manager.addOnModeChangedListener(context.mainExecutor) { mode ->
-            if (!safeMode(mode)) stop()
+            if (!safeMode(mode)) stop(MicProtection.systemMode)
         }
     }
 }
@@ -81,11 +82,42 @@ internal class RoomAudioMonitor(
     private val main = context.mainExecutor
     var captureModule: JavaAudioDeviceModule? = null
     private var lastCaptureSession: Int? = null
-    private var observed: AudioRecord? = null
-    private var originalInput: Int? = null
+    private class Binding(val recorder: AudioRecord, val input: Int) {
+        val lost = AtomicBoolean()
+    }
+    @Volatile private var observed: Binding? = null
+    var inputLost: (() -> Unit)? = null
     private val moved = AudioRouting.OnRoutingChangedListener { source ->
-        // A queued callback from a retired recorder cannot close a later action.
-        if (source === observed && !devices.value.acceptsInput(source.routedDevice?.id, originalInput)) captureSilenced()
+        val owner = observed
+        if (owner != null && source === owner.recorder && !matches(owner.recorder, owner.input)) lose(owner)
+    }
+
+    private fun matches(source: AudioRecord, original: Int?): Boolean {
+        val route = try { source.routedDevice } catch (_: RuntimeException) { null } ?: return false
+        return devices.value.acceptsInput(route.id, original, route.type)
+    }
+
+    private fun lose(owner: Binding) {
+        if (!owner.lost.compareAndSet(false, true)) return
+        fun stop() {
+            // Both a queued listener and a reader notification may outlive the recorder.
+            if (observed === owner) (inputLost ?: captureSilenced).invoke()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) stop() else main.execute { stop() }
+    }
+
+    // AudioRecord can fall back to the handset before a routing callback or
+    // the next actor tick. Reject this very read and latch the loss until a
+    // new explicit recording. Never authorize or bind a recorder on this thread.
+    fun acceptsRead(source: AudioRecord): Boolean {
+        val owner = observed
+        if (owner == null) return matches(source, null)
+        if (owner.lost.get()) return false
+        if (source !== owner.recorder || !matches(source, owner.input)) {
+            lose(owner)
+            return false
+        }
+        return observed === owner && !owner.lost.get()
     }
 
     suspend fun duringCall(block: suspend () -> Unit) {
@@ -121,23 +153,29 @@ internal class RoomAudioMonitor(
     fun boundInput(): Int? = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)?.let(::observeInput)
 
     fun observeInput(source: AudioRecord): Int? {
-        if (source.recordingState != AudioRecord.RECORDSTATE_RECORDING ||
-            observed != null && observed !== source) return null
-        val id = source.routedDevice?.id ?: return null
-        if (!devices.value.acceptsInput(id, originalInput)) return null
-        if (observed == null) {
-            source.addOnRoutingChangedListener(moved, Handler(Looper.getMainLooper()))
-            observed = source
-            originalInput = id
+        if (source.recordingState != AudioRecord.RECORDSTATE_RECORDING) return null
+        val owner = observed
+        if (owner != null) return owner.input.takeIf {
+            source === owner.recorder && !owner.lost.get() && matches(source, it)
         }
-        return originalInput
+        val route = source.routedDevice ?: return null
+        if (!devices.value.acceptsInput(route.id, null, route.type)) return null
+        source.addOnRoutingChangedListener(moved, Handler(Looper.getMainLooper()))
+        observed = Binding(source, route.id)
+        return route.id
+    }
+
+    // A diagnostic sample must never bind a recorder or change the input fence.
+    fun observedInputMatches(): Boolean? {
+        val owner = observed ?: return null
+        return !owner.lost.get() && owner.recorder === captureModule?.let(ChirpAudioDeviceRoutes::recordingSource) &&
+            matches(owner.recorder, owner.input)
     }
 
     fun stopObservingInput() {
         val old = observed
         observed = null
-        originalInput = null
-        runCatching { old?.removeOnRoutingChangedListener(moved) }
+        runCatching { old?.recorder?.removeOnRoutingChangedListener(moved) }
     }
 
     fun checkCapture(): Boolean {

@@ -4,6 +4,7 @@ import android.os.Build
 import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.media.AudioPreset
 import cn.youzifeile.chirp.media.MicBlock
+import cn.youzifeile.chirp.media.MicProtection
 import cn.youzifeile.chirp.media.MicrophoneBridge
 import cn.youzifeile.chirp.media.RoundKind
 import kotlinx.serialization.json.JsonObject
@@ -21,7 +22,7 @@ internal enum class DiagnosticRoute { unknown, speaker, earpiece, wired, bluetoo
 internal enum class TrackEncryption { waiting, verified, decryptionFailed, failed }
 internal enum class TrackQuality { unknown, excellent, good, poor, lost }
 internal enum class MicAction {
-    state, open, rejected, mute, cancel, protectedInput, systemMute, silenced, interrupted,
+    expect, checked, endpoints, endpoint, initialRefresh, state, open, rejected, mute, cancel, protectedInput, systemMute, silenced, interrupted,
     backgroundStop, permissionResult, captured, stopped, leaving
 }
 internal enum class SenderStep {
@@ -37,6 +38,10 @@ internal data class DiagnosticTrack(val muted: Boolean, val subscribed: Boolean,
 /** Each payload is explicitly projected onto v1 columns/JSON on the writer thread. */
 internal sealed interface LogDetails {
     fun json(errorCode: String? = null): JsonObject
+
+    data class Network(val detail: NetworkDetail) : LogDetails {
+        override fun json(errorCode: String?) = detail.json(errorCode)
+    }
 
     data object Version : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject {
@@ -68,9 +73,16 @@ internal sealed interface LogDetails {
         val revision: Long, val keys: Long, val round: RoundKind?, val permitted: Boolean,
         val foreground: Boolean, val service: Boolean, val bridge: MicrophoneBridge,
         val wanted: Boolean, val established: Boolean, val changing: Boolean, val on: Boolean,
-        val held: Boolean, val systemMuted: Boolean) : LogDetails {
+        val held: Boolean, val systemMuted: Boolean, val source: MicProtection? = null,
+        val route: DiagnosticRoute? = null, val muteKnown: Boolean? = null, val initialOutput: Boolean? = null,
+        val endpointCount: Int? = null) : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject {
             put("action", action.name); block?.let { put("reason", it.name) }
+            source?.let { put("source", it.name) }
+            route?.let { put("route", it.name) }
+            muteKnown?.let { put("muteKnown", it) }
+            initialOutput?.let { put("initialOutputPending", it) }
+            endpointCount?.let { put("endpoints", it) }
             put("phase", phase.name); put("microphoneRevision", revision); put("keyRevision", keys)
             put("activeRound", round != null); round?.let { put("roundKind", it.name) }
             put("mediaLeaseValid", permitted); put("foreground", foreground); put("microphoneService", service)
@@ -80,11 +92,21 @@ internal sealed interface LogDetails {
     }
     data class MicrophoneSender(val step: SenderStep, val published: Boolean, val muted: Boolean,
         val recording: Boolean, val fresh: Boolean, val processing: Boolean, val bound: Boolean,
-        val firstFrameAgeMS: Long?, val lastFrameAgeMS: Long?, val packetsDelta: Long? = null) : LogDetails {
+        val firstFrameAgeMS: Long?, val lastFrameAgeMS: Long?, val packetsDelta: Long? = null,
+        val sameRecorder: Boolean? = null, val inputMatches: Boolean? = null, val sampleAgeMS: Long? = null,
+        val service: Boolean? = null, val changingPreset: Boolean? = null, val handoff: Boolean? = null,
+        val output: DiagnosticRoute? = null) : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject {
             put("step", step.name); put("published", published); put("muted", muted)
             put("recording", recording); put("freshAudio", fresh); put("processing", processing)
             put("senderBound", bound)
+            sameRecorder?.let { put("sameRecorder", it) }
+            inputMatches?.let { put("inputMatches", it) }
+            sampleAgeMS?.let { put("lastSampleAgeMS", it) }
+            service?.let { put("microphoneService", it) }
+            changingPreset?.let { put("changingPreset", it) }
+            handoff?.let { put("handoff", it) }
+            output?.let { put("route", it.name) }
             firstFrameAgeMS?.let { put("firstEncryptedFrameAgeMS", it) }
             lastFrameAgeMS?.let { put("lastEncryptedFrameAgeMS", it) }
             packetsDelta?.let { put("packetsSentDelta", it) }

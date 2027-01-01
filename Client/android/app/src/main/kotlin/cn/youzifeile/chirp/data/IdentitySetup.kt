@@ -5,6 +5,8 @@ import java.security.SecureRandom
 import java.text.BreakIterator
 import java.time.LocalDate
 import java.util.Locale
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal const val GENERATED_PASSWORD_LENGTH = 20
 // Matches Windows RegistrationBackup.cs: unambiguous ASCII letters and digits (55 symbols).
@@ -124,12 +126,13 @@ internal sealed interface LoginMode {
 internal suspend fun resumeAfterUnlock(previous: ByteArray?, attempt: suspend (LoginMode) -> Login): Login {
     if (previous != null) {
         try { return attempt(LoginMode.Resume(previous)) }
-        catch (e: ChirpException) { if (e.code != "REUNLOCK_IDLE") throw e }
+        catch (_: ConditionalLoginExpired) { /* Only a conditional POST /login can issue this marker. */ }
     }
     return attempt(LoginMode.OnlyIfIdle)
 }
 
 internal class ConditionalLoginDenied : ChirpException("DENIED", 403)
+internal class ConditionalLoginExpired : ChirpException("REUNLOCK_IDLE", 409)
 
 internal data class CurrentIdentity(val name: String, val admin: Boolean)
 
@@ -149,9 +152,14 @@ private suspend fun Gateway.submitLogin(mode: LoginMode, mac: ByteArray): ByteAr
     }
     // Only the conditional /login response can authorize an idle-only retry.
     // The same code during discovery, challenge, /me or status cannot.
-    val reply = try { post("/login", payload) }
+    val recovery = kotlin.coroutines.coroutineContext[RecoveryProbe]
+    val reply = try { post("/login", payload).also { recovery?.conditionalStatus = 200 } }
     catch (e: ChirpException) {
-        if (mode is LoginMode.Resume && e.status == 409 && e.code == "LOGIN_EXPIRED") invalid("REUNLOCK_IDLE")
+        recovery?.conditionalStatus = e.status.takeIf { it > 0 }
+        if (mode is LoginMode.Resume && e.status == 409 && e.code == "LOGIN_EXPIRED") {
+            recovery?.report(LogOutcome.failed, e.code, confirmation = true)
+            throw ConditionalLoginExpired()
+        }
         if (mode != LoginMode.Manual && e.status == 403 && e.code == "DENIED") throw ConditionalLoginDenied()
         throw e
     }
@@ -159,7 +167,10 @@ private suspend fun Gateway.submitLogin(mode: LoginMode, mac: ByteArray): ByteAr
 }
 
 internal suspend fun Gateway.completeLogin(expected: DeviceRef, mode: LoginMode, mac: ByteArray): Login {
-    val marker = mac.using { submitLogin(mode, it) }
+    val marker = mac.using {
+        currentCoroutineContext().ensureActive()
+        submitLogin(mode, it)
+    }
     return try {
         verify(marker.size == 32)
         verify(mode !is LoginMode.Resume || MessageDigest.isEqual(marker, mode.previous), "IDENTITY_CHANGED")
@@ -173,9 +184,10 @@ internal fun Gateway.deviceProof(device: LocalDevice, challenge: Any?): ByteArra
 
 internal suspend fun Gateway.login(device: LocalDevice, mode: LoginMode = LoginMode.Manual,
                                    clockCheck: () -> Unit, receipt: (Receipt) -> Unit = {}): Login {
-    fun proof(challenge: Any?): ByteArray {
+    suspend fun proof(challenge: Any?): ByteArray = challenge.bytes().using {
+        currentCoroutineContext().ensureActive()
         clockCheck()
-        return deviceProof(device, challenge)
+        deviceProof(device, it)
     }
     clockCheck()
     val pending = device.application

@@ -39,9 +39,15 @@ import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.media.*
 
+internal val ExitStatus.label: Int get() = when (this) {
+    ExitStatus.Confirming -> R.string.confirming_exit
+    ExitStatus.Confirmed -> R.string.exit_confirmed
+    ExitStatus.Unknown -> R.string.exit_unconfirmed
+}
+
 @Composable
 internal fun CallState.status(): String {
-    val label = phaseLabel
+    val label = departure?.status?.label ?: phaseLabel
     if (label == R.string.waiting_place) {
         val request = waiting.singleOrNull { it.id == entryID }
         if (request != null && secondsUntil(request.expires) == 0L) return stringResource(R.string.waiting_elapsed)
@@ -321,7 +327,13 @@ internal fun RoomScreen(
 private fun LeavingRoom(room: LobbyRoom, call: CallState, back: () -> Unit) {
     val palette = LocalChirpPalette.current
     val shape = RoundedCornerShape(24.dp)
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+    val exit = call.departure
+    var slow by remember(call.entryID) { mutableStateOf(false) }
+    LaunchedEffect(call.entryID) {
+        kotlinx.coroutines.delay(1_000)
+        slow = true
+    }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Surface(
             modifier = Modifier.chirpShadow(shape, elevation = 4.dp),
@@ -337,18 +349,28 @@ private fun LeavingRoom(room: LobbyRoom, call: CallState, back: () -> Unit) {
                 }
                 Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 3.dp,
-                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(call.status(), style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        Detail(stringResource(R.string.leave_in_background))
+                    when (exit?.status) {
+                        ExitStatus.Unknown -> Glyph(R.drawable.ic_notice, Modifier.size(24.dp), tint = LocalChirpTones.current.amber.ink)
+                        ExitStatus.Confirmed -> Glyph(R.drawable.ic_check, Modifier.size(24.dp), tint = LocalChirpTones.current.mint.ink)
+                        else -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 3.dp,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest)
+                    }
+                    Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(exit?.reason?.let { errorMessage(it) } ?: call.status(),
+                            style = MaterialTheme.typography.titleMedium)
+                        if (exit?.reason != null) Detail(call.status())
+                        if (exit == null || exit.status == ExitStatus.Confirming)
+                            Detail(stringResource(R.string.leave_in_background))
                     }
                 }
             }
         }
         Spacer(Modifier.height(12.dp))
-        TextButton(back) { Text(stringResource(R.string.return_to_directory)) }
+        TextButton(back) {
+            Text(stringResource(R.string.return_to_directory),
+                fontWeight = if (slow && exit != null) FontWeight.Bold else null)
+        }
     }
 }
 

@@ -50,7 +50,25 @@ class RoomSoundResourceTest {
         }
     }
 
-    @Test fun ninePackagedTracksDecodeIntoDistinctNonSilentMonoPcm() {
+    @Test fun emulatorPlaysBothDisconnectRecordingsWithoutAnActiveCall() {
+        assumeTrue(Build.HARDWARE.startsWith("ranchu") || Build.HARDWARE.startsWith("goldfish"))
+        val manager = context.getSystemService(AudioManager::class.java)
+        assumeTrue(manager.getStreamVolume(AudioManager.STREAM_MUSIC) > 0)
+        val sounds = RoomPresenceSounds(context)
+        runBlocking {
+            sounds.prepare()
+            for (chinese in listOf(true, false)) {
+                var starts = 0
+                val clip = RoomClip(RoomSound.Disconnected, chinese)
+                val start = SystemClock.elapsedRealtime()
+                assertEquals(clip.path, CueResult.Started, sounds.play(clip, start + 3000) { starts++ })
+                assertEquals(1, starts)
+                assertTrue(clip.path, SystemClock.elapsedRealtime() - start > 1000)
+            }
+        }
+    }
+
+    @Test fun elevenPackagedTracksDecodeIntoDistinctNonSilentMonoPcm() {
         val sounds = RoomPresenceSounds(context)
         val hashes = mutableSetOf<Int>()
         val clips = RoomSound.entries.flatMap { sound -> listOf(RoomClip(sound, true), RoomClip(sound, false)) }
@@ -61,7 +79,7 @@ class RoomSoundResourceTest {
             assertTrue(path, pcm.any { it.toInt() !in -1000..1000 })
             assertTrue(path, hashes.add(pcm.contentHashCode()))
         }
-        assertEquals(9, hashes.size)
+        assertEquals(11, hashes.size)
     }
 
     @Test fun languageUsesTheSameResourcesAsTheRoomEvenWithSystemFallback() {

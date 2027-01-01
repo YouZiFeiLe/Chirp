@@ -73,8 +73,8 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
         val scenes = LocalCoastalArt.current.gulls.getValue(GullSheet.Scenes)
         LaunchedEffect(scenes) { scenes.load(activity.assets) }
     }
-    val continuing = signed != null || state.busy == Operation.Recovering
-    var selected by rememberSaveable(continuing) { mutableStateOf(Home.Rooms) }
+    // A restored login has no old call, selection or administration action to resume.
+    var selected by rememberSaveable(state.sessionId) { mutableStateOf(Home.Rooms) }
     val section = if (selected == Home.Admin && signed?.admin != true) Home.Rooms else selected
     var administration by rememberSaveable(state.sessionId) { mutableStateOf(AdminPage.Requests) }
     fun manage(tab: AdminPage) {
@@ -95,6 +95,15 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                         scope.launch { host.showSnackbar(muted) }
                 }
             }
+        }
+    }
+    val exit = call.departure
+    val left = stringResource(R.string.exit_confirmed)
+    LaunchedEffect(exit, state.sessionId, call.phase) {
+        if (exit?.status == ExitStatus.Confirmed && exit.reason == null && call.phase == CallPhase.Idle &&
+            state.idle && signed != null && call.failure == null) {
+            host.showSnackbar(left, withDismissAction = true, duration = SnackbarDuration.Short)
+            controller.dismissDeparture(exit)
         }
     }
     val message = state.notice?.let { successLabel(it) }
@@ -417,7 +426,9 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                         compactHeader = true,
                         dismissLabel = stringResource(if (failure.code == CAPTURE_SILENCED) R.string.ok else R.string.close)) {
                         SelectionContainer {
-                            Text(errorMessage(failure), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            val status = exit?.takeIf { state.failure == null && it.reason?.code == failure.code }
+                            val text = errorMessage(failure) + if (status == null) "" else "\n" + stringResource(status.status.label)
+                            Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
                     }
                 }
@@ -435,7 +446,7 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
             }
             if (state.checkingOnWake || restoring)
                 ResumeScreen(activity, state.busy == null || restoring, { model.signInManually(state.ticket) },
-                    openingSite = state.busy == Operation.OpeningSavedSite)
+                    openingSite = state.busy == Operation.OpeningSavedSite, recovering = state.busy == Operation.Recovering)
         }
     }
 }
@@ -483,6 +494,7 @@ private fun Progress(action: Operation, cancelling: Boolean, ticket: OperationTi
         Operation.Submitting -> R.string.submitting
         Operation.Checking -> R.string.checking_original
         Operation.RefreshingRooms -> R.string.refreshing_rooms
+        Operation.CheckingExit -> R.string.checking_exit
         Operation.Joining -> R.string.requesting_place
         Operation.CheckingRoom -> R.string.check_destination
         Operation.Switching -> R.string.switching_rooms
@@ -524,7 +536,7 @@ private fun Progress(action: Operation, cancelling: Boolean, ticket: OperationTi
             Operation.Unlocking, Operation.Recovering, Operation.Confirming -> R.drawable.ic_lock
             Operation.Backup, Operation.Reading -> R.drawable.ic_key
             Operation.ClearingFiles -> R.drawable.ic_attach
-            Operation.RefreshingRooms, Operation.Checking -> R.drawable.ic_refresh
+            Operation.RefreshingRooms, Operation.Checking, Operation.CheckingExit -> R.drawable.ic_refresh
             Operation.Submitting -> R.drawable.ic_send
             Operation.SigningOut -> R.drawable.ic_logout
             Operation.Clearing -> R.drawable.ic_account

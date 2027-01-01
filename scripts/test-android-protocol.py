@@ -22,14 +22,14 @@ MLS = ROOT / "Client/apple/MLS/native"
 CPP = ANDROID / "app/src/main/cpp"
 PACKAGE = "cn.youzifeile.chirp"
 SOURCE = Path("kotlin/cn/youzifeile/chirp")
-DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex AccountDeletion Authorization Friends TrustCleanup RoomVerification TrustSync
+DATA = """Protocol Cbor LogEvent NetworkDiagnostics NativeCore StreamAdmission ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex AccountDeletion Authorization Friends TrustCleanup RoomVerification TrustSync
           SessionRepository Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
           AttachmentState AttachmentTransport"""
-MEDIA = """GroupIdentity RoomTrust SmoothJoin CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
+MEDIA = """GroupIdentity RoomTrust SmoothJoin RoomWithdrawal CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
            PreviewTransform CaptureSettings VoiceActivity TrackDiagnostic RoomCues CuePcm WarningGate"""
-PROFILE_TESTS = """data.ProtocolTest data.TunnelProfileTest data.LocalStorageTest data.LogEventTest data.AttachmentCacheTest
+PROFILE_TESTS = """data.ProtocolTest data.TunnelProfileTest data.LocalStorageTest data.LogEventTest data.NetworkDiagnosticsTest data.AttachmentCacheTest
                    data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.ExchangeLifecycleTest"""
-DIRECTORY_TESTS = "data.DirectoryTest data.DirectoryTunnelTest"
+DIRECTORY_TESTS = "data.DirectoryTest data.DirectoryTunnelTest data.StreamAdmissionTest"
 TRUST_TESTS = "data.TrustStoreTest data.TrustSyncTest data.TrustCleanupTest"
 TESTS = PROFILE_TESTS + " " + DIRECTORY_TESTS + " " + TRUST_TESTS + """
            data.IdentityVectorTest data.AdministrationTest data.AccountDeletionTest
@@ -93,21 +93,26 @@ def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, 
                     " media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest"
                     " data.IdentityVectorTest data.ProtocolTest")
     classes = [f"{PACKAGE}.{name}" for name in selected.split()]
+    if selected == TESTS or reports_only:
+        classes.append(f"{PACKAGE}.data.DeliveryWindowTest")
     jar = jar or OUT / "suite.jar"
     run(java, "--enable-native-access=ALL-UNNAMED", "-XX:TieredStopAtLevel=1", "-Xmx1500m", "-cp", compiler,
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-jvm-target", "17", "-no-stdlib", "-no-reflect",
         "-classpath", libraries, "-d", jar, HOST / "Interop.kt", HOST / "MultiParty.kt", HOST / "RoomFaults.kt",
-        HOST / "Transfers.kt", HOST / "SasInterop.kt",
+        HOST / "Transfers.kt", HOST / "SasInterop.kt", HOST / "RoomSoak.kt", HOST / "RoomLoad.kt",
         HOST / "Signal.kt", HOST / "DirectoryInterop.kt", HOST / "TrustInterop.kt", HOST / "ReportsInterop.kt",
         src / "androidTest" / SOURCE / "data/NativeVectors.kt", src / "androidTest" / SOURCE / "data/AdmissionGate.kt",
         src / "androidTest" / SOURCE / "data/WarningTrial.kt", src / "androidTest" / SOURCE / "data/EndpointExchange.kt",
         src / "androidTest" / SOURCE / "data/RotationEvidence.kt",
+        src / "androidTest" / SOURCE / "data/DeliveryWindow.kt",
+        src / "androidTest" / SOURCE / "data/DeliveryWindowTest.kt",
         test / "data/Vectors.kt", test / "data/TunnelPeer.kt", test / "media/RoomFixtures.kt",
         *(main / "data" / f"{name}.kt" for name in DATA.split()),
         *(main / "media" / f"{name}.kt" for name in MEDIA.split()),
         *(test / (name.replace(".", "/") + ".kt") for name in TESTS.split()), *extra_sources)
     cp = os.pathsep.join([str(jar), libraries, str(ROOT / "internal/identity/testdata"),
-                         str(ROOT / "internal/group/testdata"), str(ROOT / "internal/testv6/testdata")])
+                         str(ROOT / "internal/group/testdata"), str(ROOT / "internal/testv6/testdata"),
+                         str(ROOT / "docs/weak-network")])
     run(java, "-cp", cp, "org.junit.runner.JUnitCore", *classes)
     return cp
 
@@ -197,7 +202,16 @@ def main():
                        help="Check room report vectors and the desktop JNI ABI without starting a gateway")
     group.add_argument("--windows-peer", type=Path, metavar="ENGINE.TEST.EXE",
                        help="Exchange files and SAS with Windows. Add --rotation for two timed protocol switches (no SFU)")
+    group.add_argument("--room-load", action="store_true",
+                       help="Run real Android room control and file transfers over shared 128 KiB/s loopback queues")
+    group.add_argument("--room-soak", type=int, nargs=2, metavar=("MEMBERS", "SECONDS"),
+                       help="Keep one or two Android protocol clients in one isolated room, with real time and JNI")
     args = parser.parse_args()
+    if args.room_load and (args.unit_only or args.rotation):
+        parser.error("Use --room-load without --rotation or --unit-only")
+    if args.room_soak and (args.room_soak[0] not in (1, 2) or not 1 <= args.room_soak[1] <= 43200 or
+                           args.unit_only or args.rotation):
+        parser.error("Use --room-soak with 1 or 2 members and 1..43200 seconds, without --rotation or --unit-only")
     if (args.profile_only or args.directory_only or args.trust_only or args.content_only or args.waiting_only
             or args.reports_only or args.unit_only) and args.rotation:
         parser.error("Focused tests do not run the rotation suite")
@@ -227,6 +241,8 @@ def main():
     run(java, "--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={OUT}", "-cp", cp,
         PACKAGE + ".data.InteropKt", binary, *(["--profile-only"] if args.profile_only else []),
         *(["--directory-only"] if args.directory_only else []), *(["--trust-only"] if args.trust_only else []),
+        *(["--room-soak", *map(str, args.room_soak)] if args.room_soak else []),
+        *(["--room-load"] if args.room_load else []),
         *(["--windows-peer", sys.executable, "-B", "-X", "utf8", HOST / "windows_peer.py", args.windows_peer.resolve()]
           if args.windows_peer else []))
 

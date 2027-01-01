@@ -7,6 +7,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallStateTest {
+    @Test fun aLeaseExpiryIsDistinctFromOtherHardDeadlinesAndTheLeaveReceipt() {
+        val error = ClientFailure("GROUP_LEASE_EXPIRED")
+        val expired = error.forRoomEntry(true, EndSource.leaseExpired)
+        assertEquals("ROOM_RENEWAL_EXPIRED", expired.code)
+        assertSame(error, error.forRoomEntry(true, EndSource.roundExpired))
+        assertSame(error, error.forRoomEntry(false, EndSource.leaseExpired))
+        val source = CallState(phase = CallPhase.Connected, admitted = true, chatVisible = true,
+            micRequested = true, micOn = true, entryID = hexId(3))
+        val exit = Departure(expired, ExitStatus.Confirming)
+        val stopped = source.leaving(exit)
+        assertEquals(expired, stopped.departure?.reason)
+        assertTrue(stopped.needsExitCheck)
+        assertFalse(stopped.dataReady || stopped.canToggleMic || stopped.wantsMic || stopped.canSelectFile)
+        assertTrue(CallState(departure = exit.copy(status = ExitStatus.Unknown)).needsExitCheck)
+        assertFalse(CallState(departure = exit.copy(status = ExitStatus.Confirmed)).needsExitCheck)
+        assertTrue(source.mayResumeMic)
+        for (restricted in listOf(source.copy(micOn = false), source.copy(micChanging = true),
+                source.copy(micRequested = false), source.copy(routeChanging = true), source.interrupted(),
+                source.withSystemMute(true), source.copy(recoveringVoice = true), source.copy(resumingAudio = true),
+                source.copy(failure = ClientFailure("MICROPHONE_CONFIRM_INPUT")), source.copy(permission =
+                    CallMicrophone.Permission("pending", true)))) assertFalse(restricted.mayResumeMic)
+    }
+
     @Test fun leavingDropsTheRoomSecuritySnapshot() {
         val state = CallState(phase = CallPhase.Connected, entryID = hexId(1), admitted = true,
             security = RoomSecurity.Pending)
@@ -165,6 +188,38 @@ class CallStateTest {
         assertSame(disconnected, disconnected.forMediaEntry(true))
         val wrongAlias = ClientFailure("INVALID_MEDIA_IDENTITY")
         assertSame(wrongAlias, wrongAlias.forMediaEntry(false))
+    }
+
+    @Test fun onlyInterruptedRoomEventsOfAnAdmittedCallGetRoomConnectionFeedback() {
+        val interrupted = ClientFailure("CLIENT_NETWORK_FAILURE")
+        assertEquals("ROOM_CONNECTION_LOST", interrupted.forRoomEntry(true, EndSource.roomStream).code)
+        assertSame(interrupted, interrupted.forRoomEntry(false, EndSource.roomStream))
+        for (source in EndSource.entries - EndSource.roomStream)
+            assertSame(interrupted, interrupted.forRoomEntry(true, source))
+        for (code in listOf("DENIED", "GROUP_LEASE_EXPIRED", "INVALID_RESPONSE", "AUTHORIZATION_STALE")) {
+            val error = ClientFailure(code)
+            assertSame(error, error.forRoomEntry(true, EndSource.roomStream))
+        }
+    }
+
+    @Test fun aFollowingSignalFailureCannotReplaceAnEarlierRoomNetworkObservation() {
+        val media = ClientFailure("MEDIA_DISCONNECTED")
+        for (code in listOf("CLIENT_NETWORK_FAILURE", "CLIENT_NETWORK_TIMEOUT", "CLIENT_NETWORK_UNAVAILABLE", "TUNNEL_INTERRUPTED")) {
+            val first = FirstEnd { 10L }
+            val observed = first.observe(EndSource.roomStream, code)
+            val primary = first.observe(EndSource.signal, media.code)
+            assertSame(observed, primary)
+            assertEquals("ROOM_CONNECTION_LOST", media.withRoomInterruption(true, primary).code)
+            assertSame(media, media.withRoomInterruption(false, primary))
+            assertSame(media, media.withRoomInterruption(true, primary.copy(local = true)))
+            for (source in EndSource.entries - EndSource.roomStream)
+                assertSame(media, media.withRoomInterruption(true, primary.copy(source = source)))
+            for (failure in listOf("DENIED", "AUTHORIZATION_STALE", "AUDIO_ENCRYPTION_FAILED", AUDIO_TAKEN_OVER)) {
+                val other = ClientFailure(failure)
+                assertSame(other, other.withRoomInterruption(true, primary))
+                assertSame(media, media.withRoomInterruption(true, primary.copy(code = failure)))
+            }
+        }
     }
 
     @Test fun failedReservationDoesNotAssumeWhyAWaitingUserWasRemoved() {

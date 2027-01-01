@@ -9,7 +9,9 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
@@ -18,8 +20,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -276,6 +276,7 @@ internal interface Gateway : TunnelRequests {
 }
 
 internal interface TunnelRequests {
+    val traffic: Traffic? get() = null
     val isOpen: Boolean
     suspend fun statusTargets(own: DeviceRef): List<StatusAccount>
     suspend fun request(path: String, wire: ByteArray, intent: String? = null): Reply
@@ -333,6 +334,7 @@ internal class TunnelHttp2 private constructor(
                 }
                 currentCoroutineContext().ensureActive()
                 verify(session.isOpen, "TUNNEL_CLOSED")
+                session.slots.negotiated(session.h2.peerSettings.getMaxConcurrentStreams())
                 return session
             } catch (e: Throwable) {
                 session.close()
@@ -342,8 +344,69 @@ internal class TunnelHttp2 private constructor(
     }
 
     override val isOpen get() = socket.isOpen
-    private val slots = Semaphore(32)
-    private val h2 = Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket, "chirp").build().apply {
+    override val traffic = Traffic()
+    private val slots = StreamAdmission()
+    private val directorySequence = java.util.concurrent.atomic.AtomicLong()
+    private val directorySamples = ControlKind.entries.filter { it.directory }.associateWith(::SampleWindow)
+
+    private suspend inline fun <T> measured(path: String, block: (ControlProbe?) -> T): T {
+        val kind = when (path) {
+            "/status" -> ControlKind.status
+            "/status/targets" -> ControlKind.targets
+            "/profiles" -> ControlKind.profiles
+            else -> return block(currentCoroutineContext()[ControlProbe])
+        }
+        val epoch = LogEpoch.capture()
+        val probe = epoch?.let { ControlProbe(kind, directorySequence.incrementAndGet(), it::elapsed, it.elapsed(), epoch = it) }
+        return traffic.directory.counted {
+            var failure: Throwable? = null
+            try {
+                val result = block(probe)
+                if (result is Reply && result.status != 200) failure = result.failure()
+                result
+            } catch (e: Throwable) {
+                failure = e
+                throw e
+            } finally { probe?.finish(directorySamples.getValue(kind), failure) }
+        }
+    }
+
+    private suspend fun <T> admitted(path: String, probe: ControlProbe?, block: suspend () -> T): T {
+        val counter = when (path) {
+            "/room/group/permit" -> traffic.permits
+            "/room/heartbeat" -> traffic.heartbeats
+            else -> null
+        }
+        return counter.counted {
+            probe?.queue(traffic)
+            val chat = currentCoroutineContext()[ChatSubmission]
+            slots.run(path, budget = chat?.budget ?: probe?.budget) {
+                probe?.mark(ControlStep.admission)
+                chat?.recheck()
+                chat?.checkWriter()
+                block()
+            }
+        }
+    }
+
+    private suspend fun <T> longStream(path: String, block: suspend () -> T): T = slots.run(path, long = true) {
+        withContext(Dispatchers.IO) {
+            traffic.streams.counted {
+                try { block() }
+                catch (e: Exception) {
+                    if (isActive && e !is CancellationException) coroutineContext[StreamFailure]?.observed?.invoke(e)
+                    throw e
+                }
+            }
+        }
+    }
+    private val h2 = Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket, "chirp")
+        .listener(object : Http2Connection.Listener() {
+            override fun onStream(stream: Http2Stream) { stream.closeLater(ErrorCode.REFUSED_STREAM) }
+            override fun onSettings(connection: Http2Connection, settings: Settings) {
+                slots.negotiated(connection.peerSettings.getMaxConcurrentStreams())
+            }
+        }).build().apply {
         okHttpSettings[Settings.ENABLE_PUSH] = 0
         okHttpSettings[Settings.INITIAL_WINDOW_SIZE] = 512 * 1024
         okHttpSettings[Settings.MAX_HEADER_LIST_SIZE] = 16384
@@ -423,24 +486,35 @@ internal class TunnelHttp2 private constructor(
     }
 
     override suspend fun request(path: String, wire: ByteArray, intent: String?): Reply = withTimeoutOrNull(30_000) {
-        trace.traced(path) { exchange(path, wire, intent) }
+        trace.traced(path) { measured(path) { exchange(path, wire, intent, it) } }
     } ?: invalid("CLIENT_NETWORK_TIMEOUT")
 
-    private suspend fun exchange(path: String, wire: ByteArray, intent: String?): Reply = slots.withPermit {
-        val receipt = currentCoroutineContext()[RequestWritten]
+    private suspend fun exchange(path: String, wire: ByteArray, intent: String?, probe: ControlProbe?): Reply = admitted(path, probe) {
+        val context = currentCoroutineContext()
+        val receipt = context[RequestWritten]
+        val chat = context[ChatSubmission]
+        fun checkWriter() {
+            context.ensureActive()
+            chat?.checkWriter()
+            probe?.checkWriter()
+        }
         streamIO {
+            checkWriter()
             verify(wire.size in 1..Cbor.LIMIT)
             val stream = open(path, cborHeaders(wire.size, intent))
             try {
+                checkWriter()
                 stream.submit(wire)
+                probe?.mark(ControlStep.writer)
                 receipt?.submitted(path, wire)
                 val deletion = path == "/account/delete"
                 val status = stream.status("application/cbor", deletion)
+                probe?.mark(ControlStep.headers)
                 val body = stream.source.buffer().use {
                     if (deletion && status == 200) it.limited(1).also { verify(stream.peekTrailers()?.size == 0) }
                     else it.limited(Cbor.LIMIT)
                 }
-                try { Reply(status, Cbor.decode(body)) } finally { body.fill(0) }
+                try { Reply(status, Cbor.decode(body)).also { probe?.mark(ControlStep.response) } } finally { body.fill(0) }
             } finally { stream.closeLater(ErrorCode.CANCEL) }
         }
     }
@@ -449,29 +523,33 @@ internal class TunnelHttp2 private constructor(
         // Queueing, upload, headers, every item and the final END_STREAM share one deadline.
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DIRECTORY_TIMEOUT_MS)
         withTimeoutOrNull(DIRECTORY_TIMEOUT_MS) {
-            slots.withPermit {
-                val context = currentCoroutineContext()
-                fun checkActive() {
-                    context.ensureActive()
-                    verify(System.nanoTime() - deadline < 0, "CLIENT_NETWORK_TIMEOUT")
-                }
-                streamIO {
-                    checkActive()
-                    val wire = Cbor.encode(fields())
-                    val stream = open("/status/targets", cborHeaders(wire.size, null))
-                    try {
-                        stream.readTimeout().deadlineNanoTime(deadline)
-                        stream.writeTimeout().deadlineNanoTime(deadline)
-                        stream.submit(wire)
-                        stream.directory(own, ::checkActive)
-                    } finally { stream.closeLater(ErrorCode.CANCEL) }
+            measured("/status/targets") { probe ->
+                admitted("/status/targets", probe) {
+                    val context = currentCoroutineContext()
+                    fun checkActive() {
+                        context.ensureActive()
+                        verify(System.nanoTime() - deadline < 0, "CLIENT_NETWORK_TIMEOUT")
+                    }
+                    streamIO {
+                        checkActive()
+                        val wire = Cbor.encode(fields())
+                        val stream = open("/status/targets", cborHeaders(wire.size, null))
+                        try {
+                            stream.readTimeout().deadlineNanoTime(deadline)
+                            stream.writeTimeout().deadlineNanoTime(deadline)
+                            stream.submit(wire)
+                            probe?.mark(ControlStep.writer)
+                            stream.directory(own, ::checkActive, probe).also { probe?.mark(ControlStep.response) }
+                        } finally { stream.closeLater(ErrorCode.CANCEL) }
+                    }
                 }
             }
         } ?: invalid("CLIENT_NETWORK_TIMEOUT")
     }
 
-    private fun Http2Stream.directory(own: DeviceRef, checkActive: () -> Unit): List<StatusAccount> {
+    private fun Http2Stream.directory(own: DeviceRef, checkActive: () -> Unit, probe: ControlProbe?): List<StatusAccount> {
         val headers = takeHeaders(callerIsIdle = true)
+        probe?.mark(ControlStep.headers)
         val status = headers.values(":status").singleOrNull()
             ?.takeIf { it.matches(Regex("[2-5][0-9]{2}")) }?.toInt() ?: invalid("DIRECTORY_INVALID")
         val type = headers.values("content-type").singleOrNull()
@@ -498,19 +576,17 @@ internal class TunnelHttp2 private constructor(
         trace.traced(path) { readEvents(path, body, receive) }
 
     private suspend fun readEvents(path: String, body: Fields, receive: suspend (Fields) -> Unit): Nothing =
-        slots.withPermit {
-            withContext(Dispatchers.IO) {
-                val wire = Cbor.encode(body)
-                val stream = open(path, cborHeaders(wire.size, null))
-                try {
-                    streamIO {
-                        stream.submit(wire)
-                        verify(stream.status("application/cbor-seq") == 200)
-                    }
-                    if (path != "/events") stream.readTimeout().clearTimeout()
-                    stream.consumeEvents(receive)
-                } finally { stream.closeLater(ErrorCode.CANCEL) }
-            }
+        longStream(path) {
+            val wire = Cbor.encode(body)
+            val stream = open(path, cborHeaders(wire.size, null))
+            try {
+                streamIO {
+                    stream.submit(wire)
+                    verify(stream.status("application/cbor-seq") == 200)
+                }
+                if (path != "/events") stream.readTimeout().clearTimeout()
+                stream.consumeEvents(receive)
+            } finally { stream.closeLater(ErrorCode.CANCEL) }
         }
 
     private suspend fun Http2Stream.consumeEvents(receive: suspend (Fields) -> Unit): Nothing {
@@ -530,48 +606,48 @@ internal class TunnelHttp2 private constructor(
                                        receive: (ByteArray) -> Unit) {
         verify(roomIDPattern.matches(room) && entryIDPattern.matches(entry) && (offer == null || offer.size in 1..262144))
         val type = "application/vnd.chirp.signal"
-        slots.withPermit {
-            withContext(Dispatchers.IO) {
-                val stream = open("/room/signal", listOf(Header("content-type", type), Header("chirp-media-sdk", "android"),
-                    Header("chirp-room", room), Header("chirp-entry", entry)))
-                val writer = stream.sink.buffer()
-                val reader = stream.source.buffer()
-                try {
-                    streamIO {
-                        writer.writeInt(offer?.size ?: 0)
-                        if (offer != null) writer.write(offer)
-                        writer.flush()
-                        verify(stream.status(type) == 200)
-                    }
-                    coroutineScope {
-                        val sending = launch {
-                            for (packet in outgoing) streamIO {
-                                verify(packet.size in 1..262144)
-                                writer.writeInt(packet.size).write(packet).flush()
-                            }
-                            stream.closeLater(ErrorCode.CANCEL)
+        longStream("/room/signal") {
+            val stream = open("/room/signal", listOf(Header("content-type", type), Header("chirp-media-sdk", "android"),
+                Header("chirp-room", room), Header("chirp-entry", entry)))
+            val writer = stream.sink.buffer()
+            val reader = stream.source.buffer()
+            try {
+                streamIO {
+                    writer.writeInt(offer?.size ?: 0)
+                    if (offer != null) writer.write(offer)
+                    writer.flush()
+                    verify(stream.status(type) == 200)
+                }
+                coroutineScope {
+                    val sending = launch {
+                        for (packet in outgoing) streamIO {
+                            verify(packet.size in 1..262144)
+                            writer.writeInt(packet.size).write(packet).flush()
                         }
-                        try {
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val packet = streamIO {
-                                    val n = reader.readInt()
-                                    verify(n in 1..262144)
-                                    reader.readByteArray(n.toLong())
-                                }
-                                receive(packet)
-                            }
-                        } finally {
-                            stream.closeLater(ErrorCode.CANCEL)
-                            sending.cancel()
-                        }
+                        stream.closeLater(ErrorCode.CANCEL)
                     }
-                } finally { stream.closeLater(ErrorCode.CANCEL) }
-            }
+                    try {
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val packet = streamIO {
+                                val n = reader.readInt()
+                                verify(n in 1..262144)
+                                reader.readByteArray(n.toLong())
+                            }
+                            receive(packet)
+                        }
+                    } finally {
+                        stream.closeLater(ErrorCode.CANCEL)
+                        sending.cancel()
+                    }
+                }
+            } finally { stream.closeLater(ErrorCode.CANCEL) }
         }
     }
 
     override fun close() {
+        slots.close()
+        directorySamples.values.forEach { it.close() }
         socket.cancel()
         runCatching { h2.close() }
     }

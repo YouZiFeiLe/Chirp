@@ -80,7 +80,7 @@ internal class RoomAttachments(
             override suspend fun announce(audience: RoomAudience, packet: ByteArray) {
                 group.send(audience, packet, file = true)
             }
-        }, parent, chat, policy, publish, failure, dispatcher)
+        }, parent, chat, { maxOf(policy(), group.transferPolicy) }, publish, failure, dispatcher)
 
     private inner class Item(var state: TransferState) {
         val info get() = state.info
@@ -163,11 +163,7 @@ internal class RoomAttachments(
             }
         }
         maintenance = inMaintenance
-        val next = policy()
-        if (next != transport.bandwidth.policy) {
-            transport.bandwidth.policy = next
-            refreshPanel()
-        }
+        updateBudget()
         if (group.permitted) {
             if (!watching) watch()
             schedule()
@@ -350,11 +346,20 @@ internal class RoomAttachments(
         return true
     }
 
+    private fun updateBudget(): AttachmentPolicy {
+        val next = if (group.permitted) policy() else AttachmentPolicy.Paused
+        if (next != transport.bandwidth.policy) {
+            transport.bandwidth.policy = next
+            refreshPanel()
+        }
+        return next
+    }
+
     private suspend fun authorized() = withContext(dispatcher) {
         while (true) {
             ensureActive()
             verify(!closed && !group.stopped && group.api.isOpen, "ATTACHMENT_CLEARED")
-            if (group.permitted && policy() != AttachmentPolicy.Paused) break
+            if (updateBudget() != AttachmentPolicy.Paused) break
             delay(50)
         }
     }

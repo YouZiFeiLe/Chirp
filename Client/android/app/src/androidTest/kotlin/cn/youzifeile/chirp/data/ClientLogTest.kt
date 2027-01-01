@@ -99,6 +99,60 @@ class ClientLogTest {
         }
     }
 
+    @Test fun endAndReleaseStaySeparateAndOldNetworkEvidenceCannotCrossClear() = runBlocking {
+        val previous = EventRecorder.current
+        EventRecorder.current = log
+        try {
+            log.setEnabled(true)
+            val stale = ControlProbe(ControlKind.heartbeat, 1, time::get, start)
+            log.clear()
+            stale.finish(null, ChirpException("PRIVATE_SESSION"))
+            val ending = FirstEnd(time::get)
+            val release = ReleaseProbe(ending.observe(EndSource.signal, "PRIVATE_CREDENTIAL"), time::get)
+            ending.report(true, start + 610)
+            ending.observe(EndSource.user)
+            ending.report(false)
+            release.stopped()
+            release.started()
+            time.addAndGet(11_230)
+            release.finish(Result.failure(ChirpException("PRIVATE_RESPONSE")))
+            export { db, file ->
+                assertEquals(2L, db.number("SELECT count(*) FROM room"))
+                assertEquals("signal", db.text("SELECT json_extract(details,'$.source') FROM room WHERE event='ended'"))
+                assertEquals(610L, db.number("SELECT json_extract(details,'$.oldRemainingMS') FROM room WHERE event='ended'"))
+                assertEquals(11230L, db.number("SELECT json_extract(details,'$.elapsedMS') FROM room WHERE event='release'"))
+                assertEquals(0L, db.number("SELECT json_extract(details,'$.confirmed') FROM room WHERE event='release'"))
+                assertFalse(file.readBytes().decodeToString().contains("PRIVATE_"))
+            }
+        } finally { EventRecorder.current = previous }
+    }
+
+    @Test fun healthyDirectoryAndHeartbeatSamplesExportOnlyTheirBoundedSummaries() = runBlocking {
+        val previous = EventRecorder.current
+        EventRecorder.current = log
+        try {
+            log.setEnabled(true)
+            for (kind in listOf(ControlKind.status, ControlKind.heartbeat)) {
+                val window = SampleWindow(kind)
+                val load = Traffic().apply { directory.set(6) }
+                repeat(128) { i ->
+                    val probe = ControlProbe(kind, i + 1L, time::get, time.get())
+                    probe.queue(load)
+                    time.addAndGet(5)
+                    probe.mark(ControlStep.admission)
+                    probe.finish(window, null)
+                }
+                window.close()
+            }
+            export { db, _ ->
+                assertEquals(0L, db.number("SELECT count(*) FROM account WHERE event='directoryTiming'"))
+                assertEquals(0L, db.number("SELECT count(*) FROM room WHERE event='heartbeatTiming'"))
+                assertEquals(128L, db.number("SELECT json_extract(details,'$.count') FROM account WHERE event='directorySummary'"))
+                assertEquals(6L, db.number("SELECT json_extract(details,'$.peakDirectory') FROM room WHERE event='controlSummary'"))
+            }
+        } finally { EventRecorder.current = previous }
+    }
+
     @Test fun consentPrivacyOrderingAndPortableSnapshot() = runBlocking {
         assertFalse(log.enabled.value)
         log.record(LogEvent.loginAccepted)

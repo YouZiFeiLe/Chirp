@@ -13,7 +13,8 @@ LiveKit needs ACCESS_LOCAL_NETWORK on API 37+. Keep RECORD_AUDIO denied for synt
 --recording is a separate opt-in AudioRecord test. Only use a disposable emulator with
 host microphone input disabled and RECORD_AUDIO already granted. It turns the screen off.
 --recording-rotation runs the separate two-member scheduled AudioRecord test under the same restrictions.
-Add --signal or --signal vowels for generated continuous input in that fixture only.
+Add --signal or --signal vowels for generated input. --member-changes covers a third account joining and leaving.
+--recording-pair instead uses --signal with a second, microphone-denied --peer-serial and a local SFU.
 The caller owns the emulator lifecycle. No Gradle, app installation, or external services.
 """
 
@@ -150,6 +151,12 @@ def diagnostic(status):
         r"(?:: (.*))?", status, re.ASCII)
     if cause:
         detail = cause[2] or ""
+        if re.fullmatch(r"Output capture (?:[a-z]{1,12}=(?:true|false) ){8}age=-?[0-9]{1,8}", detail):
+            return detail
+        if re.fullmatch(r"Background capture elapsed=\d{1,8} checks=\d{1,6} changes=\d{1,3}"
+                        r"(?: [a-z]{1,8}=(?:true|false)){4} age=-?\d{1,9} source=[a-zA-Z]{1,24}"
+                        r" code=(?:[A-Z_0-9]{1,48}|null) error=(?:[A-Z_0-9]{1,48}|null)", detail):
+            return detail
         if re.fullmatch(r"Call failed during [a-z-]{1,24}: (?:[A-Z_0-9]{1,48}|null)", detail):
             return detail
         if re.fullmatch(r"Capture interrupted tx=(?:[A-Z_0-9]{1,48}|null) rx=(?:[A-Z_0-9]{1,48}|null)"
@@ -157,6 +164,9 @@ def diagnostic(status):
             return detail
         if re.fullmatch(r"Capture pair timeout (?:[a-z]{1,12}=(?:true|false|null|\d{1,10}) ){10}"
                         r"reason=(?:[A-Z_]{1,40}|null)", detail):
+            return detail
+        if re.fullmatch(r"Room interruption source=[a-zA-Z]{1,24} first=(?:[A-Z_0-9]{1,48}|null) "
+                        r"shown=(?:[A-Z_0-9]{1,48}|null)", detail):
             return detail
         if re.fullmatch(r"Telecom ticket missing \(live=(?:true|false), wanted=(?:true|false), "
                         r"held=(?:true|false), muted=(?:true|false), routes=\d{1,3}, "
@@ -173,7 +183,7 @@ def diagnostic(status):
 
 def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, peer_exit=False, rotation=False,
                telecom=False, recording=False, recording_rotation=False, signal=None, trio=None, nonce=None,
-               mixed=False, late_listener=False):
+               mixed=False, late_listener=False, background=None, pair=False, members=False, telecom_only=False):
     nonce = nonce or secrets.token_hex(16)
     marker = "INSTRUMENTATION_STATUS: chirp=" + nonce + " "
     steps = ["bootstrap", "accounts", "profile", "solo", "unverified-pair", "unverified-trio", "rebuild"]
@@ -199,27 +209,44 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
                   "sas-mismatch", "sas-restored", "password-room"])
     if telecom:
         arguments.extend(["-e", "chirpTelecom", "1"])
-        steps.extend(["telecom-routes", "telecom-rejoin", "telecom-release"])
+        steps.extend(["telecom-routes", "telecom-rejoin", "rejoin-check", "rejoin-signal", "telecom-release"])
     steps.append("device-paired")
+    if telecom_only:
+        steps = ["bootstrap", "telecom-routes", "telecom-rejoin", "rejoin-check", "rejoin-signal", "telecom-release"]
+        arguments = ["-e", "chirpMedia", "1", "-e", "chirpTelecomOnly", "1"]
     if recording:
-        steps = ["bootstrap", "accounts", "recording-live", "recording-rebuild", "recording-muted",
-                 "recording-manual", "recording-locked"]
+        steps = ["bootstrap", "accounts", "recording-live", "capture-route", "recording-rebuild", "recording-muted",
+                 "rejoin-protected", "recording-manual", "recording-locked"]
         arguments = ["-e", "chirpRecording", "1"]
+    if background:
+        steps = ["bootstrap", "accounts", "recording-live", "capture-background", "capture-background",
+                 "capture-background"]
+        arguments = ["-e", "chirpRecording", "1", "-e", "chirpBackground", background]
     if recording_rotation:
         steps = ["bootstrap", "accounts", "recording-live", "recording-pair", "capture-boundary",
                  "capture-frames", *(["capture-quality"] if signal else []),
-                 "capture-output", "capture-switches", "recording-rotation"]
+                 "capture-output", "capture-switches", "capture-delivery", "recording-rotation"]
         arguments = ["-e", "chirpRecordingRotation", "1"]
         if signal:
             arguments.extend(["-e", "chirpSignal", signal])
             if late_listener:
                 arguments.extend(["-e", "chirpLateListener", "1"])
+            if members:
+                arguments.extend(["-e", "chirpMembers", "1"])
+                steps = ["bootstrap", "accounts", "recording-live", "recording-pair",
+                         "capture-joined", "capture-trio", "capture-removed", "recording-rotation"]
     if trio:
         steps = ["bootstrap", "trio"] if trio.startswith("A-") else ["trio"]
         arguments = ["-e", "chirpTrio", trio]
     if mixed:
         steps = ["bootstrap", "recording-live", "mixed-pair", *(["mixed-window"] * 6), "mixed-ended"]
         arguments = ["-e", "chirpMixed", trio]
+    if pair:
+        steps = (["bootstrap", "recording-live", "capture-pair-tx", "capture-pair-sending", "capture-route"] if trio.startswith("A-") else
+                 ["capture-pair-rx", "capture-pair-switch", "capture-pair-route", "capture-pair-paused",
+                  "capture-pair-downlink"])
+        steps.append("pair-ended")
+        arguments = ["-e", "chirpPair", trio, "-e", "chirpSignal", signal]
     steps.append("complete")
     command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "class", CLASS,
                "-e", "chirpRun", nonce, "-e", "chirpInvite", encoded(invite.encode("ascii")),
@@ -229,7 +256,7 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
                           encoding="utf-8", errors="replace") as test:
         try:
             lines = output(test)
-            deadline = time.monotonic() + (480 if mixed else 320 if rotation else 230)
+            deadline = time.monotonic() + (480 if mixed else 340 if background else 320 if rotation or pair else 230)
             while (status := line(lines, deadline - time.monotonic())) is not None:
                 if status.startswith(marker):
                     step, _, payload = status.removeprefix(marker).partition(" ")
@@ -254,8 +281,27 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
                                             r"leaseMs=\d+ proofMs=\d+ echoMs=-?\d+", payload):
                             raise RuntimeError("Invalid mixed observations")
                         print("OBS", step, payload, flush=True)
-                    elif step.startswith("capture-"):
+                    elif step.startswith(("capture-", "rejoin-")):
                         fields = {
+                            "rejoin-check": "localMs unknownMs confirmMs readyMs",
+                            "rejoin-signal": "localMs unknownMs confirmMs readyMs",
+                            "rejoin-protected": "localMs releasedMs readyMs manualWaitMs firstMs upMs",
+                            "capture-background": "preset elapsedMs sinceRotationMs changes checks maxWaitMs maxAgeMs locked muted saver",
+                            "capture-route": "heldMs accepted blocked",
+                            "capture-pair-tx": "arriveMs fenceUs lastMs firstMs upMs gapMs zeroFrames signalMinRms views",
+                            "capture-pair-sending": "sent",
+                            "capture-pair-paused": "tail held fresh same",
+                            "capture-pair-downlink": "paused resumed observedGapMs decodedPairs decoded100 decodedMaxUs "
+                                                     "decodedMissing writtenPairs written100 writtenMaxUs writtenMissing",
+                            "capture-pair-rx": "arriveMs lastMs firstMs gapMs decodedUs writtenUs views",
+                            "capture-pair-switch": "decodedPairs decoded100 decodedMaxUs decodedMissing "
+                                                   "writtenPairs written100 writtenMaxUs writtenMissing",
+                            "capture-pair-route": "decodedPairs decoded100 decodedMaxUs decodedMissing "
+                                                  "writtenPairs written100 writtenMaxUs writtenMissing",
+                            **dict.fromkeys(("capture-joined", "capture-trio", "capture-removed"),
+                                            "continuous restart changedReceiver arrivedMs readyMs encryptedMs receivedMs gapMs "
+                                            "decodedPairs decoded100 decodedMaxUs decodedMissing "
+                                            "writtenPairs written100 writtenMaxUs writtenMissing"),
                             "capture-boundary": "rate baseGapUs readGapUs baseFrames zeroFrames cursor head drained "
                                                 "decisionUs released stampUs resets discards restart",
                             "capture-frames": "between armUs fenceUs crossedUs missed pauseUs drainUs dispatchUs "
@@ -269,11 +315,16 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
                                               "baseMinDb cutMinDb steadyMinDb preMinDb postMinDb inputMinDb minMs "
                                               "baseMinRms cutMinRms priorMinRms afterMinRms steadyMinRms edgePlc "
                                               "baseUnderruns underruns basePlc plc",
+                            "capture-delivery": "continuous txArriveMs rxArriveMs txLastMs txFirstMs upMs rxLastMs rxFirstMs decodedMs writtenMs "
+                                                "decodedPairs decoded100 decodedMaxUs decodedMissing "
+                                                "writtenPairs written100 writtenMaxUs writtenMissing",
                             "capture-switches": "txViews rxViews txFirstPermit rxFirstPermit skewMs arriveSkewMs "
                                                 "txQueueMs rxQueueMs txInstallUs rxInstallUs txViewUs rxViewUs",
                         }[step].split()
                         if not re.fullmatch(" ".join(key + r"=-?\d{1,10}" for key in fields), payload):
                             raise RuntimeError("Missing bounded capture observations")
+                        if step == "capture-background" and not payload.startswith(f"preset={0 if background == 'rnnoise' else 2} "):
+                            raise RuntimeError("Unexpected recording preset")
                         if step == "capture-quality" and not payload.startswith(f"vowels={int(signal == 'vowels')} "):
                             raise RuntimeError("Unexpected synthetic signal")
                         print("OBS", step, payload, flush=True)
@@ -313,12 +364,26 @@ class ComparisonChannel:
             raise RuntimeError(f"Expected mixed-room step {step}")
 
 
-def mixed_room(work, devices, env, executable, invite, cert, bootstrap, *, mixed=False):
-    spec = importlib.util.spec_from_file_location("windows_peer", ROOT / "Client/android/host-tests/windows_peer.py")
-    windows = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(windows)
-    # No user vault or system trust changes. Only the existing Go test child accepts this CA.
-    settings = fixture_env(work, CHIRP_TEST_ROOM_CERT=cert.hex(), CHIRP_TEST_ROOM_MEDIA="livekit" if mixed else "none")
+def recording_pair(publisher, listener):
+    # Only these private, short-lived channels carry approval and round IDs.
+    # Neither process receives the other device's timestamps.
+    publisher.expect("register")
+    listener.send("start")
+    publisher.send(listener.read())
+    publisher.expect("approved")
+    listener.send("approved")
+    listener.expect("listening")
+    publisher.send("listening")
+    for stage in ("ready", "switched", "routed", "paused", "delivered", "muted", "reopened", "lost", "restored"):
+        left, right = publisher.read(), listener.read()
+        if left != right or not left.startswith(stage + " ") or len(left) == len(stage) + 1:
+            raise RuntimeError(f"Android audio pair did not agree at {stage}")
+        publisher.send(stage)
+        listener.send(stage)
+        print("PASS pair", stage, flush=True)
+
+
+def mixed_room(work, devices, env, executable, invite, cert, bootstrap, *, mixed=False, pair_signal=None):
     with ThreadPoolExecutor(2) as workers, ExitStack() as stack:
         channels, tests = [], []
         server = stack.enter_context(socket.socket())
@@ -332,13 +397,23 @@ def mixed_room(work, devices, env, executable, invite, cert, bootstrap, *, mixed
             stack.callback(subprocess.run, [*adb, "reverse", "--remove", forward], env=env, timeout=15, check=True)
             nonce = secrets.token_hex(16)
             tests.append(workers.submit(instrument, adb, env, invite, cert, bootstrap, trio=f"{role}-{port}", nonce=nonce,
-                                        mixed=mixed))
+                                        mixed=mixed, pair=bool(pair_signal), signal=pair_signal))
             client = stack.enter_context(server.accept()[0])
-            client.settimeout(30)
+            client.settimeout(100 if pair_signal else 30)
             channel = ComparisonChannel(stack.enter_context(client.makefile("rwb")))
             channel.expect(nonce)
             channels.append(channel)
         channels[0].send("start")
+        if pair_signal:
+            recording_pair(*channels)
+            for test in tests:
+                test.result()
+            return
+        spec = importlib.util.spec_from_file_location("windows_peer", ROOT / "Client/android/host-tests/windows_peer.py")
+        windows = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(windows)
+        # No user vault or system trust changes. Only the existing Go test child accepts this CA.
+        settings = fixture_env(work, CHIRP_TEST_ROOM_CERT=cert.hex(), CHIRP_TEST_ROOM_MEDIA="livekit" if mixed else "none")
         with subprocess.Popen([executable, "-test.run=^TestWindowsProtocolProcesses$"], env=settings,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
             try:
@@ -359,7 +434,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb-port", type=int, default=5037, help="ADB port for the isolated emulator server")
     parser.add_argument("--serial", required=True, help="Dedicated emulator serial, e.g. emulator-5554")
-    parser.add_argument("--peer-serial", help="Second disposable emulator for the mixed room")
+    parser.add_argument("--peer-serial", help="Second disposable emulator for the mixed room or Android recording pair")
     parser.add_argument("--windows-peer", type=Path, help="Windows protocol test executable for the mixed room")
     parser.add_argument("--livekit", type=Path, help="Run a local LiveKit server for the selected emulator fixture")
     parser.add_argument("--silent-frames", action="store_true",
@@ -370,25 +445,39 @@ def main():
                         help="With --silent-frames, also verify withdrawal and media cleanup during publication")
     parser.add_argument("--telecom", action="store_true",
                         help="With --livekit, verify phone routes, notifications and rapid rejoining on a disposable emulator")
+    parser.add_argument("--telecom-only", action="store_true",
+                        help="Only exercise Telecom, room stream loss, lost receipts and rejoining on a disposable emulator")
     capture = parser.add_mutually_exclusive_group()
     capture.add_argument("--recording", action="store_true",
                         help="Separate AudioRecord test, with --livekit only. Use a blank emulator without host audio.")
+    capture.add_argument("--recording-background", choices=["rnnoise", "echo"],
+                         help="Real background, lock and rotation windows on the same isolated AudioRecord fixture.")
     capture.add_argument("--recording-rotation", action="store_true",
                          help="Scheduled AudioRecord handoff with a listen-only peer. Same isolation as --recording.")
+    capture.add_argument("--recording-pair", action="store_true",
+                         help="Use two isolated AVDs, one with capture granted and a receive-only peer with it denied")
     capture.add_argument("--mixed-recording-rotation", action="store_true",
                          help="Use Test-RoomMedia.ps1 -Case Mixed with one dedicated AVD and its loopback Windows build")
+    parser.add_argument("--member-changes", action="store_true",
+                        help="With --recording-rotation --signal, test join, three-member rotation, then removal")
     parser.add_argument("--late-listener", action="store_true",
                         help="Delay ordered rotation delivery to the listener by 40 ms during a synthetic signal test")
     parser.add_argument("--signal", nargs="?", const="harmonics", choices=["harmonics", "vowels"],
-                        help="Replace emulator input with harmonics or synthetic vowels during --recording-rotation")
+                        help="Replace the input with harmonics or synthetic vowels during --recording-rotation or --recording-pair")
     args = parser.parse_args()
+    if args.member_changes and (not args.recording_rotation or not args.signal or args.late_listener):
+        parser.error("--member-changes requires --recording-rotation --signal without --late-listener")
     if args.late_listener and not args.signal:
         parser.error("--late-listener requires --signal")
-    if args.signal and not args.recording_rotation:
-        parser.error("--signal requires --recording-rotation")
+    if args.signal and not (args.recording_rotation or args.recording_pair):
+        parser.error("--signal requires --recording-rotation or --recording-pair")
     if not re.fullmatch(r"emulator-[0-9]{4,5}", args.serial):
         parser.error("An explicit emulator serial is required")
-    if args.mixed_recording_rotation:
+    if args.recording_pair:
+        if (not re.fullmatch(r"emulator-[0-9]{4,5}", args.peer_serial or "") or args.peer_serial == args.serial
+                or args.windows_peer or not args.signal or args.late_listener):
+            parser.error("Use two different emulators with --recording-pair --signal and no Windows peer")
+    elif args.mixed_recording_rotation:
         if (args.peer_serial or os.name != "nt" or not args.windows_peer or args.windows_peer.name != "P11.media.test.exe"
                 or not args.windows_peer.is_file() or not args.windows_peer.with_name("chirp_mls_native.dll").is_file()):
             parser.error("Use the single-emulator Test-RoomMedia.ps1 -Case Mixed fixture")
@@ -402,7 +491,10 @@ def main():
         parser.error("--silent-frames requires --livekit")
     if args.telecom and not args.livekit:
         parser.error("--telecom requires --livekit")
-    recording = args.recording or args.recording_rotation or args.mixed_recording_rotation
+    recording = any((args.recording, args.recording_background, args.recording_rotation,
+                     args.recording_pair, args.mixed_recording_rotation))
+    if args.telecom_only and (not args.livekit or recording or args.telecom or args.silent_frames):
+        parser.error("Use --telecom-only with --livekit and without other scenarios")
     if recording and (not args.livekit or args.telecom or args.silent_frames or args.rotation or args.peer_exit):
         parser.error("AudioRecord tests run separately and require --livekit")
     if args.peer_exit and not args.silent_frames:
@@ -434,14 +526,15 @@ def main():
         if RUNNER not in shell("pm", "list", "instrumentation", APP):
             parser.error("Install both current debug APKs on this emulator first")
         permissions = shell("dumpsys", "package", APP)
-        if (args.livekit or args.peer_serial) and not recording and "android.permission.RECORD_AUDIO: granted=false" not in permissions:
-            parser.error("Deny RECORD_AUDIO for synthetic tests")
+        if recording and target == adb:
+            if "android.permission.RECORD_AUDIO: granted=true" not in permissions:
+                parser.error("AudioRecord requires RECORD_AUDIO already granted on the disposable emulator")
+        elif (args.livekit or args.peer_serial) and "android.permission.RECORD_AUDIO: granted=false" not in permissions:
+            parser.error("Deny RECORD_AUDIO for listeners and synthetic tests")
         if (args.livekit or args.peer_serial) and int(shell("getprop", "ro.build.version.sdk")) >= 37 and (
                 "android.permission.ACCESS_LOCAL_NETWORK: granted=true" not in permissions):
             parser.error("Grant ACCESS_LOCAL_NETWORK on the disposable API 37+ emulator")
     if recording:
-        if "android.permission.RECORD_AUDIO: granted=true" not in permissions:
-            parser.error("AudioRecord requires RECORD_AUDIO already granted on the disposable emulator")
         print("AudioRecord on a disposable emulator without host audio. No permissions will be changed.", flush=True)
     elif args.livekit:
         print("LiveKit requires RECORD_AUDIO denied and, on API 37+, ACCESS_LOCAL_NETWORK granted. "
@@ -454,13 +547,16 @@ def main():
                 for target in devices:
                     subprocess.run([*target, "reverse", "--no-rebind", port, port], env=env, timeout=15, check=True)
                     forwards.callback(subprocess.run, [*target, "reverse", "--remove", port], env=env, timeout=15, check=True)
+                if args.recording_pair:
+                    return mixed_room(Path(work), devices, env, None, invite, cert, bootstrap, pair_signal=args.signal)
                 if args.peer_serial or args.mixed_recording_rotation:
                     return mixed_room(Path(work), devices, env, args.windows_peer.resolve(), invite, cert, bootstrap,
                                       mixed=args.mixed_recording_rotation)
                 instrument(adb, env, invite, cert, bootstrap, media=args.livekit is not None,
                            frames=args.silent_frames, peer_exit=args.peer_exit, rotation=args.rotation,
                            telecom=args.telecom, recording=args.recording, recording_rotation=args.recording_rotation,
-                           signal=args.signal, late_listener=args.late_listener)
+                           signal=args.signal, late_listener=args.late_listener, background=args.recording_background,
+                           members=args.member_changes, telecom_only=args.telecom_only)
 
 
 if __name__ == "__main__":

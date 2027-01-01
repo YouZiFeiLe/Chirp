@@ -397,6 +397,14 @@
     <string name="leave_now">离开</string>
     <string name="leave_room">离开房间？</string>
     <string name="leaving_room">正在离开房间…</string>
+    <string name="confirming_exit">正在确认退出…</string>
+    <string name="exit_confirmed">已退出</string>
+    <string name="exit_unconfirmed">退出结果未确认</string>
+    <string name="checking_exit">正在核对上次退出…</string>
+    <string name="check_exit">先核对退出</string>
+    <string name="check_exit_and_join">核对退出并加入</string>
+    <string name="check_before_password">确认退出后，再输入房间密码。</string>
+    <string name="rejoin_muted">重新加入后保持静音，可手动开麦。</string>
     <string name="listen_volume">本机收听音量</string>
     <string name="listening_on">收听中</string>
     <string name="listening_paused">未收听</string>
@@ -413,7 +421,7 @@
     <string name="log_recording">记录诊断日志</string>
     <string name="log_retention">本机保留最近 24 小时的记录</string>
     <string name="login_new_device">配对信息已保存在本机，确认登录后即可使用。</string>
-    <string name="login_restored">已恢复登录，如需通话请重新入房。</string>
+    <string name="login_restored">登录已恢复，请重新加入房间。</string>
     <string name="logout">退出登录</string>
     <string name="logout_confirm">退出登录会离开当前房间并清空本次聊天。下次打开需要重新登录。</string>
     <string name="logout_info">退出当前登录，本机账号会保留</string>
@@ -660,7 +668,8 @@
     <string name="reset_volume">重置为 100%</string>
     <string name="restore_draft_hint">输入框留空后可恢复，恢复后需手动发送。</string>
     <string name="restore_message">恢复到草稿</string>
-    <string name="restoring_login">正在恢复登录…</string>
+    <string name="restoring_login">连接中断，正在恢复登录…</string>
+    <string name="checking_sign_in">正在检查登录状态…</string>
     <string name="resume_audio">恢复收听</string>
     <string name="resume_download">继续下载</string>
     <string name="resume_explain">收听已中断，恢复后麦克风仍关闭。</string>
@@ -956,9 +965,12 @@
         <item>MAINTENANCE=服务器正在维护，暂时无法加入房间或预留新附件。</item>
         <item>FINISH_REQUEST_FIRST=切房前请先完成或取消当前入房申请。</item>
         <item>ROOM_FULL=房间位置已满，候场成员也会占用位置。</item>
-        <item>LEAVE_FAILED=请刷新房间列表，确认是否已离开原房间。</item>
-        <item>ROOM_RELEASE_UNKNOWN=还不能确认名额是否已释放。请在房间列表刷新，查看房间状态。</item>
-        <item>RESERVATION_RELEASE_UNKNOWN=还不能确认预留名额是否已释放。请先刷新房间列表，再决定是否重试。</item>
+        <item>LEAVE_FAILED=原房间的退出结果未确认。请在加入前核对退出。</item>
+        <item>ROOM_RENEWAL_EXPIRED=未能及时续期，通话已停止。</item>
+        <item>ROOM_CONNECTION_LOST=房间连接中断，已停止通话。</item>
+        <item>LOGIN_RECOVERY_DENIED=未能恢复登录，请手动登录。</item>
+        <item>ROOM_RELEASE_UNKNOWN=退出结果未确认。再次加入时会先核对上次退出。</item>
+        <item>RESERVATION_RELEASE_UNKNOWN=预留名额的释放结果未确认。再次加入时会先核对。</item>
         <item>GROUP_STATE_CHANGED=房间或成员状态已变更，请核对房间后再试。</item>
         <item>GROUP_UNAVAILABLE=房间或成员状态已变更，请核对房间后再试。</item>
         <item>GROUP_LEASE_EXPIRED=通话连接已超时，请在网络稳定后重新加入房间。</item>
@@ -982,6 +994,7 @@
         <item>AUDIO_TEST_CLEANUP_FAILED=无法确认麦克风测试已停止。请重新启动应用后再试音或进入房间。</item>
         <item>MICROPHONE_NO_SAMPLE=没有录到可播放的声音，请重新测试麦克风。</item>
         <item>MICROPHONE_PERMISSION=请检查麦克风权限、系统隐私开关和输入设备。</item>
+        <item>MICROPHONE_CONFIRM_INPUT=麦克风已关闭。请确认输入设备后再开麦。</item>
         <item>MICROPHONE_UNAVAILABLE=请检查麦克风权限、系统隐私开关和输入设备。</item>
         <item>CHAT_NOT_READY=请等待通话和接收名单就绪。</item>
         <item>CHAT_FAILED=消息发送结果不确定，请先核对房间再决定是否重发。</item>
@@ -1230,7 +1243,7 @@
     <string name="preset_saved">当前设置</string>
     <string name="preset_pending_name">待应用 · %1$s</string>
     <string name="preset_retry_name">待重试 · %1$s</string>
-    <string name="independent_alerts">核验邀请和安全提醒不受此开关影响。</string>
+    <string name="independent_alerts">关闭后，你离开房间、收到核验邀请或房间安全等级变化时仍有提示音。</string>
     <string name="microphone_test_guide">开始后说几句话，10 秒内点“停止并试听”回放录音。录音只在本机播放，用完自动清除。</string>
     <string name="other_login_options">注册、配对或恢复账号</string>
     <string name="other_login_options_limited">注册或恢复账号</string>
@@ -1308,7 +1321,7 @@
     <string name="avatar_cannot_open_detail">请检查相册中的原图能否打开，也可以换一张照片。</string>
     <string name="mic_access_hint">麦克风权限已开启，请确认麦克风已连接。\n也请在手机隐私设置中检查麦克风总开关。</string>
     <string name="space_at">空间 · %1$s</string>
-    <string name="leave_in_background">返回列表后仍会继续退出。</string>
+    <string name="leave_in_background">返回后仍会继续退出。</string>
     <string name="kick_member">将「%1$s」移出房间</string>
     <string name="call_switching_output">切换中</string>
     <string name="new_room_password">新房间密码</string>

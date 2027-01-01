@@ -30,7 +30,8 @@ import kotlinx.coroutines.delay
 
 /** Above every owned sheet. Keep its underlying destination mounted until the wake check finishes. */
 @Composable
-internal fun ResumeScreen(activity: ComponentActivity, cancellable: Boolean, manual: () -> Unit, openingSite: Boolean = false) {
+internal fun ResumeScreen(activity: ComponentActivity, cancellable: Boolean, manual: () -> Unit,
+                          openingSite: Boolean = false, recovering: Boolean = false) {
     Dialog(
         // Manual login abandons the saved session. Only an explicit tap should do that.
         onDismissRequest = {},
@@ -51,12 +52,13 @@ internal fun ResumeScreen(activity: ComponentActivity, cancellable: Boolean, man
                 finally { slow = false }
             }
         }
-        ResumeContent(slow, cancellable, openingSite, manual)
+        ResumeContent(slow, cancellable, openingSite, recovering, manual)
     }
 }
 
 @Composable
-internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boolean, manual: () -> Unit) {
+internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boolean,
+                           recovering: Boolean = false, manual: () -> Unit) {
     val sky = colorResource(R.color.chirp_welcome_sky)
     val surface = MaterialTheme.colorScheme.surface
     Surface(Modifier.fillMaxSize()) {
@@ -69,7 +71,7 @@ internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boo
                     fontWeight = FontWeight.Bold)
             }
             AnimatedVisibility(
-                visible = slow,
+                visible = slow || recovering,
                 modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
                     .padding(horizontal = 32.dp, vertical = 64.dp),
                 enter = fadeIn() + slideInVertically { it / 3 },
@@ -78,7 +80,11 @@ internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boo
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp,
                             trackColor = MaterialTheme.colorScheme.primary.copy(alpha = .18f))
-                        Text(stringResource(if (openingSite) R.string.connecting_site else R.string.restoring_login),
+                        Text(stringResource(when {
+                            openingSite -> R.string.connecting_site
+                            recovering -> R.string.restoring_login
+                            else -> R.string.checking_sign_in
+                        }),
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

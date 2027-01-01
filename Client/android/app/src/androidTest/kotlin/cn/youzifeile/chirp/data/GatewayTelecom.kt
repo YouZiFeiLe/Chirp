@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.core.telecom.CallEndpointCompat
 import androidx.lifecycle.Lifecycle
@@ -18,6 +19,8 @@ import cn.youzifeile.chirp.media.CallPhase
 import cn.youzifeile.chirp.media.CallMicrophone
 import cn.youzifeile.chirp.media.MicrophoneAccess
 import cn.youzifeile.chirp.media.CallState
+import cn.youzifeile.chirp.media.CueResult
+import cn.youzifeile.chirp.media.ExitStatus
 import cn.youzifeile.chirp.media.ReleasedPlace
 import cn.youzifeile.chirp.media.RoomTrust
 import cn.youzifeile.chirp.media.leaveRoom
@@ -31,7 +34,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -122,16 +127,18 @@ internal suspend fun verifyGatewayTelecom(
     }
 
     suspend fun leave(action: PendingIntent) {
-        val admission = withContext(main) { checkNotNull(calls.admission) }
+        val (admission, previous) = withContext(main) { checkNotNull(calls.admission) to calls.lastDisconnectPlayback }
         action.send()
         val result = withTimeout(12_000) { calls.state.first { it.entryID == null } }
         check(result.phase == CallPhase.Idle && result.failure == null)
+        withContext(main) { check(checkNotNull(calls.lastDisconnectPlayback) !== previous) }
         withTimeout(5_000) { while (notice() != null) delay(40) }
         check(user.api.leaveRoom(admission) == ReleasedPlace.absent)
         requireNoCapturePermission(context)
     }
 
     ActivityScenario.launch(ComponentActivity::class.java).use { host ->
+        var failed: Throwable? = null
         try {
             withContext(main) { calls.foreground(true) }
             val first = join(first = true)
@@ -158,6 +165,7 @@ internal suspend fun verifyGatewayTelecom(
             try {
                 check(hangupAction() == previous)
                 leave(previous)
+                withContext(main) { check(checkNotNull(calls.lastDisconnectPlayback).await() == CueResult.Started) }
             } finally { host.moveToState(Lifecycle.State.RESUMED) }
             var last = first
             var oldAction = previous
@@ -177,34 +185,104 @@ internal suspend fun verifyGatewayTelecom(
             }
             report("telecom-rejoin")
             withContext(main) {
-                for (action in ReleaseAction.entries) verifyWithdrawal(app, user, action)
+                // Remove this disposable account's own live entry at the gateway.
+                // No local hangup, membership chimes or microphone permission.
+                val saved = app.settings.membershipSounds.first()
+                try {
+                    app.settings.saveMembershipSounds(false)
+                    calls.membershipSounds.first { !it }
+                    join()
+                    val place = checkNotNull(calls.admission)
+                    val previousPlayback = calls.lastDisconnectPlayback
+                    val admin = checkNotNull(user.session.administration)
+                    admin.confirm(admin.prepare(AdminAction.Kick(place.room, place.entry)))
+                    withTimeout(12_000) { calls.state.first { it.phase == CallPhase.Idle } }
+                    val playback = checkNotNull(calls.lastDisconnectPlayback)
+                    check(playback !== previousPlayback && playback.await() == CueResult.Started)
+                    requireNoCapturePermission(app)
+                    calls.clearError()
+                } finally {
+                    app.settings.saveMembershipSounds(saved)
+                }
+                for (action in ReleaseAction.entries) verifyWithdrawal(app, user, action, report)
             }
             report("telecom-release")
+        } catch (e: Throwable) {
+            failed = e
+            throw e
         } finally {
-            withContext(NonCancellable + main) {
-                calls.foreground(false, stopped = true)
-                try { check(calls.leaveAndWait()) }
-                finally { calls.endSession(user.api) }
+            // An intentionally dropped receipt can also fail cleanup. Keep the
+            // assertion that actually stopped the scenario as the primary error.
+            try {
+                withContext(NonCancellable + main) {
+                    calls.foreground(false, stopped = true)
+                    try { check(calls.leaveAndWait()) }
+                    finally { calls.endSession(user.api) }
+                }
+            } catch (cleanup: Throwable) {
+                failed?.addSuppressed(cleanup) ?: throw cleanup
             }
         }
     }
 }
 
-private enum class ReleaseAction { Switch, LostReply, CancelSwitch, CancelRequest, Leave, SignOut }
+private enum class ReleaseAction { Switch, LostReply, CancelSwitch, CancelRequest, Leave, SignOut, StreamLost, StreamThenSignal }
 
 /** The loopback gateway actually receives the release. Delay its reply until
  * the old UI has either kept waiting, cancelled, or discarded the session. */
-private suspend fun verifyWithdrawal(app: ChirpApplication, user: GatewayIntegrationTest.User, action: ReleaseAction) =
-    withTimeout(16_000) {
+private suspend fun verifyWithdrawal(
+    app: ChirpApplication, user: GatewayIntegrationTest.User, action: ReleaseAction, report: (String) -> Unit,
+) = withTimeout(16_000) {
         val sent = CompletableDeferred<Unit>()
         val deliver = CompletableDeferred<Unit>()
+        val drop = CompletableDeferred<Unit>()
+        val signalDrop = CompletableDeferred<Unit>()
+        val interrupted = action == ReleaseAction.StreamLost || action == ReleaseAction.StreamThenSignal
+        var releases = 0
+        var reserves = 0
+        var expected: Admission? = null
         val connection = object : Gateway by user.api {
+            override suspend fun events(path: String, body: Fields, receive: suspend (Fields) -> Unit): Nothing {
+                if (path != "/room/events" || !interrupted || reserves != 1)
+                    user.api.events(path, body, receive)
+                coroutineScope {
+                    launch {
+                        drop.await()
+                        val loss = IOException("Test room stream interruption")
+                        // This injected exception originates outside the HTTP reader.
+                        // Deliver the same observation that a failed reader would
+                        // publish before cancellation can close a sibling stream.
+                        checkNotNull(coroutineContext[StreamFailure]).observed(loss)
+                        if (action == ReleaseAction.StreamThenSignal) {
+                            signalDrop.complete(Unit)
+                            sent.await() // force the signal callback to reach the actor first
+                        }
+                        throw loss
+                    }
+                    user.api.events(path, body, receive)
+                }
+            }
+            override suspend fun signal(room: String, entry: String, offer: ByteArray?,
+                                        outgoing: ReceiveChannel<ByteArray>, receive: (ByteArray) -> Unit) {
+                if (action != ReleaseAction.StreamThenSignal || reserves != 1)
+                    return user.api.signal(room, entry, offer, outgoing, receive)
+                coroutineScope {
+                    launch {
+                        signalDrop.await()
+                        throw IOException("Test signal interruption")
+                    }
+                    user.api.signal(room, entry, offer, outgoing, receive)
+                }
+            }
             override suspend fun post(path: String, body: Fields): Any? {
+                if (path == "/room/reserve") reserves++
                 val reply = user.api.post(path, body)
                 if (path == "/room/leave") {
+                    check(body == expected?.fields)
+                    releases++
                     sent.complete(Unit)
                     deliver.await()
-                    if (action != ReleaseAction.Switch) throw IOException("Test loss of leave acknowledgement")
+                    if (action != ReleaseAction.Switch && releases <= 2) throw IOException("Test loss of leave acknowledgement")
                 }
                 return reply
             }
@@ -215,6 +293,7 @@ private suspend fun verifyWithdrawal(app: ChirpApplication, user: GatewayIntegra
         try {
             val mic = CallMicrophone(connection, room.id).also(calls::expect)
             val current = checkNotNull(calls.join(connection, user.device, connection.preflight(room.id, ""), { room }, mic, { trust }))
+            expected = current
             if (action != ReleaseAction.CancelRequest) {
                 val active = calls.state.first { it.live || it.entryID != current.entry }
                 check(active.live && active.entryID == current.entry)
@@ -223,11 +302,44 @@ private suspend fun verifyWithdrawal(app: ChirpApplication, user: GatewayIntegra
                 check(stale is ChirpException && stale.code == "GROUP_STATE_CHANGED" && calls.state.value.live)
             }
             val switching = action in setOf(ReleaseAction.Switch, ReleaseAction.LostReply, ReleaseAction.CancelSwitch)
+            val owner = calls.group
+            val previousPlayback = calls.lastDisconnectPlayback
+            val leaving = if (interrupted) async(start = CoroutineStart.UNDISPATCHED) {
+                calls.state.first { it.phase == CallPhase.Leaving && it.departure != null }
+                SystemClock.elapsedRealtime()
+            } else null
+            val trigger = SystemClock.elapsedRealtime()
             val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                if (interrupted) {
+                    drop.complete(Unit)
+                    sent.await()
+                }
                 calls.leaveAndWait(current.takeIf { switching })
             }
             sent.await()
             check(!waiting.isCompleted && calls.state.value.phase == CallPhase.Leaving && calls.group == null)
+            val stopped = calls.state.value
+            check(stopped.departure?.status == ExitStatus.Confirming && !stopped.wantsMic && !stopped.dataReady)
+            check(!stopped.canSendChat && !stopped.canSelectFile && stopped.members.isEmpty())
+            val playback = calls.lastDisconnectPlayback
+            if (action == ReleaseAction.CancelRequest) check(playback === previousPlayback)
+            else check(playback != null && playback !== previousPlayback)
+            // The local prompt must drain even while the gateway withholds the leave receipt.
+            if (action == ReleaseAction.Leave) {
+                check(withTimeout(5_000) { checkNotNull(playback).await() } == CueResult.Started)
+                requireNoCapturePermission(app)
+            }
+            if (interrupted) {
+                check(stopped.departure.reason?.code == "ROOM_CONNECTION_LOST") {
+                    val first = owner?.ending?.cause
+                    "Room interruption source=${first?.source} first=${first?.code} shown=${stopped.departure.reason?.code}"
+                }
+                check(stopped.departure.mutedRoom == room.id)
+            }
+            val reuse = if (action == ReleaseAction.Leave) async(start = CoroutineStart.UNDISPATCHED) {
+                calls.confirmExit(connection, user.device)
+            } else null
+            check(releases == 1 && reserves == 1)
             val notifications = app.getSystemService(NotificationManager::class.java)
             withTimeout(3_000) {
                 while (notifications.activeNotifications.any { it.id == CALL_NOTICE }) delay(40)
@@ -237,12 +349,55 @@ private suspend fun verifyWithdrawal(app: ChirpApplication, user: GatewayIntegra
             deliver.complete(Unit)
             if (action != ReleaseAction.CancelSwitch) check(waiting.await() == (action == ReleaseAction.Switch))
             val result = calls.state.first { it.phase == CallPhase.Idle }
+            check(calls.lastDisconnectPlayback === playback)
             when (action) {
                 ReleaseAction.Switch -> check(result.failure == null)
                 ReleaseAction.LostReply, ReleaseAction.CancelSwitch -> check(result.failure?.code == "LEAVE_FAILED")
                 ReleaseAction.CancelRequest -> check(result.failure?.code == "RESERVATION_RELEASE_UNKNOWN")
                 ReleaseAction.Leave -> check(result.failure?.code == "ROOM_RELEASE_UNKNOWN")
                 ReleaseAction.SignOut -> check(result.failure == null && result.leftRoom == null)
+                ReleaseAction.StreamLost, ReleaseAction.StreamThenSignal -> {
+                    check(result.failure?.code == "ROOM_CONNECTION_LOST" && result.needsExitCheck)
+                    check(releases == 2 && reserves == 1 && user.api.isOpen)
+                    val unknown = SystemClock.elapsedRealtime()
+                    val local = checkNotNull(leaving).await()
+                    calls.clearError()
+                    val click = SystemClock.elapsedRealtime()
+                    check(calls.confirmExit(connection, user.device))
+                    val confirmed = SystemClock.elapsedRealtime()
+                    check(releases == 3 && reserves == 1)
+                    val renewed = user.trust()
+                    val newMic = CallMicrophone(connection, room.id).also(calls::expect)
+                    val next = checkNotNull(calls.join(connection, user.device, connection.preflight(room.id, ""),
+                        { room }, newMic) { renewed })
+                    check(next.entry != current.entry && reserves == 2)
+                    expected = next
+                    val active = calls.state.first { it.live || it.entryID == null }
+                    val ready = SystemClock.elapsedRealtime()
+                    check(checkNotNull(playback).isCompleted && playback.await() == CueResult.Started)
+                    check(active.live && active.chatVisible && !active.wantsMic && active.permission == null && !newMic.wanted)
+                    check(trigger <= local && local <= unknown && confirmed in click..ready)
+                    val label = if (action == ReleaseAction.StreamLost) "check" else "signal"
+                    report("rejoin-$label localMs=${local - trigger} unknownMs=${unknown - trigger} " +
+                        "confirmMs=${confirmed - click} readyMs=${ready - click}")
+                    check(calls.leaveAndWait() && releases == 4)
+                    check(calls.state.value.departure?.mutedRoom == null)
+                }
+            }
+            if (action == ReleaseAction.Leave) {
+                check(checkNotNull(reuse).await() == false)
+                check(result.needsExitCheck && releases == 2)
+                val mic = CallMicrophone(connection, room.id).also(calls::expect)
+                try {
+                    val preflight = connection.preflight(room.id, "")
+                    val rejected = runCatching { calls.join(connection, user.device, preflight, { room }, mic) { trust } }
+                    check((rejected.exceptionOrNull() as? ChirpException)?.code == "ROOM_RELEASE_UNKNOWN")
+                    preflight.discard()
+                } finally { calls.forget(mic) }
+                check(!calls.confirmExit(user.api, user.device) && releases == 2 && reserves == 1)
+                check(calls.confirmExit(connection, user.device))
+                check(calls.state.value.departure?.status == ExitStatus.Confirmed && calls.state.value.failure == null)
+                check(!calls.state.value.needsExitCheck && releases == 3 && reserves == 1)
             }
             check(user.api.leaveRoom(current) == ReleasedPlace.absent)
             calls.clearError()
@@ -326,14 +481,17 @@ class GatewayTelecomWaitingTest {
                             pending.cancel()
                             late.reply.complete(Unit)
                             check(late.released.await() == late.place && calls.admission == null && !pending.isCompleted)
-                            late.acknowledge.complete(Unit)
-                            pending.join()
-                            check(action() == null)
+                            // Keep the first POST unresolved while a different login reserves.
+                            calls.endSession(late)
+                            check(action() == null && calls.state.value == CallState())
                             val api = WaitingGateway(core, Admission(room.id, "02".repeat(32)))
                             api.reply.complete(Unit)
                             try {
                                 check(calls.join(api, local, api.preflight(room.id, ""), { room },
                                     CallMicrophone(api, room.id).also(calls::expect), ::trust) == api.place)
+                                late.acknowledge.complete(Unit)
+                                pending.join()
+                                check(calls.admission == api.place && calls.state.value.departure == null)
                                 val peer = "04".repeat(32)
                                 suspend fun state(session: Int, revision: Long, empty: Boolean) {
                                     val members = if (empty) emptyList() else listOf(fields("account" to "05".repeat(32),
@@ -362,14 +520,17 @@ class GatewayTelecomWaitingTest {
                                 check(!call.admitted && !call.chatVisible && !call.wantsMic && !call.dataReady &&
                                     call.members.isEmpty() && call.audience == null && call.entryID == api.place.entry)
                                 while (action() == null) delay(40)
+                                val previousPlayback = calls.lastDisconnectPlayback
                                 checkNotNull(action()).send()
                                 check(api.released.await() == api.place)
                                 check(calls.group == null && calls.state.value.phase == CallPhase.Leaving)
                                 api.acknowledge.complete(Unit)
                                 val result = calls.state.first { it.phase == CallPhase.Idle }
                                 check(result.failure == null && result.leftRoom == room.id)
+                                check(calls.lastDisconnectPlayback === previousPlayback)
                                 requireNoCapturePermission(context)
                             } finally {
+                                late.acknowledge.complete(Unit)
                                 api.acknowledge.complete(Unit)
                                 withContext(NonCancellable) {
                                     calls.leaveAndWait()

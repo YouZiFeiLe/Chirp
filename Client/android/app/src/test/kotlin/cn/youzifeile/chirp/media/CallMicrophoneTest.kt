@@ -12,6 +12,67 @@ class CallMicrophoneTest {
         assertTrue(it.observe(api, place, "session"))
     }
 
+    @Test fun initialHandsetEnumerationOnlyPreservesOneUnconsumedForegroundJoin() {
+        for (listFirst in listOf(false, true)) repeat(30) {
+            val mic = joined()
+            val media = MicrophoneRequest()
+            var listed = false
+            var endpoint = false
+            fun synchronize() {
+                val ready = listed && endpoint
+                media.update(mic.ready("round".takeIf { ready }, true, true), "round", ready)
+                if (ready) mic.captureRequested()
+            }
+            // Replay the 0 / 11 / 31 ms observation order without a grace timer.
+            assertTrue(mic.acceptsRefresh(MicProtection.initialHandsetInputs))
+            synchronize()
+            if (listFirst) listed = true else endpoint = true
+            synchronize()
+            assertNull(media.current)
+            assertTrue(mic.acceptsRefresh(MicProtection.initialHandsetEndpoints))
+            listed = true
+            endpoint = true
+            synchronize()
+            val attempt = checkNotNull(media.current)
+            repeat(3) { synchronize(); assertSame(attempt, media.current) }
+            assertFalse(mic.acceptsRefresh(MicProtection.initialHandsetInputs))
+            mic.captured()
+            assertTrue(mic.established)
+            mic.stop()
+            assertFalse(mic.acceptsRefresh(MicProtection.initialHandsetEndpoints))
+            assertTrue(mic.manual(mic.revision))
+            assertFalse(mic.acceptsRefresh(MicProtection.initialHandsetInputs))
+        }
+    }
+
+    @Test fun aLaterHandsetEndpointCannotUndoAnUnrelatedProtectionOrRevocation() {
+        for (cause in MicProtection.entries - setOf(MicProtection.initialHandsetInputs, MicProtection.initialHandsetEndpoints)) {
+            val mic = joined()
+            assertFalse(mic.acceptsRefresh(cause))
+            mic.stop()
+            assertFalse(mic.acceptsRefresh(MicProtection.initialHandsetInputs))
+            assertFalse(mic.ready("earpiece", true, true))
+            assertFalse(mic.ready("speaker", true, true))
+        }
+        val mic = joined()
+        mic.checkAccess(true)
+        mic.checkAccess(false)
+        assertFalse(mic.acceptsRefresh(MicProtection.initialHandsetEndpoints))
+        assertFalse(mic.ready("round", true, true))
+    }
+
+    @Test fun lostInputBeforePreflightRequiresAFreshManualChoiceAfterJoining() {
+        val mic = CallMicrophone(api, place.room)
+        mic.revoke(MicProtection.inputList)
+        mic.bind(api, place)
+        assertTrue(mic.observe(api, place, "session"))
+        assertTrue(mic.confirmInput)
+        assertFalse(mic.ready("round", true, true))
+        assertTrue(mic.manual(mic.revision))
+        assertFalse(mic.confirmInput)
+        assertTrue(mic.ready("round", true, true))
+    }
+
     @Test fun onlyTheOriginalLoginTargetAndReceiptCanBindOnce() {
         val mic = CallMicrophone(api, place.room)
         assertFalse(mic.boundTo(api, place, null))

@@ -123,18 +123,24 @@ fun main(args: Array<String>) = runBlocking {
     val directoryOnly = args.size == 2 && args[1] == "--directory-only"
     val trustOnly = args.size == 2 && args[1] == "--trust-only"
     val windows = args.drop(2).takeIf { args.getOrNull(1) == "--windows-peer" && it.isNotEmpty() }
-    require(args.size == 1 || profileOnly || directoryOnly || trustOnly || windows != null)
+    val soak = when {
+        args.size == 4 && args[1] == "--room-soak" -> Soak(args[2].toInt(), args[3].toInt())
+        args.size == 2 && args[1] == "--room-load" -> Soak(2, 210, RoomLoad())
+        else -> null
+    }
+    require(args.size == 1 || profileOnly || directoryOnly || trustOnly || windows != null || soak != null)
     if (!profileOnly) {
         checkIdentityVector(vector("v6.cbor"))
         println("PASS Go certificate, revocation and backup vectors through JNI")
     }
-    if (!profileOnly && !trustOnly && !directoryOnly && windows == null) checkReportAbi()
+    if (!profileOnly && !trustOnly && !directoryOnly && windows == null && soak == null) checkReportAbi()
     if (directoryOnly) runGateway(args.first(), profileOnly = false, directoryOnly = true, singleAccount = true)
-    runGateway(args.first(), profileOnly, directoryOnly, trustOnly = trustOnly, windows = windows)
+    runGateway(args.first(), profileOnly, directoryOnly, trustOnly = trustOnly, windows = windows, soak = soak)
 }
 
 private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOnly: Boolean,
-                               singleAccount: Boolean = false, trustOnly: Boolean = false, windows: List<String>? = null) {
+                               singleAccount: Boolean = false, trustOnly: Boolean = false, windows: List<String>? = null,
+                               soak: Soak? = null) {
     val process = ProcessBuilder(binary).redirectError(ProcessBuilder.Redirect.INHERIT).start()
     val input = process.inputStream.bufferedReader()
     val output = process.outputStream.bufferedWriter()
@@ -151,14 +157,20 @@ private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOn
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         var denied = false
         var profiles = 0
-        val http = ChirpHttp(OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust)) { operation ->
+        val builder = OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust)
+        soak?.load?.let { builder.socketFactory(it) }
+        val http = ChirpHttp(builder) { operation ->
             { error, status ->
                 if (operation == "/session/profile" && status == 200 && error == null) profiles++
                 if (operation == "/me" && status == 403 && error is ChirpException) denied = true
             }
         }
         try {
-            withTimeout(if (System.getenv("CHIRP_TEST_ROTATION") == "1") 280_000 else 210_000) {
+            withTimeout(when {
+                soak != null -> soak.seconds * 1000L + 90_000
+                System.getenv("CHIRP_TEST_ROTATION") == "1" -> 280_000L
+                else -> 210_000L
+            }) {
                 http.connect(site, 0).use { api ->
                     check(profiles == 1 && api.isOpen && api.onlineExpiry > nowSeconds())
                     check(runCatching { api.post("/me") }.exceptionOrNull().let {
@@ -208,7 +220,7 @@ private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOn
                     val pins = Pins(history)
                     pins.remember(site, api.generation)
                     val switching = SwitchGate(api)
-                    val first = ActiveAccount(if (trustOnly || windows != null) api else switching, device, login, pins, ::elapsed) { _, _ -> }
+                    val first = ActiveAccount(if (trustOnly || windows != null || soak != null) api else switching, device, login, pins, ::elapsed) { _, _ -> }
                     check(first.load().ref == device.ref)
                     check(first.snapshot().friends.entries.isEmpty())
                     check(api.lobby(device.account).rooms.any { it.id == "friends" })
@@ -222,9 +234,10 @@ private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOn
                     check(lastAdmin is ChirpException && lastAdmin.code == "LAST_ADMIN")
                     check(api.currentIdentity(device.ref).admin)
                     println("PASS account deletion refuses the last administrator without ending the login")
-                    if (windows != null) {
+                    if (windows != null || soak != null) {
                         try {
-                            windowsSas(windows, der, first, admin, ::elapsed,
+                            if (soak != null) soak.run(http, first, admin, ::elapsed)
+                            else windowsSas(checkNotNull(windows), der, first, admin, ::elapsed,
                                 rotation = System.getenv("CHIRP_TEST_ROTATION") == "1")
                         }
                         finally {

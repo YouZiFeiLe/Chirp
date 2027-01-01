@@ -9,7 +9,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomCuesTest {
-    private class Playback(scope: TestScope) : CuePlayer {
+    private class Playback(scope: TestScope, admission: CoroutineScope = scope) : CuePlayer {
         val played = mutableListOf<RoomClip>()
         val finished = mutableListOf<RoomSound>()
         val effects = mutableListOf<Pair<Long, Long>>()
@@ -21,7 +21,7 @@ class RoomCuesTest {
         var fail = false
         var prepare = 0L
         var busy = false
-        val sounds = RoomCues(scope, now, this, gate, { chinese }) { output }
+        val sounds = RoomCues(admission, now, this, gate, { chinese }) { output }
 
         override suspend fun play(clip: RoomClip, deadline: Long, started: suspend (Long) -> Unit): CueResult {
             check(!busy)
@@ -47,6 +47,78 @@ class RoomCuesTest {
         fun change(id: Long, to: SecurityLevel = Limited) =
             SecurityChange(key, id, if (to == Limited) Verified else Limited, to, 0, 1)
         fun downgrade(id: Long = 1) = change(id).also { gate.arm(it); sounds.changed(it) }
+    }
+
+    @Test fun disconnectOutlivesTheRoomAndWaitsForTheOldPlayerAndService() = runTest {
+        val admission = CoroutineScope(coroutineContext + Job())
+        val service = CompletableDeferred<Unit>()
+        val p = Playback(this, admission)
+        p.update(Solo, 1)
+        p.sounds.invitations(setOf("obsolete"))
+        runCurrent()
+        assertTrue(p.busy)
+        p.chinese = false
+        val playback = checkNotNull(p.sounds.finish(this, service, announce = true))
+        admission.cancel()
+        p.chinese = true
+        runCurrent()
+        assertFalse(p.busy)
+        assertFalse(playback.isCompleted)
+        service.cancel()
+        assertEquals(CueResult.Started, playback.await())
+        assertEquals(listOf("sounds/CN/JoinCN.mp3", "sounds/EN/DisconEN.mp3"), p.played.map { it.path })
+        assertEquals(listOf(Disconnected), p.finished)
+        assertTrue(p.effects.isEmpty())
+    }
+
+    @Test fun disconnectIsIndependentOfMembershipAndOnlyPlaysOnExit() = runTest {
+        val p = Playback(this)
+        p.sounds.membership(false)
+        p.update(Limited)
+        p.update(Pending, ready = false)
+        p.update(Limited)
+        p.sounds.update(RoomSecurity.Unsafe, null, true)
+        advanceUntilIdle()
+        assertTrue(p.played.isEmpty())
+        assertEquals(CueResult.Started, p.sounds.finish(this, null, announce = true)?.await())
+        assertEquals("sounds/CN/DisconCN.mp3", p.played.single().path)
+        assertEquals(listOf(Disconnected), p.finished)
+    }
+
+    @Test fun aSecondAdmissionEndingBeforeAudioOpensDoesNotOverlapTheFirstPrompt() = runTest {
+        val p = Playback(this)
+        val first = checkNotNull(p.sounds.finish(this, null, announce = true))
+        runCurrent()
+        val next = RoomCues(this, p.now, p, p.gate, { false }) { CueResult.Unavailable }
+        val second = checkNotNull(next.finish(this, null, announce = true, previousDisconnect = first))
+        assertEquals(CueResult.Started, first.await())
+        assertEquals(CueResult.Started, second.await())
+        assertEquals(listOf("sounds/CN/DisconCN.mp3", "sounds/EN/DisconEN.mp3"), p.played.map { it.path })
+    }
+
+    @Test fun aBacklogCannotStartAnExpiredDisconnect() = runTest {
+        val p = Playback(this)
+        val previous = launch { delay(3_000) }
+        val playback = p.sounds.finish(this, null, announce = true, previousDisconnect = previous)
+        assertEquals(CueResult.Unavailable, playback?.await())
+        assertTrue(p.played.isEmpty())
+    }
+
+    @Test fun cancelledWaitingAndFailedOrMutedDisconnectsLeaveNoPlaybackBehind() = runTest {
+        val waiting = Playback(this)
+        waiting.sounds.update(RoomSecurity.Connecting, null, true)
+        assertNull(waiting.sounds.finish(this, null, announce = false))
+        assertTrue(waiting.played.isEmpty())
+        for (result in listOf(CueResult.Muted, CueResult.Unavailable, CueResult.Failed)) {
+            val p = Playback(this)
+            p.output = result
+            p.fail = result == CueResult.Failed
+            assertEquals(result, p.sounds.finish(this, null, announce = true)?.await())
+            p.output = null
+            p.fail = false
+            advanceUntilIdle()
+            assertTrue(p.played.isEmpty())
+        }
     }
 
     @Test fun waitingSoloNewcomerRepeatedSnapshotsAndUnchangedGradesHaveNoAlerts() = runTest {
