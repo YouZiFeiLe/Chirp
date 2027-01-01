@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ REPLAY = WORK / "rust-replay.log"
 TESTS = {
     *("voice::session::tests::permit_replay::" + name for name in (
         "shared_traces", "commit_and_display_nanoseconds", "failures_close_the_session",
-        "last_admissible_sample_reaches_commit",
+        "last_admissible_sample_reaches_commit", "rejected_short_permit_does_not_apply_audio",
         "authorization_consumes_anchor_and_cannot_revive",
         "malformed_replies_consume_only_identifiable_tickets",
     )),
@@ -40,6 +41,8 @@ TESTS = {
         "authenticated_progress_and_ui_have_independent_limits",
         "handoff_replay::shared_handoff_matrix",
         "handoff_replay::previous_frame_keeps_the_active_limit_at_issue",
+        "handoff_replay::every_receipt_keeps_only_the_cuts_since_its_issue",
+        "handoff_replay::shortened_receipts_cannot_survive_eviction_or_invalidation",
         "handoff_replay::two_callbacks_waiting_for_the_frame_recheck",
         "checked_source_ffi_uses_the_receipted_direction_and_clears_failures",
         "checked_source_previous_grace_never_inherits_new_permission",
@@ -66,10 +69,12 @@ TESTS = {
         "rotation::tests::rotation_bytes_all_directions_and_control_outputs",
         "rotation::tests::authenticated_invalid_fields_discard_the_entire_supplement",
         "ledger::rollover::mandatory_conflict_after_check_precedes_even_a_higher_supplement",
+        "ledger::rollover::activation_keeps_peer_order_across_the_local_row",
         "ledger::rollover::retirement_preserves_conflict_until_a_higher_row_or_new_membership",
         "ledger::rollover::supplement_conflict_hides_both_sources_and_recovery_needs_evidence",
         "ledger::tests::sent_window_age_repeated_echo_and_exhaustion",
         "ledger::tests::last_active_packet_is_spent_even_if_the_request_is_lost",
+        "ledger::tests::failed_final_seal_retires_only_the_spent_direction",
         "ledger::tests::rotation_evidence_ready_first_even_when_proof_is_expired",
         "ledger::tests::candidate_floor_matrix_before_check_and_under_activation_lock",
         "ledger::tests::initial_proof_is_not_an_echo_or_a_fallback",
@@ -107,6 +112,7 @@ TESTS = {
         "exhaustive_four_leaf_orders_and_mixed_full_depth", "echo_history_is_bounded_and_monotone",
     )),
     "voice::tree::tests::cache_leaves_and_deadlines",
+    "voice::tree::tests::late_commit_preserves_all_other_slots",
     "voice::tree::tests::distinct_deadlines_across_ring_wrap",
     "voice::tree::maximum_jump_shares_the_trial_path",
     "voice::progress::status_sequence_never_wraps",
@@ -129,18 +135,18 @@ TOOLS = {
 
 # Full name -> (unwind bound, required covers). Never accept an empty selection.
 HARNESSES = {
-    "reports::ledger::proofs::k1_reserve_advances_or_stops": (33, 3),
+    "reports::ledger::proofs::k1_reserve_advances_or_stops": (33, 5),
     "reports::proofs::k1_nonce_encoding_and_injectivity": (33, 3),
     "reports::proofs::r1_peers_in_roster_order": (11, 2),
     "reports::proofs::r1_allowed_and_validate": (33, 5),
     "reports::proofs::r1_set_local_revision": (33, 7),
     "reports::ledger::proofs::r1_floor_preserves_highest_revision_and_conflicts": (33, 8),
-    "reports::ledger::proofs::r1_ledger_commits_only_successful_writes": (49, 6),
+    "reports::ledger::proofs::r1_ledger_commits_only_successful_writes": (49, 9),
     "voice::session::proofs::p1_clock_sample": (33, 5),
     "voice::session::proofs::p1_claim_and_cancel": (33, 5),
     "voice::session::proofs::p1_permit_deadline": (33, 7),
     "voice::session::proofs::p1_commit_boundaries": (33, 8),
-    "voice::session::proofs::p1_authorization": (33, 7),
+    "voice::session::proofs::p1_authorization": (33, 8),
     Z3_HARNESS: (33, 5),
     "voice::ratchet::proofs::v1_initial_and_allocate": (33, 3),
     "voice::ratchet::proofs::v1_media": (33, 5),
@@ -155,20 +161,22 @@ HARNESSES = {
     "voice::tree::proofs::v1_descend_level": (65, 2),
     "voice::tree::proofs::v1_forward_trial": (33, 3),
     "voice::tree::proofs::v1_cancel": (33, 3),
-    "voice::tree::proofs::v1_cache_induction": (65, 4),
+    "voice::tree::proofs::v1_cache_induction": (65, 5),
     "voice::tree::proofs::v1_slot_clear": (33, 1),
     "voice::tree::proofs::v1_expire_slot": (33, 3),
     "voice::tree::proofs::v1_expire": (33, 3),
-    "voice::tree::proofs::v1_tree_operations": (33, 14),
+    "voice::tree::proofs::v1_tree_operations": (33, 15),
     "voice::session::proofs::v2_receive_commit": (33, 8),
     "voice::progress::proofs::v2_progress_and_display": (33, 7),
     "reports::ledger::proofs::v2_strict_report_echo": (33, 5),
-    "reports::ledger::proofs::k1_send_spends_each_attempt": (33, 6),
-    "reports::ledger::proofs::r1_merge_rechecks_the_live_floor": (49, 5),
+    "reports::ledger::proofs::k1_send_spends_each_attempt": (33, 7),
+    "reports::ledger::proofs::r1_merge_rechecks_the_live_floor": (49, 11),
+    "reports::ledger::proofs::r1_activation_orders_ready_and_supplement": (49, 10),
     "reports::ledger::proofs::r1_peer_display_requires_evidence": (33, 6),
     "reports::rotation::proofs::a1_rotation_limits": (33, 15),
     "voice::session::proofs::a1_first_grant_at_commit": (33, 9),
     "voice::session::proofs::a2_receipt_limits_and_generation": (33, 8),
+    "voice::session::proofs::a2_receipt_history": (33, 6),
 }
 
 # No unlisted replacements, including inside the tree proofs.
@@ -200,7 +208,9 @@ LEDGER_VEC_CHECKS = {
     "std::alloc::Global::grow_impl_runtime.panic.1",
 }
 HARNESS_LIBRARY_CHECKS = {
+    "voice::session::proofs::a2_receipt_history": {"std::fmt::Arguments::<'_>::from_str.panic.1"},
     "reports::ledger::proofs::r1_merge_rechecks_the_live_floor": LEDGER_VEC_CHECKS,
+    "reports::ledger::proofs::r1_activation_orders_ready_and_supplement": LEDGER_VEC_CHECKS,
     "reports::ledger::proofs::k1_send_spends_each_attempt": LEDGER_VEC_CHECKS | {
         "alloc::raw_vec::RawVecInner::grow_amortized.panic.1",
     },
@@ -225,7 +235,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_report(report):
+def check_kani_settings(report):
     require(report["schema_version"] == "0.1.0" and report["tools"] == TOOLS,
             f"unexpected schema or tools: {report['tools']}")
     require(report["run_state"] == "COMPLETE" and report["outcome"]["kind"] == "COMPLETED",
@@ -236,32 +246,44 @@ def check_report(report):
         require(flags[flag], f"disabled check: {flag}")
     require(not (flags["ignore_global_asm"] or flags["prove_safety_only"] or config["cbmc_args"]),
             "unexpected verification options")
+
+
+def check_proof_settings(h):
+    name = h["name"]
+    bound, _ = HARNESSES[name]
+    attrs = h["attributes"]
+    stubs = STUBS.get(name, {})
+    require(len(attrs["stubs"]) == len(stubs)
+            and all({"original": src, "replacement": dst} in attrs["stubs"] for src, dst in stubs.items()),
+            f"{name}: unexpected stubs: {attrs['stubs']}")
+    require(h["crate_name"] == "chirp_mls_native" and h["resolved_unwind"] == bound
+            and h["resolved_solver"] == ("z3" if name == Z3_HARNESS else "cadical")
+            and attrs["kind"] == "Proof"
+            and not (attrs["should_panic"] or attrs["verified_stubs"]),
+            f"{name}: unexpected proof configuration")
+    require(not (h["warnings"] or h["warnings_truncated"]), f"{name}: unexpected Kani warnings")
+    for guard in h["unsupported_constructs"]:
+        require(guard["id"] in GUARDS and guard["status"] == "SUCCESS",
+                f"{name}: review unsupported operation {guard['id']} ({guard['status']})")
+    checks = h["checks"]
+    allowed = UNREACHABLE if name.startswith(("reports::", "voice::tree::", "voice::progress::")) else set()
+    unexpected = set(checks["unreachable"]) - allowed - HARNESS_LIBRARY_CHECKS.get(name, set())
+    require(not unexpected, f"{name}: unexpected unreachable checks: {unexpected}")
+
+
+def check_report(report):
+    check_kani_settings(report)
     selection = report["harness_selection"]
     names = [h["name"] for h in report["harnesses"]]
     require(not selection["unmatched_filters"] and selection["matched_count"] == len(HARNESSES)
             and sorted(names) == sorted(HARNESSES), f"unexpected harness selection: {names}")
     for h in report["harnesses"]:
         name = h["name"]
-        bound, count = HARNESSES[name]
+        _, count = HARNESSES[name]
         require(h["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}, f"{name}: {h['outcome']}")
-        attrs = h["attributes"]
-        stubs = STUBS.get(name, {})
-        require(len(attrs["stubs"]) == len(stubs)
-                and all({"original": src, "replacement": dst} in attrs["stubs"] for src, dst in stubs.items()),
-                f"{name}: unexpected stubs: {attrs['stubs']}")
-        require(h["crate_name"] == "chirp_mls_native" and h["resolved_unwind"] == bound
-                and h["resolved_solver"] == ("z3" if name == Z3_HARNESS else "cadical")
-                and attrs["kind"] == "Proof"
-                and not (attrs["should_panic"] or attrs["verified_stubs"]),
-                f"{name}: unexpected proof configuration")
-        require(not (h["warnings"] or h["warnings_truncated"] or h["n_failed"]), f"{name}: inspect {REPORT}")
-        for guard in h["unsupported_constructs"]:
-            require(guard["id"] in GUARDS and guard["status"] == "SUCCESS",
-                    f"{name}: review unsupported operation {guard['id']} ({guard['status']})")
+        check_proof_settings(h)
+        require(not h["n_failed"] and not h["failed_properties"], f"{name}: inspect {REPORT}")
         checks = h["checks"]
-        allowed = UNREACHABLE if name.startswith(("reports::", "voice::tree::", "voice::progress::")) else set()
-        unexpected = set(checks["unreachable"]) - allowed - HARNESS_LIBRARY_CHECKS.get(name, set())
-        require(not unexpected, f"{name}: unexpected unreachable checks: {unexpected}")
         require(checks["success"] > 0 and checks["total"] == checks["success"] + len(checks["unreachable"])
                 and not any(v for k, v in checks.items() if k not in ("total", "success", "unreachable")),
                 f"{name}: unresolved checks: {checks}")
@@ -332,13 +354,13 @@ def digest(paths):
     return digest.hexdigest()
 
 
-def source_digest():
+def source_inputs():
     paths = [ROOT / "rust-toolchain.toml", NATIVE / "Cargo.toml", NATIVE / "Cargo.lock",
              NATIVE / "include/ChirpMLSNative.h"]
-    return digest(paths + sorted((NATIVE / "src").rglob("*.rs")))
+    return paths + sorted((NATIVE / "src").rglob("*.rs"))
 
 
-def model_digest():
+def model_inputs():
     paths = [ROOT / "docs/voice-frame-ratchet-vectors.json", ROOT / "docs/voice-frame-state-vectors.json"]
     # All include_bytes! / include_str! inputs in the native test build.
     paths.extend(ROOT / "internal/identity/testdata" / name for name in ("nist.cbor", "v6.cbor"))
@@ -346,19 +368,113 @@ def model_digest():
     paths.extend(vectors / name for name in ("reports.json", "three.json", "rotation.json", "rotation-clock.json"))
     for pattern in ("*.rs", "*-traces.json", "*.tla", "*.cfg", "*.py"):
         paths.extend(sorted(tlc.HERE.glob(pattern)))
-    return digest(paths)
+    return paths
+
+
+def source_digest():
+    return digest(source_inputs())
+
+
+def model_digest():
+    return digest(model_inputs())
+
+
+def kani_command(manifest, target, report):
+    return ["cargo", "kani", *manifest, "--lib", "--target-dir", target,
+            "--default-unwind", "33", "--output-format", "terse",
+            "-Z", "stubbing", "-Z", "unstable-options", "--harness-timeout", "900s",
+            "-Z", "export-json", "--export-json", report]
 
 
 def run_kani(manifest):
-    subprocess.run(["cargo", "kani", *manifest, "--lib", "--target-dir", WORK / "target",
-                    "--default-unwind", "33", "--output-format", "terse",
-                    "-Z", "stubbing", "-Z", "unstable-options", "--harness-timeout", "900s",
-                    "-Z", "export-json", "--export-json", REPORT], check=True)
+    subprocess.run(kani_command(manifest, WORK / "target", REPORT), check=True)
     report = json.loads(REPORT.read_text(encoding="utf-8"))
     check_report(report)
     total = sum(count for _, count in HARNESSES.values())
     print(f"PASS {report['target']}: {len(HARNESSES)} harnesses, {total} covers. {REPORT.relative_to(ROOT)}",
           flush=True)
+
+
+# Optional controls for symbolic slot selection. Each edit must fail specific
+# project assertions. A compiler failure, timeout or missing cover is not evidence.
+CACHE_WRITE = "self.late[b as usize % 32].put(b, key, self.until);"
+MUTATIONS = {
+    "cache-byte": ("v1_cache_induction", CACHE_WRITE,
+                   "let mut corrupted = [0; 32];\n"
+                   "            corrupted.copy_from_slice(key);\n"
+                   "            corrupted[31] ^= 1;\n"
+                   "            self.late[b as usize % 32].put(b, &corrupted, self.until);",
+                   {"slot.key.bytes() == node(n, 0)"}),
+    "cache-residue": ("v1_cache_induction", CACHE_WRITE,
+                      "self.late[(b as usize + 1) % 32].put(b, key, self.until);",
+                      {"slot.base == expected.map(|(n, _)| n)", "slot.until == until"}),
+    "commit-slot": ("v1_tree_operations", "self.late[i as usize % 32].clear();",
+                    "self.late[(i as usize + 1) % 32].clear();",
+                    {"t.admissible(k, now) == p.eligible(k, now)"}),
+}
+
+
+def check_mutation(report, name):
+    harness, _, _, expected = MUTATIONS[name]
+    check_kani_settings(report)
+    selection = report["harness_selection"]
+    require(not selection["unmatched_filters"] and selection["requested_filters"] == [harness]
+            and selection["matched_count"] == len(report["harnesses"]) == 1,
+            f"{name}: incomplete negative control")
+    h = report["harnesses"][0]
+    require(h["name"] == f"voice::tree::proofs::{harness}", f"{name}: wrong proof")
+    check_proof_settings(h)
+    failures = h["failed_properties"]
+    checks = h["checks"]
+    # A failed assertion can block later covers, but every cover must still
+    # have a conclusive result. Only the clean proof may certify reachability.
+    covers = h["covers"]
+    count = HARNESSES[h["name"]][1]
+    observed = covers["satisfied"] + covers["unsatisfiable"]
+    require(covers["total"] == len(observed) == count
+            and set(observed) == {f"{h['name']}.cover.{i}" for i in range(1, count + 1)}
+            and not any(v for k, v in covers.items() if k not in ("total", "satisfied", "unsatisfiable")),
+            f"{name}: incomplete control covers")
+    require(h["outcome"] == {"kind": "COMPLETED", "verdict": "FAILURE"}
+            and checks["total"] == checks["success"] + len(checks["unreachable"]) + len(failures)
+            and not any(v for k, v in checks.items() if k not in ("total", "success", "unreachable", "failure"))
+            and sorted(checks["failure"]) == sorted(p["id"] for p in failures)
+            and h["n_failed"] == len(failures) == len(expected)
+            and all(p["file"] == "src/voice/tree/proofs.rs" and p["status"] == "FAILURE" for p in failures)
+            and {p["description"] for p in failures} == {"assertion failed: " + s for s in expected},
+            f"{name}: expected the tree assertions to fail, got {failures}")
+    summary = report["summary"]
+    require(summary["total"] == summary["failed"] == 1 and summary["successful"] == 0
+            and summary["checks_total"] == checks["total"] and summary["checks_success"] == checks["success"]
+            and summary["covers_total"] == count and summary["covers_satisfied"] == len(covers["satisfied"]),
+            f"{name}: inconsistent control summary")
+
+
+def run_mutations():
+    for name, (harness, old, new, _) in MUTATIONS.items():
+        print(f"Checking negative control {name} ...", flush=True)
+        report = WORK / f"{name}.json"
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            root = Path(tmp)
+            native = root / NATIVE.relative_to(ROOT)
+            # Copy exactly the digested inputs, excluding local builds and old reports.
+            for src in source_inputs() + model_inputs():
+                dest = root / src.relative_to(ROOT)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
+            tree = native / "src/voice/tree.rs"
+            source = tree.read_text(encoding="utf-8")
+            require(source.count(old) == 1, f"{name}: mutation site changed")
+            tree.write_text(source.replace(old, new), encoding="utf-8")
+            target = root / "target"
+            cmd = kani_command(["--manifest-path", native / "Cargo.toml"], target, report)
+            with (WORK / f"{name}.log").open("w", encoding="utf-8") as log:
+                result = subprocess.run([*cmd, "--harness", harness], cwd=root, timeout=1200,
+                                        env={**os.environ, "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(target)},
+                                        stdout=log, stderr=subprocess.STDOUT)
+            require(result.returncode == 1, f"{name}: unexpected Kani exit {result.returncode}")
+            check_mutation(json.loads(report.read_text(encoding="utf-8")), name)
+        print(f"PASS {name}: detected by {harness}.", flush=True)
 
 
 def check_replay(log):
@@ -385,7 +501,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--setup", action="store_true", help="install pinned tools before running")
     parser.add_argument("--only", choices=["kani", "tlc", "replay"], help="run one check for local development")
+    parser.add_argument("--mutations", action="store_true", help="also check three isolated V1 mutations after Kani")
     args = parser.parse_args()
+    if args.mutations and args.only not in (None, "kani"):
+        parser.error("--mutations requires the positive Kani run")
     os.chdir(ROOT)
     WORK.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_HOME", str(ROOT / ".build/cargo-home"))
@@ -393,6 +512,8 @@ def main():
     os.environ["KANI_HOME"] = str(WORK / "kani")
     os.environ["PATH"] = str(WORK / "bin") + os.pathsep + os.environ["PATH"]
     outputs = {"kani": [REPORT], "tlc": [WORK / f"{name}.log" for name in tlc.MODELS], "replay": [REPLAY]}
+    if args.mutations:
+        outputs["kani"].extend(WORK / f"{name}.{ext}" for name in MUTATIONS for ext in ("json", "log"))
     selected = [args.only] if args.only else list(outputs)
     for kind in selected:
         for path in outputs[kind]:
@@ -412,6 +533,8 @@ def main():
         subprocess.run(["cargo", "fetch", "--locked", *manifest], check=True)
         os.environ["CARGO_NET_OFFLINE"] = "true"
         run_kani(manifest)
+        if args.mutations:
+            run_mutations()
     if "replay" in selected:
         run_replay(manifest)
     if "tlc" in selected:

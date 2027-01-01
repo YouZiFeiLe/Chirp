@@ -16,14 +16,17 @@ Rows == Values(Data.cases)
 ASSUME /\ Modes = {"tx", "rx", "old", "gap"}
        /\ Events = {"unbind","rebind","mute","restore","suspend","stop","revoke","switch","auth"}
        /\ During = {"unbind","announce"}
-       /\ Cardinality(Rows) = 120
+       /\ Cardinality(Rows) = 126
 Init == /\ row \in Rows /\ s = Start(row[1], FALSE)
 Input ==
     LET c == s.calls[1]
         pc == CASE row[2] = "before" -> "commit"
                 [] row[2] = "start" -> "process"
+                [] row[2] = "afterShorten" -> "host"
                 [] OTHER -> row[2]
-        applied == IF c.pc = pc THEN Control(At(s, row[4]), row[3], c.dir) ELSE s
+        applied == CASE row[2] = "afterShorten" /\ c.pc = "ffi" -> Control(s, "shorten", c.dir)
+                     [] c.pc = pc -> Control(At(s, row[4]), row[3], c.dir)
+                     [] OTHER -> s
     IN IF c.pc = "host" THEN At(applied, row[5]) ELSE applied
 Next ==
     IF s.calls[1].pc = "done" THEN UNCHANGED <<s, row>>

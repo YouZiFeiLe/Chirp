@@ -9,7 +9,11 @@ Members == {<<"first",1,FALSE>>, <<"join",2,FALSE>>, <<"join",3,FALSE>>,
 Rotations == {<<"rotate", n, grant>> : n \in 1..3, grant \in BOOLEAN}
 
 Init ==
-    /\ \E spec \in Scenarios : s = Initial(spec[1], spec[2], spec[3])
+    /\ \E spec \in Scenarios :
+         LET start == Initial(spec[1], spec[2], spec[3])
+         IN \/ s = start
+            \/ /\ start.active = 1
+               /\ s = [start EXCEPT !.baseHard = 2000, !.grant = Min(@, 2000)]
     /\ remaining = Budget
     /\ TLCSet(0, {})
 Safe == StateLaw(s) /\ remaining \in 0..Budget /\ s.now \in Times
@@ -25,6 +29,8 @@ Witness(op, r) ==
                /\ (p.grace > 0 => Hit("grace"))
                /\ (p.n > 1 /\ p.grant > 0 /\ p.proof = 0 => Hit("grantOnly"))
                /\ (p.proof > 0 => Hit("proof"))
+               /\ (Rotation(s) /\ s.q < s.a /\ s.a < s.b /\ s.b < s.now
+                   /\ p.grant > 0 /\ p.proof > 0 => Hit("fourSamples"))
                /\ (Rotation(s) /\ s.frozenGrant /\ ~s.sender => Hit("suspended"))
                /\ (Rotation(s) /\ ~s.frozenGrant /\ CanSend(s) => Hit("gapAtFreeze"))
                /\ (Rotation(s) /\ s.frozenGrant /\ CanSend(s) =>
@@ -72,11 +78,20 @@ Interrupt ==
        \/ s.active = 1 /\ Size(s) > 1 /\ Apply("formal", 1)
 
 Jump ==
-    /\ s.now \in {0, 1, 999}
-    /\ \E t \in {t \in Times : t > s.now} :
+    \E t \in {t \in Times : t > s.now} :
           LET p == At(s, t)
           IN /\ Assert(t < s.hard \/ (p.active = 0 /\ p.phase = 0), "hard expiry")
              /\ Assert(s.grant = 0 \/ t < s.grant \/ p.active = 0, "grant expiry")
+             /\ Assert(s.active # 1 \/ t < s.baseHard \/ (p.active = 0 /\ p.phase = 0),
+                       "base hard expiry")
+             /\ Assert(s.active # 2 \/ t >= s.hard \/ (s.grant > 0 /\ t >= s.grant)
+                       \/ p.active = 2, "new round inherits old hard deadline")
+             /\ (s.active = 1 /\ s.sender /\ s.b >= 0 /\ t = s.baseHard /\ t < s.hard
+                  /\ p.active = 0 => Hit("earlierBase"))
+             /\ (s.active = 2 /\ t = s.baseHard /\ s.grant > t /\ p.active = 2
+                  => Hit("pastBase"))
+             /\ (Rotation(s) /\ s.active = 2 /\ s.now = 1999 /\ s.grant = 3000
+                  /\ t = s.grant /\ p.active = 0 => Hit("installedExpiry"))
              /\ (t = s.hard /\ s.grant = 0 /\ s.b >= 0 => Hit("expiry"))
              /\ (s.grant > 0 /\ t = s.grant /\ s.ticket >= 0 /\ s.b >= 0 => Hit("baseExpiry"))
              /\ s' = p /\ UNCHANGED remaining

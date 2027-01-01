@@ -65,12 +65,14 @@ impl Channel {
             next,
             state,
         }
-        .encode(&self.send, c, s, r)?;
+        .encode(&self.send, c, s, r);
         if seq == u64::MAX {
             self.send.zeroize();
-            self.terminal = Some(fixed(&wire)?);
+            if let Ok(last) = &wire {
+                self.terminal = Some(fixed(last)?);
+            }
         }
-        Ok(V::Bytes(wire))
+        wire.map(V::Bytes)
     }
 }
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -121,7 +123,9 @@ impl Report {
         Ok(report)
     }
 }
-#[derive(Default)]
+// Only counters and display metadata are staged during permit validation.
+// Channel, Secret and Tree deliberately remain non-Clone.
+#[derive(Clone, Default)]
 pub struct Fresh {
     pub(super) sent: u64,
     pub received: u64,
@@ -225,4 +229,15 @@ fn status_sequence_never_wraps() {
         Some(42)
     );
     assert_eq!(channel.fresh.visible, None);
+
+    let mut failed = Channel::new(&crate::security::Pair {
+        send: Zeroizing::new([1; 32]),
+        recv: Zeroizing::new([2; 32]),
+    });
+    failed.fresh.set_penultimate_sequence();
+    let (result, attempts) = trace_seals(Some(1), || failed.packet(0, 1, &c, &a, &b, || 42));
+    assert_eq!(result, Err(AUTH));
+    assert_eq!(attempts, [(13, u64::MAX)]);
+    assert!(failed.send.bytes() == [0; 32] && failed.terminal.is_none());
+    assert_eq!(failed.packet(1, 1, &c, &a, &b, || 42), Err(STATE));
 }

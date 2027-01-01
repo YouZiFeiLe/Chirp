@@ -132,6 +132,75 @@ fn a2_receipt_limits_and_generation() {
 }
 
 #[kani::proof]
+fn a2_receipt_history() {
+    let (binding, current, fresh, cut): (u64, u64, u64, u64) = kani::any();
+    // fresh_token is monotone, nonzero and even. The first stamp is the
+    // binding generation. All nonempty stamps precede the new one.
+    kani::assume(binding > 0 && binding % 2 == 0);
+    kani::assume(binding <= current && current % 2 == 0);
+    kani::assume(current < fresh && fresh % 2 == 0);
+    let (tag, until): (u64, u64) = kani::any();
+    let input = Receipt {
+        generation: tag,
+        until,
+    };
+    let stamp = tag & !PREVIOUS;
+    let mut history = ReceiptHistory::new(current);
+    let mut expected = (stamp == current).then_some(until.min(cut));
+    let mut evicted = false;
+    let mut upper = current;
+    for (i, slot) in history.earlier.iter_mut().enumerate() {
+        let (generation, bound): (u64, u64) = kani::any();
+        kani::assume(generation == 0 || (generation < upper && generation % 2 == 0));
+        upper = generation;
+        *slot = Receipt {
+            generation,
+            until: bound,
+        };
+        if generation != 0 && generation == stamp {
+            evicted = i + 1 == RECEIPT_HISTORY;
+            if !evicted {
+                expected = Some(until.min(bound).min(cut));
+            }
+        }
+    }
+    let before = history.earlier;
+    history.shorten(cut, fresh);
+    assert!(history.current == fresh);
+    for (i, slot) in history.earlier.iter().enumerate() {
+        if i == 0 {
+            assert!(slot.generation == current && slot.until == cut);
+        } else {
+            assert!(slot.generation == before[i - 1].generation);
+            assert!(slot.until == before[i - 1].until.min(cut));
+        }
+    }
+    // A receipt issued after the cut already carries its own issue limit.
+    if stamp == fresh {
+        expected = Some(until);
+    }
+    let resolved = history.resolve(input, binding);
+    let accepted = resolved.is_ok();
+    if let Some(d) = expected {
+        assert!(resolved.is_ok_and(|r| r.until == d && r.generation == binding + tag % 2));
+    } else {
+        assert!(matches!(resolved, Err(Failure::Denied)));
+    }
+    kani::cover!(stamp == current && until > cut && accepted, "new cut");
+    kani::cover!(
+        stamp < current && expected == Some(cut) && until > cut,
+        "tighter cut"
+    );
+    kani::cover!(
+        stamp < current && expected.is_some_and(|d| d < cut && d < until),
+        "older cut"
+    );
+    kani::cover!(stamp == fresh && cut < until && accepted, "new receipt");
+    kani::cover!(evicted && !accepted, "evicted stamp");
+    kani::cover!(stamp == 0 && !accepted, "empty stamp");
+}
+
+#[kani::proof]
 fn v2_receive_commit() {
     let (now, source, auth, hard): (u64, u64, u64, u64) = kani::any();
     let grant: Option<u64> = kani::any();
@@ -353,9 +422,11 @@ fn p1_authorization() {
     let t = u128::from(now);
     let old = u128::from(previous);
     let sampled = start <= now && now <= LAST_SAMPLE;
-    if deadline > MAX {
+    if old != 0 && old <= t {
+        assert!(result == Ok(None));
+    } else if deadline > MAX {
         assert!(result == Err(STATE));
-    } else if deadline <= t || (old != 0 && old <= t) {
+    } else if deadline <= t {
         assert!(result == Ok(None));
     } else {
         let end = result.unwrap().unwrap();
@@ -375,10 +446,20 @@ fn p1_authorization() {
             "renew 1 ns early"
         );
     }
-    kani::cover!(sampled && duration > MAX, "multiply overflow");
-    kani::cover!(sampled && duration <= MAX && deadline > MAX, "add overflow");
     kani::cover!(
-        sampled && old != 0 && t == old && deadline > old && result == Ok(None),
+        sampled && duration > MAX && result.is_err(),
+        "multiply overflow"
+    );
+    kani::cover!(
+        sampled && duration <= MAX && deadline > MAX && result.is_err(),
+        "add overflow"
+    );
+    kani::cover!(
+        sampled && old != 0 && t == old && deadline > MAX && result == Ok(None),
+        "expiry despite overflow"
+    );
+    kani::cover!(
+        sampled && old != 0 && t == old && deadline > old && deadline <= MAX && result == Ok(None),
         "old authorization expired"
     );
     kani::cover!(

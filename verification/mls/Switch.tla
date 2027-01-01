@@ -9,6 +9,7 @@ BaseSize(kind, n) ==
     CASE kind = "add" -> n - 1 [] kind = "rotate" -> n [] OTHER -> 0
 Size(s) == IF s.active = 2 THEN s.n ELSE BaseSize(s.kind, s.n)
 Rotation(s) == s.kind = "rotate"
+ActiveHard(s) == IF s.active = 1 THEN s.baseHard ELSE s.hard
 \* The shared traces use stable entries and a fresh revision for each
 \* changed membership. Targets checks rejected identities/revisions too.
 MatchingTarget(s) ==
@@ -98,9 +99,9 @@ Run(s, op) ==
       [] op = "reply" ->
            LET done == [s EXCEPT !.ticket = -1, !.inFlight = FALSE]
            IN IF s.ticket < 0 \/ s.ticket + 3000 <= s.now THEN Reject(done)
-              ELSE Ok([done EXCEPT !.grant = Min(s.ticket + 3000, s.hard)])
+              ELSE Ok([done EXCEPT !.grant = Min(s.ticket + 3000, ActiveHard(s))])
       [] op = "renew" -> IF s.sender
-                         THEN Ok([s EXCEPT !.grant = Min(s.now + 3000, s.hard), !.ticket = -1])
+                         THEN Ok([s EXCEPT !.grant = Min(s.now + 3000, ActiveHard(s)), !.ticket = -1])
                          ELSE Reject(s)
       [] op \in {"suspend", "stop"} ->
            IF s.active # 1 THEN Reject(s)
@@ -114,14 +115,14 @@ StateLaw(s) ==
     /\ s.n \in 1..3 /\ s.active \in 0..2 /\ s.phase \in 0..4
     /\ s.hard = 120000 /\ s.ticket \in -1..s.now
     /\ (s.active = 0 => ~s.sender /\ s.grant = 0 /\ s.grace = 0)
-    /\ (s.active = 1 => BaseSize(s.kind, s.n) > 0)
+    /\ (s.active = 1 => BaseSize(s.kind, s.n) > 0 /\ s.now < s.baseHard)
     /\ (s.active = 2 => s.phase = 0)
     /\ (s.phase > 0 => MatchingTarget(s))
     /\ (s.closed => s.active = 0 /\ s.phase = 0)
     /\ (s.ticket >= 0 => s.active = 1 /\ s.sender /\ s.inFlight)
-    /\ (s.grant > 0 => s.now < s.grant /\ s.grant <= s.hard)
+    /\ (s.grant > 0 => s.now < s.grant /\ s.grant <= ActiveHard(s))
     /\ (s.grace > 0 => s.active = 2 /\ BaseSize(s.kind, s.n) > 1
-                        /\ s.now < s.grace /\ s.grace <= s.now + 1000)
+                        /\ s.now < s.grace /\ s.grace <= s.now + 1000 /\ s.grace <= s.baseHard)
     /\ (s.proof > 0 => s.active = 2 /\ s.now < s.proof /\ s.proof <= s.grant)
     /\ (s.q >= 0 => Rotation(s) /\ s.phase >= 2 /\ s.q <= s.now)
     /\ (s.a >= 0 => s.phase = 4 /\ s.q >= 0 /\ s.q <= s.a /\ s.a <= s.now)
@@ -134,7 +135,7 @@ DecisionLaw(s, op, r) ==
         limit == First({s.hard, s.a + 3000})
         first == Rotation(s) /\ s.frozenGrant /\ s.grant > 0 /\ s.sender
                  /\ op # "veto" /\ limit >= s.now + 1001
-        old == First({s.b + 1000, s.grant, s.hard})
+        old == First({s.b + 1000, s.grant, s.baseHard})
         evidence == First({s.b + 1000, s.q + 5000, limit})
     IN /\ (r.code = 0 <=> ready)
        /\ IF ready

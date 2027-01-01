@@ -19,7 +19,19 @@ Witness(m, r) ==
       [] m.op = "capture" /\ r.code = 0 /\ m.round # book.active /\ book.grant = 0 ->
             Hit("grace")
       [] m.op = "decode" /\ book.ticket # 0 /\ r.post.ticket = 0 -> Hit("cancellation")
+      [] m.op = "begin" /\ Field(m, "state", 0) = 5 /\ book.ticket # 0
+         /\ LiveAt(book, book.now) /\ r.post.ticket = 0 -> Hit("invalidReplacement")
       [] m.op = "authFinish" /\ r.code = 0 /\ r.post.grant < book.grant -> Hit("shortening")
+      [] m.op = "authBegin" /\ r.code = 0 /\ book.anchor >= 0 /\ book.anchor < book.now
+         /\ r.post.anchor = book.now -> Hit("replaceAnchor")
+      [] m.op = "sweep" /\ book.auth > 0 /\ book.now >= book.auth /\ r.post.auth = 0 ->
+            Hit("sweepAuth")
+      [] m.op = "sweep" /\ book.active # 0 /\ book.now = book.grant /\ book.ticket # 0
+         /\ r.post.active = 0 /\ r.post.ticket = 0 -> Hit("sweepRound")
+      [] m.op = "sweep" /\ book.grace > 0 /\ book.now = book.grace
+         /\ r.post.active # 0 /\ r.post.grace = 0 -> Hit("sweepGrace")
+      [] m.op = "finish" /\ r.code = 0 /\ book.bound > 0 /\ r.post.bound < book.bound ->
+            Hit("cutReceipt")
       [] m.op = "finish" /\ r.code = 0 /\ r.post.grant > book.grant /\ book.grant > 0 ->
             Hit("renewal")
       [] m.op = "finish" /\ book.ticket # 0 /\ m.ticket < book.ticket /\ r.post.ticket # 0 ->
@@ -57,6 +69,8 @@ Control ==
        /\ Step([op |-> "activate", round |-> book.latest + 1])
     \/ /\ book.issued < 3
        /\ \E r \in 1..2 : Step([op |-> "begin", round |-> r])
+    \/ /\ book.ticket # 0
+       /\ \E r \in 1..2 : Step([op |-> "begin", round |-> r, state |-> 5])
     \/ /\ book.active # 0
        /\ \E keep \in BOOLEAN : Step([op |-> "suspend", round |-> book.active, keep |-> keep])
     \/ /\ book.now \in AuthStarts /\ Step([op |-> "authBegin"])

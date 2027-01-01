@@ -28,7 +28,10 @@ Callback(i) ==
                 /\ s.b.grant > s.b.now /\ t.code = 2 -> Hit("staleCapture")
              [] c.dir = "tx" /\ t.valid = 1 -> Hit("transmit")
              [] c.pc = "host" /\ t.valid = 1 /\ t.status = 2 -> Hit("fraction")
-             [] c.pc = "host" /\ c.prev /\ c.ceiling = 250 * Ms
+             [] c.pc = "host" /\ c.until > c.ceiling /\ s.b.grant > c.until
+                /\ s.b.now = c.ceiling /\ ~c.invalid /\ t.valid = 0 ->
+                    Hit("cutThenRenew")
+             [] c.pc = "host" /\ c.prev /\ c.until = 250 * Ms /\ c.ceiling = c.until
                 /\ s.b.grant > s.b.grace /\ s.b.now = c.ceiling
                 /\ s.b.now < s.b.grace /\ ~c.invalid /\ t.valid = 0 -> Hit("issueExpiry")
              [] c.pc = "host" /\ ~c.prev /\ c.invalid /\ t.valid = 0 /\
@@ -81,6 +84,9 @@ Next ==
        ELSE IF running = {} THEN UNCHANGED <<s, remaining>>
        ELSE \/ \E i \in running : Callback(i)
             \/ Interrupt
-            \/ /\ s.b.now \in {0, 100000}
-               /\ \E t \in {t \in Times : t > s.b.now} : s' = At(s, t) /\ UNCHANGED remaining
+            \/ \E t \in {t \in Times : t > s.b.now} :
+                 /\ s' = At(s, t) /\ UNCHANGED remaining
+                 /\ (s.b.now = 250 * Ms /\ t = Second /\ s.b.grace = t /\
+                     (\E i \in running : InFlight(s.calls[i]) /\ s.calls[i].prev
+                         /\ ~s.calls[i].invalid /\ s.calls[i].ceiling = t) => Hit("graceJump"))
 =============================================================================
