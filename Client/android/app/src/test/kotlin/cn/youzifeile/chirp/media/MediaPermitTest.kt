@@ -2,6 +2,7 @@ package cn.youzifeile.chirp.media
 
 import cn.youzifeile.chirp.data.*
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +14,62 @@ class MediaPermitTest {
 
     private val key = Rotation(3, "scheduled_rotation", 1, 2, 60_000, 2_001,
         3, hexId(4), RoundKind.rotate, 3, false, 2, 0, 1_000, 4_000)
+
+    @Test fun sharedBaselineVectorsKeepTheExistingCadenceAndRefuseExpiredWork() {
+        val cases = Json.parseToJsonElement(vector("Chirp-V6-Network-Cases.json").decodeToString())
+            .jsonObject.getValue("timingCases").jsonArray
+        assertEquals((1..27).map { "T" + it.toString().padStart(2, '0') },
+            cases.map { it.jsonObject.getValue("id").jsonPrimitive.content })
+        for (item in cases) {
+            val row = item.jsonObject
+            val id = row.getValue("id").jsonPrimitive.content
+            val expected = row.getValue("expected").jsonObject.getValue("baseline").jsonObject
+            val done = row.getValue("historyMs").jsonArray.last().jsonPrimitive.long
+            val deadline = row.getValue("oldDeadlineMs").jsonPrimitive.long
+            val loop = PermitLoop(false, 1)
+            loop.begin()
+            loop.complete(0, done, true, row["existingDueMs"]?.jsonPrimitive?.long?.plus(300))
+            val margin = deadline - loop.next - row.getValue("nextCostMs").jsonPrimitive.long
+            val outcome = when {
+                loop.next >= deadline -> "stop_before_send"
+                margin <= 0 -> "miss"
+                else -> "in_time"
+            }
+            assertEquals(id, expected.getValue("planMs").jsonPrimitive.long, loop.next)
+            assertEquals(id, expected.getValue("marginMs").jsonPrimitive.long, margin)
+            assertEquals(id, expected.getValue("outcome").jsonPrimitive.content, outcome)
+        }
+    }
+
+    @Test fun allFourFieldSequencesKeepTheirDeadlineEvenIfTheWriterWasBlocked() {
+        val histories = listOf(listOf(72.5, 66.4, 75.2, 67.2), listOf(53.0, 89.4, 750.1, 345.2),
+            listOf(80.2, 83.9, 80.2, 127.4), listOf(65.9, 61.5, 57.3, 76.1))
+        for (history in histories) {
+            val loop = PermitLoop(false, 0)
+            var start = 0L
+            for (cost in history) {
+                start = loop.next
+                loop.begin()
+                loop.complete(start, start + kotlin.math.ceil(cost).toLong(), true, null)
+            }
+            assertEquals(1000L, loop.next - start)
+            loop.begin()
+            val deadline = start + 3000
+            for (blackout in listOf(0, 400, 700, 750)) {
+                assertTrue(start + blackout <= loop.next)
+                var now = loop.next
+                val probe = ControlProbe(ControlKind.permit, 1, { now }, now, old = deadline)
+                now = deadline - 1
+                probe.checkWriter()
+                for (late in listOf(0, 1, 100)) {
+                    now = deadline + late
+                    rejects("GROUP_LEASE_EXPIRED") { probe.checkWriter() }
+                    assertEquals(ControlStop.lease, probe.stop)
+                }
+            }
+            assertThrows(IllegalStateException::class.java) { loop.begin() }
+        }
+    }
 
     @Test fun countdownConsumesTransitAndSleepAndNeverActivatesANewKey() {
         assertNull(key.remainingSeconds(999, 3))

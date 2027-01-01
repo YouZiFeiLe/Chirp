@@ -69,9 +69,17 @@ class GatewayIntegrationTest {
         val telecom = args.getString("chirpTelecom") == "1"
         val captureRotation = args.getString("chirpRecordingRotation") == "1"
         require(!captureRotation || !args.containsKey("chirpRecording"))
+        val members = args.getString("chirpMembers") == "1"
+        require(!members || (captureRotation && !args.containsKey("chirpLateListener") &&
+            args.getString("chirpSignal") in setOf("harmonics", "vowels")))
         val recording = args.getString("chirpRecording") == "1" || captureRotation
+        val background = args.getString("chirpBackground")
+        require(background == null || recording && !captureRotation && background in setOf("rnnoise", "echo"))
         val trio = args.getString("chirpTrio")
         val mixed = args.getString("chirpMixed")
+        val pair = args.getString("chirpPair")
+        require(pair == null || (mixed == null && trio == null && !recording && !media && !rotation &&
+            args.getString("chirpSignal") in setOf("harmonics", "vowels")))
         require(mixed == null || (trio == null && !recording && !media && !rotation))
         require(trio == null || (!recording && !media))
         require(!recording || !media)
@@ -81,8 +89,42 @@ class GatewayIntegrationTest {
         val http = localClient(decode("chirpCert"))
         try {
             runBlocking {
-                withTimeout(if (mixed != null) 450_000L else if (rotation) 270_000L else 180_000L) {
+                withTimeout(if (mixed != null) 450_000L else if (pair != null) 250_000L else if (background != null) 310_000L else if (rotation) 270_000L else 180_000L) {
                     val clock = localClock(http, site)
+                    if (args.getString("chirpTelecomOnly") == "1") {
+                        require(media && !frames && !telecom && !recording && pair == null && mixed == null && trio == null)
+                        account(http, site, clock, "Nimbus", null) { alice ->
+                            verifyGatewayTelecom(context, alice, ::report)
+                        }
+                        return@withTimeout
+                    }
+                    if (pair != null) {
+                        TrioLink(pair, runID).use { link ->
+                            if (!link.first) requireNoCapturePermission(context)
+                            link.connect()
+                            account(http, site, clock, if (link.first) "Nimbus" else "Cirrus", null, link) { user ->
+                                if (link.first) {
+                                    val admin = checkNotNull(user.session.administration)
+                                    admin.confirm(admin.prepare(AdminAction.Registration(true)))
+                                    link.send("register")
+                                    link.approve(admin, "Cirrus")
+                                    link.expect("listening")
+                                    verifyGatewayRecording(context, user, null, ::report, rotation = false, pair = link) {
+                                        error("The listener runs on a second emulator")
+                                    }
+                                } else withContext(Dispatchers.Main.immediate) {
+                                    reserve(user).use { group ->
+                                        group.start()
+                                        withTimeout(20_000) { while (!group.permitted) { check(!group.stopped); delay(30) } }
+                                        receivePair(context, user, link, group, ::report)
+                                        group.withdraw()
+                                    }
+                                }
+                            }
+                        }
+                        report("pair-ended")
+                        return@withTimeout
+                    }
                     if (mixed != null) {
                         TrioLink(mixed, runID).use { link ->
                             check(link.first)
@@ -128,8 +170,17 @@ class GatewayIntegrationTest {
                                             receive(event)
                                         }
                                 }
-                                if (captureRotation) {
+                                if (members) {
+                                    account(http, site, clock, "Cirrus", admin) { carol ->
+                                        val guest = RotationGuest(carol) { reserve(carol) }
+                                        verifyGatewayRecording(context, alice, bob, ::report, true, guest = guest) { reserve(bob) }
+                                    }
+                                } else if (captureRotation) {
                                     verifyGatewayRecording(context, alice, bob, ::report, true) { reserve(bob, endpoint) }
+                                } else if (background != null) {
+                                    verifyGatewayRecording(context, alice, bob, ::report, false,
+                                        background = if (background == "rnnoise") AudioPreset.RNNoise else AudioPreset.EchoOnly
+                                    ) { error("Single recording fixture") }
                                 } else account(http, site, clock, "Cirrus", admin) { carol ->
                                     verifyMicrophoneLog(context) {
                                         verifyGatewayRecording(context, alice, bob, ::report, false,

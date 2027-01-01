@@ -14,6 +14,59 @@ class AudioControlTest {
     private val earType = CallEndpointCompat.TYPE_EARPIECE
     private val endpoints = listOf(earType, speakerType)
 
+    @Test fun onlyPureHandsetEnumerationCanPreserveTheInitialChoice() {
+        val bottom = AudioDevice(7, "bottom", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val rear = bottom.copy(id = 8)
+        val initial = AudioState(outputs = outputs, output = earpiece.id)
+        val one = initial.copy(inputs = listOf(bottom))
+        val two = initial.copy(inputs = listOf(bottom, rear), output = speaker.id)
+        assertEquals(MicProtection.initialHandsetInputs, initial.inputChange(one))
+        assertEquals(MicProtection.initialHandsetInputs, one.inputChange(two))
+        assertEquals(MicProtection.initialHandsetInputs, one.copy(input = 7).inputChange(two.copy(input = 7)))
+        assertNull(two.inputChange(two.copy(inputs = listOf(rear, bottom.copy(name = "new")))))
+        for (unsafe in listOf(initial, one.copy(inputs = listOf(rear)), two.copy(input = 8),
+            one.copy(outputs = outputs + headset), one.copy(inputs = listOf(bottom, bottom)),
+            two.copy(inputs = listOf(bottom, headset)), two.copy(inputs = listOf(headset.copy(id = 7), rear)),
+            two.copy(outputs = outputs + headset), two.copy(output = 0), two.copy(inputDisconnected = true),
+            two.copy(inputs = listOf(bottom, bottom, rear)))) {
+            assertEquals(MicProtection.inputList, one.inputChange(unsafe))
+        }
+        assertEquals(MicProtection.inputList, one.copy(inputs = listOf(bottom, headset)).inputChange(two))
+    }
+
+    @Test fun incompleteOrMismatchedRoutesRemainSilentUntilAValidEndpointArrives() {
+        val builtIn = AudioDevice(7, "mic", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val phone = AudioState(inputs = listOf(builtIn), outputs = outputs, output = speaker.id)
+        assertTrue(phone.usableInput(speakerType))
+        assertTrue(phone.usableInput(earType))
+        assertFalse(phone.usableInput(null))
+        assertFalse(phone.copy(inputs = emptyList()).usableInput(speakerType))
+        assertFalse(phone.copy(output = 0).usableInput(earType))
+        assertFalse(phone.copy(input = 99).usableInput(earType))
+        assertFalse(phone.usableInput(CallEndpointCompat.TYPE_BLUETOOTH))
+        val external = phone.copy(output = headset.id, outputs = outputs + headset)
+        assertFalse(external.usableInput(CallEndpointCompat.TYPE_BLUETOOTH))
+        assertFalse(external.usableInput(speakerType))
+        val connected = external.copy(inputs = listOf(builtIn, headset))
+        assertTrue(connected.usableInput(CallEndpointCompat.TYPE_BLUETOOTH))
+        assertFalse(connected.copy(input = builtIn.id).usableInput(CallEndpointCompat.TYPE_BLUETOOTH))
+        val wired = headset.copy(type = AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        assertTrue(connected.copy(outputs = listOf(wired), inputs = listOf(wired)).usableInput(CallEndpointCompat.TYPE_WIRED_HEADSET))
+    }
+
+    @Test fun readsRequireTheActualDeviceTypeAndAnUnambiguousBinding() {
+        val phone = AudioDevice(6, "Phone", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val state = AudioState(inputs = listOf(phone, headset), outputs = listOf(headset), output = headset.id)
+        assertTrue(state.acceptsInput(headset.id, headset.id, headset.type))
+        assertFalse(state.acceptsInput(headset.id, headset.id, phone.type))
+        assertFalse(state.acceptsInput(phone.id, headset.id, phone.type))
+        assertFalse(state.acceptsInput(null, headset.id, headset.type))
+        val duplicate = state.copy(inputs = state.inputs + headset.copy(type = phone.type))
+        assertFalse(duplicate.acceptsInput(headset.id, headset.id, headset.type))
+        val changed = state.copy(inputs = listOf(headset.copy(type = phone.type)))
+        assertFalse(changed.acceptsInput(headset.id, null, headset.type))
+    }
+
     @Test fun anInputCannotMoveToOrFromBluetoothOrFallBackSilently() {
         val phone = AudioDevice(6, "Phone", AudioDeviceInfo.TYPE_BUILTIN_MIC)
         val selected = AudioState(input = headset.id, inputs = listOf(headset, phone))

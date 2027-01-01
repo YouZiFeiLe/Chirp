@@ -3,7 +3,7 @@ package cn.youzifeile.chirp.media
 import kotlinx.coroutines.*
 
 internal enum class RoomSound {
-    Joined, Left, Warning, Restored, Invitation;
+    Joined, Left, Disconnected, Warning, Restored, Invitation;
     val ordinary get() = this == Joined || this == Left
 }
 
@@ -15,6 +15,7 @@ internal data class RoomClip(val sound: RoomSound, val chinese: Boolean) {
         val name = when (sound) {
             RoomSound.Joined -> "Join"
             RoomSound.Left -> "Left"
+            RoomSound.Disconnected -> "Discon"
             RoomSound.Warning -> "Warning"
             RoomSound.Restored -> "SecurityRestored"
             RoomSound.Invitation -> return "sounds/verification_needed.m4a"
@@ -256,6 +257,32 @@ internal class RoomCues(
     fun silence(reason: CueResult = CueResult.Unavailable) {
         heldJoin = null
         cancel(reason) { true }
+    }
+
+    // The admission scope is about to be cancelled. Let the old track and Telecom
+    // release their output before playing locally, independent of the leave receipt.
+    fun finish(
+        lifetime: CoroutineScope, service: Job?, announce: Boolean, previousDisconnect: Job? = null,
+    ): Deferred<CueResult>? {
+        silence()
+        if (!announce) return null
+        val sound = clip(RoomSound.Disconnected) ?: return null
+        val inRoom = worker
+        return lifetime.async {
+            inRoom?.join()
+            service?.join()
+            // A second admission can end while its media is still opening. Avoid
+            // overlapping the prompts or building a backlog of stale announcements.
+            val deadline = now() + 3_000
+            previousDisconnect?.join()
+            if (now() >= deadline) return@async CueResult.Unavailable
+            try {
+                player.play(sound, deadline) {}
+            } catch (_: Exception) {
+                ensureActive()
+                CueResult.Failed
+            }
+        }
     }
 
     fun routeChanged() {

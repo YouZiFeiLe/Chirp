@@ -15,9 +15,9 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.os.ParcelFileDescriptor
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
@@ -30,8 +30,10 @@ import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.media.*
 import cn.youzifeile.chirp.ui.hasLocalAccess
+import io.livekit.android.room.track.Track
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
@@ -62,7 +64,16 @@ internal suspend fun verifyMicrophoneLog(context: Context, run: suspend () -> Un
             for (reason in listOf("background", "staleButton", "endpoint")) {
                 contains("microphone", "json_extract(details,'$.action')='rejected' AND json_extract(details,'$.reason')='$reason'")
             }
-            contains("microphone", "json_extract(details,'$.action')='captured'")
+            for (action in listOf("expect", "checked", "endpoints", "endpoint", "captured")) {
+                contains("microphone", "json_extract(details,'$.action')='$action'")
+            }
+            contains("microphone", "json_extract(details,'$.source')='manualInput' AND json_extract(details,'$.wanted')=1")
+            contains("microphoneSender", "json_extract(details,'$.step')='inputLost' AND " +
+                "json_extract(details,'$.recording')=1 AND json_extract(details,'$.inputMatches')=0 AND " +
+                "json_extract(details,'$.sameRecorder')=1 AND json_extract(details,'$.microphoneService')=1")
+            contains("microphoneSender", "json_extract(details,'$.step')='sample' AND " +
+                "json_extract(details,'$.sameRecorder')=1 AND json_extract(details,'$.inputMatches')=1 AND " +
+                "json_extract(details,'$.lastSampleAgeMS') BETWEEN 0 AND 499 AND json_extract(details,'$.microphoneService')=1")
             contains("microphoneSender", "json_extract(details,'$.step')='sample' AND " +
                 "json_extract(details,'$.packetsSentDelta')>0 AND json_extract(details,'$.lastEncryptedFrameAgeMS')>=0")
         }
@@ -81,7 +92,8 @@ internal suspend fun verifyMicrophoneLog(context: Context, run: suspend () -> Un
 /** Opt-in, loopback gateway and a disposable AVD only. Never read, log or persist PCM. */
 internal suspend fun verifyGatewayRecording(
     context: Context, user: GatewayIntegrationTest.User, listener: GatewayIntegrationTest.User?,
-    report: (String) -> Unit, rotation: Boolean, mixed: TrioLink? = null,
+    report: (String) -> Unit, rotation: Boolean, mixed: TrioLink? = null, background: AudioPreset? = null,
+    pair: TrioLink? = null, guest: RotationGuest? = null,
     transfer: (suspend (CallController, () -> Boolean) -> Unit)? = null,
     peer: suspend CoroutineScope.() -> GroupSession,
 ) {
@@ -107,10 +119,13 @@ internal suspend fun verifyGatewayRecording(
     }
     fun stopped() = !calls.state.value.wantsMic && !media().micOn && input() == null &&
         service().foregroundServiceType == phone && media().field("tx") == null
-    suspend fun verifyDeparture(owner: JoinRequest) {
+    suspend fun verifyDeparture(owner: JoinRequest): Long {
         check(withTimeout(12_000) { owner.completed.await() })
+        val completed = SystemClock.elapsedRealtime()
         check(!owner.microphone.wanted && calls.admission == null && calls.state.value.phase == CallPhase.Idle)
+        check(owner.group.ending.cause?.source == EndSource.systemAudio && calls.state.value.failure?.code == AUDIO_TAKEN_OVER)
         check(user.api.leaveRoom(owner.admission) == ReleasedPlace.absent)
+        return completed
     }
     suspend fun await(step: String, check: () -> Boolean) {
         val ready = withTimeoutOrNull(20_000) {
@@ -149,7 +164,14 @@ internal suspend fun verifyGatewayRecording(
         fun verifyChoice() {
             val state = calls.state.value
             check(state.live && state.micOn == open && state.wantsMic == open && !state.micChanging)
-            check(if (open) input() === recorder && transmitting() else stopped())
+            check(if (open) input() === recorder && transmitting() else stopped()) {
+                val handoff = media().field("capture") as CaptureHandoff
+                "Output capture open=$open same=${input() === recorder} sending=${media().micOn} " +
+                    "recording=${input()?.recordingState == AudioRecord.RECORDSTATE_RECORDING} " +
+                    "applied=${calls.audio.state.value.applied} processing=${calls.audio.state.value.reading.processing} " +
+                    "service=${service().foregroundServiceType == (ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or microphone)} " +
+                    "fresh=${handoff.receivingFreshAudio} age=${handoff.sampleAgeMS ?: -1}"
+            }
         }
         fun output(from: AudioDevice, to: AudioDevice) {
             devices.value = devices.value.copy(output = to.id)
@@ -198,6 +220,49 @@ internal suspend fun verifyGatewayRecording(
             calls.setEndpoints(owner, initial.endpoints)
         }
     }
+    suspend fun checkInputLoss(place: Admission, afterStop: suspend () -> Unit) {
+        // Simulate an unexpected handset input while the system still
+        // reports a Bluetooth route. Delay actor dispatch, not the reader.
+        val priorRecorder = checkNotNull(input())
+        val monitor = media().field("audioMonitor") as RoomAudioMonitor
+        val moved = monitor.field("moved") as android.media.AudioRouting.OnRoutingChangedListener
+        val capture = media().field("capture") as CaptureHandoff
+        @Suppress("UNCHECKED_CAST")
+        val state = calls.audio.field("mutable") as MutableStateFlow<AudioState>
+        val original = state.value
+        val bluetooth = AudioDevice(Int.MAX_VALUE, "test", AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        val mismatch = original.copy(outputs = original.outputs + bluetooth, output = bluetooth.id)
+        val before = checkNotNull(priorRecorder.routedDevice).id
+        check(original.acceptsInput(before, before) && !mismatch.acceptsInput(before, before))
+        val allowed = AtomicInteger()
+        val blocked = AtomicInteger()
+        val since = System.nanoTime()
+        val probe = captureReadProbe { accepted ->
+            if (state.value === mismatch && System.nanoTime() - since >= 10_000_000L) {
+                if (accepted) allowed.incrementAndGet() else blocked.incrementAndGet()
+            }
+        }
+        try {
+            capture.observer = probe
+            state.value = mismatch
+            SystemClock.sleep(68)
+        } finally {
+            state.value = original
+            capture.observer = null
+        }
+        report("capture-route heldMs=${(System.nanoTime() - since) / 1_000_000} accepted=${allowed.get()} blocked=${blocked.get()}")
+        check(allowed.get() == 0 && blocked.get() > 0)
+        withTimeout(4_000) { while (!stopped()) delay(20) }
+        check(calls.state.value.failure?.code == "MICROPHONE_CONFIRM_INPUT")
+        afterStop()
+        calls.clearError()
+        calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+        await("route-retry", ::transmitting)
+        check(input() !== priorRecorder)
+        moved.onRoutingChanged(priorRecorder)
+        delay(150)
+        check(transmitting())
+    }
     val main = Dispatchers.Main.immediate
     ActivityScenario.launch(ComponentActivity::class.java).use { host ->
         try {
@@ -215,6 +280,16 @@ internal suspend fun verifyGatewayRecording(
                     check(choice.established)
                     report("recording-live")
                     return place
+                }
+                if (background != null) {
+                    calls.audio.change(background, calls.audio.settings.activation, calls.audio.settings.threshold)
+                    join()
+                    return@withContext
+                }
+                if (pair != null) {
+                    join()
+                    sendPair(app, user, pair, media(), ::input, ::transmitting, ::stopped, ::checkOutputs, ::checkInputLoss, report)
+                    return@withContext
                 }
                 if (mixed != null) {
                     val monitor = user.session.monitor(this) { throw it }
@@ -237,7 +312,7 @@ internal suspend fun verifyGatewayRecording(
                             }
                         }
                         try {
-                            verifyRecordingRotation(app, b, ::input, ::transmitting, report) {
+                            verifyRecordingRotation(app, b, ::input, ::transmitting, report, guest) {
                                 join()
                                 media()
                             }
@@ -250,7 +325,9 @@ internal suspend fun verifyGatewayRecording(
                 val room = checkNotNull(calls.state.value.room)
                 check(calls.state.value.members.single().author.own)
                 check(calls.state.value.microphoneNotice == null && transmitting())
-                checkOutputs(place)
+                repeat(3) { checkOutputs(place) }
+
+                checkInputLoss(place) {}
                 val group = checkNotNull(calls.group)
                 suspend fun rebuild(dropService: Boolean = false) {
                     val initial = checkNotNull(group.active)
@@ -345,11 +422,22 @@ internal suspend fun verifyGatewayRecording(
                 calls.openMicrophone(place.entry, cancelled)
                 delay(800)
                 await("cancel", ::stopped)
-                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
-                calls.mute(place.entry)
-                // Retry while the previous publication may still be in flight.
-                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
-                await("before-input", ::transmitting)
+                repeat(30) { attempt ->
+                    calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                    // Cover same-dispatch cancellation, a queued open and an in-flight publish.
+                    when (attempt % 3) {
+                        1 -> yield()
+                        2 -> delay(15)
+                    }
+                    calls.mute(place.entry)
+                    // Retry while the previous publication may still be in flight.
+                    calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                    await("before-input", ::transmitting)
+                    if (attempt != 29) {
+                        calls.mute(place.entry)
+                        await("between-retries", ::stopped)
+                    }
+                }
                 calls.audio.chooseInput(checkNotNull(input()?.routedDevice).id)
                 await("input", ::stopped)
                 calls.audio.chooseInput(0)
@@ -364,29 +452,53 @@ internal suspend fun verifyGatewayRecording(
                 await("resume", ::transmitting)
                 originalMonitor.onModeChanged(AudioManager.MODE_RINGTONE)
                 check(transmitting())
+                val retired = checkNotNull(media().tx())
+                val interrupt = SystemClock.elapsedRealtime()
                 originalMonitor.onModeChanged(AudioManager.MODE_IN_CALL)
-                check(owner.releasing && calls.group == null)
-                verifyDeparture(owner)
+                val local = SystemClock.elapsedRealtime()
+                check(owner.releasing && calls.group == null && retired.sample() == null)
+                val released = verifyDeparture(owner)
+                val click = SystemClock.elapsedRealtime()
                 val next = CallMicrophone(user.api, room.id).also(calls::expect)
                 val refreshed = user.trust()
                 val newPlace = checkNotNull(calls.join(user.api, user.device,
                     user.api.preflight(room.id, ""), { room }, next, { refreshed }))
                 check(newPlace.entry != place.entry)
-                await("rejoin", ::transmitting)
+                // A system takeover overrides the previous confirmed choice.
+                // Stale service and notification callbacks must not affect this entry.
+                check(!next.wanted)
+                await("rejoin-muted") { calls.state.value.live && calls.state.value.chatVisible && calls.state.value.canToggleMic && stopped() }
+                val ready = SystemClock.elapsedRealtime()
                 originalMonitor.onModeChanged(AudioManager.MODE_IN_CALL)
                 action.actionIntent.send()
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
                 delay(500)
-                check(calls.state.value.entryID == newPlace.entry && transmitting())
+                check(calls.state.value.entryID == newPlace.entry && stopped())
+                val opened = SystemClock.elapsedRealtime()
+                calls.openMicrophone(newPlace.entry, calls.state.value.microphoneRevision)
+                await("rejoin", ::transmitting)
+                val first = checkNotNull(media().tx()?.sample()?.first)
+                val publisher = media().sdk().localParticipant
+                fun publication() = publisher.getTrackPublication(Track.Source.MICROPHONE)
+                val track = checkNotNull(publication()?.track)
+                val up = media().uplinkAfter(retired, track) {
+                    publication()?.track === track && publication()?.muted == false && calls.state.value.wantsMic
+                }
+                check(first in opened..up && transmitting())
+                report("rejoin-protected localMs=${local - interrupt} releasedMs=${released - interrupt} readyMs=${ready - click} " +
+                    "manualWaitMs=${opened - ready} firstMs=${first - opened} upMs=${up - opened}")
                 transfer?.invoke(calls, ::transmitting)
                 report("recording-manual")
             }
-            if (rotation || mixed != null) return
+            if (rotation || mixed != null || pair != null) return
+            if (background != null) {
+                val capture = withContext(main) { media().field("capture") as CaptureHandoff }
+                verifyBackgroundCapture(app, host, user, background, report, ::input, ::transmitting, ::stopped, capture)
+                return
+            }
             val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
             val power = app.getSystemService(PowerManager::class.java)
             val lock = app.getSystemService(KeyguardManager::class.java)
-            fun shell(command: String) {
-                ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
-            }
             suspend fun screenCycle(open: Boolean) {
                 val recorder = withContext(main) {
                     val original = input()
@@ -402,7 +514,7 @@ internal suspend fun verifyGatewayRecording(
                 else delay(500)
                 withContext(main) { verifyChoice() }
                 try {
-                    shell("input keyevent KEYCODE_SLEEP")
+                    automation.finishCommand("input keyevent KEYCODE_SLEEP")
                     withContext(main) {
                         await("screen-off") { !power.isInteractive }
                         delay(500) // Let both the broadcast and the capture watchdog run.
@@ -419,13 +531,13 @@ internal suspend fun verifyGatewayRecording(
                         }
                     }
                 } finally {
-                    shell("input keyevent KEYCODE_WAKEUP")
+                    automation.finishCommand("input keyevent KEYCODE_WAKEUP")
                 }
                 withTimeout(5_000) { while (!power.isInteractive) delay(50) }
                 // Check the lit lock screen before dismissing a non-secure swipe screen.
                 delay(500)
                 withContext(main) { verifyChoice() }
-                if (!lock.isDeviceSecure) shell("wm dismiss-keyguard")
+                if (!lock.isDeviceSecure) automation.finishCommand("wm dismiss-keyguard")
                 withTimeout(5_000) { while (lock.isKeyguardLocked) delay(50) }
                 delay(500)
                 withContext(main) { verifyChoice() }

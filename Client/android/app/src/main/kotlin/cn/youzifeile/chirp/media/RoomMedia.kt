@@ -12,6 +12,7 @@ import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.AudioProcessorOptions
 import io.livekit.android.audio.NoAudioHandler
+import io.livekit.android.e2ee.chirpSenderNegotiated
 import io.livekit.android.e2ee.installChirpReceiver
 import io.livekit.android.e2ee.withFreshAudioEncoder
 import io.livekit.android.events.RoomEvent
@@ -55,6 +56,7 @@ internal class RoomMedia(
     playbackObserver: ((silent: Boolean) -> Unit)? = null,
     private val rebuilding: () -> Unit = {},
     private val deviceSafe: () -> Boolean = { false },
+    private val microphoneService: (() -> Boolean)? = null,
 ) : ChirpTransport {
     private val place = group.place
     // A null policy is a permanently receive-only endpoint. A temporary mute
@@ -62,7 +64,7 @@ internal class RoomMedia(
     private val receiveOnly = captureAllowed == null
     private val captureAllowed = captureAllowed ?: { false }
     private val gate = MediaGate()
-    private val capture = CaptureHandoff()
+    private val capture = CaptureHandoff(audioMonitor::acceptsRead)
     private val denoiser = RNNoiseProcessor(gate, audio.settings)
     private val voice = NativeVoice(group.core)
     fun observeCapture(observer: CaptureObserver?) {
@@ -145,6 +147,11 @@ internal class RoomMedia(
     val available get() = connected && !retired && !transportClosed && room.state == Room.State.CONNECTED
     val micOn get() = !transportClosed && request.confirmed && gate.micAllowed && !gate.systemMuted && gate.remaining() > 0 &&
         capture.receivingFreshAudio && denoiser.reading.processing
+    // May only constrain the next explicit Join. A lease may have just ended,
+    // so this observation cannot grant capture or authorize an outgoing frame.
+    val confirmedInputAtStop get() = request.confirmed && !retired && recording && !held && !routing &&
+        !gate.systemMuted && !audio.state.value.changingPreset && audioMonitor.observedInputMatches() == true &&
+        capture.sameRecorder == true && capture.receivingFreshAudio && denoiser.reading.processing
     val handingOff get() = request.handingOff && request.current?.round == group.active &&
         recording && available && !held && !gate.systemMuted && gate.remaining() > 0 &&
         microphonePermitted && captureAllowed() && inputMatches()
@@ -227,6 +234,7 @@ internal class RoomMedia(
                 room.audioTrackCaptureDefaults = preset.options()
             }
             audioMonitor.captureModule = module
+            audioMonitor.inputLost = { request.current?.let(::lostInput) }
         } catch (failure: Exception) {
             audio.detach(denoiser)
             jobs.cancel()
@@ -236,14 +244,18 @@ internal class RoomMedia(
             throw failure
         }
     }
+    private fun lostInput(attempt: MicrophoneRequest.Attempt) =
+        revokeMicrophone(attempt, "MICROPHONE_CONFIRM_INPUT", SenderStep.inputLost)
+
     private fun recordingFailed() {
         val attempt = publishing ?: return
         guarded { revokeMicrophone(attempt, "MICROPHONE_UNAVAILABLE", SenderStep.recordingError) }
     }
     private fun revokeMicrophone(attempt: MicrophoneRequest.Attempt, reason: String? = null,
         step: SenderStep = SenderStep.accessLost) {
-        if (retired || !request.reject(attempt)) return
+        if (retired || request.current !== attempt) return
         recordSender(step)
+        if (!request.reject(attempt)) return
         stopRecording()
         intent()
         // Clear both owners before a conflated update can retry a failed open.
@@ -287,12 +299,17 @@ internal class RoomMedia(
 
     override suspend fun signal(offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>, receive: (ByteArray) -> Unit) {
         verify(!retired && !transportClosed, "MEDIA_DISCONNECTED")
-        group.api.signal(place.room, place.entry, offer, outgoing, receive)
+        withContext(StreamFailure { e ->
+            if (!retired) group.ending.observe(EndSource.signal, e.clientFailure("MEDIA_DISCONNECTED").code)
+        }) {
+            group.api.signal(place.room, place.entry, offer, outgoing, receive)
+        }
     }
     override fun disconnected() {
         if (!retired) {
             // The network callback may precede its main-dispatcher teardown.
             // A queued permit refresh must not revive either direction.
+            group.ending.observe(EndSource.signal, "MEDIA_DISCONNECTED")
             transportClosed = true
             gate.revoke()
             module.setAudioRecordEnabled(false)
@@ -320,7 +337,7 @@ internal class RoomMedia(
         request.current === attempt && publishing === attempt
     }
 
-    suspend fun connect() {
+    suspend fun connect(previousDisconnect: Job? = null) {
         guarded {
             room.events.events.collect { event ->
                 if (retired) return@collect
@@ -360,6 +377,9 @@ internal class RoomMedia(
         // The patched SDK uses this local identity only to satisfy its Room API. Neither value is dialled.
         room.connect("wss://chirp.invalid", "", ConnectOptions(autoSubscribe = false, singlePeerConnection = true,
             protocolVersion = ProtocolVersion.v16, chirp = this))
+        // A quick rejoin can negotiate in parallel with the local announcement.
+        // Keep both audio directions closed until the old track has drained.
+        previousDisconnect?.join()
         val alias = room.localParticipant.identity?.value ?: invalid("INVALID_MEDIA_IDENTITY")
         verify(entryIDPattern.matches(alias) && room.name == place.room, "INVALID_MEDIA_IDENTITY")
         // The ordered event that publishes our alias may race the JOIN response.
@@ -396,14 +416,26 @@ internal class RoomMedia(
                 }
             }
         }
-        guarded { for (update in micUpdates) { rotationJob?.join(); applyMic() } }
+        guarded {
+            for (update in micUpdates) {
+                rotationJob?.join()
+                val opening = request.current
+                if (opening != null && !recording) {
+                    // A Main.immediate send can start ADD_TRACK inside the button
+                    // handler. Let an already queued cancellation win before the
+                    // first SDK call. A replacement has its own conflated update.
+                    yield()
+                    if (request.current !== opening) continue
+                }
+                applyMic()
+            }
+        }
         guarded {
             while (isActive) {
                 request.current?.let {
                     if (!microphonePermitted) revokeMicrophone(it, "MICROPHONE_PERMISSION")
                     else if (!captureAllowed()) revokeMicrophone(it)
-                    else if (request.confirmed && !inputMatches())
-                        revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.inputLost)
+                    else if (request.confirmed && !inputMatches()) lostInput(it)
                     else if (request.confirmed && !audio.state.value.changingPreset && !micOn)
                         revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.captureStalled)
                 }
@@ -476,7 +508,9 @@ internal class RoomMedia(
         fun age(time: Long?) = time?.takeIf { it <= now }?.let { now - it }
         val details = LogDetails.MicrophoneSender(step, publication?.track != null, publication?.muted == true,
             recording, capture.receivingFreshAudio, denoiser.reading.processing, sample != null,
-            age(sample?.first), age(sample?.last), delta)
+            age(sample?.first), age(sample?.last), delta, capture.sameRecorder,
+            audioMonitor.observedInputMatches(), capture.sampleAgeMS, microphoneService?.invoke(),
+            audio.state.value.changingPreset, request.handingOff, audio.state.value.actualOutput.diagnosticRoute())
         log.record(LogEvent.microphoneSender, details = details, expected = expected)
     }
 
@@ -769,10 +803,18 @@ internal class RoomMedia(
             startingCapture = true
             recordSender(SenderStep.startingCapture)
             withTimeout(3_000) {
-                // Publication can finish between WebRTC's initRecording and startRecording.
-                // Keep both in empty-input mode until the reader actually runs.
-                capture.blockUntilRead(gate.remaining())
-                if (!authorized() || !audioMonitor.checkCapture()) return@withTimeout revokeMicrophone(attempt)
+                // When a cancelled publish completes late, the retiring sender
+                // can still produce empty reads. Keep capture disabled until the
+                // current track has a negotiated send direction as well.
+                do {
+                    capture.blockUntilRead(gate.remaining())
+                    val negotiated = track.chirpSenderNegotiated()
+                    if (!authorized() || publishing !== attempt || publication?.muted != false ||
+                        publication.track !== track ||
+                        room.localParticipant.getTrackPublication(Track.Source.MICROPHONE) !== publication)
+                        return@withTimeout revokeMicrophone(attempt)
+                } while (!negotiated)
+                if (!audioMonitor.checkCapture()) return@withTimeout revokeMicrophone(attempt)
                 capture.resume()
                 gate.micAllowed = true
                 recording = true
@@ -1028,6 +1070,7 @@ internal class RoomMedia(
             jobs.join()
             try { room.release() } finally { denoiser.close() }
         }
+        audioMonitor.inputLost = null
         audioMonitor.captureModule = null
     }
 }

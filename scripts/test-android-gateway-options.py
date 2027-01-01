@@ -51,10 +51,11 @@ class GatewayOptions(unittest.TestCase):
 
     def launch(self, *options, granted=True, hardware="ranchu", api=35, serial="emulator-5554"):
         def shell(command, **_):
+            permission = granted.get(command[command.index("-s") + 1], False) if isinstance(granted, dict) else granted
             return {
                 "ro.hardware": hardware,
                 "ro.build.version.sdk": str(api),
-                "package": "android.permission.RECORD_AUDIO: granted=" + str(granted).lower(),
+                "package": "android.permission.RECORD_AUDIO: granted=" + str(permission).lower(),
                 "instrumentation": main.__globals__["RUNNER"],
             }[command[-2] if command[-1] == main.__globals__["APP"] else command[-1]]
 
@@ -100,12 +101,82 @@ class GatewayOptions(unittest.TestCase):
                 self.launch(*args)
         self.denied("--livekit", __file__, "--recording", "--recording-rotation")
 
+    def test_background_capture_requires_a_preset_and_isolated_recording(self):
+        for preset in ("rnnoise", "echo"):
+            args = ("--livekit", __file__, "--recording-background", preset)
+            self.denied(*args, granted=False)
+            self.denied(*args, hardware="phone")
+            self.denied(*args, "--recording")
+            self.denied(*args, "--recording-rotation")
+            self.denied(*args, "--signal", "vowels")
+            self.denied(*args, "--telecom")
+            with self.assertRaises(FixtureReady):
+                self.launch(*args)
+        self.denied("--recording-background", "rnnoise")
+        self.denied("--livekit", __file__, "--recording-background", "unknown")
+
     def test_synthetic_rotation_still_requires_denied_recording_and_frames(self):
         args = ("--livekit", __file__, "--rotation")
         self.denied(*args, granted=False)
         self.denied(*args, "--silent-frames")
         with self.assertRaises(FixtureReady):
             self.launch(*args, "--silent-frames", granted=False)
+
+    def test_telecom_only_is_a_separate_microphone_denied_scenario(self):
+        args = ("--telecom-only", "--livekit", __file__)
+        self.denied("--telecom-only", granted=False)
+        self.denied(*args)
+        self.denied(*args, hardware="phone", granted=False)
+        for option in ("--recording", "--telecom", "--silent-frames", "--rotation", "--peer-exit"):
+            self.denied(*args, option, granted=False)
+        with self.assertRaises(FixtureReady):
+            self.launch(*args, granted=False)
+
+    def test_member_rotation_needs_a_separate_continuous_signal(self):
+        mode = ("--member-changes", "--livekit", __file__)
+        self.denied(*mode)
+        self.denied(*mode, "--recording-rotation")
+        self.denied(*mode, "--recording-rotation", "--signal", "--late-listener")
+        self.denied(*mode, "--recording-pair", "--signal", "--peer-serial", "emulator-5556")
+        self.denied(*mode, "--recording-rotation", "--signal", granted=False)
+        with self.assertRaises(FixtureReady):
+            self.launch(*mode, "--recording-rotation", "--signal")
+
+    def test_pair_compares_rounds_without_printing_identifiers(self):
+        drive = main.__globals__["recording_pair"]
+        stages = ("ready", "switched", "routed", "paused", "delivered", "muted", "reopened", "lost", "restored")
+        for different in (False, True):
+            left, right = Mock(), Mock()
+            messages = [f"{step} private" for step in stages]
+            left.read.side_effect = messages
+            right.read.side_effect = ["receipt", messages[0], "switched other" if different else messages[1], *messages[2:]]
+            with redirect_stdout(StringIO()) as log:
+                if different:
+                    with self.assertRaisesRegex(RuntimeError, "switched") as failure:
+                        drive(left, right)
+                    self.assertNotIn("private", str(failure.exception))
+                else:
+                    drive(left, right)
+                    right.send.assert_called_with("restored")
+                self.assertNotIn("private", log.getvalue())
+                self.assertNotIn("receipt", log.getvalue())
+
+    def test_android_pair_requires_isolated_publisher_and_denied_listener(self):
+        mode = ("--recording-pair", "--signal", "harmonics", "--livekit", __file__)
+        args = (*mode, "--peer-serial", "emulator-5556")
+        self.denied(*mode)
+        self.denied(*mode, "--peer-serial", "emulator-5554")
+        self.denied(*mode, "--peer-serial", "phone")
+        self.denied(*args, granted=True)
+        self.denied(*args, granted=False)
+        self.denied(*args, granted={"emulator-5556": True})
+        granted = {"emulator-5554": True}
+        for conflict in ("--late-listener", "--telecom", "--recording", "--silent-frames", "--recording-rotation"):
+            self.denied(*args, conflict, granted=granted)
+        self.denied("--recording-pair", "--peer-serial", "emulator-5556", "--livekit", __file__, granted=granted)
+        self.denied("--recording-pair", "--peer-serial", "emulator-5556", "--signal", granted=granted)
+        with self.assertRaises(FixtureReady):
+            self.launch(*args, granted=granted)
 
     def test_mixed_recording_requires_one_isolated_emulator_and_media_build(self):
         mode = ("--mixed-recording-rotation", "--livekit", __file__)

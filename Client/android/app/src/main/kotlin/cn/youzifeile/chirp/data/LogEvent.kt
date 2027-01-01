@@ -55,7 +55,10 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     attachmentTicket(LogTable.network), attachmentCancel(LogTable.network), attachmentPause(LogTable.network),
     attachmentComplete(LogTable.network), attachmentReceived(LogTable.network),
     uploadChunk(LogTable.network), downloadChunk(LogTable.network), automaticUpdateCheck(LogTable.network),
-    join(LogTable.room), leave(LogTable.room),
+    join(LogTable.room), leave(LogTable.room), ended(LogTable.room), release(LogTable.room),
+    permitTiming(LogTable.room), eventWait(LogTable.room), controlSummary(LogTable.room),
+    heartbeatTiming(LogTable.room), directoryTiming(LogTable.account), directorySummary(LogTable.account),
+    recoveryResult(LogTable.account),
     lifecycle(LogTable.call), trackSample(LogTable.call), microphone(LogTable.call), microphoneSender(LogTable.call),
     selectInput(LogTable.audio), preferOutput(LogTable.audio), selectPreset(LogTable.audio),
     enableVoiceActivation(LogTable.audio), disableVoiceActivation(LogTable.audio),
@@ -161,6 +164,8 @@ internal interface EventRecorder {
     }
 
     val generation: Long
+    fun elapsedMS() = System.nanoTime() / 1_000_000
+    fun recordEvidence(detail: NetworkDetail, outcome: LogOutcome?, error: String?, expected: Long) {}
     fun recordEvent(event: LogEvent, outcome: LogOutcome?, error: String?, duration: Long? = null,
                     status: Int? = null, expected: Long = generation)
 

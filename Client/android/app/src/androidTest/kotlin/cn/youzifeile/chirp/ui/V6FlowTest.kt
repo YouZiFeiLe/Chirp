@@ -1755,6 +1755,21 @@ class V6FlowTest {
         compose.runOnIdle { check(pages == listOf(0L, 1L)) }
     }
 
+    @Test fun lossOfLoginIsVisibleImmediatelyAndDistinctFromTheWakeAndColdStartChecks() {
+        val restoring = mutableStateOf(true)
+        val opening = mutableStateOf(false)
+        var manual = 0
+        display { _, _ -> ResumeContent(!restoring.value, true, opening.value, restoring.value) { manual++ } }
+        compose.onNodeWithText(label(R.string.restoring_login)).assertIsDisplayed()
+        button(R.string.manual_login).performClick()
+        compose.runOnIdle { check(manual == 1); restoring.value = false }
+        compose.onNodeWithText(label(R.string.checking_sign_in)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.restoring_login)).assertDoesNotExist()
+        compose.runOnIdle { opening.value = true }
+        compose.onNodeWithText(label(R.string.connecting_site)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.checking_sign_in)).assertDoesNotExist()
+    }
+
     @Test fun aBackGestureNeverAbandonsTheSessionBehindTheWakeCheck() {
         var manual = 0
         display { activity, _ -> ResumeScreen(activity, true, { manual++ }) }
@@ -1901,6 +1916,36 @@ class V6FlowTest {
         zero.assertDoesNotExist()
         text(R.string.keys_last).assertDoesNotExist()
         text(R.string.keys_ready_reports).assertDoesNotExist()
+    }
+
+    @Test fun immediateExitShowsTheCauseAndNeverCollectsAPasswordWhileWaiting() {
+        val original = CallState(room, CallPhase.Connected, "52".repeat(32), admitted = true, chatVisible = true)
+        val call = mutableStateOf(original)
+        val session = mutableStateOf(state.copy(openedEntry = original.entryID))
+        val reason = ClientFailure("ROOM_RENEWAL_EXPIRED")
+        val cause = compose.activity.resources.getStringArray(R.array.client_error_messages)
+            .single { it.startsWith(reason.code + "=") }.substringAfter('=')
+        val exit = Departure(reason, ExitStatus.Confirming, room.id)
+        display { activity, model -> ChirpApp(activity, session.value, call.value, model) }
+        compose.onNodeWithContentDescription(label(R.string.key_details)).assertIsDisplayed()
+        compose.runOnIdle { session.value = state; call.value = original.leaving(exit) }
+        compose.onNodeWithText(cause).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.confirming_exit)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.key_details)).assertDoesNotExist()
+        button(R.string.return_to_directory).performClick()
+        compose.onNode(hasText(room.name) and hasClickAction() and !hasText(label(R.string.confirming_exit))).performClick()
+        button(R.string.check_exit).performScrollTo().assertIsEnabled()
+        val password = compose.onNode(hasText(label(R.string.room_password)) and hasSetTextAction())
+        password.assertDoesNotExist()
+        compose.runOnIdle { call.value = CallState(departure = exit.copy(status = ExitStatus.Unknown)) }
+        compose.onNodeWithText(label(R.string.exit_unconfirmed)).assertIsDisplayed()
+        button(R.string.join_room).assertDoesNotExist()
+        password.assertDoesNotExist()
+        compose.runOnIdle { call.value = CallState(departure = exit.copy(status = ExitStatus.Confirmed)) }
+        password.performScrollTo().assertTextContains("")
+        button(R.string.join_room).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.rejoin_muted)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.join_microphone)).assertDoesNotExist()
     }
 
     @Test fun withdrawalReturnsToPreviewAndLeavingClosesEncryptionStatus() {

@@ -80,14 +80,17 @@ internal class RoundConfirmation {
 }
 
 internal enum class ReleasedPlace { reservation, admission, absent }
-internal suspend fun Gateway.leaveRoom(place: Admission): ReleasedPlace {
+internal suspend fun Gateway.leaveRoom(place: Admission, receipt: ((ReleasedPlace?, Boolean) -> Unit)? = null): ReleasedPlace {
     val reply = try { post("/room/leave", place.fields) } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         if (!isOpen || !e.transientRoom) throw e
         post("/room/leave", place.fields)
     }.obj()
-    verify(reply.keys == setOf("entry_id", "released") && reply.id("entry_id") == place.entry)
-    return ReleasedPlace.entries.firstOrNull { it.name == reply.text("released") } ?: invalid()
+    val kind = ReleasedPlace.entries.firstOrNull { it.name == reply["released"] }
+    val match = reply.keys == setOf("entry_id", "released") && reply["entry_id"] == place.entry
+    receipt?.invoke(kind, match)
+    verify(match)
+    return kind ?: invalid()
 }
 internal suspend fun Gateway.group(place: Admission, op: String, round: String? = null, data: Fields = emptyMap()): Any? {
     val payload = place.fields.toMutableMap()
@@ -128,9 +131,18 @@ internal suspend fun Gateway.permit(
         place.fields + fields("session" to session.unhex(), "round" to round,
             "audio_boxes" to upload.audio, "trust_boxes" to upload.trust)
     }
+    val probe = currentCoroutineContext()[ControlProbe]
     val result = Cbor.encode(args).using { wire ->
         withTimeoutOrNull(3000L - (elapsed() - started)) { request("/room/group/permit", wire) }
-    } ?: invalid("GROUP_LEASE_EXPIRED")
+    } ?: run {
+        probe?.stop = ControlStop.budget
+        invalid("GROUP_LEASE_EXPIRED")
+    }
+    probe?.mark(ControlStep.dispatch)
+    if (result.status == 200 && elapsed() - started >= 3000L) {
+        probe?.stop = ControlStop.budget
+        invalid("GROUP_LEASE_EXPIRED")
+    }
     return permitFields {
         if (result.status == 409 && result.body is Map<*, *> && result.body["code"] == "ROUND_REPLACED") {
             val row = result.body.obj()
@@ -142,6 +154,8 @@ internal suspend fun Gateway.permit(
         }
         MediaPermit.parse(result.checked().obj(), round, upload.audio.size, started, elapsed()).also {
             verify(it.session == session && it.entry == place.entry)
+            probe?.ttl = it.ttl
+            probe?.mark(ControlStep.validate)
         }
     }
 }

@@ -3,6 +3,7 @@ package cn.youzifeile.chirp.media
 import cn.youzifeile.chirp.data.*
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
@@ -211,6 +212,168 @@ class SmoothJoinTest {
         var denied = 0
         rejects("DENIED") { TestGateway { _, _, _ -> denied++; Reply(403, "DENIED") }.leaveRoom(source) }
         assertEquals(1, denied)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun foregroundConfirmationSharesExistingWorkAcrossTheFiveSecondBoundary() = runTest {
+        val clock = { testScheduler.currentTime }
+        for (latency in listOf(0L, 1_060L, 3_210L, 3_870L, 4_999L, 5_000L, 11_230L)) {
+            repeat(30) {
+                var posts = 0
+                val statuses = mutableListOf<ExitStatus>()
+                val login = TestGateway { path, wire, _ ->
+                    assertEquals("/room/leave", path)
+                    assertEquals(source.fields, Cbor.decode(wire).obj())
+                    posts++
+                    delay(latency)
+                    Reply(200, fields("entry_id" to source.entry, "released" to "admission"))
+                }
+                val start = clock()
+                val exit = RoomWithdrawal(login, source, EndObservation(EndSource.leaseExpired, null, start, false),
+                    this, clock) { statuses.add(it.status) }
+                val release = exit.begin()
+                assertEquals(ExitStatus.Confirming, exit.status)
+                val confirmed = exit.confirm(login)
+                assertEquals(latency < 5_000, confirmed)
+                assertEquals(minOf(5_000L, latency), clock() - start)
+                if (latency > 5_000) {
+                    assertEquals(ExitStatus.Unknown, exit.status)
+                    assertFalse(release.isCompleted)
+                    assertFalse(exit.confirm(login))
+                    assertEquals(10_000, clock() - start)
+                }
+                assertEquals(ReleasedPlace.admission, release.await().getOrThrow())
+                assertTrue(exit.settled)
+                assertTrue(exit.confirm(login))
+                assertEquals(1, posts)
+                assertEquals(1, statuses.count { it == ExitStatus.Confirmed })
+            }
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun lostMismatchedAndMalformedRepliesNeedANewTapOnTheSameOpenLogin() = runTest {
+        for (kind in ReleasedPlace.entries) {
+            var count = 0
+            var open = true
+            val sent = CompletableDeferred<Unit>()
+            val again = CompletableDeferred<Unit>()
+            val login = object : Gateway by TestGateway() {
+                override val isOpen get() = open
+                override suspend fun post(path: String, body: Fields): Any? {
+                    assertEquals("/room/leave", path)
+                    assertEquals(source.fields, body)
+                    return when (++count) {
+                        1, 2 -> throw IOException()
+                        3 -> fields("entry_id" to hexId(3), "released" to "absent")
+                        4 -> fields("released" to "admission")
+                        5 -> fields("entry_id" to source.entry, "released" to "other")
+                        6 -> { sent.complete(Unit); again.await(); fields("entry_id" to source.entry, "released" to kind.name) }
+                        else -> error("additional release")
+                    }
+                }
+            }
+            val exit = RoomWithdrawal(login, source, EndObservation(EndSource.roomStream, null, 0, false),
+                this, { testScheduler.currentTime })
+            exit.begin()
+            assertFalse(exit.confirm(login)) // Joined the first call, including its one transport retry.
+            assertEquals(2, count)
+            assertFalse(exit.confirm(TestGateway()))
+            open = false
+            assertFalse(exit.confirm(login))
+            open = true
+            assertEquals(2, count)
+            repeat(3) {
+                assertFalse(exit.confirm(login))
+                assertEquals(ExitStatus.Unknown, exit.status)
+                assertFalse(exit.settled)
+            }
+            val cancelled = launch { exit.confirm(login); fail("cancelled check continued") }
+            sent.await()
+            cancelled.cancel()
+            val waiters = List(8) { async { exit.confirm(login) } }
+            yield()
+            assertEquals(6, count)
+            open = false
+            again.complete(Unit)
+            waiters.forEach { assertFalse(it.await()) }
+            assertTrue(exit.settled)
+            assertFalse(exit.confirm(TestGateway()))
+            assertEquals(6, count)
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun lateRepliesCannotAdmitTheWaiterOrOverrideANewLogin() = runTest {
+        val login = TestGateway()
+        val other = TestGateway()
+        val history = RoomHistory(login, alice)
+        val next = RoomHistory(other, alice)
+        val drain = CompletableDeferred<Unit>()
+        val end = EndObservation(EndSource.roomStream, null, 0, false)
+        val exit = RoomWithdrawal(login, source, end, this, { testScheduler.currentTime }, drain)
+        history.last = exit
+        exit.begin { delay(3_870); ReleasedPlace.reservation }
+        assertFalse(exit.confirm(login))
+        assertEquals(5_000L, testScheduler.currentTime)
+        assertFalse(exit.settled)
+        drain.complete(Unit)
+        assertTrue(exit.settled)
+        assertTrue(exit.confirm(login))
+        assertNull(next.last)
+        assertFalse(next.matches(login, alice))
+        assertFalse(history.matches(login, bob))
+        assertFalse(exit.confirm(other))
+
+        // Sleep can advance elapsedRealtime without dispatching the timeout runnable.
+        var now = 0L
+        val stalled = RoomWithdrawal(login, source, end, this, { now })
+        stalled.begin { now = 5_000; ReleasedPlace.absent }
+        assertFalse(stalled.confirm(login))
+        assertTrue(stalled.confirm(login))
+    }
+
+    @Test fun reservationRejectsAnyOldIdentifierAndOnlyReleasesTheReturnedPlace() = runTest {
+        var posts = 0
+        val login = TestGateway { path, _, _ ->
+            posts++
+            Reply(200, if (path == "/room/reserve") source.entry else fields())
+        }
+        val history = RoomHistory(login, alice)
+        assertTrue(history.remember(source))
+        assertTrue(history.remember(Admission(room.id, hexId(12))))
+        val abandoned = mutableListOf<Admission>()
+        rejects("GROUP_STATE_CHANGED") {
+            login.reserve(login.preflight(room.id, ""), history::remember) { abandoned.add(it) }
+        }
+        assertEquals(listOf(Admission(room.id, source.entry)), abandoned)
+        assertEquals(2, posts)
+    }
+
+    @Test fun microphoneRestrictionSurvivesUnsuccessfulReentryButNeverChangesLogins() {
+        val login = TestGateway()
+        val saved = RoomHistory(login, alice)
+        for (source in listOf(EndSource.roomStream, EndSource.leaseExpired, EndSource.signal)) {
+            saved.stopped(room.id, true, source, confirmedMic = true)
+            assertNull(saved.mutedRoom)
+            saved.stopped(room.id, true, source, confirmedMic = false)
+            assertEquals(room.id, saved.mutedRoom)
+            saved.entered(room.id)
+            saved.stopped(room.id, false, EndSource.user, confirmedMic = false)
+            assertEquals(room.id, saved.mutedRoom)
+        }
+        for (source in listOf(EndSource.systemAudio, EndSource.service, EndSource.unknown, EndSource.media)) {
+            saved.stopped(room.id, true, source, confirmedMic = true)
+            assertEquals(room.id, saved.mutedRoom)
+        }
+        assertNull(RoomHistory(TestGateway(), alice).mutedRoom)
+        saved.entered("elsewhere")
+        assertNull(saved.mutedRoom)
+        for (source in listOf(EndSource.user, EndSource.switching, EndSource.logout, EndSource.identity)) {
+            saved.stopped(room.id, true, EndSource.permit, confirmedMic = false)
+            saved.stopped(room.id, true, source, confirmedMic = false)
+            assertNull(saved.mutedRoom)
+        }
     }
 
     @Test fun aHeldPlaceOnlyAppliesToTheSameRoomEvenWithDuplicateNames() {

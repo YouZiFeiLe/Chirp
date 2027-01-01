@@ -43,7 +43,7 @@ internal interface CaptureObserver {
     fun resume()
 }
 
-internal class CaptureHandoff {
+internal class CaptureHandoff(private val acceptsInput: (AudioRecord) -> Boolean = { false }) {
     @Volatile var observer: CaptureObserver? = null
     private class Boundary(val time: Long, val owner: CaptureCursor? = null,
                            val drain: CompletableDeferred<Boolean>? = null) {
@@ -62,6 +62,8 @@ internal class CaptureHandoff {
     private var fenced: Boundary? = null
     @Volatile private var fresh: Boundary? = null
     @Volatile private var lastRead = 0L
+    val sampleAgeMS get() = lastRead.takeIf { it != 0L }?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 }
+    val sameRecorder get() = recorder?.let { it === module?.let(ChirpAudioDeviceRoutes::recordingSource) }
     val receivingFreshAudio get() = fresh?.let { it === boundary } == true &&
         System.nanoTime() - lastRead in 0 until 500_000_000L
     private val stamp = AudioTimestamp()
@@ -135,7 +137,7 @@ internal class CaptureHandoff {
     fun stillRecording(owner: CaptureCursor, input: Int, devices: AudioState): Boolean {
         val source = recorder ?: return false
         return owns(owner) && source.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
-            devices.acceptsInput(source.routedDevice?.id, input)
+            source.routedDevice?.let { devices.acceptsInput(it.id, input, it.type) } == true
     }
 
     /** M150 clears the native buffer address on StopSend. A retained recorder
@@ -216,6 +218,7 @@ internal class CaptureHandoff {
         val thread = Thread.currentThread()
         if (source !== recorder || thread !== reader) {
             recorder = source
+            lastRead = 0L
             reader = thread
             cursor = CaptureCursor()
             fenced = null
@@ -274,7 +277,7 @@ internal class CaptureHandoff {
         val valid = if (proof != null && encoder.pause != null)
             cursor.acceptsRotation(proof.time, encoder.time, timestamp, now, first, proof.drained)
         else cursor.accepts(proof?.time ?: cut.time, timestamp, now, first)
-        if (!valid || boundary !== encoder || warning !== alert) return false
+        if (!valid || !acceptsInput(source) || boundary !== encoder || warning !== alert) return false
         if (encoder.pause != null) {
             observer?.crossed()
             encoder.switch?.invoke()

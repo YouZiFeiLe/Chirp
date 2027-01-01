@@ -105,6 +105,12 @@ internal class ActiveAccount(
     private val elapsed: () -> Long,
     private val deny: (String, String?) -> Unit,
 ) {
+    val ending = FirstEnd(elapsed)
+    @Volatile var onEnding: (EndObservation) -> Unit = {}
+    fun observeEnd(source: EndSource, error: Exception? = null, local: Boolean = false) {
+        val end = ending.observe(source, error?.clientFailure()?.code, local)
+        onEnding(end)
+    }
     private var stopped = false
     // A resumed login can have the same site, account, device and credential.
     private val roomLogin: (Gateway) -> Boolean = { it.core === api.core }
@@ -561,17 +567,24 @@ internal class ActiveAccount(
         val dispatcher = parent.coroutineContext.minusKey(Job)
         val job = SupervisorJob(parent.coroutineContext[Job])
         val scope = CoroutineScope(dispatcher + job)
-        fun watch(block: suspend CoroutineScope.() -> Unit) = scope.launch {
+        fun watch(source: EndSource = EndSource.directory, block: suspend CoroutineScope.() -> Unit) = scope.launch {
             try { block() }
-            catch (e: Exception) { if (isActive && !stopped) ended(e) }
-        }
-        watch {
-            api.events("/events") { event ->
-                val snapshot = Lobby.parse(event, local.account)
-                withContext(dispatcher) { ensureActive(); apply(snapshot) }
+            catch (e: Exception) {
+                if (isActive && !stopped) {
+                    observeEnd(if (api.isOpen) source else EndSource.tunnel, e)
+                    ended(e)
+                }
             }
         }
-        watch { while (isActive) { delay(1000); check() } }
+        watch(EndSource.directoryStream) {
+            withContext(StreamFailure { e -> observeEnd(if (api.isOpen) EndSource.directoryStream else EndSource.tunnel, e) }) {
+                api.events("/events") { event ->
+                    val snapshot = Lobby.parse(event, local.account)
+                    withContext(dispatcher) { ensureActive(); apply(snapshot) }
+                }
+            }
+        }
+        watch(EndSource.authorization) { while (isActive) { delay(1000); check() } }
         fun poll(refresh: suspend () -> Unit) = watch {
             val interval = 20_000L
             var next = elapsed() + interval
@@ -596,6 +609,7 @@ internal class ActiveAccount(
         obsoleteInvitations.clear()
         invitationDeadlines.clear()
         endSession = null
+        onEnding = {}
         changed = {}
         trustChanged = {}
         administration?.close()

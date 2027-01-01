@@ -14,13 +14,13 @@ import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 import java.util.concurrent.atomic.AtomicInteger
 
 private fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
-private fun RoomMedia.sdk() = field("room") as Room
-private fun RoomMedia.tx() = field("tx") as? NativeVoice.Frame
+internal fun RoomMedia.sdk() = field("room") as Room
+internal fun RoomMedia.tx() = field("tx") as? NativeVoice.Frame
 private fun RoomMedia.receiver() = checkNotNull((field("receivers") as Map<*, *>).values.single())
-private fun clockUs() = SystemClock.elapsedRealtimeNanos() / 1000
+internal fun clockUs() = SystemClock.elapsedRealtimeNanos() / 1000
 
 // Single writer per callback, bounded, no PCM, identities or absolute times in the report.
-private class Timeline {
+internal class Timeline {
     private val times = LongArray(12_000)
     private val values = IntArray(times.size)
     @Volatile private var size = 0
@@ -55,6 +55,11 @@ private class Timeline {
         return longest
     }
     fun after(ms: Long) = if (ms == 0L) 0L else times.take(size).firstOrNull { it / 1000 > ms }?.div(1000) ?: 0L
+    fun effective(predicate: (Int) -> Boolean): Sequence<Long> {
+        val count = size
+        check(count < times.size)
+        return (0 until count).asSequence().filter { predicate(values[it]) }.map { times[it] }
+    }
     fun gaps(center: Long): LongArray {
         val slice = times.take(size).filter { it in center - 5_000_000 until center + 5_000_000 }
         check(slice.size >= 2 && size < times.size)
@@ -65,7 +70,12 @@ private class Timeline {
     }.sumOf { values[it] }
 }
 
-private class CaptureTimes : CaptureObserver {
+internal fun captureReadProbe(sample: (Boolean) -> Unit): CaptureObserver = object : CaptureObserver by CaptureTimes() {
+    override fun read(frames: Int, accepted: Boolean, cursor: Long, head: Long, decisionStamp: Long, stamp: Long) =
+        sample(accepted)
+}
+
+internal class CaptureTimes : CaptureObserver {
     val reads = Timeline()
     val levels = Timeline()
     val unfiltered = Timeline()
@@ -118,7 +128,7 @@ private class CaptureTimes : CaptureObserver {
     }
 }
 
-private class Switches(
+internal class Switches(
     private val group: GroupSession, private val base: String, private val local: RoomAudioStatus,
     private val remote: RoomAudioStatus, private val state: () -> Boolean,
 ) {
@@ -255,10 +265,63 @@ internal suspend fun mixedRecording(
     link.expect("ended")
 }
 
+internal fun RoomMedia.inboundFrame() = receiver().field("frame") as NativeVoice.Frame
+
+internal fun NativeVoice.Frame.firstFor(round: String) = synchronized(this) {
+    FrameProbe.firstReceived(field("handle") as Long, round.unhex())
+}
+
+internal fun NativeVoice.Frame.lastBefore(round: String) = synchronized(this) {
+    FrameProbe.previousReceived(field("handle") as Long, round.unhex())
+}
+
+internal fun energySink(decoded: Timeline, synthetic: Boolean) = AudioTrackSink { data, bits, _, channels, frames, _ ->
+    // Record only per-block energy for the generated signal. Never keep the PCM.
+    var rms = 0
+    val count = frames * channels
+    if (synthetic && bits == 16 && count in 1..5760 && data.remaining() >= count * 2) {
+        var energy = 0L
+        var offset = data.position()
+        repeat(count) {
+            val value = (data[offset].toInt() and 255) or (data[offset + 1].toInt() shl 8)
+            energy += value * value
+            offset += 2
+        }
+        rms = kotlin.math.sqrt(energy.toDouble() / count).toInt()
+    }
+    decoded.tick(rms)
+}
+
+private fun MediaCounters?.increment(start: MediaCounters?, name: String = "concealedSamples") =
+    this?.since(start, name) ?: -1L
+
+internal suspend fun Track.audioCounters(type: String, muted: () -> Boolean): MediaCounters? =
+    getRTCStats()?.statsMap?.values?.singleOrNull {
+        it.type == type && (it.members["kind"] == "audio" || it.members["mediaType"] == "audio")
+    }?.let { MediaCounters.sample(this, it.id, it.members, !enabled || muted()) }
+
+// Start a fresh series for this sender after its first encrypted frame.
+// The result is the first observed increase, not a packet timestamp.
+internal suspend fun RoomMedia.uplinkAfter(
+    old: NativeVoice.Frame, original: Track, currentTrack: () -> Boolean,
+): Long = withTimeoutOrNull(5_000) {
+    while (tx() === old || tx()?.sample()?.first == null) delay(5)
+    val next = tx() ?: return@withTimeoutOrNull 0L
+    var previous: MediaCounters? = null
+    repeat(100) {
+        val current = original.audioCounters("outbound-rtp") { !currentTrack() }
+        if (tx() !== next || !currentTrack()) return@withTimeoutOrNull 0L
+        if (current.increment(previous, "packetsSent") > 0) return@withTimeoutOrNull SystemClock.elapsedRealtime()
+        previous = current
+        delay(10)
+    }
+    0L
+} ?: 0L
+
 /** One real publisher and one capture-disabled WebRTC subscriber in the same disposable process. */
 internal suspend fun verifyRecordingRotation(
     app: ChirpApplication, b: GroupSession, input: () -> AudioRecord?,
-    transmitting: () -> Boolean, report: (String) -> Unit, publish: suspend () -> RoomMedia,
+    transmitting: () -> Boolean, report: (String) -> Unit, guest: RotationGuest?, publish: suspend () -> RoomMedia,
 ) = coroutineScope {
     val calls = app.calls
     val on = RoomAudioStatus(true, true)
@@ -281,22 +344,7 @@ internal suspend fun verifyRecordingRotation(
     fun sync() = listener.update(false, false, true,
         b.activeMembers.associate { it.entry to memberVolume })
     val signal = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("chirpSignal")
-    val sink = AudioTrackSink { data, bits, _, channels, frames, _ ->
-        // Record only per-block energy for the generated signal. Never keep the PCM.
-        var rms = 0
-        val count = frames * channels
-        if (signal != null && bits == 16 && count in 1..5760 && data.remaining() >= count * 2) {
-            var energy = 0L
-            var offset = data.position()
-            repeat(count) {
-                val value = (data[offset].toInt() and 255) or (data[offset + 1].toInt() shl 8)
-                energy += value * value
-                offset += 2
-            }
-            rms = kotlin.math.sqrt(energy.toDouble() / count).toInt()
-        }
-        decoded.tick(rms)
-    }
+    val sink = energySink(decoded, signal != null)
     var observed: RemoteAudioTrack? = null
     val failed = b.failed
     try {
@@ -360,22 +408,21 @@ internal suspend fun verifyRecordingRotation(
         val receiver = binding.field("frame") as NativeVoice.Frame
         val gain = memberVolume.toDouble()
         check(binding.field("gain") == gain)
-        fun firstReceived(id: String) = synchronized(receiver) {
-            FrameProbe.firstReceived(receiver.field("handle") as Long, id.unhex())
-        }
-        check(firstReceived(base) == 0L)
+        check(receiver.firstFor(base) == 0L)
         val player = module.audioOutput.field("audioTrack") as AudioTrack
-        suspend fun reception() = track.getRTCStats()?.statsMap?.values?.firstOrNull {
-            it.type == "inbound-rtp" && it.members["kind"] == "audio"
-        }?.members
-        fun Map<String, *>?.counter(name: String) = (this?.get(name) as? Number)?.toLong()
-        fun Map<String, *>?.since(start: Map<String, *>?, name: String = "concealedSamples"): Long {
-            val from = start.counter(name) ?: return -1L
-            return (counter(name) ?: return -1L) - from
+        suspend fun reception() = track.audioCounters("inbound-rtp") {
+            remote.muted || remote.track !== track || !remote.subscribed
         }
         val initial = checkNotNull(a.keySchedule(true)).sample
         check(a.active == base && b.active == base && initial.members == 2)
         check(initial.target - SystemClock.elapsedRealtime() > 21_000)
+        if (guest != null) {
+            report("recording-pair")
+            verifyMemberRotations(guest, a, b, sender, listener, checkNotNull(tone), input, transmitting,
+                ::healthy, decoded, output, report)
+            report("recording-rotation")
+            return@coroutineScope
+        }
         track.addSink(sink)
         observed = track
         sender.observeCapture(capture)
@@ -388,7 +435,7 @@ internal suspend fun verifyRecordingRotation(
         val startUnderruns = player.underrunCount
         delay((initial.target - SystemClock.elapsedRealtime() - 9_800).coerceAtLeast(0))
         val baseEnd = reception()
-        val basePlc = baseEnd.since(baseStart)
+        val basePlc = baseEnd.increment(baseStart)
         val baseUnderruns = player.underrunCount - startUnderruns
         delay((initial.target - SystemClock.elapsedRealtime() - 5_200).coerceAtLeast(0))
         val cutStart = reception()
@@ -399,7 +446,13 @@ internal suspend fun verifyRecordingRotation(
         delay((initial.target - SystemClock.elapsedRealtime() - 500).coerceAtLeast(0))
         val before = reception()
         val began = clockUs()
-        var after: Map<String, *>? = null
+        val uplinkObservation = async {
+            sender.uplinkAfter(old, original) {
+                txViews.installed != 0L && publication() === pub && pub.track === original &&
+                    !pub.muted && a.permitted && calls.state.value.wantsMic
+            }
+        }
+        var after: MediaCounters? = null
         withTimeout(25_000) {
             while (txViews.installed == 0L || rxViews.installed == 0L ||
                 clockUs() - maxOf(txViews.installed, rxViews.installed) < 5_200_000) {
@@ -412,8 +465,9 @@ internal suspend fun verifyRecordingRotation(
             }
         }
         val cutEnd = reception()
-        val plc = cutEnd.since(cutStart)
-        val edgePlc = after.since(before)
+        val firstIncrease = uplinkObservation.await()
+        val plc = cutEnd.increment(cutStart)
+        val edgePlc = after.increment(before)
         val round = checkNotNull(a.active)
         check(round != base && b.active == round && a.continuousFrom == base && b.continuousFrom == base)
         for (group in listOf(a, b)) {
@@ -433,10 +487,8 @@ internal suspend fun verifyRecordingRotation(
         }
         val tx = sender.tx()
         val encrypted = tx?.sample()?.first ?: 0L
-        val received = firstReceived(round)
-        val previous = synchronized(receiver) {
-            FrameProbe.previousReceived(receiver.field("handle") as Long, round.unhex())
-        }
+        val received = receiver.firstFor(round)
+        val previous = receiver.lastBefore(round)
         val txGap = encrypted - capture.lastTx
         val rxGap = received - previous
         val render = decoded.after(received)
@@ -461,11 +513,11 @@ internal suspend fun verifyRecordingRotation(
                 "preInputDb=${capture.unfiltered.minimum(cut, -250_000, 0)} postInputDb=${capture.unfiltered.minimum(cut, 0, 250_000)} " +
                 "baseLowWindows=${decoded.lowWindows(steady)} cutLowWindows=${decoded.lowWindows(cut)} " +
                 "baseLowRun=${decoded.lowRun(steady)} cutLowRun=${decoded.lowRun(cut)} minDecodedMs=${decoded.quietestMs(cut)} " +
-                "edgeLost=${after.since(before, "packetsLost")} edgeDiscarded=${after.since(before, "packetsDiscarded")} " +
-                "edgeEvents=${after.since(before, "concealmentEvents")} prePlc=${before.since(cutStart)} postPlc=${cutEnd.since(after)} " +
-                "cutLost=${cutEnd.since(cutStart, "packetsLost")} cutDiscarded=${cutEnd.since(cutStart, "packetsDiscarded")} " +
-                "cutEvents=${cutEnd.since(cutStart, "concealmentEvents")} baseLost=${baseEnd.since(baseStart, "packetsLost")} " +
-                "baseDiscarded=${baseEnd.since(baseStart, "packetsDiscarded")} baseEvents=${baseEnd.since(baseStart, "concealmentEvents")}")
+                "edgeLost=${after.increment(before, "packetsLost")} edgeDiscarded=${after.increment(before, "packetsDiscarded")} " +
+                "edgeEvents=${after.increment(before, "concealmentEvents")} prePlc=${before.increment(cutStart)} postPlc=${cutEnd.increment(after)} " +
+                "cutLost=${cutEnd.increment(cutStart, "packetsLost")} cutDiscarded=${cutEnd.increment(cutStart, "packetsDiscarded")} " +
+                "cutEvents=${cutEnd.increment(cutStart, "concealmentEvents")} baseLost=${baseEnd.increment(baseStart, "packetsLost")} " +
+                "baseDiscarded=${baseEnd.increment(baseStart, "packetsDiscarded")} baseEvents=${baseEnd.increment(baseStart, "concealmentEvents")}")
         }
         report("capture-output baseP50=${control[control.size / 2]} baseP95=${control[control.size * 95 / 100]} " +
             "baseMax=${control.last()} cutP50=${window[window.size / 2]} cutP95=${window[window.size * 95 / 100]} " +
@@ -482,6 +534,27 @@ internal suspend fun verifyRecordingRotation(
             "txQueueMs=${txViews.entered / 1000 - txViews.arrivedMs} rxQueueMs=${rxViews.entered / 1000 - rxViews.arrivedMs} " +
             "txInstallUs=${cut - txViews.entered} rxInstallUs=${rxViews.installed - rxViews.entered} " +
             "txViewUs=${txViews.firstView - cut} rxViewUs=${rxViews.firstView - rxViews.installed}")
+        // Compare each side with its own install mark. An active track can
+        // still render silence or PLC. Report effective delivery and the
+        // authenticated frame gap separately rather than inferring audibility.
+        val continuous = tone != null && tone.frames >= device.sampleRate * 20 && tone.minimumRms in 33..32768 &&
+            zero == 0 && restart == 0 && capture.resets.get() == 0 && txViews.errors == 0 && rxViews.errors == 0 &&
+            pub.track === original && !pub.muted && remote.track === track && !remote.muted && track.enabled &&
+            listener.receiver() === binding && module.audioOutput.field("audioTrack") === player
+        val rxCut = rxViews.installed
+        fun receiverMs(at: Long) = if (at == 0L) -1 else at - rxCut / 1000
+        val decodedTimes = decoded.effective { it > 32 }
+        val outputTimes = output.effective { it == 0 }
+        val decode = DeliveryWindow.measure(rxCut, continuous, decodedTimes)
+        val play = DeliveryWindow.measure(rxCut, continuous, outputTimes)
+        val rendered = if (continuous) decodedTimes.firstOrNull { it / 1000 > received } else null
+        val played = rendered?.let { at -> outputTimes.firstOrNull { it > at } }
+        report("capture-delivery continuous=${if (continuous) 1 else 0} " +
+            "txArriveMs=${ms(txViews.arrivedMs)} rxArriveMs=${receiverMs(rxViews.arrivedMs)} " +
+            "txLastMs=${ms(capture.lastTx)} txFirstMs=${ms(encrypted)} upMs=${ms(firstIncrease)} " +
+            "rxLastMs=${receiverMs(previous)} rxFirstMs=${receiverMs(received)} " +
+            "decodedMs=${receiverMs((rendered ?: 0) / 1000)} writtenMs=${receiverMs((played ?: 0) / 1000)} " +
+            "${decode.fields("decoded")} ${play.fields("written")}")
         check(txViews.errors == 0 && rxViews.errors == 0 && txViews.views > 0 && rxViews.views > 0)
         watched.forEach { it.evidence.verify() }
         check(txViews.firstPermit == on.code && rxViews.firstPermit == off.code)
@@ -506,6 +579,9 @@ internal suspend fun verifyRecordingRotation(
         check(restart == 0 && capture.resets.get() == 0)
         check(player.underrunCount == underruns)
         if (tone != null) {
+            check(continuous && firstIncrease >= encrypted && rendered != null && played != null)
+            check(decode.missing == 0 && play.missing == 0)
+            check(decode.longGaps == 0 && play.longGaps == 0)
             check(tone.frames >= device.sampleRate * 20 && tone.minimumRms in 33..32768)
             check(began < minOf(txViews.installed, rxViews.installed) && edgePlc == 0L)
             check(txGap <= 40 && rxGap <= 40 && plc == 0L)

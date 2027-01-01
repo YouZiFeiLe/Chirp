@@ -2,9 +2,11 @@ package io.livekit.android.e2ee
 
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.RemoteAudioTrack
+import io.livekit.android.webrtc.peerconnection.launchBlockingOnRTCThread
 import livekit.org.webrtc.CryptoOptions
 import livekit.org.webrtc.RtpReceiver
 import livekit.org.webrtc.RtpSender
+import livekit.org.webrtc.RtpTransceiver.RtpTransceiverDirection
 
 /** Preserve SRTP and require the native frame callbacks on every network audio stream. */
 fun chirpVoiceCryptoOptions(): CryptoOptions = CryptoOptions.builder()
@@ -14,6 +16,15 @@ fun chirpVoiceCryptoOptions(): CryptoOptions = CryptoOptions.builder()
     .createCryptoOptions()
 
 fun RemoteAudioTrack.installChirpReceiver(install: (RtpReceiver) -> Unit) = install(receiver)
+
+/** A publication acknowledgement can precede the SDP answer. Check the
+ * negotiated direction of this sender on the owning RTC thread. */
+suspend fun LocalAudioTrack.chirpSenderNegotiated(): Boolean = launchBlockingOnRTCThread(rtcThreadToken) {
+    !isDisposed && rtcTrack.enabled() && when (transceiver?.currentDirection) {
+        RtpTransceiverDirection.SEND_ONLY, RtpTransceiverDirection.SEND_RECV -> true
+        else -> false
+    }
+} == true
 
 private fun LocalAudioTrack.encoding(rtp: RtpSender, active: Boolean) {
     check(sender === rtp)

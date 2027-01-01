@@ -99,15 +99,26 @@ internal class RoomPresenceSounds(private val context: Context) : CuePlayer {
             device == null || current.id == device)
     }
 
+    private fun mediaFailure(): CueResult? {
+        val stream = AudioManager.STREAM_MUSIC
+        val mode = manager.mode
+        return cueOutputFailure(manager.getStreamVolume(stream), manager.isStreamMute(stream),
+            mode == AudioManager.MODE_NORMAL || mode == AudioManager.MODE_IN_COMMUNICATION)
+    }
+
     override suspend fun play(clip: RoomClip, deadline: Long, started: suspend (Long) -> Unit): CueResult =
         withContext(Dispatchers.IO) {
-            val target = manager.communicationDevice ?: return@withContext CueResult.Unavailable
-            val device = target.id
-            val route = RoomOutput.forDevice(target.type)
+            // After hangup there is no call route. Use media volume and let Android
+            // select the output, without forcing the speaker or boosting headphones.
+            val target = if (clip.sound == RoomSound.Disconnected) null
+                else manager.communicationDevice ?: return@withContext CueResult.Unavailable
+            val route = target?.let { RoomOutput.forDevice(it.type) } ?: RoomOutput.Speaker
+            fun checkOutput() = if (target == null) mediaFailure() else outputFailure(target.id)
             val recording = samples[clip.path] ?: return@withContext CueResult.Failed
-            val pcm = if (route == RoomOutput.Speaker) recording.speaker else recording.original
+            val speaker = target != null && route == RoomOutput.Speaker
+            val pcm = if (speaker) recording.speaker else recording.original
             if (pcm.isEmpty()) return@withContext CueResult.Failed
-            outputFailure(device)?.let { return@withContext it }
+            checkOutput()?.let { return@withContext it }
             val mask = AudioFormat.CHANNEL_OUT_MONO
             val encoding = AudioFormat.ENCODING_PCM_16BIT
             val minimum = AudioTrack.getMinBufferSize(CUE_RATE, mask, encoding)
@@ -117,18 +128,21 @@ internal class RoomPresenceSounds(private val context: Context) : CuePlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum, 3840)).build()
             try {
                 if (track.state != AudioTrack.STATE_INITIALIZED) return@withContext CueResult.Unavailable
-                if (route == RoomOutput.Speaker && !track.setPreferredDevice(target)) return@withContext CueResult.Unavailable
+                if (speaker && !track.setPreferredDevice(target)) return@withContext CueResult.Unavailable
                 ensureActive()
                 track.play()
                 val output = object : CueOutput {
-                    override fun failure() = when {
-                        track.playState != AudioTrack.PLAYSTATE_PLAYING -> CueResult.Failed
-                        track.routedDevice?.let { it.id != device } == true -> CueResult.Unavailable
-                        else -> outputFailure(device)
+                    private var device = target?.id
+                    override fun failure(): CueResult? {
+                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return CueResult.Failed
+                        val current = track.routedDevice?.id
+                        if (device == null) device = current
+                        if (current != null && current != device) return CueResult.Unavailable
+                        return checkOutput()
                     }
                     override fun write(pcm: ShortArray, offset: Int, count: Int): Int =
                         track.write(pcm, offset, count, AudioTrack.WRITE_NON_BLOCKING)
-                    override val routed get() = track.routedDevice?.id == device
+                    override val routed get() = device != null && track.routedDevice?.id == device
                     override val played get() = track.playbackHeadPosition
                 }
                 streamCue(pcm, output, SystemClock::elapsedRealtime, deadline) { at ->

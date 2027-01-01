@@ -104,7 +104,9 @@ class AndroidCheckTest(unittest.TestCase):
     def test_apk_requires_each_original_sound_once_uncompressed(self):
         cues = check["room_sounds"]()
         name = "assets/sounds/EN/WarningEN.mp3"
-        self.assertEqual(len(cues), 9)
+        self.assertEqual(len(cues), 11)
+        for language in ("CN", "EN"):
+            self.assertIn(f"assets/sounds/{language}/Discon{language}.mp3", cues)
         for fault in ("none", "missing", "extra", "replaced", "compressed"):
             data = BytesIO()
             with ZipFile(data, "w") as archive:
@@ -260,7 +262,9 @@ class AndroidCheckTest(unittest.TestCase):
         self.reject("onboarding_safety", check["PKG"] / "data/IdentitySetup.kt",
                     "attempt(LoginMode.OnlyIfIdle)", "attempt(LoginMode.Manual)", "conditional")
         self.reject("onboarding_safety", check["PKG"] / "data/IdentitySetup.kt",
-                    'e.code != "REUNLOCK_IDLE"', 'e.code != "DENIED"', "conditional")
+                    "catch (_: ConditionalLoginExpired)", "catch (_: ChirpException)", "conditional")
+        self.reject("onboarding_safety", check["PKG"] / "data/IdentitySetup.kt",
+                    'e.status == 409 && e.code == "LOGIN_EXPIRED"', 'e.code == "LOGIN_EXPIRED"', "conditional")
 
     def test_mobile_privacy_rejects_saved_entry_id_logcat_and_system_volume_changes(self):
         self.reject("mobile_privacy", check["PKG"] / "ui/ChirpApp.kt",

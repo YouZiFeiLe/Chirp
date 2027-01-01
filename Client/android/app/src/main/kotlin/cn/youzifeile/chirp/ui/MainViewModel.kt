@@ -286,10 +286,11 @@ internal class MainViewModel(
                     live.check()
                     mutable.update { it.copy(checkingOnWake = false) }
                 }
-            } catch (e: Exception) { if (isActive) ended(live, e) }
+            } catch (e: Exception) { if (isActive) ended(live, e, EndSource.wake) }
         }
     }
     fun leaveForeground() {
+        if (current.busy == Operation.CheckingExit) cancelOperation(current.ticket)
         prompt = null
         recovery.pause()
         wake?.cancel()
@@ -962,12 +963,19 @@ internal class MainViewModel(
         var opened = api
         try {
             suspend fun finish() {
+                currentCoroutineContext().ensureActive()
+                if (restoring != null) verify(pendingRecovery === restoring, "UNLOCK_CANCELLED")
                 requireClock()
                 opened = unsigned()
                 val result = if (restoring != null) {
                     verify(local.ref == restoring.ref && local.application == null && opened.site == restoring.site &&
                         checkedSlot(restoring).sameIdentity(slot), "IDENTITY_CHANGED")
-                    resumeAfterUnlock(restoring.previous) { mode -> opened.login(local, mode, ::requireClock) }
+                    resumeAfterUnlock(restoring.previous) { mode ->
+                        currentCoroutineContext().ensureActive()
+                        verify(pendingRecovery === restoring && recovery.active, "UNLOCK_CANCELLED")
+                        currentCoroutineContext()[RecoveryProbe]?.enter(RecoveryStage.conditionalLogin)
+                        opened.login(local, mode, ::requireClock)
+                    }
                 } else try {
                     opened.login(local, LoginMode.Manual, ::requireClock) { r ->
                         recordReceipt(opened.site, r, slot, checked = true, showDialog = false)
@@ -981,6 +989,7 @@ internal class MainViewModel(
                     }
                     throw e
                 }
+                currentCoroutineContext()[RecoveryProbe]?.enter(RecoveryStage.activation)
                 activate(opened, local, result, slot, paired, rememberAutoSignIn)
             }
             if (restoring == null) finish() else recovery.runUnlocked {
@@ -1012,15 +1021,21 @@ internal class MainViewModel(
         slot: IdentitySlot? = null,
         paired: PairedLogin? = null,
         rememberAutoSignIn: Boolean? = null,
+        recoveryDeadline: Long? = null,
     ) {
         val session = ActiveAccount(api, local, login, app.pins, elapsed) { id, device ->
             if (account?.api === api) calls.group?.deny { it.account == id && (device == null || device == it.device) }
         }
+        fun checkOwner() {
+            verify(account == null && tunnel === api, "SESSION_ENDED")
+            verify(recoveryDeadline == null || elapsed() < recoveryDeadline, "CLIENT_NETWORK_TIMEOUT")
+        }
         try {
+            checkOwner()
             val signed = session.load()
             currentCoroutineContext().ensureActive()
             requireClock()
-            verify(account == null && tunnel === api, "SESSION_ENDED")
+            checkOwner()
             if (slot != null && (slot.pending || paired != null)) {
                 // The paired device must pass the same server and identity checks
                 // as a regular login before changing the user's selected account.
@@ -1042,7 +1057,7 @@ internal class MainViewModel(
                 }
                 currentCoroutineContext().ensureActive()
                 requireClock()
-                verify(account == null && tunnel === api, "SESSION_ENDED")
+                checkOwner()
             }
             session.check()
             val snapshot = session.snapshot()
@@ -1057,7 +1072,7 @@ internal class MainViewModel(
             val review = issuedReminders(api.site, local.account)
             currentCoroutineContext().ensureActive()
             requireClock()
-            verify(account == null && tunnel === api, "SESSION_ENDED")
+            checkOwner()
             val images = ProfileImages(viewModelScope, local.account, api::avatar) { profile, png ->
                 backfillOwnAvatar(session, profile, png)
             }
@@ -1102,6 +1117,7 @@ internal class MainViewModel(
             }
             session.roomDevices = { calls.group?.protectedDevices().orEmpty() }
             session.trustChanged = { value -> if (account === session) calls.group?.updateTrust(value) }
+            session.onEnding = { end -> calls.observeSessionEnd(session.api, end) }
             monitors = session.monitor(viewModelScope) { error -> ended(session, error) }
             LogEvent.loginAccepted.record()
         } catch (e: Throwable) {
@@ -1114,6 +1130,10 @@ internal class MainViewModel(
 
     /** Stop media immediately. The owner decides whether to keep the old device just long enough to resume. */
     private fun reset(keep: Boolean): Tunnel? {
+        account?.let { session ->
+            session.observeEnd(EndSource.task, local = true)
+            session.ending.report(foreground = recovery.active)
+        }
         val previous = tunnel
         tunnel = null
         wake?.cancel()
@@ -1148,14 +1168,16 @@ internal class MainViewModel(
         }
         return previous
     }
-    private fun ended(session: ActiveAccount, error: Exception) {
+    private fun ended(session: ActiveAccount, error: Exception, source: EndSource = EndSource.identity) {
         if (account !== session) return
         // Committing deletion ends /events, sometimes before the HTTP receipt
         // arrives. Recovery must neither cancel that read nor start another login.
         if (deleting === session) {
-            deletionStreamFailure = error
+            if (deletionStreamFailure == null) deletionStreamFailure = error
             return
         }
+        session.observeEnd(source, error)
+        launchGate.disarm()
         val transient = session.canRestore(error)
         val checkLastChange = awaitingAdminReply === session ||
             current.failure?.code in setOf("ADMIN_UNKNOWN", "RESTORED_CHANGE_UNKNOWN")
@@ -1164,7 +1186,6 @@ internal class MainViewModel(
         interrupted?.cancel()
         reset(keep = transient)?.close()
         mutable.update { it.copy(busy = null) }
-        LogEvent.sessionEnded.record()
         if (!transient) {
             report(error.clientFailure().code)
             clearLaunch(session.api.site)
@@ -1175,41 +1196,48 @@ internal class MainViewModel(
         val site = session.api.site
         perform(Operation.Recovering) {
             val original = Recovery(site, local.ref, previous, checkLastChange)
+            val probe = RecoveryProbe(elapsed) { recovery.active }
             try {
                 try {
-                    recovery.runWhileActive {
+                    recovery.restore(elapsed, probe, signed = { account?.local === local }, synchronize = {
                         refreshClock(manual = false)
                         requireClock()
-                        withTimeout(8_000) {
-                            for (attempt in 0..1) {
-                                try {
-                                    checkedSlot(original)
-                                    val fresh = open(site)
-                                    try {
-                                        verify(local.bundle.verifyWith(fresh.core) == local.ref, "IDENTITY_CHANGED")
-                                        val login = fresh.login(local, LoginMode.Resume(previous), ::requireClock)
-                                        activate(fresh, local, login)
-                                        break
-                                    } finally {
-                                        if (account?.api !== fresh) detach(fresh)
-                                    }
-                                } catch (e: Exception) {
-                                    ensureActive()
-                                    if (!e.interruption || attempt > 0) throw e
-                                    delay(400)
-                                }
+                    }) { deadline ->
+                        checkedSlot(original)
+                        probe.enter(RecoveryStage.tunnel)
+                        val fresh = open(site)
+                        try {
+                            verify(local.bundle.verifyWith(fresh.core) == local.ref, "IDENTITY_CHANGED")
+                            currentCoroutineContext().ensureActive()
+                            verify(elapsed() < deadline, "CLIENT_NETWORK_TIMEOUT")
+                            probe.enter(RecoveryStage.conditionalLogin)
+                            val login = withContext(probe) {
+                                fresh.login(local, LoginMode.Resume(previous), clockCheck = {
+                                    requireClock()
+                                    verify(elapsed() < deadline, "CLIENT_NETWORK_TIMEOUT")
+                                })
                             }
+                            probe.enter(RecoveryStage.activation)
+                            activate(fresh, local, login, recoveryDeadline = deadline)
+                        } finally {
+                            if (account?.api !== fresh) detach(fresh)
                         }
                     }
+                    verify(account?.local === local, "SESSION_ENDED")
+                    probe.enter(RecoveryStage.restored)
+                    probe.report(LogOutcome.succeeded)
                     mutable.update(original::restored)
                     return@perform
                 } catch (e: Exception) {
+                    probe.report(if (e is CancellationException && e !is TimeoutCancellationException)
+                        LogOutcome.cancelled else LogOutcome.failed, e.clientFailure().code,
+                        e.interruption || e is ConditionalLoginExpired)
                     currentCoroutineContext().ensureActive()
                     if (account?.local === local) return@perform
-                    val forgotten = (e as? ChirpException)?.code == "REUNLOCK_IDLE"
+                    val forgotten = e is ConditionalLoginExpired
                     if (!forgotten && !e.interruption) {
                         clearLaunch(site)
-                        throw e
+                        throw e.recoveryFailure()
                     }
                     pendingRecovery = original.forUnlock(forgotten)
                     mutable.update { it.copy(interrupted = true) }
@@ -1218,7 +1246,7 @@ internal class MainViewModel(
                 if (account?.local !== local) local.close()
                 original.close()
             }
-            pendingRecovery?.let { unlockInterrupted(it) }
+            pendingRecovery?.let { unlockInterrupted(it, probe) }
         }
     }
 
@@ -1230,24 +1258,35 @@ internal class MainViewModel(
         return slot
     }
 
-    private suspend fun unlockInterrupted(expected: Recovery) {
+    private suspend fun unlockInterrupted(expected: Recovery, probe: RecoveryProbe = RecoveryProbe(elapsed) { recovery.active }) {
         var retry = false
         try {
             // Do not show a biometric prompt until the original site is reachable and verified again.
-            val slot = recovery.runWhileActive {
+            probe.enter(RecoveryStage.foreground)
+            val slot = recovery.runWhileActive(paused = {
+                probe.report(LogOutcome.cancelled)
+                probe.enter(RecoveryStage.foreground)
+            }) {
+                probe.enter(RecoveryStage.tunnel)
                 requireClock()
                 withTimeout(8_000) {
                     verify(pendingRecovery === expected && unsigned().site == expected.site, "IDENTITY_CHANGED")
                     checkedSlot(expected)
                 }
             }
-            signIn(slot, restoring = expected)
+            verify(pendingRecovery === expected && recovery.active, "UNLOCK_CANCELLED")
+            probe.enter(RecoveryStage.unlock)
+            withContext(probe) { signIn(slot, restoring = expected) }
+            probe.enter(RecoveryStage.restored)
+            probe.report(LogOutcome.succeeded)
             mutable.update(expected::restored)
         } catch (e: Exception) {
+            probe.report(if (e is CancellationException || (e as? ChirpException)?.code == "UNLOCK_CANCELLED")
+                LogOutcome.cancelled else LogOutcome.failed, e.clientFailure().code, confirmation = true)
             currentCoroutineContext().ensureActive()
             retry = e.interruption || (e as? ChirpException)?.code in setOf("CLOCK_UNAVAILABLE", "CLOCK_OFFSET")
             if (!retry) clearLaunch(expected.site)
-            throw e
+            throw e.recoveryFailure()
         } finally {
             if (!retry && pendingRecovery === expected) clearRecovery()
         }
@@ -1264,6 +1303,7 @@ internal class MainViewModel(
     }
     fun logout() {
         if (account == null || current.busy == Operation.SigningOut || current.busy == Operation.DeletingAccount) return
+        account?.observeEnd(EndSource.logout, local = true)
         launchGate.disarm()
         val old = command
         val exit = calls.exiting(old?.takeIf { current.busy?.joining == true })
@@ -1660,6 +1700,7 @@ internal class MainViewModel(
 
     fun roomSelection(session: Long, id: String?) {
         if (current.sessionId != session) return
+        if (selectedRoom != id && current.busy == Operation.CheckingExit) cancelOperation(current.ticket)
         selectedRoom = id
         joining?.takeIf { it.target.id != id }?.let { abort(it) }
     }
@@ -1680,33 +1721,57 @@ internal class MainViewModel(
         if (reason != null) report(reason)
     }
 
+    // This command cannot capture a password or a preflight from the old tap.
+    // A password room only reveals its empty form after exact withdrawal.
+    fun checkExit(session: Long, room: LobbyRoom) {
+        if (!current.canJoin || current.sessionId != session || selectedRoom != room.id ||
+            joining != null || !calls.state.value.needsExitCheck || !recovery.active) return
+        perform(Operation.CheckingExit, room) {
+            val s = active()
+            if (!calls.confirmExit(s.api, s.local)) return@perform
+            currentCoroutineContext().ensureActive()
+            ensure(s)
+            if (!recovery.active || selectedRoom != room.id || current.sessionId != session) return@perform
+            val fresh = room.reservationIn(s.snapshot().lobby)
+            verify(fresh.canRequestPlace, "ROOM_FULL")
+            if (!fresh.passwordRequired) {
+                mutable.update { it.copy(busy = Operation.Joining) }
+                startJoin(s, fresh, null, "")
+            }
+        }
+    }
+
     fun enter(session: Long, expected: Admission?, room: LobbyRoom, password: String) {
-        if (!current.canJoin || current.sessionId != session || selectedRoom != room.id || joining != null) return
+        if (!current.canJoin || current.sessionId != session || selectedRoom != room.id ||
+            joining != null || calls.state.value.needsExitCheck) return
         val source = calls.admission
         if (source != expected) return
         perform(if (source == null) Operation.Joining else Operation.CheckingRoom, room) {
-            val s = active()
-            if (source != null) verify(calls.state.value.canSwitchRooms, "FINISH_REQUEST_FIRST")
-            val plan = RoomAttempt(s.api, room, source, password, elapsed, lobby = {
-                ensure(s)
-                verify(selectedRoom == room.id, "GROUP_STATE_CHANGED")
-                s.snapshot().lobby
-            }, current = { calls.admission })
-            joining = plan
-            calls.expect(plan.microphone)
-            joinExpiry = viewModelScope.launch {
-                delay(plan.expires - elapsed())
-                abort(plan, "CONFIRMATION_EXPIRED")
-            }
-            if (source == null) submit(s, plan, null)
-            else try {
-                val preview = plan.inspect()
-                verify(preview.stillInSource(calls.state.value), "GROUP_STATE_CHANGED")
-                mutable.update { it.copy(switching = preview) }
-            } catch (e: Throwable) {
-                forgetAttempt(plan)
-                throw e
-            }
+            startJoin(active(), room, source, password)
+        }
+    }
+
+    private suspend fun startJoin(s: ActiveAccount, room: LobbyRoom, source: Admission?, password: String) {
+        if (source != null) verify(calls.state.value.canSwitchRooms, "FINISH_REQUEST_FIRST")
+        val plan = RoomAttempt(s.api, room, source, password, elapsed, lobby = {
+            ensure(s)
+            verify(selectedRoom == room.id, "GROUP_STATE_CHANGED")
+            s.snapshot().lobby
+        }, current = { calls.admission })
+        joining = plan
+        calls.expect(plan.microphone)
+        joinExpiry = viewModelScope.launch {
+            delay(plan.expires - elapsed())
+            abort(plan, "CONFIRMATION_EXPIRED")
+        }
+        if (source == null) submit(s, plan, null)
+        else try {
+            val preview = plan.inspect()
+            verify(preview.stillInSource(calls.state.value), "GROUP_STATE_CHANGED")
+            mutable.update { it.copy(switching = preview) }
+        } catch (e: Throwable) {
+            forgetAttempt(plan)
+            throw e
         }
     }
 

@@ -13,11 +13,11 @@ import kotlinx.coroutines.ensureActive
 
 internal enum class Operation {
     Loading, OpeningSavedSite, Connecting, Unlocking, Recovering, Backup, Reading, Saving, Submitting, Checking,
-    RefreshingRooms, Joining, CheckingRoom, Switching, SigningOut, DeletingAccount,
+    RefreshingRooms, CheckingExit, Joining, CheckingRoom, Switching, SigningOut, DeletingAccount,
     PreparingAdmin, ApplyingAdmin, PreparingVerification, PreparingPairing, CollectingDevice, Confirming, SavingProfile,
     Clearing, ClearingFiles;
 
-    val joining get() = this == Joining || this == Switching || this == CheckingRoom
+    val joining get() = this == CheckingExit || this == Joining || this == Switching || this == CheckingRoom
 }
 // Identifies a single command across recompositions. Only the non-secret
 // destination is needed to route a denial to its original password field.

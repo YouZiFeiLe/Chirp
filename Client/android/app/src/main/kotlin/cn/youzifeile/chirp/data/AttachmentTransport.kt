@@ -21,8 +21,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 
 internal val Exception.retryTransfer: Boolean get() = when (this) {
     is ChirpException -> code != "MAINTENANCE" && code != "ATTACHMENT_INVALID" &&
@@ -103,6 +104,53 @@ internal fun Response.attachmentRange(start: Int, size: Int, total: Int): ByteAr
     return source.readByteArray().also { verify(it.size == size, "ATTACHMENT_INTEGRITY") }
 }
 
+internal const val UPLOAD_SLICE = 32 * 1024
+
+/** OkHttp calls writeTo on its own worker. Keep one ticket, content length and
+ * ciphertext per PUT. Only the first slice has been charged by chunk(). */
+internal class UploadBody(
+    private val data: ByteArray, private val bandwidth: AttachmentBandwidth, private val caller: Job,
+    private val authorize: suspend () -> Unit,
+) : RequestBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+    override fun contentLength() = data.size.toLong()
+    override fun isOneShot() = true
+
+    @Volatile var failure: Exception? = null
+        private set
+
+    override fun writeTo(sink: BufferedSink) {
+        try {
+            runBlocking {
+                val writer = coroutineContext.job
+                val stop = caller.invokeOnCompletion { writer.cancel() }
+                try {
+                    var offset = 0
+                    while (offset < data.size) {
+                        caller.ensureActive()
+                        val count = minOf(data.size - offset, UPLOAD_SLICE)
+                        if (offset == 0) authorize()
+                        else bandwidth.acquire(count, true) {
+                            caller.ensureActive()
+                            authorize()
+                        }
+                        ensureActive()
+                        caller.ensureActive()
+                        sink.write(data, offset, count).emit()
+                        offset += count
+                    }
+                } finally { stop.dispose() }
+            }
+        } catch (e: Exception) {
+            if (e is IOException && e !is ChirpException) throw e
+            // OkHttp requires an IOException on a failed writer. Restore the
+            // original cancellation/authorization result on the caller instead.
+            failure = e
+            throw IOException("Upload stopped", e)
+        }
+    }
+}
+
 /** Control stays on the logged-in tunnel. Each outer request consumes a distinct method- and range-bound ticket. */
 internal class AttachmentTransport(private val api: Gateway, private val place: Admission) {
     val bandwidth = AttachmentBandwidth()
@@ -177,10 +225,11 @@ internal class AttachmentTransport(private val api: Gateway, private val place: 
         fun live() { check(); report.requireActive() }
         suspend fun checkPermit() {
             live()
-            if (!upload) { authorize(); live() }
+            authorize()
+            live()
         }
         // Time spent waiting for a poor call to recover consumes the overall transfer deadline.
-        val count = bandwidth.acquire(size, upload, ::checkPermit)
+        val count = bandwidth.acquire(if (upload) minOf(size, UPLOAD_SLICE) else size, upload, ::checkPermit)
         live()
         authorize()
         val started = System.nanoTime()
@@ -194,7 +243,7 @@ internal class AttachmentTransport(private val api: Gateway, private val place: 
                 authorize()
                 live()
                 val event = if (upload) LogEvent.uploadChunk else LogEvent.downloadChunk
-                try { return@withTimeoutOrNull event.measure { block(count) } }
+                try { return@withTimeoutOrNull event.measure { api.traffic?.transfers.counted { block(count) } } }
                 catch (e: Exception) {
                     ensureActive()
                     val elapsed = (System.nanoTime() - started) / 1_000_000
@@ -239,14 +288,23 @@ internal class AttachmentTransport(private val api: Gateway, private val place: 
                 check()
                 val data = source.readExactly(info.netSize(index))
                 chunk(report, data.size, true, ::check, authorize) {
-                    val req = request(report, index, "PUT").put(data.toRequestBody("application/octet-stream".toMediaType())).build()
+                    val body = UploadBody(data, bandwidth, currentCoroutineContext().job) {
+                        check()
+                        report.requireActive()
+                        authorize()
+                        check()
+                        report.requireActive()
+                    }
+                    val req = request(report, index, "PUT").put(body).build()
                     authorize()
                     check()
                     report.requireActive()
-                    api.outer.fetch(req) { response ->
-                        if (!response.isSuccessful) throw response.attachmentFailure()
-                        verify(response.code == 204 && response.body.source().exhausted(), "ATTACHMENT_INVALID")
-                    }
+                    try {
+                        api.outer.fetch(req) { response ->
+                            if (!response.isSuccessful) throw response.attachmentFailure()
+                            verify(response.code == 204 && response.body.source().exhausted(), "ATTACHMENT_INVALID")
+                        }
+                    } catch (e: IOException) { throw body.failure ?: e }
                 }
                 check()
                 offset += data.size

@@ -41,7 +41,7 @@ import kotlinx.coroutines.flow.first
 
 /** The directory and the ongoing call bar open the same screen, even during admission. */
 internal val CallState.returnLabel: Int get() = when {
-    phase == CallPhase.Leaving -> phaseLabel
+    phase == CallPhase.Leaving -> departure?.status?.label ?: phaseLabel
     !chatVisible -> R.string.entry_joining
     else -> R.string.return_to_call
 }
@@ -70,7 +70,7 @@ internal fun Rooms(
         if (id != value) model.roomSelection(state.sessionId, value)
         id = value
     }
-    val activeID = call.room?.id
+    val activeID = call.room?.id.takeUnless { call.needsExitCheck }
     val ordered = remember(rooms, activeID) {
         val featured = rooms.firstOrNull { it.id == activeID } ?: rooms.firstOrNull { it.isDefault }
         if (featured == null || featured == rooms.firstOrNull()) rooms
@@ -163,6 +163,10 @@ internal fun Rooms(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
+                if (call.phase == CallPhase.Idle && call.needsExitCheck) item("previous_exit") {
+                    Note(R.drawable.ic_notice, stringResource(checkNotNull(call.departure).status.label),
+                        color = LocalChirpTones.current.amber.ink)
+                }
                 if (searching && results.isEmpty()) item("no_results") {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                         EmptyState(stringResource(R.string.no_rooms_found), stringResource(R.string.no_rooms_hint), GullPose.Search)
@@ -657,6 +661,15 @@ private fun RoomIntroduction(room: LobbyRoom) {
 }
 
 @Composable
+private fun JoinMicrophone(muted: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        Glyph(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic,
+            Modifier.size(17.dp), tint = MaterialTheme.colorScheme.primary)
+        Detail(stringResource(if (muted) R.string.rejoin_muted else R.string.join_microphone))
+    }
+}
+
+@Composable
 private fun RoomDetail(
     room: LobbyRoom, state: MainState, call: CallState, model: MainViewModel, close: () -> Unit, returnToCall: () -> Unit,
 ) {
@@ -664,7 +677,8 @@ private fun RoomDetail(
     val switching = !own && call.room != null
     val available = room.canEnter(state.maintenance, call)
     val focus = LocalFocusManager.current
-    val acceptsPassword = !own && !state.maintenance.active && room.passwordRequired && room.canRequestPlace
+    val acceptsPassword = !call.needsExitCheck && !own && !state.maintenance.active &&
+        room.passwordRequired && room.canRequestPlace
     val password = remember(state.sessionId, room.id, room.name, acceptsPassword, call.entryID, state.ticket) { TextFieldState() }
     var rejection by remember(password) { mutableStateOf<ClientFailure?>(null) }
     val denial = state.entryDenialFor(room.id, call)
@@ -701,6 +715,19 @@ private fun RoomDetail(
         SettingsCard {
             RoomOccupancy(room)
             when {
+                call.needsExitCheck -> {
+                    val exit = checkNotNull(call.departure)
+                    Note(if (exit.status == ExitStatus.Unknown) R.drawable.ic_notice else R.drawable.ic_clock,
+                        stringResource(exit.status.label), color = LocalChirpTones.current.amber.ink)
+                    if (room.passwordRequired) Detail(stringResource(R.string.check_before_password))
+                    else JoinMicrophone(room.id == exit.mutedRoom)
+                    val label = if (room.passwordRequired) R.string.check_exit else R.string.check_exit_and_join
+                    WideButton(stringResource(label), R.drawable.ic_refresh,
+                        enabled = state.canJoin && room.canRequestPlace,
+                        modifier = Modifier.semantics { stateDescription = destination }) {
+                        model.checkExit(state.sessionId, room)
+                    }
+                }
                 own -> WideButton(stringResource(call.returnLabel), R.drawable.ic_waveform, click = returnToCall)
                 switching && !call.canSwitchRooms -> {
                     val leaving = call.phase == CallPhase.Leaving
@@ -753,10 +780,7 @@ private fun RoomDetail(
                                     Modifier.fillMaxWidth().padding(12.dp), color = tone.ink)
                             }
                         }
-                        if (available) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            Glyph(R.drawable.ic_mic, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.primary)
-                            Detail(stringResource(R.string.join_microphone))
-                        }
+                        if (available) JoinMicrophone(call.departure?.mutedRoom == room.id)
                         WideButton(stringResource(if (switching) R.string.switch_to_room else R.string.join_room),
                             if (switching) R.drawable.ic_swap_rooms else R.drawable.ic_waveform,
                             enabled = ready, modifier = Modifier.semantics { stateDescription = destination }, click = submit)

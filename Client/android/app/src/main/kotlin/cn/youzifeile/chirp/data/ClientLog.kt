@@ -56,6 +56,9 @@ internal class ClientLog(
     val enabled = recording.asStateFlow()
     @Volatile private var epoch = if (recording.value) 1L else 0L
     override val generation: Long get() = epoch.let { if (it % 2 == 0L) 0L else it }
+    override fun elapsedMS() = android.os.SystemClock.elapsedRealtime()
+    override fun recordEvidence(detail: NetworkDetail, outcome: LogOutcome?, error: String?, expected: Long) =
+        record(detail.event, outcome, error, details = LogDetails.Network(detail), expected = expected)
     private var segment = UUID.randomUUID().toString()
     private var sequence = 0L
     private var clearEpoch = 0L

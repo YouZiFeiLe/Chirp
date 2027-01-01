@@ -77,9 +77,10 @@ internal data class AudioState(
             else -> outputs.singleOrNull { it.id == preferredOutput }
         }
 
-    fun acceptsInput(id: Int?, previous: Int?): Boolean {
+    fun acceptsInput(id: Int?, previous: Int?, routedType: Int? = null): Boolean {
         if (id == null || id <= 0 || input != 0 && input != id) return false
         val source = inputs.singleOrNull { it.id == id } ?: return false
+        if (routedType != null && routedType != source.type) return false
         // Some handsets route voice through different built-in microphones for
         // the earpiece and speaker. The input callback can precede the output.
         if (previous != null && previous != id) {
@@ -89,6 +90,38 @@ internal data class AudioState(
         }
         // A Bluetooth call must not silently fall back to the handset mic.
         return !actualOutput.isBluetooth() || source.isBluetooth()
+    }
+
+    // Allow enumeration to *add* built-in microphones before the first capture.
+    // A missing or retyped ID, external route or changed selection is never startup noise.
+    fun inputChange(next: AudioState): MicProtection? {
+        val before = inputs.map { it.id to it.type }.toSet()
+        val after = next.inputs.map { it.id to it.type }.toSet()
+        fun externalOutputs(devices: List<AudioDevice>) = devices.filterNot { it.builtInOutput }.map { it.id to it.type }.toSet()
+        if (before == after && input == next.input && after.size == next.inputs.size &&
+            externalOutputs(outputs) == externalOutputs(next.outputs)) return null
+        val additions = after.containsAll(before) && after.size > before.size &&
+            next.inputs.all { it.id > 0 && it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC } &&
+            next.inputs.distinctBy { it.id }.size == next.inputs.size &&
+            input == next.input && (input == 0 || inputs.singleOrNull { it.id == input } != null) &&
+            outputs.all { it.builtInOutput } && next.outputs.all { it.builtInOutput } &&
+            (output == 0 || actualOutput?.builtInOutput == true && next.actualOutput?.builtInOutput == true) &&
+            (next.output == 0 || next.actualOutput?.builtInOutput == true) &&
+            !next.fellBack && !next.cleanupFailed
+        return if (additions) MicProtection.initialHandsetInputs else MicProtection.inputList
+    }
+
+    fun usableInput(endpoint: Int?): Boolean {
+        val observed = actualOutput ?: return false
+        if (cleanupFailed || inputs.isEmpty() || inputs.any { it.id <= 0 } ||
+            inputs.distinctBy { it.id }.size != inputs.size) return false
+        if (input != 0 && inputs.singleOrNull { it.id == input } == null) return false
+        return when (endpoint) {
+            CallEndpointCompat.TYPE_BLUETOOTH -> observed.isBluetooth() && inputs.any { (input == 0 || input == it.id) && it.isBluetooth() }
+            CallEndpointCompat.TYPE_SPEAKER, CallEndpointCompat.TYPE_EARPIECE -> observed.builtInOutput
+            CallEndpointCompat.TYPE_WIRED_HEADSET -> !observed.builtInOutput && !observed.isBluetooth()
+            else -> false
+        }
     }
 
     fun observedDevices(inputs: List<AudioDevice>, outputs: List<AudioDevice>, actualOutput: Int): AudioState {
@@ -137,7 +170,7 @@ internal class AudioControl(
     private val busy: () -> Boolean,
     private val changingAudio: () -> Boolean = { false },
     private val presetBlocked: () -> Boolean = changingAudio,
-    private val inputChanged: () -> Unit = {},
+    private val inputChanged: (MicProtection) -> Unit = {},
     private val unrecoverable: (String) -> Unit = {},
 ) {
     val settings = CaptureSettings()
@@ -354,14 +387,14 @@ internal class AudioControl(
     // The system can already be playing audio while Telecom is still missing its
     // first endpoint callback. Observe the route, but never select one by AudioManager
     // ID during a call. Only this call's own Telecom endpoints are actionable.
-    suspend fun observeCallOutput(changed: (AudioDevice, AudioDevice?) -> Unit) {
+    suspend fun observeCallOutput(changed: (AudioDevice?, AudioDevice?) -> Unit) {
         var previous: AudioDevice? = null
         fun updateOutput(device: AudioDeviceInfo?) {
             val old = previous
             val next = device?.display()
             previous = next
             mutable.update { it.copy(output = device?.id ?: 0) }
-            if (old != null && (old.id != next?.id || old.type != next.type)) changed(old, next)
+            if (old?.id != next?.id || old?.type != next?.type) changed(old, next)
         }
         val call = currentCoroutineContext()
         val listener = AudioManager.OnCommunicationDeviceChangedListener { if (call.isActive) updateOutput(it) }
@@ -407,7 +440,7 @@ internal class AudioControl(
     fun chooseInput(id: Int) {
         if (state.value.test != MicrophoneTestPhase.Idle || state.value.changingPreset || changingAudio()) return
         if (id == state.value.input) return
-        inputChanged()
+        inputChanged(MicProtection.manualInput)
         val info = inputInfo(id)
         if (id != 0 && info == null) { LogEvent.selectInput.record(LogOutcome.failed, "AUDIO_ROUTE_UNAVAILABLE"); mutable.update { it.copy(error = "AUDIO_ROUTE_UNAVAILABLE") }; return }
         try { LogEvent.selectInput.measure(started = true) { inputTarget?.invoke(info) } }
@@ -441,8 +474,13 @@ internal class AudioControl(
         val outputs = available.map { it.display() }
         val previous = state.value
         val output = manager.communicationDevice?.id ?: 0
-        if (previous.inputs.map { it.id to it.type }.toSet() != inputs.map { it.id to it.type }.toSet()) inputChanged()
+        val next = previous.observedDevices(inputs, outputs, output)
+        val change = previous.inputChange(next)
+        // Invalidate before publishing a replacement input. An initial expansion
+        // contains the entire old set and must be visible when readiness is retried.
+        if (change == MicProtection.inputList) inputChanged(change)
         mutable.update { it.observedDevices(inputs, outputs, output) }
+        if (change == MicProtection.initialHandsetInputs) inputChanged(change)
         val audio = state.value
         if (previous.input != audio.input)
             runCatching { inputTarget?.invoke(null) }.onFailure { reportError("AUDIO_ROUTE_UNAVAILABLE") }

@@ -23,6 +23,20 @@ internal class GroupSession(
     // attached to the application's call lifetime.
     private val own = Authorized(local.ref, local.bundle).frozen()
     private val generation = api.generation
+    val ending = FirstEnd(elapsed)
+    private var everAdmitted = false
+    private val pressure = AttachmentPressure(elapsed)
+    val transferPolicy get() = if (permitted) pressure.current(lease) else AttachmentPolicy.Paused
+    private val permitSamples = SampleWindow(ControlKind.permit)
+    private val heartbeatSamples = SampleWindow(ControlKind.heartbeat)
+    private val eventSamples = SampleWindow(ControlKind.event)
+    private var permitAttempt = 0L
+    private var eventAttempt = 0L
+
+    fun observeEnd(source: EndSource, code: String? = null, local: Boolean = false) {
+        ending.observe(source, code, local)
+        ending.report(everAdmitted, lease)
+    }
     private var trust = initial.also {
         it.requireValid(api.site, local.ref, elapsed())
         verify(it.login(api) && it.owns(own), "IDENTITY_CHANGED")
@@ -33,6 +47,7 @@ internal class GroupSession(
     private val scope = CoroutineScope(actor + jobs)
     private val preparation = Dispatchers.Default.limitedParallelism(1)
     private val sending = Mutex()
+    private var submission: ChatSubmission? = null
     // Seal and activate share the native chat chain. Never hold this over HTTP.
     private val sealing = Mutex()
     private var state: GroupSnapshot? = null
@@ -95,6 +110,7 @@ internal class GroupSession(
     class PreparedCapture(val installed: (Long) -> Unit, val start: (Long) -> Unit)
     var prepareCapture: (suspend () -> PreparedCapture?)? = null
     var permitSampled: ((Int) -> Unit)? = null
+    var permitCheckpoint: ((ControlStep) -> Unit)? = null
     val securityEvents = changes.asSharedFlow()
     val security: RoomSecurity get() = when {
         stopped -> RoomSecurity.Connecting
@@ -292,37 +308,78 @@ internal class GroupSession(
         armExpiry()
         stream = scope.launch {
             try {
-                api.events("/room/events", place.eventFields) { event ->
-                    val arrived = elapsed()
-                    withContext(actor) { if (!stopped) receive(event, arrived) }
+                withContext(StreamFailure { e ->
+                    ending.observe(if (api.isOpen) EndSource.roomStream else EndSource.tunnel, e.clientFailure().code)
+                }) {
+                    api.events("/room/events", place.eventFields) { event ->
+                        val arrived = elapsed()
+                        val epoch = LogEpoch.capture()
+                        val attempt = ++eventAttempt
+                        var applied = arrived
+                        var began = arrived
+                        withContext(actor) {
+                            if (!stopped) {
+                                began = elapsed()
+                                try { receive(event, arrived) }
+                                catch (e: Exception) {
+                                    if (isActive && !stopped) fail(e)
+                                    throw e
+                                }
+                                applied = elapsed()
+                                epoch?.let { eventSamples.add(it, applied, began - arrived, LogOutcome.succeeded) }
+                            }
+                        }
+                        val nextRead = elapsed()
+                        if (epoch != null && nextRead - arrived >= 100) {
+                            val kind = OrderedEvent.entries.firstOrNull { it.name == event["kind"] } ?: OrderedEvent.other
+                            epoch.record(NetworkDetail.Wait(attempt, kind, began - arrived, applied - arrived,
+                                nextRead - arrived, api.traffic?.snapshot()))
+                        }
+                    }
                 }
-            } catch (e: Exception) { if (!stopped) fail(e) }
+            } catch (e: Exception) { if (!stopped) fail(e, EndSource.roomStream) }
         }
         scope.launch {
+            var attempt = 0L
+            var next = elapsed()
             try {
                 while (isActive) {
-                    val next = elapsed() + 2_000
-                    api.post("/room/heartbeat", place.fields)
+                    val start = elapsed()
+                    val probe = ControlProbe(ControlKind.heartbeat, ++attempt, elapsed, start, next, old = lease, round = activeKind)
+                    pressure.beginHeartbeat(probe)
+                    next = start + 2_000
+                    var failure: Throwable? = null
+                    try {
+                        withContext(probe) { api.post("/room/heartbeat", place.fields) }
+                        probe.mark(ControlStep.dispatch)
+                    } catch (e: Throwable) {
+                        failure = e
+                        throw e
+                    } finally {
+                        pressure.finish(probe, failure == null)
+                        probe.finish(heartbeatSamples, failure, ending.cause?.source)
+                    }
                     delay(next - elapsed())
                     ensureActive()
                     checkDeadlines()
                     updateReports(retry = true)
                     schedule()
                 }
-            } catch (e: Exception) { if (!stopped) fail(e) }
+            } catch (e: Exception) { if (!stopped) fail(e, EndSource.heartbeat) }
         }
     }
     /** Stop local content before I/O. Keep the inert stream until the exact leave receipt arrives. */
-    suspend fun withdraw(): ReleasedPlace {
+    suspend fun withdraw(receipt: ((ReleasedPlace?, Boolean) -> Unit)? = null, started: () -> Unit = {}): ReleasedPlace {
         stop(keepStream = true)
         return withContext(NonCancellable) {
-            try { api.leaveRoom(place) } finally { jobs.cancel() }
+            try { started(); api.leaveRoom(place, receipt) } finally { jobs.cancel() }
         }
     }
     override fun close() = stop(keepStream = false)
     private fun stop(keepStream: Boolean) {
         if (!stopped) {
             stopped = true
+            submission?.retire()
             closeCore()
             entered = false
             revoke()
@@ -335,6 +392,9 @@ internal class GroupSession(
             decisions.clear()
             pinned.clear()
             retryingRequest = null
+            permitSamples.close()
+            heartbeatSamples.close()
+            eventSamples.close()
         }
         if (!keepStream) jobs.cancel()
     }
@@ -345,8 +405,18 @@ internal class GroupSession(
         if (entered) runCatching { owner.callEmpty(Op.ROOM_LEAVE) }
         scope.launch(NonCancellable + preparation) { owner.close() }
     }
-    private fun fail(error: Exception) {
+    private fun fail(error: Exception, source: EndSource = EndSource.group) {
         if (!stopped) {
+            val code = error.clientFailure("GROUP_UNAVAILABLE").code
+            val now = elapsed()
+            val reason = when {
+                code == "AUTHORIZATION_STALE" -> EndSource.authorization
+                code == "GROUP_LEASE_EXPIRED" && now >= (hardDeadline ?: Long.MAX_VALUE) -> EndSource.roundExpired
+                code == "GROUP_LEASE_EXPIRED" && now >= (lease ?: Long.MAX_VALUE) -> EndSource.leaseExpired
+                !api.isOpen -> EndSource.tunnel
+                else -> source
+            }
+            observeEnd(reason, code)
             close()
             failed(error)
         }
@@ -374,6 +444,7 @@ internal class GroupSession(
         refresh()
     }
     private fun refresh(event: SecurityChange? = null) {
+        submission?.recheck()
         securityTracker.view(elapsed())
         armExpiry()
         changed()
@@ -645,6 +716,7 @@ internal class GroupSession(
             pinned.putAll(c.peers)
             state = next
             active = c.id
+            everAdmitted = true
             activeInput = input
             activeMask = checkNotNull(c.mask)
             awaitingSwitch = false
@@ -743,7 +815,13 @@ internal class GroupSession(
                     withContext(Dispatchers.Default) { native.call(if (file) Op.CHAT_FILE else Op.CHAT_TEXT, data) }
                 }
                 verify(activeInput === input && core === native && permitted && to == audience, "RECIPIENTS_CHANGED")
-                api.group(place, "chat", round, fields("data" to packet))
+                val gate = ChatSubmission(minOf(checkNotNull(keyDeadline), trust.until), elapsed) {
+                    activeInput === input && core === native && permitted && to == audience
+                }
+                submission = gate
+                try {
+                    withContext(gate) { api.group(place, "chat", round, fields("data" to packet)) }
+                } finally { submission = null }
                 verify(!stopped, "GROUP_STATE_CHANGED")
             } catch (e: Exception) {
                 if (e is ChirpException && e.code == "NATIVE_FAILURE") fail(e)
@@ -797,12 +875,14 @@ internal class GroupSession(
     private fun cancelRenewal() {
         val old = renewal ?: return
         renewal = null
+        pressure.retirePermit()
         old.job.cancel()
     }
 
     /** Join at most one early refresh. Do not spend a healthy base waiting on
      * a stuck HTTP request. A genuinely short lease must renew or expire. */
     private suspend fun beforeAccept(c: Candidate) {
+        current(c)
         val loop = renewal ?: invalid("GROUP_STATE_CHANGED")
         if (!loop.dueSoon(elapsed(), lease)) return
         val completed = loop.completion
@@ -826,43 +906,72 @@ internal class GroupSession(
         loop.job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 while (isActive && current()) {
+                    val wake = elapsed()
                     checkDeadlines()
                     verify(matches, "GROUP_STATE_CHANGED")
                     val sequence = loop.begin()
                     fun ownsRequest() = isActive && current() && loop.inFlight && sequence == loop.sequence
                     val start = elapsed()
-                    val request = audioReports.freeze({ if (permitted) localAudio() else null }) { state ->
-                        checkDeadlines()
-                        verify(ownsRequest() && matches, "GROUP_STATE_CHANGED")
-                        native.beginPermit(input, state).also { permitSampled?.invoke(state) }
-                    }
-                    val success = request.use { req ->
-                        if (!ownsRequest()) return@launch
-                        val grant = try {
-                            api.permit(place, input.session, round, req.upload, start, elapsed)
-                        } catch (e: RoundReplacement) {
-                            if (!ownsRequest()) return@launch
+                    val old = lease
+                    val probe = ControlProbe(ControlKind.permit, ++permitAttempt, elapsed, start,
+                        loop.next.takeIf { it > 0 } ?: wake, wake, old, input.kind)
+                    var failure: Throwable? = null
+                    pressure.beginPermit(probe)
+                    val success = try {
+                        val request = audioReports.freeze({ if (permitted) localAudio() else null }) { state ->
                             checkDeadlines()
-                            val c = candidate ?: invalid("INVALID_MEDIA_LEASE")
-                            verify(matches && c.preparing(checkNotNull(state)) && c.hasPlace() && c.baseInput === input &&
-                                c.kind in setOf(RoundKind.add, RoundKind.rotate) && c.trustBoxes != null &&
-                                trustsTarget(c) && readyLinks(c) && c.accepting && c.session == input.session &&
-                                c.base == round && c.id == e.round && c.built?.hash?.hex() == e.hash &&
-                                c.acceptBody != null && c.tags != null, "INVALID_MEDIA_LEASE")
-                            suspendSending(round, true)
-                            return@launch
-                        } catch (e: Exception) {
-                            if (!ownsRequest()) return@launch
-                            if (e.denial) {
-                                superseded(round, false, e)
-                                return@launch
-                            }
-                            if (!e.retryPermit) throw e
-                            checkDeadlines()
-                            null
+                            verify(ownsRequest() && matches, "GROUP_STATE_CHANGED")
+                            native.beginPermit(input, state).also { permitSampled?.invoke(state) }
                         }
-                        if (!ownsRequest()) return@launch
-                        grant != null && install(grant, input, req.ticket)
+                        probe.mark(ControlStep.ticket)
+                        request.use { req ->
+                            if (!ownsRequest()) return@launch
+                            val grant = try {
+                                withContext(probe) { api.permit(place, input.session, round, req.upload, start, elapsed) }
+                            } catch (e: RoundReplacement) {
+                                probe.stop = ControlStop.replaced
+                                if (!ownsRequest()) return@launch
+                                checkDeadlines()
+                                val c = candidate ?: invalid("INVALID_MEDIA_LEASE")
+                                verify(matches && c.preparing(checkNotNull(state)) && c.hasPlace() && c.baseInput === input &&
+                                    c.kind in setOf(RoundKind.add, RoundKind.rotate) && c.trustBoxes != null &&
+                                    trustsTarget(c) && readyLinks(c) && c.accepting && c.session == input.session &&
+                                    c.base == round && c.id == e.round && c.built?.hash?.hex() == e.hash &&
+                                    c.acceptBody != null && c.tags != null, "INVALID_MEDIA_LEASE")
+                                suspendSending(round, true)
+                                return@launch
+                            } catch (e: Exception) {
+                                failure = e
+                                if (!ownsRequest()) return@launch
+                                if (e.denial) {
+                                    superseded(round, false, e)
+                                    return@launch
+                                }
+                                if (!e.retryPermit) throw e
+                                checkDeadlines()
+                                null
+                            }
+                            if (!ownsRequest()) return@launch
+                            grant != null && install(grant, input, req.ticket, probe, ::ownsRequest)
+                        }
+                    } catch (e: Throwable) {
+                        failure = e
+                        throw e
+                    } finally {
+                        val now = elapsed()
+                        if (failure != null || !ownsRequest()) {
+                            probe.stop = when {
+                                now >= trust.until -> ControlStop.authorization
+                                now >= (hardDeadline ?: Long.MAX_VALUE) -> ControlStop.round
+                                old != null && now >= old -> ControlStop.lease
+                                !api.isOpen -> ControlStop.closed
+                                !ownsRequest() && probe.stop == null -> ControlStop.cancelled
+                                else -> probe.stop
+                            }
+                        }
+                        if (ownsRequest()) pressure.finish(probe, failure == null && probe.stop == null,
+                            ordinary = loop.ordinary && old != null)
+                        probe.finish(permitSamples, failure, ending.cause?.source)
                     }
                     if (!ownsRequest()) return@launch
                     val evidence = listOfNotNull(securityTracker.expires, reports.values.minOfOrNull { it.second }).minOrNull()
@@ -873,7 +982,7 @@ internal class GroupSession(
                     }
                 }
             } catch (e: Exception) {
-                if (isActive && renewal === loop && activeInput === input && !stopped) fail(e)
+                if (isActive && renewal === loop && activeInput === input && !stopped) fail(e, EndSource.permit)
             }
         }
         loop.job.start()
@@ -881,23 +990,37 @@ internal class GroupSession(
 
     // The actor owns ticket consumption and projection together. No old 65
     // may resume during 68/76, overwrite the new lease or clear a new report.
-    private fun install(grant: MediaPermit, input: RoundInputs, ticket: ByteArray): Boolean {
+    private fun install(grant: MediaPermit, input: RoundInputs, ticket: ByteArray, probe: ControlProbe,
+                        ownsRequest: () -> Boolean): Boolean {
         checkDeadlines()
+        if (!ownsRequest()) return false
         val peers = entries - place.entry
         verify(matches && activeInput === input && peers.size == input.peers, "INVALID_MEDIA_LEASE")
         val now = elapsed()
-        if (grant.deadline <= now) return false
+        if (grant.deadline <= now) { probe.stop = ControlStop.budget; return false }
         val audio = core.finishPermit(input, ticket, grant)
+        permitCheckpoint?.invoke(ControlStep.nativeInstall)
+        probe.mark(ControlStep.nativeInstall)
+        if (!ownsRequest()) return false
         checkDeadlines()
         val until = minOf(grant.deadline, hardDeadline ?: invalid(), trust.until)
         verify(elapsed() < until, "GROUP_LEASE_EXPIRED")
-        lease = until
-        sample = grant.rotation
-        reports = peers.zip(audio).mapNotNull { (peer, row) ->
+        val nextReports = peers.zip(audio).mapNotNull { (peer, row) ->
             row?.let { peer to (it.first to minOf(now + it.second, until)) }
         }.toMap()
-        val event = sampleSecurity(input)
+        // The old lease is still authoritative while reading the native trust
+        // view and arming warnings. Never let a late grant validate itself.
+        val event = sampleSecurity(input, until)
+        permitCheckpoint?.invoke(ControlStep.commit)
+        if (!ownsRequest()) return false
         checkDeadlines()
+        verify(matches && activeInput === input, "GROUP_STATE_CHANGED")
+        val committed = elapsed()
+        verify(committed < minOf(keyDeadline ?: Long.MAX_VALUE, until, trust.until), "GROUP_LEASE_EXPIRED")
+        lease = until
+        sample = grant.rotation
+        reports = nextReports
+        probe.mark(ControlStep.commit, committed)
         refresh(event)
         return true
     }

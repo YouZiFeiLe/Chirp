@@ -177,7 +177,10 @@ internal suspend fun Gateway.preflight(room: String, password: String, previous:
     currentCoroutineContext().ensureActive()
     return Preflight(this, room, options, previous)
 }
-internal suspend fun Gateway.reserve(request: Preflight): Admission {
+internal suspend fun Gateway.reserve(
+    request: Preflight, fresh: (Admission) -> Boolean = { true },
+    abandon: suspend (Admission) -> Unit = { releaseReservation(it) },
+): Admission {
     val options = request.take(this)
     val caller = currentCoroutineContext()
     caller.ensureActive()
@@ -187,11 +190,11 @@ internal suspend fun Gateway.reserve(request: Preflight): Admission {
         Admission(request.room, id.str())
     }
     try {
+        verify(fresh(place) && place.entry != request.previous?.entry, "GROUP_STATE_CHANGED")
         caller.ensureActive()
-        verify(place.entry != request.previous?.entry, "GROUP_STATE_CHANGED")
         return place
     } catch (e: Throwable) {
-        releaseReservation(place)
+        withContext(NonCancellable) { abandon(place) }
         throw e
     }
 }

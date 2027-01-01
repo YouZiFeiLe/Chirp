@@ -52,6 +52,7 @@ internal class PermitLoop(continuous: Boolean, peers: Int) {
         private set
     private var quick = if (continuous && peers > 0) 4 else 0
     private var backoff = false
+    val ordinary get() = quick == 0
 
     fun notifyChange() {
         if (!backoff && (quick == 0 || quick == 1 && inFlight)) wake.trySend(Unit)
