@@ -38,6 +38,9 @@ type rtc struct {
 	workers       sync.WaitGroup
 	mu            sync.Mutex
 	local, entry  string
+	localQuality  string
+	measured      int64
+	rtt           *float64
 	retired       []*lk.RemoteTrackPublication
 	slots         map[string]*reception
 	readers       map[*webrtc.TrackRemote]bool
@@ -55,6 +58,8 @@ type reception struct {
 	sampled, measured, verified, rejectedAt int64
 	generation                              uint64
 	packets, rejected                       uint64
+	received                                uint32
+	lossAt                                  int64
 	loss                                    *int32
 	jitter, rtt                             *float64
 }
@@ -136,6 +141,9 @@ func (m *rtc) run(ctx context.Context, r *admission, conn *http2.ClientConn) err
 	cb.OnConnectionQualityChanged = func(info *livekit.ConnectionQualityInfo, p lk.Participant) {
 		alias := p.Identity()
 		m.mu.Lock()
+		if alias != "" && alias == m.local {
+			m.localQuality = info.GetQuality().String()
+		}
 		for _, a := range m.slots {
 			if a.alias == alias {
 				a.quality = info.GetQuality().String()
@@ -431,20 +439,21 @@ func (m *rtc) sample(pc *webrtc.PeerConnection) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.measured, m.rtt = ticks(), rtt
 	for _, a := range m.slots {
-		a.measured = ticks()
 		a.rtt = rtt
-		a.loss, a.jitter = nil, nil
-		if a.track == nil {
-			continue
-		}
-		for _, v := range stats {
-			if s, ok := v.(webrtc.InboundRTPStreamStats); ok && s.Kind == "audio" && s.SSRC == a.track.SSRC() && s.PacketsReceived != 0 {
-				if s.PacketsLost >= 0 {
-					a.loss = &s.PacketsLost
+		a.jitter = nil
+		var received uint32
+		lost := int32(-1)
+		if a.track != nil {
+			for _, v := range stats {
+				if s, ok := v.(webrtc.InboundRTPStreamStats); ok && s.Kind == "audio" && s.SSRC == a.track.SSRC() && s.PacketsReceived != 0 {
+					received, lost = s.PacketsReceived, s.PacketsLost
+					a.jitter = metric(s.Jitter * 1000)
+					break
 				}
-				a.jitter = metric(s.Jitter * 1000)
 			}
 		}
+		a.sampleLoss(m.measured, received, lost)
 	}
 }

@@ -25,6 +25,8 @@ internal static class RoomCodec
         for (int i = 0; i < 10; ++i)
         {
             using var encoder = OpusCodecFactory.CreateEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+            if (!encoder.GetVersionString().StartsWith("libopus ", StringComparison.Ordinal))
+                throw new InvalidOperationException("Room media tests require the desktop's native Opus encoder");
             var input = new short[samples];
             for (int j = 0; j < samples; ++j)
                 input[j] = (short)(8000 * Math.Sin(2 * Math.PI * (350 + 100 * i) * j / 48000));
@@ -39,6 +41,8 @@ internal static class RoomCodec
         {
             var packets = JsonSerializer.Deserialize<byte[][]>(line) ?? throw new InvalidDataException();
             using var decoder = OpusCodecFactory.CreateDecoder(48000, 1);
+            if (!decoder.GetVersionString().StartsWith("libopus ", StringComparison.Ordinal))
+                throw new InvalidOperationException("Room media tests require the desktop's native Opus decoder");
             int peak = 0;
             foreach (var packet in packets)
             {

@@ -2,6 +2,34 @@ using System.Text.Json.Nodes;
 
 namespace Chirp;
 
+// Only carry a restriction. A previously open microphone follows the
+// normal *explicit* join path, including fresh admission and device checks.
+// There is no stored unmute command, capture token, password or auto-join.
+internal sealed record RejoinMute(string Scope, string Account, string Device, string Room)
+{
+    internal static RejoinMute? Remember(JsonNode? state, int login, JsonNode? call, CallMicrophone? mic, string reason)
+    {
+        if (reason is not ("GROUP_LEASE_EXPIRED" or "CONNECTION_LOST" or "ROOM_STREAM_OVERFLOW" or
+            "BUSY" or "INTERNAL" or "REQUEST_FAILED" or
+            "ROOM_UNAVAILABLE" or "MEDIA_CONNECTION_FAILED" or "MEDIA_NEGOTIATION_TIMEOUT") ||
+            mic == null || !mic.Matches(login, call)) return null;
+        if (mic.On && !call.Bool("interrupted") && !call.Bool("exhausted") &&
+            call?["muted"] != null && !call.Bool("muted")) return null;
+        var me = state?["me"];
+        var choice = new RejoinMute(state.Str("scope"), me.Str("account"), me.Str("id"), call.Str("room"));
+        return choice is { Scope.Length: > 0, Account.Length: > 0, Device.Length: > 0, Room.Length: > 0 } ? choice : null;
+    }
+
+    internal bool AppliesTo(JsonNode? state) => Scope == state.Str("scope") &&
+        (state?["me"] is { } me ? Account == me.Str("account") && Device == me.Str("id") : state.Bool("reconnecting"));
+
+    internal bool Matches(JsonNode? state, string room) =>
+        state?["me"] != null && AppliesTo(state) && Room == room;
+
+    internal static bool OpenOnJoin(JsonNode? state, string room, RejoinMute? muted, bool suspended) =>
+        !suspended && muted?.Matches(state, room) != true;
+}
+
 // Owned by the UI dispatcher. Only a matched enter receipt constructs one.
 // A successful command and an unmuted snapshot can arrive in either order.
 internal sealed class CallMicrophone(int login, string room, string entry, bool open)

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"sync/atomic"
 	"testing"
@@ -72,4 +73,81 @@ func TestMicrophoneSwitchFailure(t *testing.T) {
 		t.Fatal("reserved the target or sent after losing the original place")
 	}
 	t.Logf("release timeout %v, zero target reservations, old sender stopped", time.Since(start))
+}
+
+func TestRejoinAfterLostRelease(t *testing.T) {
+	f := gateway(t)
+	l, _ := f.register(t, "Bay", nil)
+	var phase, reserves, leaves atomic.Int32
+	var old string
+	relayRoom(t, l, func(_ context.Context, path string, body []byte) (int, []byte) {
+		mode := phase.Load()
+		if mode == 0 {
+			return 0, nil
+		}
+		switch path {
+		case "/room/leave":
+			leaves.Add(1)
+			if !bytes.Equal(body, pack(obj{"room": "friends", "entry_id": old})) {
+				t.Error("attempted to release a different entry")
+			}
+			if mode == 2 {
+				return 200, pack(obj{"entry_id": hx(id()), "released": "absent"})
+			}
+		case "/room/preflight":
+			if mode == 2 {
+				t.Error("preflight before release confirmation")
+			}
+		case "/room/reserve":
+			reserves.Add(1)
+			if mode == 3 {
+				return 200, pack(old)
+			}
+		}
+		return 0, nil
+	}, func(_ context.Context, path string, _ []byte) (int, []byte) {
+		if phase.Load() == 1 && path == "/room/leave" {
+			// Removal succeeded, but neither reply made it back intact.
+			return 503, pack("BUSY")
+		}
+		return 0, nil
+	})
+	x := enterTest(t, l)
+	x.liveRound(t, 1)
+	app := sasClient(t, x).app
+	app.media = func() roomMedia { return nil }
+	app.cache = t.TempDir()
+	old = x.entry
+	phase.Store(1)
+	if err := app.leave(t.Context()); err == nil || !l.lastExit.pending || l.active.Load() != nil {
+		t.Fatal("missing receipt treated as success or kept old admission live")
+	}
+	phase.Store(2)
+	var name string
+	for _, room := range l.lobby.Load().Rooms {
+		if room.RoomID == "friends" {
+			name = room.DisplayName
+		}
+	}
+	_, err := app.preflight(t.Context(), arguments{Room: "friends", Name: name, Attempt: hx(id()[:16])})
+	if errorCode(err) != "ROOM_RELEASE_UNCONFIRMED" || app.plan != nil || reserves.Load() != 0 {
+		t.Fatal("accepted a foreign leave receipt", err)
+	}
+	phase.Store(3)
+	plan := previewRoom(t, app, "friends", "")
+	if l.lastExit.pending {
+		t.Fatal("did not accept the original entry's absent receipt")
+	}
+	if _, err = app.enter(t.Context(), plan); errorCode(err) != "ROOM_RELEASE_UNCONFIRMED" || app.room.Load() != nil {
+		t.Fatal("reused a retired admission", err)
+	}
+	phase.Store(4)
+	plan = previewRoom(t, app, "friends", "")
+	result, err := app.enter(t.Context(), plan)
+	check(t, err)
+	phase.Store(0)
+	defer app.leave(t.Context())
+	if result.(obj)["entry"] == old || l.lastExit.pending || reserves.Load() != 2 || leaves.Load() != 5 {
+		t.Fatal("not exactly one new entry", reserves.Load(), leaves.Load())
+	}
 }

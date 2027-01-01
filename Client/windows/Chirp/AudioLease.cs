@@ -80,6 +80,7 @@ internal sealed partial class AudioService
 {
     private AudioLease? installed;
     private long captureEpoch, suspendedRevision = -1;
+    private string departedEntry = "";
     private bool suspended;
     private readonly Dictionary<string, PacketOrder> order = new();
     private Dictionary<string, long> previousLimits = new();
@@ -89,7 +90,7 @@ internal sealed partial class AudioService
         switch (kind)
         {
             case "room": Renew(value); break;
-            case "left": EndEntry(value.Str("entry")); break;
+            case "left": EndEntry(value.Str("entry"), departure: true); break;
             case "session" when (value?["me"] == null):
             case "stopped":
                 lock (sync) EndEntry(entry);
@@ -98,6 +99,13 @@ internal sealed partial class AudioService
     }
 
     internal long CaptureEpoch { get { lock (sync) return captureEpoch; } }
+    // Only for remembering the last user choice. EndEntry has already
+    // invalidated capture. Any other revocation before or after it wins.
+    internal bool ClosedWithEntry(string identity, long epoch)
+    {
+        lock (sync) return identity != "" && identity == departedEntry && epoch == captureEpoch - 1;
+    }
+
     internal JsonNode? Latest(JsonNode? view)
     {
         lock (sync) return installed is { } current && current.Entry == view.Str("entry") &&
@@ -184,12 +192,13 @@ internal sealed partial class AudioService
     private void Invalidate()
     {
         captureEpoch++;
+        departedEntry = "";
         lease = 0;
         captureGroup = group = "";
         installed = null;
         if (!testing) DiscardCapture();
         ClearReception();
-        mixer.Clear();
+        mixer.Clear(keepDisconnect: true);
     }
 
     internal void BeginEntry(string identity)
@@ -204,12 +213,15 @@ internal sealed partial class AudioService
         }
     }
 
-    internal void EndEntry(string identity)
+    internal void EndEntry(string identity, bool departure = false)
     {
         lock (sync)
         {
             if (identity == "" || identity != entry) return;
+            bool open = departure && !suspended && !inputFaulted && !testing && installed?.View is { } view &&
+                view["muted"] != null && !view.Bool("muted") && !view.Bool("interrupted") && !view.Bool("exhausted");
             Invalidate();
+            if (open) departedEntry = identity;
             entry = "";
         }
     }

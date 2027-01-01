@@ -260,13 +260,18 @@ public sealed partial class MainPage
             var blocked = active && !view.Bool("canPrepareMic") && !view.Bool("exhausted");
             var opening = choice.Opening;
             var matches = choice.Observe(sessionNumber, view);
+            // A room tick can run between the pipe retiring the entry and
+            // the dispatcher handling "left". Stop capture without turning
+            // that retirement into a user mute. Never carry a pending open.
+            var changed = (opening || choice.On) && choice.Epoch != audio.CaptureEpoch;
+            var departed = changed && !opening && choice.On && audio.ClosedWithEntry(Entry, choice.Epoch);
             if (blocked || choice.Wanted && (!matches || routeSuspended || WaitingExpired ||
-                (opening || choice.On) && choice.Epoch != audio.CaptureEpoch ||
+                changed && !departed ||
                 opening && (!active || !Owner.AtFront() || !CanPrepareMic)))
                 MuteLocally();
             if (audio.InputFaulted || choice.Wanted && view.Bool("formal") && !audio.InputAvailable(resolvedInput))
                 InputUnavailable();
-            var capture = choice.On && active && CanPrepareMic && RoomSecurity.Active(view);
+            var capture = !departed && choice.On && active && CanPrepareMic && RoomSecurity.Active(view);
             if (!capture)
             {
                 Volatile.Write(ref mayCapture, false);
@@ -301,7 +306,13 @@ public sealed partial class MainPage
         audio.EndEntry(Entry);
         StopCues();
         presence.Reset();
-        try { audio.Reset(); }
+        // Both "left" and a session reset can arrive for one departure. Only
+        // the first EndCall still owns a formal room, never a cancelled reservation.
+        try
+        {
+            if (routeSuspended || lockedByOS) audio.Reset();
+            else audio.FinishCall(call.Bool("formal"), english);
+        }
         catch (Exception) { LogAudio("deviceChanged"); }
         audio.Listen = true;
     }
@@ -456,7 +467,7 @@ public sealed partial class MainPage
         var changePreset = next.Preset != previous.Preset;
         if (changePreset)
             audio.ValidateProcessing(next.Preset != AudioService.SoftwarePreset, next.Preset != AudioService.SystemCommunicationsPreset);
-        var play = needOutput && (audio.HasOutput || Entry.Length > 0);
+        var play = needOutput && (Entry.Length > 0 || audio.HasOutput && audio.DisconnectDone.IsCompleted);
         if ((needInput || needOutput) && (audio.HasInput || CanMute || audio.TestBusy || joining?.WantsMic == true))
         {
             RevokeEntryMic();

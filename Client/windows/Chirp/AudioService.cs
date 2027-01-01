@@ -43,6 +43,9 @@ internal sealed partial class AudioService : IDisposable
     private IOpusEncoder? encoder;
     private WasapiRecorder? input;
     private WasapiPlayer? output;
+    private const int OutputLatencyMs = 40;
+    private Task? pendingDisconnect;
+    internal Task DisconnectDone { get; private set; } = Task.CompletedTask;
     private MMDevice? captureDevice, renderDevice;
     private IntPtr noise, echo;
     private readonly VoiceGate gate = new();
@@ -472,7 +475,7 @@ internal sealed partial class AudioService : IDisposable
                 .WithDevice(renderDevice)
                 .WithCategory(AudioStreamCategory.Media)
                 .WithSharedMode()
-                .WithLatency(40)
+                .WithLatency(OutputLatencyMs)
                 .Build();
             player.Init(mixer);
             player.PlaybackStopped += (_, _) =>
@@ -514,21 +517,63 @@ internal sealed partial class AudioService : IDisposable
         if (decoded < 0) throw new IOException("AUDIO_DECODE_FAILED");
         return decoded == samples ? pcm : pcm[..decoded];
     }
-    internal void StopOutput()
+    internal void StopOutput() => CloseOutput(force: true);
+    private void CloseOutput(bool force, Task? finished = null)
     {
         WasapiPlayer? player; MMDevice? device;
-        lock (sync) { ClearReception(); mixer.Clear(); player = output; output = null; device = renderDevice; renderDevice = null; }
+        lock (sync)
+        {
+            // An old completion must not close a newer prompt, room or microphone preview.
+            if (!force && pendingDisconnect != finished) return;
+            pendingDisconnect = null;
+            if (!force && (entry != "" || testOwner != null)) return;
+            ClearReception(); mixer.Clear();
+            player = output; output = null; device = renderDevice; renderDevice = null;
+        }
         try { player?.Dispose(); } finally { device?.Dispose(); }
     }
-    internal void Reset()
+    private void ResetInput()
     {
         BeginEntry("");
         try { StopCapture(); }
-        finally
+        finally { lock (sync) { testOwner = null; test?.Finish(false); test = null; } }
+    }
+    internal void FinishCall(bool announce, bool english)
+    {
+        try
         {
-            lock (sync) { testOwner = null; test?.Finish(false); test = null; }
-            StopOutput();
+            ResetInput();
+            if (!announce || Master == 0) return;
+            var samples = sounds.CopyDisconnect(english);
+            if (samples.Length == 0) return;
+            lock (sync)
+            {
+                prepareOutput();
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var timeout = mixer.AddDisconnect(samples, finished);
+                if (timeout == 0) return;
+                pendingDisconnect = finished.Task;
+                DisconnectDone = DrainDisconnect(finished.Task, timeout);
+            }
         }
+        finally { CloseOutput(force: false); }
+    }
+    private async Task DrainDisconnect(Task finished, long timeout)
+    {
+        try
+        {
+            await finished.WaitAsync(TimeSpan.FromMilliseconds(timeout));
+            // Read completes when the last samples enter the WASAPI buffer.
+            await Task.Delay(OutputLatencyMs * 2);
+        }
+        catch (TimeoutException) { }
+        try { CloseOutput(force: false, finished); }
+        catch (Exception) { OutputFailed?.Invoke(""); }
+    }
+    internal void Reset()
+    {
+        try { ResetInput(); }
+        finally { StopOutput(); }
     }
     public void Dispose() => Reset();
 

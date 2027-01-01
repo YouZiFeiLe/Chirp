@@ -5,41 +5,58 @@ package main
 import (
 	"bytes"
 	"context"
+	"time"
 )
 
 // Called on the room actor immediately after BUILD, before the first
 // publish or ready. The candidate owns immutable peers captured by entry at
 // round start. There is intentionally no IPC or directory-browsing entry.
 type pinBatch struct {
-	site                      site
-	owner, session, candidate []byte
-	peers                     []pinPeer
+	site             site
+	scope            candidateScope
+	owner, candidate []byte
+	end              int64
+	peers            []pinPeer
 }
 type pinPeer struct {
 	entry    string
 	identity friend
+	bundle   []byte
 }
 
-func (r *admission) pinBuilt(ctx context.Context, c *candidate) (int64, error) {
+func (r *admission) freezePins(c *candidate) (pinBatch, error) {
 	l := r.l
-	s := r.view.Load()
-	if s == nil || c == nil || !c.started || !c.built || c.aborted || c.ready || c.published || r.next != c || len(c.hash) != 48 {
-		return 0, changed
+	if r.view.Load() == nil || c == nil || !c.started || !c.built || c.aborted || c.ready || c.published || r.next != c || len(c.hash) != 48 {
+		return pinBatch{}, changed
 	}
-	b := pinBatch{site: l.t.site, owner: l.own.Account, session: c.session, candidate: c.round}
+	b := pinBatch{site: l.t.site, owner: l.own.Account, scope: c.scope(), candidate: c.round, end: c.end}
 	for _, m := range c.roster {
 		if m.Entry == r.entry {
 			continue
 		}
 		p, ok := c.peers[m.Entry]
 		if !ok || len(p.Root) != 2592 || len(p.Hash) != 48 || hx(p.Account) != m.Account || !bytes.Equal(p.ID, m.Device) {
-			return 0, changed
+			return pinBatch{}, changed
 		}
-		b.peers = append(b.peers, pinPeer{m.Entry, p.friend})
+		b.peers = append(b.peers, pinPeer{m.Entry, p.friend, p.bundle})
 	}
-	l.refreshMu.Lock()
+	if len(b.peers) != len(c.peers) {
+		return pinBatch{}, changed
+	}
+	return b, nil
+}
+
+// Cancelling the candidate also interrupts a wait behind a directory
+// refresh. changeTrust still owns CAS conflict handling and read-back.
+func (r *admission) persistPins(ctx context.Context, b pinBatch) (int64, error) {
+	l := r.l
+	for !l.refreshMu.TryLock() {
+		if err := waitFor(ctx, 25*time.Millisecond); err != nil {
+			return 0, err
+		}
+	}
 	defer l.refreshMu.Unlock()
-	check := func() error { return r.checkPins(b, c) }
+	check := func() error { return r.checkPins(ctx, b) }
 	if err := check(); err != nil {
 		return 0, err
 	}
@@ -57,17 +74,19 @@ func (r *admission) pinBuilt(ctx context.Context, c *candidate) (int64, error) {
 	}})
 }
 
-func (r *admission) checkPins(b pinBatch, c *candidate) error {
+func (r *admission) checkPins(ctx context.Context, b pinBatch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l := r.l
 	s := r.view.Load()
-	if s == nil || l.active.Load() != r || r.ctx.Err() != nil || r.next != c || c.end <= ticks() || c.aborted ||
-		!b.site.same(l.t.site) || !bytes.Equal(b.owner, l.own.Account) || len(b.session) != 32 ||
-		!bytes.Equal(s.Session, b.session) || len(b.candidate) != 32 || s.Candidate != hx(b.candidate) ||
-		len(b.peers)+1 != len(s.Target) || len(c.peers) != len(b.peers) {
+	if s == nil || l.active.Load() != r || r.ctx.Err() != nil || b.end <= ticks() ||
+		!b.site.same(l.t.site) || !bytes.Equal(b.owner, l.own.Account) || len(b.scope.session) != 32 ||
+		len(b.candidate) != 32 || s.Candidate != hx(b.candidate) || len(b.peers)+1 != len(s.Target) {
 		return changed
 	}
 	target, err := validateState(s.State, r.entry, l.own)
-	if err != nil || !c.preparing(s.State, target) || r.withdrawn(r.entry) {
+	if err != nil || !b.scope.matches(s.State, target) || r.withdrawn(r.entry) {
 		return changed
 	}
 	d := l.auth.Load()
@@ -81,7 +100,7 @@ func (r *admission) checkPins(b pinBatch, c *candidate) error {
 	for _, row := range b.peers {
 		f := row.identity
 		p, result := d.eligibility(hx(f.Account), f.ID)
-		if result != "eligible" || !p.same(f) || !bytes.Equal(p.bundle, c.peers[row.entry].bundle) || r.withdrawn(row.entry) {
+		if result != "eligible" || !p.same(f) || !bytes.Equal(p.bundle, row.bundle) || r.withdrawn(row.entry) {
 			return changed
 		}
 	}

@@ -28,6 +28,8 @@ internal class AudioMix(Func<long> clock)
     }
     private readonly Dictionary<string, Queue<Block>> streams = new();
     private readonly Queue<Block> cues = new();
+    // Local departures outlive the room, including a subsequent login reset or a quick rejoin.
+    private readonly Queue<Block> disconnects = new();
     private readonly Queue<Block> alerts = new();
     private TaskCompletionSource? alertsDone;
     private readonly Dictionary<string, int> volumes = new();
@@ -50,7 +52,7 @@ internal class AudioMix(Func<long> clock)
             lock (guard)
             {
                 master = Math.Clamp(value, 0, 200);
-                if (master == 0) { Discard(cues); ClearAlerts("muted"); }
+                if (master == 0) { Discard(cues); Discard(disconnects); ClearAlerts("muted"); }
             }
         }
     }
@@ -59,7 +61,7 @@ internal class AudioMix(Func<long> clock)
         lock (guard)
         {
             systemMuted = muted;
-            if (muted) ClearAlerts("muted");
+            if (muted) { Discard(disconnects); ClearAlerts("muted"); }
         }
     }
     private readonly Dictionary<string, int> beforeMute = new();
@@ -131,7 +133,23 @@ internal class AudioMix(Func<long> clock)
     }
     internal void AddCue(short[] samples, long until, TaskCompletionSource? finished = null)
     {
-        lock (guard) cues.Enqueue(new Block(samples, until, finished: finished));
+        lock (guard) cues.Enqueue(new Block(samples, until + DisconnectMs(), finished: finished));
+    }
+    private long DisconnectMs() => disconnects.Sum(b => (b.Samples.Length - b.Position + 47L) / 48);
+    internal long AddDisconnect(short[] samples, TaskCompletionSource finished)
+    {
+        lock (guard)
+        {
+            if (systemMuted || master == 0 || samples.Length == 0)
+            {
+                Array.Clear(samples);
+                finished.TrySetResult();
+                return 0;
+            }
+            var duration = CueDeadline(0, samples.Length) + DisconnectMs();
+            disconnects.Enqueue(new Block(samples, clock() + duration, finished: finished));
+            return duration;
+        }
     }
     internal void ClearCues() { lock (guard) Discard(cues); }
     internal Task AlertsDone { get { lock (guard) return alertsDone?.Task ?? Task.CompletedTask; } }
@@ -156,9 +174,9 @@ internal class AudioMix(Func<long> clock)
             // A fresh warning supersedes a spoken recovery. Never mix the two voices.
             if (warning && alerts.TryPeek(out var first) && first.Start == null)
                 alerts.Dequeue().Discard("unavailable");
-            // Pause a real invitation that was already handed to the mixer.
-            // Its UI owner still cancels it if the invitation disappears.
-            foreach (var cue in cues)
+            // Pause local prompts during a security alert. The UI can still
+            // cancel an invitation if it disappears.
+            foreach (var cue in cues.Concat(disconnects))
                 if (cue.Deadline > now) cue.Deadline += (samples.Length + 47) / 48;
             long count = samples.Length;
             foreach (var previous in alerts)
@@ -196,12 +214,13 @@ internal class AudioMix(Func<long> clock)
             reference.Clear();
         }
     }
-    internal void Clear(string reason = "unavailable")
+    internal void Clear(string reason = "unavailable", bool keepDisconnect = false)
     {
         lock (guard)
         {
             ClearRemote();
             Discard(cues);
+            if (!keepDisconnect) Discard(disconnects);
             ClearAlerts(reason);
         }
     }
@@ -304,6 +323,7 @@ internal class AudioMix(Func<long> clock)
                 Mix(alerts, samples, now, cueGain, enabled);
                 if (alerts.Count == 0) ClearAlerts("failed");
             }
+            else if (disconnects.Count > 0) Mix(disconnects, samples, now, cueGain, !systemMuted && cueGain > 0);
             else Mix(cues, samples, now, cueGain, Listen);
             if (referenceEnabled)
                 foreach (var sample in samples)

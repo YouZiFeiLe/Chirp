@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -32,11 +33,17 @@ type fixture struct {
 	db     *store.Store
 	keys   *authorization.Server
 	s      site
+	wrap   func(net.Conn) net.Conn
 }
 
 var password = []byte("synthetic-test-file-key")
 
 func gateway(t *testing.T) *fixture {
+	t.Helper()
+	return gatewayWithListener(t, nil)
+}
+
+func gatewayWithListener(t *testing.T, wrap func(net.Listener) net.Listener) *fixture {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -44,6 +51,9 @@ func gateway(t *testing.T) *fixture {
 	check(t, e)
 	t.Cleanup(func() { db.Close() })
 	server := httptest.NewUnstartedServer(nil)
+	if wrap != nil {
+		server.Listener = wrap(server.Listener)
+	}
 	origin := "https://" + server.Listener.Addr().String()
 	instance, e := authorization.Init(ctx, db, origin, filepath.Join(dir, "test.chirproot"), password)
 	check(t, e)
@@ -56,12 +66,22 @@ func gateway(t *testing.T) *fixture {
 	t.Cleanup(func() { g.Close(); server.Close() })
 	s, e := parseSite(authorization.Invite(instance))
 	check(t, e)
-	return &fixture{server, db, keys, s}
+	return &fixture{server: server, db: db, keys: keys, s: s}
 }
 func (f *fixture) transport() *http.Transport {
 	tr := outerTransport()
 	tr.TLSClientConfig = f.server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	tr.Proxy = nil
+	if wrap := f.wrap; wrap != nil {
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return wrap(c), nil
+		}
+	}
 	return tr
 }
 func testProtection(b []byte, encrypt bool) ([]byte, error) {

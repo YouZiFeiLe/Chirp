@@ -63,12 +63,13 @@ func (c *candidate) observeChallenges(row [][]byte, entry string) error {
 	return reportInvalid
 }
 
-func (r *admission) cancelConfirmation() {
+func (r *admission) cancelCandidateWork() {
 	if c := r.next; c != nil && c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
 	}
-	r.confirmation, r.retry, r.preflight = nil, nil, nil
+	r.preparation, r.aborting, r.confirmation = nil, nil, nil
+	r.retry, r.preflight = nil, nil
 }
 
 // Every attempt gets a private mailbox. Superseding a candidate disconnects

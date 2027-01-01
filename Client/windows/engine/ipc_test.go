@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -77,6 +78,75 @@ func TestInterruptScope(t *testing.T) {
 		if c.interrupts(other) != test.want {
 			t.Fatalf("unexpected %s scope for %s (same entry %t)", test.op, test.active, test.same)
 		}
+	}
+}
+
+func TestReconnectCadence(t *testing.T) {
+	v := continuity{next: 1000}
+	times := []int64{1000, 2000, 3000, 5000, 7000, 11000, 15000, 22500, 30000, 37500, 45000, 52500, 60000}
+	for index, start := range times {
+		if v.next != start || v.retry(start, start, failedDial{}) != (index+1 < len(times)) {
+			t.Fatal("changed recovery horizon", index, v.next)
+		}
+	}
+	for _, err := range []error{offline, context.DeadlineExceeded, &serviceError{status: 429, code: busy}} {
+		v := continuity{}
+		if !v.retry(0, 20, err) || v.next != 2020 || v.regular != 0 {
+			t.Fatal("extra probe on an ambiguous or busy response")
+		}
+	}
+	v = continuity{}
+	if !v.retry(0, 501, failedDial{}) || v.next != 2501 || v.regular != 0 {
+		t.Fatal("shortened backoff on a slow connection")
+	}
+	v = continuity{}
+	v.retry(0, 0, failedDial{})
+	if !v.retry(2001, 2002, failedDial{}) || v.next != 4002 {
+		t.Fatal("late wake caused a catch-up burst")
+	}
+	v = continuity{}
+	v.retry(0, 0, failedDial{})
+	if !v.retry(1000, 1001, &serviceError{status: 429, code: busy}) || v.next != 5001 || v.regular != 0 {
+		t.Fatal("extra probe bypassed service backoff")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := &net.OpError{Net: "tcp", Op: "dial", Err: errors.New("private endpoint")}
+	if !errors.Is(dialFailure(t.Context(), err), failedDial{}) || dialFailure(ctx, err) != offline ||
+		dialFailure(t.Context(), &net.OpError{Net: "tcp", Op: "read", Err: io.EOF}) != offline ||
+		dialFailure(t.Context(), errors.New("handshake")) != offline {
+		t.Fatal("misclassified transport error")
+	}
+}
+
+func TestReconnectAfterRouteFailure(t *testing.T) {
+	f := gateway(t)
+	a := activeApp(t, f, nil, "Coast")
+	invoke(t, a, "enter", previewRoom(t, a, "friends", ""))
+	x := &roomTest{admission: a.room.Load()}
+	x.liveRound(t, 1)
+	marker := bytes.Clone(a.l.marker)
+	a.l.cancel(offline)
+	a.loginEnded()
+	if a.resume == nil || a.room.Load() != nil {
+		t.Fatal("old admission not retired")
+	}
+	a.transport = func() *http.Transport {
+		tr := f.transport()
+		tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.OpError{Net: "tcp", Op: "dial", Err: errors.New("private endpoint")}
+		}
+		return tr
+	}
+	err := a.reconnect(t.Context(), false)
+	if !errors.Is(err, failedDial{}) || err.Error() != string(offline) || errorCode(err) != string(offline) ||
+		a.resume == nil || a.resume.regular-a.resume.next != 1000 || a.l != nil || a.t != nil {
+		t.Fatal("failed dial was not sanitized or rescheduled", err)
+	}
+	a.transport = f.transport
+	check(t, a.reconnect(t.Context(), false))
+	if a.resume != nil || !bytes.Equal(a.l.marker, marker) || a.room.Load() != nil {
+		t.Fatal("expected same authenticated identity with no room")
 	}
 }
 

@@ -33,10 +33,12 @@ Assets\Art\Coast.jpg
 Assets\Art\Gulls.png
 Assets\Art\SettingsGulls.png
 Assets\Art\Welcome.png
+Assets\Sounds\CN\DisconCN.mp3
 Assets\Sounds\CN\JoinCN.mp3
 Assets\Sounds\CN\LeftCN.mp3
 Assets\Sounds\CN\SecurityRestoredCN.mp3
 Assets\Sounds\CN\WarningCN.mp3
+Assets\Sounds\EN\DisconEN.mp3
 Assets\Sounds\EN\JoinEN.mp3
 Assets\Sounds\EN\LeftEN.mp3
 Assets\Sounds\EN\SecurityRestoredEN.mp3

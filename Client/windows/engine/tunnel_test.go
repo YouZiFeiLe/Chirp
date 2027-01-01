@@ -17,6 +17,96 @@ import (
 	"golang.org/x/net/http2"
 )
 
+type countedSocket struct {
+	net.Conn
+	reads, largest int
+}
+
+func (s *countedSocket) Read(p []byte) (int, error) {
+	s.reads++
+	s.largest = max(s.largest, len(p))
+	return s.Conn.Read(p)
+}
+
+func TestTunnelReadAhead(t *testing.T) {
+	if tunnelDial(nil) != nil {
+		t.Fatal("changed the default dialer")
+	}
+	fail := tunnelDial(func(context.Context, string, string) (net.Conn, error) { return nil, offline })
+	if conn, err := fail(t.Context(), "tcp", "test"); conn != nil || err != offline {
+		t.Fatal("lost dial failure", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer b.Close()
+		raw := &countedSocket{Conn: a}
+		ctx := t.Context()
+		dial := tunnelDial(func(got context.Context, network, address string) (net.Conn, error) {
+			if got != ctx || network != "tcp" || address != "proxy.test:443" {
+				t.Fatal("changed dial arguments")
+			}
+			return raw, nil
+		})
+		c, err := dial(ctx, "tcp", "proxy.test:443")
+		check(t, err)
+		defer c.Close()
+		// A directory response nearly fills the TLS reader. The following
+		// bytes must be available to the next read without another syscall.
+		payload := append(bytes.Repeat([]byte{1}, 18243), bytes.Repeat([]byte{2}, 594)...)
+		done := make(chan error, 1)
+		go func() { _, e := b.Write(payload); done <- e }()
+		got := make([]byte, len(payload))
+		_, err = io.ReadFull(c, got[:18432])
+		check(t, err)
+		_, err = io.ReadFull(c, got[18432:])
+		check(t, err)
+		check(t, <-done)
+		if raw.reads != 1 || raw.largest > 32<<10 || !bytes.Equal(got, payload) {
+			t.Fatal("lost or split queued bytes", raw.reads, raw.largest)
+		}
+		// One byte must suffice even when the peer stays connected.
+		go func() { _, e := b.Write([]byte{3}); done <- e }()
+		if n, err := c.Read(got); n != 1 || got[0] != 3 || err != nil {
+			t.Fatal("waited for a full buffer", n, err)
+		}
+		check(t, <-done)
+		check(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+		if _, err := c.Read(got); err == nil {
+			t.Fatal("read deadline ignored")
+		}
+		check(t, c.SetReadDeadline(time.Time{}))
+		go func() { _, e := c.Read(got); done <- e }()
+		synctest.Wait()
+		sent := make(chan error, 1)
+		go func() { _, e := c.Write([]byte{4}); sent <- e }()
+		var one [1]byte
+		if n, err := b.Read(one[:]); err != nil || n != 1 || one[0] != 4 {
+			t.Fatal("read blocked independent write", n, err)
+		}
+		check(t, <-sent)
+		check(t, c.Close())
+		if err := <-done; err == nil {
+			t.Fatal("close did not interrupt read")
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer b.Close()
+		dial := tunnelDial(func(context.Context, string, string) (net.Conn, error) { return a, nil })
+		c, err := dial(t.Context(), "tcp", "test")
+		check(t, err)
+		go func() { _, _ = b.Write([]byte{1, 2}) }()
+		var one [1]byte
+		if n, err := c.Read(one[:]); err != nil || n != 1 || one[0] != 1 {
+			t.Fatal("unexpected first byte", n, err)
+		}
+		check(t, c.Close())
+		if n, err := c.Read(one[:]); n != 0 || err == nil {
+			t.Fatal("delivered queued bytes after close", n, err)
+		}
+	})
+}
+
 func directoryHTTP2(t *testing.T, handler http.HandlerFunc) *http2.ClientConn {
 	t.Helper()
 	client, server := net.Pipe()
@@ -29,6 +119,127 @@ func directoryHTTP2(t *testing.T, handler http.HandlerFunc) *http2.ClientConn {
 	check(t, err)
 	t.Cleanup(func() { h2.Close(); client.Close(); <-done })
 	return h2
+}
+
+func TestRoomControlAdmission(t *testing.T) {
+	if cap(ordinarySlots(32)) != 24 || cap(ordinarySlots(9)) != 1 || cap(ordinarySlots(0)) != 1 {
+		t.Fatal("ordinary request limits")
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	var uploads atomic.Int32
+	conn := directoryHTTP2(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/files/ticket" {
+			if uploads.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+			}
+		}
+		w.Header().Set("Content-Type", cborType)
+		_, _ = w.Write(pack(obj{}))
+	})
+	tr := tunnel{site: site{Origin: "https://fixture.invalid"}, h2: conn, ordinary: ordinarySlots(9)}
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- tr.post(ctx, "/files/ticket", nil, nil) }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("first request did not start")
+	case <-started:
+	}
+	// Waiting for an ordinary spot is cancellable, including before the
+	// first byte has left the process.
+	aborted, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := tr.post(aborted, "/files/ticket", nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/room/heartbeat", "/room/group/permit", "/room/group/accept", "/room/group/chat", "/room/leave", "/status"} {
+		check(t, tr.post(ctx, path, nil, nil))
+	}
+	close(release)
+	check(t, <-done)
+	if uploads.Load() != 1 || len(tr.ordinary) != 0 {
+		t.Fatal("leaked or reused a position")
+	}
+}
+
+// Even a complete CBOR value cannot be acted on before END_STREAM. Closing
+// the request must not cancel the parent, a sibling, or waive the final read.
+func TestRoomControlResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want error
+	}{
+		{"success", 200, nil}, {"trailing", 200, invalid}, {"reset", 200, offline},
+		{"unfinished", 200, context.DeadlineExceeded}, {"denied", 403, denied},
+		{"busy", 429, busy}, {"unfinished denial", 403, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				served := make(chan struct{})
+				h2 := directoryHTTP2(t, func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", cborType)
+					if r.URL.Path == "/room/heartbeat" {
+						<-served
+						time.Sleep(2 * time.Second)
+						_, _ = w.Write(pack(obj{}))
+						return
+					}
+					w.WriteHeader(tc.code)
+					b := pack(obj{})
+					if tc.code == 403 {
+						b = pack("DENIED")
+					} else if tc.code == 429 {
+						b = pack("BUSY")
+					}
+					_, _ = w.Write(b)
+					checkFlush := http.NewResponseController(w).Flush()
+					close(served)
+					if checkFlush != nil {
+						t.Error(checkFlush)
+					}
+					time.Sleep(500 * time.Millisecond)
+					switch tc.name {
+					case "trailing":
+						_, _ = w.Write([]byte{0})
+					case "reset":
+						panic(http.ErrAbortHandler)
+					case "unfinished", "unfinished denial":
+						<-r.Context().Done()
+					}
+				})
+				tr := tunnel{site: site{Origin: "https://fixture.test"}, h2: h2}
+				peer := make(chan error, 1)
+				go func() { peer <- tr.post(t.Context(), "/room/heartbeat", nil, nil) }()
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				err := tr.post(ctx, "/room/group/permit", nil, nil)
+				if time.Since(start) < 500*time.Millisecond {
+					t.Fatal("used a value before EOF")
+				}
+				if tc.name == "reset" {
+					if !transient(err) || status(err, 200) {
+						t.Fatal("reset accepted as a final response", err)
+					}
+				} else if !errors.Is(err, tc.want) {
+					t.Fatal("unexpected control result", err)
+				}
+				if tc.want != context.DeadlineExceeded && (ctx.Err() != nil || tc.code >= 400 && !status(err, tc.code)) {
+					t.Fatal("lost caller or service status", ctx.Err(), err)
+				}
+				check(t, <-peer)
+			})
+		})
+	}
 }
 
 func TestDirectoryTunnel(t *testing.T) {

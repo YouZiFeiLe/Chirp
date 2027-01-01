@@ -61,6 +61,14 @@ func trustRecords(rows ...trustRecord) map[string]trustRecord {
 	}
 	return m
 }
+func (r *admission) pinBuilt(ctx context.Context, c *candidate) (int64, error) {
+	b, err := r.freezePins(c)
+	if err != nil {
+		return 0, err
+	}
+	return r.persistPins(ctx, b)
+}
+
 func TestTrustPinBuilt(t *testing.T) {
 	f := gateway(t)
 	ctx := t.Context()

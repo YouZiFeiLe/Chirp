@@ -13,6 +13,7 @@ internal sealed class RoomSounds
     {
         internal readonly short[] Join = ReadVoice(language, "Join");
         internal readonly short[] Left = ReadVoice(language, "Left");
+        internal readonly short[] Disconnect = ReadVoice(language, "Discon");
         internal readonly short[] Warning = ReadVoice(language, "Warning");
         internal readonly short[] Restored = ReadVoice(language, "SecurityRestored");
 
@@ -28,6 +29,8 @@ internal sealed class RoomSounds
         var voice = english ? en : cn;
         return joined switch { true => [.. voice.Join], false => [.. voice.Left], null => [.. invitation] };
     }
+
+    internal short[] CopyDisconnect(bool english) => [.. (english ? en : cn).Disconnect];
 
     internal short[] CopySecurity(bool warning, bool english)
     {

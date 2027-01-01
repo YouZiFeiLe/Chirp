@@ -398,6 +398,12 @@ try {
         Save-Evidence sounds-en
         Invoke-Scenario sounds-faults
         Write-Output $status
+        Invoke-Scenario light
+        Invoke-Control LeaveButton
+        Wait-Element PrimaryButton
+        Invoke-Control PrimaryButton
+        Invoke-Scenario sounds-departures
+        Write-Output $status
         Get-Content -LiteralPath "$work/sounds.txt"
         return
     }

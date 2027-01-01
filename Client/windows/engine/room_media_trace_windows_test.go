@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -108,6 +109,18 @@ func traceMark(r *admission, kind, round string, us int64, fields obj) {
 	childTrace.Unlock()
 }
 
+func traceEnd(r *admission) {
+	err := context.Cause(r.ctx)
+	source, code := "room", errorCode(err)
+	var reason *roomFailure
+	if errors.As(err, &reason) {
+		source = reason.source
+	} else if errors.Is(err, context.Canceled) {
+		source, code = "cancel", ""
+	}
+	traceMark(r, "ended", "", traceUS(), obj{"source": source, "code": code})
+}
+
 func traceDecision(r *admission, e group.Event, stage string) {
 	if e.Kind == "switch" {
 		traceMark(r, stage, e.Round, traceUS(), obj{"base": e.Base, "candidate": e.CandidateKind, "generation": permitSequence.Load()})
@@ -199,7 +212,7 @@ func (m *mediaTrace) snapshot(i int, data obj) {
 			"confirmed": row["confirmed"], "audioMS": left(row["audioDeadline"]), "trustMS": left(row["verificationDeadline"])})
 	}
 	s := obj{"slot": i, "entry": m.entries.number(data["entry"]), "round": m.rounds.number(data["group"]),
-		"us": data["traceUS"], "observerUS": time.Since(m.started).Microseconds(), "revision": data["leaseRevision"],
+		"us": data["traceUS"], "observerUS": time.Since(m.started).Microseconds(), "revision": data["leaseRevision"], "leftMS": left(data["deadline"]),
 		"ready": data["ready"], "mediaReady": data["mediaReady"], "muted": data["muted"], "listening": data["listening"],
 		"level": sec["level"], "done": sec["done"], "total": sec["total"], "members": members}
 	m.snapshots = append(m.snapshots, s)

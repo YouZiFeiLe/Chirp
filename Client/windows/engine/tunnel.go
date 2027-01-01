@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -35,8 +36,25 @@ type tunnel struct {
 	gen, expiry uint64
 	outer       *http.Client
 	h2          *http2.ClientConn
+	ordinary    chan struct{}
 	stream      *recordStream
 	once        sync.Once
+}
+
+// Preserve only the fact that the TCP dial failed before any HTTP request.
+// A TLS, proxy, HTTP or post-login failure must not take this fast path.
+// Never retain an endpoint or raw operating system error in a user event.
+type failedDial struct{}
+
+func (failedDial) Error() string { return offline.Error() }
+func (failedDial) Unwrap() error { return offline }
+
+func dialFailure(ctx context.Context, err error) error {
+	var op *net.OpError
+	if ctx.Err() == nil && errors.As(err, &op) && op.Op == "dial" && op.Net == "tcp" && !op.Timeout() {
+		return failedDial{}
+	}
+	return offline
 }
 
 func outerTransport() *http.Transport {
@@ -44,6 +62,47 @@ func outerTransport() *http.Transport {
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
 		DisableCompression: true, MaxResponseHeaderBytes: 32 << 10, IdleConnTimeout: 45 * time.Second, MaxConnsPerHost: 8}
 }
+
+// A signed directory reply and a small permit can already be in the
+// same TCP receive queue. The read size chosen for one TLS record can
+// otherwise strand the tail of the permit until the next socket read.
+// Read only available bytes, never wait to fill the buffer. Keep this
+// below the WebSocket's outer TLS, separate from attachment transfers.
+type tunnelSocket struct {
+	net.Conn
+	mu     sync.Mutex
+	reader *bufio.Reader
+}
+
+func (c *tunnelSocket) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reader.Read(p)
+}
+
+func (c *tunnelSocket) Close() error {
+	err := c.Conn.Close() // unblock a pending Read before taking mu
+	c.mu.Lock()
+	c.reader.Reset(c.Conn)
+	c.mu.Unlock()
+	return err
+}
+
+type socketDial func(context.Context, string, string) (net.Conn, error)
+
+func tunnelDial(dial socketDial) socketDial {
+	if dial == nil {
+		return nil
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		raw, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &tunnelSocket{Conn: raw, reader: bufio.NewReaderSize(raw, 32<<10)}, nil
+	}
+}
+
 func limited(body io.Reader, n int) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(body, int64(n)+1))
 	if err != nil {
@@ -75,7 +134,7 @@ func dial(ctx context.Context, s site, floor uint64, tr *http.Transport) (*tunne
 	req.Header.Set("Accept", cborType)
 	resp, err := t.outer.Do(req)
 	if err != nil {
-		return nil, offline
+		return nil, dialFailure(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != cborType {
@@ -97,23 +156,23 @@ func dial(ctx context.Context, s site, floor uint64, tr *http.Transport) (*tunne
 	if t.gen < floor || t.gen == 0 {
 		return nil, stale
 	}
-	dialer := websocket.Dialer{Proxy: tr.Proxy, NetDialContext: tr.DialContext, TLSClientConfig: tr.TLSClientConfig.Clone(), HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{Proxy: tr.Proxy, NetDialContext: tunnelDial(tr.DialContext), TLSClientConfig: tr.TLSClientConfig.Clone(), HandshakeTimeout: 10 * time.Second}
 	ws, response, err := dialer.DialContext(ctx, "wss"+strings.TrimPrefix(s.Origin, "https")+"/v6/tunnel", nil)
 	if response != nil {
 		response.Body.Close()
 	}
 	if err != nil {
-		return nil, offline
+		return nil, dialFailure(ctx, err)
 	}
 	ws.SetReadLimit(256 << 10)
 	r := &recordStream{Conn: ws.UnderlyingConn(), ws: ws, core: c}
 	t.stream = r
-	abort := context.AfterFunc(ctx, func() { ws.Close() })
+	abort := context.AfterFunc(ctx, func() { r.Close() })
 	defer abort()
 	if err = ws.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return nil, err
 	}
-	if err = r.drain(); err != nil {
+	if err = r.output(tlsDrain, false); err != nil {
 		return nil, err
 	}
 	for {
@@ -152,6 +211,7 @@ func dial(ctx context.Context, s site, floor uint64, tr *http.Transport) (*tunne
 	if err = t.checkProfile(ctx); err != nil {
 		return nil, err
 	}
+	t.ordinary = ordinarySlots(t.h2.State().MaxConcurrentStreams)
 	if !abort() {
 		return nil, offline
 	}
@@ -186,7 +246,7 @@ func (t *tunnel) checkProfile(ctx context.Context) error {
 func (t *tunnel) close() {
 	t.once.Do(func() {
 		if t.stream != nil {
-			t.stream.ws.Close()
+			t.stream.Close()
 		}
 		if t.h2 != nil {
 			t.h2.Close()
@@ -200,10 +260,15 @@ func (t *tunnel) close() {
 // handshake responses must leave in the exact order produced by rustls.
 type recordStream struct {
 	net.Conn
-	ws    *websocket.Conn
-	core  *core
-	send  sync.Mutex
-	plain bytes.Buffer
+	ws       recordSocket
+	core     *core
+	send     sync.Mutex  // serialize all chunks of one HTTP/2 Write
+	frames   frameWrites // protected by send
+	records  sync.Mutex  // TLS state changes through reserving the wire
+	wire     sync.Mutex  // a single WebSocket writer, never takes records
+	batch    headerBatch // protected by wire
+	writeErr error       // protected by wire, never write past a failed record
+	plain    bytes.Buffer
 }
 
 func (s *recordStream) sendRecords(data []byte) error {
@@ -219,12 +284,32 @@ func (s *recordStream) sendRecords(data []byte) error {
 	}
 	return nil
 }
-func (s *recordStream) drain() error {
-	data, e := s.core.call(tlsDrain)
-	if e != nil {
-		return e
+
+// A blocked upload must not delay processing an incoming permit. Hold
+// records until any nonempty output owns the wire, then release it before
+// the blocking write. A feed requiring a TLS reply waits its turn, while
+// a normal feed with nothing to send can return immediately.
+func (s *recordStream) output(op uint32, header bool, args ...[]byte) error {
+	s.records.Lock()
+	if op == tlsFeed {
+		out, err := s.core.call(tlsFeed, args...)
+		if err != nil {
+			s.records.Unlock()
+			return err
+		}
+		s.plain.Write(out)
+		clear(out)
+		op, args = tlsDrain, nil
 	}
-	return s.sendRecords(data)
+	data, err := s.core.call(op, args...)
+	if err != nil || len(data) == 0 {
+		s.records.Unlock()
+		return err
+	}
+	s.wire.Lock()
+	s.records.Unlock()
+	defer s.wire.Unlock()
+	return s.writeRecords(data, header)
 }
 func (s *recordStream) feed() error {
 	kind, data, err := s.ws.ReadMessage()
@@ -234,17 +319,9 @@ func (s *recordStream) feed() error {
 	if kind != websocket.BinaryMessage || len(data) == 0 {
 		return invalid
 	}
-	s.send.Lock()
-	defer s.send.Unlock()
 	for len(data) > 0 {
 		n := min(len(data), 64<<10)
-		out, e := s.core.call(tlsFeed, data[:n])
-		if e != nil {
-			return e
-		}
-		s.plain.Write(out)
-		clear(out)
-		if e = s.drain(); e != nil {
+		if e := s.output(tlsFeed, false, data[:n]); e != nil {
 			return e
 		}
 		data = data[n:]
@@ -262,14 +339,11 @@ func (s *recordStream) Read(p []byte) (int, error) {
 func (s *recordStream) Write(p []byte) (int, error) {
 	s.send.Lock()
 	defer s.send.Unlock()
+	header := s.frames.requestHeader(p)
 	written := 0
 	for len(p) > 0 {
 		n := min(len(p), 32<<10)
-		data, err := s.core.call(tlsSend, p[:n])
-		if err != nil {
-			return written, err
-		}
-		if err = s.sendRecords(data); err != nil {
+		if err := s.output(tlsSend, header, p[:n]); err != nil {
 			return written, err
 		}
 		written += n
@@ -290,6 +364,21 @@ func serviceFailure(status int, b []byte) error {
 	}
 	return &serviceError{status, code, b}
 }
+
+// A complete HTTP/2 response can still wait in Body.Close for another
+// stream's upload to release the connection's write lock. Cancel only this
+// request before Close. The caller still reads through EOF and validates
+// the entire response, including denials and replacement notices.
+type controlResponse struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *controlResponse) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func (t *tunnel) request(ctx context.Context, path string, data []byte, intent string, stream bool) (io.ReadCloser, error) {
 	if len(data) > maxResponse || len(data) == 0 || !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#%") {
 		return nil, invalid
@@ -302,9 +391,20 @@ func (t *tunnel) request(ctx context.Context, path string, data []byte, intent s
 	if intent != "" {
 		req.Header.Set("Chirp-Intent", intent)
 	}
+	var cancel context.CancelFunc
+	if !stream && roomControl(path) {
+		ctx, cancel = context.WithCancel(ctx)
+		req = req.WithContext(ctx)
+	}
 	resp, e := t.h2.RoundTrip(req)
 	if e != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return nil, e
+	}
+	if cancel != nil {
+		resp.Body = &controlResponse{resp.Body, cancel}
 	}
 	expected := cborType
 	if stream {
@@ -331,6 +431,27 @@ func (t *tunnel) request(ctx context.Context, path string, data []byte, intent s
 	}
 	return resp.Body, nil
 }
+
+// Limit ordinary finite requests *before* creating an HTTP/2 stream. Leave
+// room for the three event streams, media signalling and four concurrent
+// controls. The H2 transport still enforces any smaller peer settings.
+func ordinarySlots(maxStreams uint32) chan struct{} {
+	return make(chan struct{}, max(1, int(min(maxStreams, 32))-4-4))
+}
+
+func roomControl(path string) bool {
+	switch path {
+	case "/room/heartbeat", "/room/leave", "/status":
+		return true
+	case "/room/group/report":
+		return false
+	}
+	// A chat request has already consumed a message sequence number.
+	// Its single sender is serialized and must not queue behind bulk work
+	// after the final permission and audience check.
+	return strings.HasPrefix(path, "/room/group/")
+}
+
 func (t *tunnel) postBytes(ctx context.Context, path string, data []byte, intent string, dst any) (err error) {
 	if op, ok := networkActions[path]; ok {
 		finish := t.log.measure(op)
@@ -342,6 +463,14 @@ func (t *tunnel) postBytes(ctx context.Context, path string, data []byte, intent
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	if t.ordinary != nil && !roomControl(path) {
+		select {
+		case t.ordinary <- struct{}{}:
+			defer func() { <-t.ordinary }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	body, err := t.request(ctx, path, data, intent, false)
 	if err != nil {
 		return err

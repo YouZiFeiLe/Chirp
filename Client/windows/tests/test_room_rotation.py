@@ -6,13 +6,27 @@ from measure_room_rotation import check_soak, correlate, cutover_permit, directi
 class RotationObservations(unittest.TestCase):
     def test_soak_counts_real_chain_and_separate_echo_deadlines(self):
         windows = [dict(entry=i, old=a, new=b, reason="scheduled_rotation", activation=0,
+                        samples=3, pending=[], notReady=[], unavailable=[], held=[],
                         paths=[dict(kind="auth", peer=j, gap=20) for j in range(3) if i != j],
                         firstPermit=dict(grantMS=2980, installed=20, proofMS=995), permit=dict(installed=2000),
-                        controls=[dict(id=j, trustMSEchoUS=301000, audioMSEchoUS=301000) for j in range(3)])
+                        controls=[dict(id=j, trustMSEchoUS=301000, audioMSEchoUS=301000, mic=[],
+                                       listening=[], micOff=[], listeningOff=[]) for j in range(3)])
                    for i in range(3) for a, b in [(8, 2), (2, 6)]]
         report = dict(failed=False, windows=windows)
         self.assertEqual(check_soak(report, 2), (6, 12))
+        self.assertEqual(check_soak(report, 2, require_continuity=True), (6, 12))
+        for row, keys in [(windows[0], ("pending", "notReady", "unavailable", "held")),
+                          (windows[0]["controls"][2], ("mic", "listening", "micOff", "listeningOff"))]:
+            for key in keys:
+                with self.subTest(key=key):
+                    row[key] = [0]
+                    with self.assertRaises(ValueError):
+                        check_soak(report, 2, require_continuity=True)
+                    self.assertEqual(check_soak(report, 2), (6, 12))
+                    row[key] = []
         windows[0]["controls"][1]["audioMSEchoUS"] = 995020  # equality is expired
+        with self.assertRaises(ValueError):
+            check_soak(report, 2, require_continuity=True)
         windows[1]["firstPermit"].update(grantMS=0, proofMS=0)
         self.assertEqual(check_soak(report, 2), (5, 9))
         with self.assertRaises(ValueError):

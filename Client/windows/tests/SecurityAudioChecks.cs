@@ -58,12 +58,13 @@ internal static class SecurityAudioChecks
         }
         var invitation = Read("Sounds/VerificationNeeded.m4a");
         var recordings = new Dictionary<(bool English, string Name), short[]>();
-        foreach (var name in new[] { "Join", "Left", "Warning", "SecurityRestored" })
+        foreach (var name in new[] { "Join", "Left", "Discon", "Warning", "SecurityRestored" })
         {
             var cn = recordings[(false, name)] = Read($"Assets/Sounds/CN/{name}CN.mp3");
             var en = recordings[(true, name)] = Read($"Assets/Sounds/EN/{name}EN.mp3");
             Check(!cn.SequenceEqual(en), "identical languages for " + name);
         }
+        await CheckDisconnect(recordings[(false, "Discon")], recordings[(true, "Discon")]);
         var sounds = new RoomSounds();
         long now = 100;
         var mixer = new AudioService.Mixer(() => now);
@@ -215,5 +216,62 @@ internal static class SecurityAudioChecks
             "recovery speech delayed or overlapped the next warning");
         mixer.Read(bytes);
         Check(bytes.All(b => b == 0), "stale recovery resumed");
+    }
+
+    private static async Task CheckDisconnect(short[] cn, short[] en)
+    {
+        long now = 100;
+        var mixer = new AudioService.Mixer(() => now);
+        int opens = 0;
+        using var service = new AudioService(mixer, () => opens++);
+        short[] Pull(int count)
+        {
+            var result = new short[count];
+            mixer.Read(MemoryMarshal.AsBytes(result.AsSpan()));
+            now += count / 48;
+            return result;
+        }
+
+        service.BeginEntry("a");
+        mixer.AddCue([777], now + 5000);
+        service.EndEntry("a"); // the reader may have retired it before the UI handles "left"
+        service.FinishCall(true, false);
+        Check(!service.HasInput && Pull(480).SequenceEqual(cn.Take(480)), "wrong disconnect onset");
+        service.FinishCall(false, true); // a reconnecting login clears the session again
+        service.BeginEntry("b");
+        mixer.AddCue([123], AudioMix.CueDeadline(now, 1));
+        Check(Pull(cn.Length - 480).SequenceEqual(cn.Skip(480)), "disconnect lost on rejoin");
+        await service.DisconnectDone.WaitAsync(TimeSpan.FromSeconds(1));
+        Check(opens == 1 && Pull(1)[0] == 123 && Pull(480).All(s => s == 0), "replayed or cleared new audio");
+
+        service.Listen = false;
+        service.FinishCall(true, true);
+        Check(!service.HasInput && Pull(en.Length).SequenceEqual(en), "wrong English disconnect or opened input");
+        await service.DisconnectDone.WaitAsync(TimeSpan.FromSeconds(1));
+        Check(Pull(480).All(s => s == 0), "disconnect repeated");
+        service.Master = 0;
+        service.FinishCall(true, false);
+        Check(opens == 2, "opened a muted output");
+        service.Master = 100;
+        service.FinishCall(true, false);
+        mixer.SystemMuted(true);
+        mixer.SystemMuted(false);
+        Check(Pull(480).All(s => s == 0), "muted disconnect resumed");
+        await service.DisconnectDone.WaitAsync(TimeSpan.FromSeconds(1));
+
+        service.Listen = true;
+        service.FinishCall(true, false);
+        var first = service.DisconnectDone;
+        service.BeginEntry("c");
+        var alert = mixer.AddAlert([456], 1, true);
+        Check(Pull(1)[0] == 456 && await alert == "started", "disconnect blocked a new security warning");
+        Check(Pull(cn.Length).SequenceEqual(cn), "disconnect lost after security warning");
+        service.FinishCall(true, true);
+        await first.WaitAsync(TimeSpan.FromSeconds(1));
+        Check(Pull(480).SequenceEqual(en.Take(480)), "old output cleanup stopped the next disconnect");
+        service.Reset();
+        Check(Pull(480).All(s => s == 0), "disconnect survived a lock");
+        await service.DisconnectDone.WaitAsync(TimeSpan.FromSeconds(1));
+        Console.WriteLine("PASS CN/EN local disconnect, session reset, rejoin, warning priority, mute, lock and no capture");
     }
 }

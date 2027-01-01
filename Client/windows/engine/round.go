@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
@@ -16,11 +15,12 @@ import (
 type link struct {
 	initiated, done bool
 	flight          int
-	out             []byte
+	out, early      []byte
 	received        map[int][]byte
 }
 type candidate struct {
 	confirmation
+	sending                                                                          string
 	session                                                                          []byte
 	name, kind, base                                                                 string
 	round                                                                            []byte
@@ -33,6 +33,9 @@ type candidate struct {
 	trustBoxes                                                                       [][]byte
 	pinned, uncertain                                                                bool
 	scopeHash                                                                        []byte
+	haveConsents, retryStep                                                          bool
+	consents, input                                                                  []byte
+	packages                                                                         [][]byte
 	consentPrepared                                                                  bool
 	offer, packageData, consentRow, welcome, hash, readyRow, tags                    []byte
 }
@@ -44,7 +47,25 @@ func newCandidate(s *group.State, target []store.Place) *candidate {
 	}
 }
 
+// Immutable identifying fields. The actor replaces rosters and sessions,
+// never mutates them in place. Storage work receives no live candidate.
+type candidateScope struct {
+	session          []byte
+	name, kind, base string
+	revision         uint64
+	roster           []store.Place
+	checked          bool
+}
+
+func (c *candidate) scope() candidateScope {
+	return candidateScope{c.session, c.name, c.kind, c.base, c.revision, c.roster, c.checked}
+}
+
 func (c *candidate) preparing(s *group.State, target []store.Place) bool {
+	return c.scope().matches(s, target)
+}
+
+func (c candidateScope) matches(s *group.State, target []store.Place) bool {
 	return bytes.Equal(c.session, s.Session) && c.name == s.Candidate && c.kind == s.CandidateKind && c.base == s.Base && c.revision == s.Revision &&
 		sameRoster(c.roster, target) && (!c.checked || s.VerifyReady)
 }
@@ -73,7 +94,7 @@ func (r *admission) abandon() {
 	if c == nil {
 		return
 	}
-	r.cancelConfirmation()
+	r.cancelCandidateWork()
 	if c.started {
 		_ = r.l.t.core.run(discard, c.round)
 		for entry := range c.links {
@@ -161,66 +182,31 @@ func (r *admission) failedCandidate(err error) error {
 	if err == trustFull || err == trustChanged || err == reportInvalid || err == changed {
 		r.notify("warning", obj{"error": errorCode(err)})
 	}
-	q := group.Request{Room: r.room, Entry: r.entry, Round: c.name}
-	e := r.l.t.post(r.ctx, "/room/group/abort", q, nil)
-	if status(e, 429) && errors.Is(e, busy) {
-		select {
-		case <-time.After(250 * time.Millisecond):
-			e = r.l.t.post(r.ctx, "/room/group/abort", q, nil)
-		case <-r.ctx.Done():
-			return noRoom
-		}
-	}
-	if e == nil || temporaryRoundError(e) || status(e, 403) && errors.Is(e, denied) {
-		return nil
-	}
-	return e
+	r.abortAddition(c)
+	return nil
 }
-func (r *admission) query(c *candidate, op string, q group.Request, dst any) error {
-	q.Room = r.room
-	q.Entry = r.entry
-	q.Round = c.name
-	send := func() error {
-		if c.end <= ticks() || !r.trustsCandidate(c) || !c.preparing(r.current, c.roster) {
-			return changed
-		}
-		if (op == "ready" || op == "publish") && (!c.built || !c.pinned || c.trustBoxes == nil) {
-			return changed
-		}
-		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
-		defer cancel()
-		if op == "ready" {
-			return r.l.t.post(ctx, "/room/group/"+op, group.ReportRequest{Request: q, TrustBoxes: c.trustBoxes}, dst)
-		}
-		return r.l.t.post(ctx, "/room/group/"+op, q, dst)
-	}
-	e := send()
-	// The relay rejects BUSY before applying a step. Successive joins and
-	// departures share this budget, including a rebuild down to one member.
-	if status(e, 429) && errors.Is(e, busy) {
-		select {
-		case <-time.After(250 * time.Millisecond):
-			e = send()
-		case <-r.ctx.Done():
-			return noRoom
-		}
-	}
-	return e
-}
+
+// Serialize outgoing flights, retaining exactly the same target and data on
+// the one allowed busy retry. Only a successful acknowledgement can consume
+// a peer's early response, even if the next event has already arrived.
 func (r *admission) pairSend(c *candidate, entry string, l *link) error {
-	if l.flight == 0 {
-		return nil
-	}
-	q := group.Request{Session: r.current.Session, Peer: entry, Flight: l.flight, Data: l.out}
-	e := r.query(c, "pair", q, nil)
-	if e == nil {
-		if l.flight == 3 {
-			l.done = true
+	c.sending = entry
+	flight := l.flight
+	q := group.Request{Session: c.session, Peer: entry, Flight: flight, Data: l.out}
+	return r.prepareStep(c, "pair", q, nil, func() error {
+		if c.sending != entry || l.flight != flight {
+			return changed
 		}
-		l.flight = 0
-		l.out = nil
-	}
-	return e
+		c.sending = ""
+		l.done = flight == 3
+		l.flight, l.out = 0, nil
+		if l.early == nil {
+			return nil
+		}
+		data := l.early
+		l.early = nil
+		return r.exchangePair(c, group.Event{From: entry, Flight: flight + 1, Data: data})
+	})
 }
 func (r *admission) exchangePair(c *candidate, e group.Event) error {
 	if c.aborted {
@@ -237,8 +223,22 @@ func (r *admission) exchangePair(c *candidate, e group.Event) error {
 		}
 		return nil
 	}
-	if l.done || c.checked || l.flight != 0 || e.Flight == 3 && l.received[1] == nil {
+	if l.done || c.checked || e.Flight == 3 && l.received[1] == nil {
 		return invalid
+	}
+	if l.flight != 0 {
+		// An early reply is bounded to the immediate successor of the
+		// sole outstanding flight. Never hand it to the native core yet.
+		if c.sending != e.From || e.Flight != l.flight+1 {
+			return invalid
+		}
+		if l.early != nil && !bytes.Equal(l.early, e.Data) {
+			return changed
+		}
+		if l.early == nil {
+			l.early = bytes.Clone(e.Data)
+		}
+		return nil
 	}
 	l.received[e.Flight] = e.Data
 	var out []byte
@@ -268,7 +268,7 @@ func (r *admission) exchangePair(c *candidate, e group.Event) error {
 }
 func (r *admission) progress() error {
 	c := r.next
-	if c == nil || c.aborted || c.accepted || r.confirmation != nil || r.retry != nil {
+	if c == nil || c.aborted || c.accepted || r.preparation != nil || r.confirmation != nil || r.retry != nil {
 		return nil
 	}
 	if err := r.advance(c); err != nil {
@@ -323,14 +323,13 @@ func (r *admission) advance(c *candidate) error {
 	if c.end <= ticks() {
 		return stale
 	}
+	if c.sending != "" {
+		return r.pairSend(c, c.sending, c.links[c.sending])
+	}
 	complete := true
 	for entry, l := range c.links {
-		if e := r.pairSend(c, entry, l); e != nil {
-			if conflictingStep(e) {
-				complete = false
-				continue
-			}
-			return e
+		if l.flight != 0 {
+			return r.pairSend(c, entry, l)
 		}
 		complete = complete && l.done
 	}
@@ -351,83 +350,78 @@ func (r *admission) advance(c *candidate) error {
 			}
 			c.offer = raw
 		}
-		if e := r.query(c, "offer", group.Request{Data: c.offer, Package: c.packageData}, nil); e != nil {
-			if conflictingStep(e) && len(c.roster) > 2 && c.kind != "rotate" {
-				return nil
-			}
-			return e
-		}
-		c.offered = true
+		return r.prepareStep(c, "offer", group.Request{Data: c.offer, Package: c.packageData}, nil, func() error {
+			c.offered = true
+			return nil
+		})
 	}
 	if !c.consentPrepared {
 		var offers [][][]byte
-		if e := r.query(c, "offers", empty, &offers); e != nil {
-			if conflictingStep(e) && len(c.roster) > 1 {
-				return nil
-			}
-			return e
-		}
-		if len(offers) != len(c.roster) {
-			return invalid
-		}
-		for i, row := range offers {
-			if len(row) != 4 || hx(row[0]) != c.roster[i].Entry || c.roster[i].Entry == r.entry && !bytes.Equal(pack(row), c.offer) {
-				return changed
-			}
-		}
-		row, e := core.call(consent, c.round, pack(offers))
-		if e != nil {
-			return e
-		}
-		// A single member produces zero consent tags. A nil slice is then
-		// valid material, and we must not invoke native consent twice.
-		c.consentRow, c.consentPrepared = row, true
-	}
-	if !c.consented {
-		if e := r.query(c, "consent", group.Request{Data: c.consentRow}, nil); e != nil {
-			return e
-		}
-		c.consented = true
-	}
-	if !c.built {
-		var tags, input []byte
-		if e := r.query(c, "consents", empty, &tags); e != nil {
-			if conflictingStep(e) && len(c.roster) > 1 {
-				return nil
-			}
-			return e
-		}
-		if len(tags) != 32*(len(c.roster)-1) {
-			return invalid
-		}
-		if creator {
-			packages := make([][]byte, 0, len(c.roster)-1)
-			for _, m := range c.roster[1:] {
-				var pkg []byte
-				if e := r.query(c, "packages", group.Request{Peer: m.Entry}, &pkg); e != nil {
-					return e
-				}
-				if len(pkg) == 0 || len(pkg) > 32768 {
-					return invalid
-				}
-				packages = append(packages, pkg)
-			}
-			input = pack(packages)
-		} else {
-			if e := r.query(c, "welcome", empty, &input); e != nil {
-				if conflictingStep(e) {
-					return nil
-				}
-				return e
-			}
-			if len(input) == 0 || len(input) > 256<<10 {
+		return r.prepareStep(c, "offers", empty, &offers, func() error {
+			if len(offers) != len(c.roster) {
 				return invalid
 			}
+			for i, row := range offers {
+				if len(row) != 4 || hx(row[0]) != c.roster[i].Entry || c.roster[i].Entry == r.entry && !bytes.Equal(pack(row), c.offer) {
+					return changed
+				}
+			}
+			row, e := core.call(consent, c.round, pack(offers))
+			if e != nil {
+				return e
+			}
+			// A solo consent can be nil. Never generate it twice.
+			c.consentRow, c.consentPrepared = row, true
+			return nil
+		})
+	}
+	if !c.consented {
+		return r.prepareStep(c, "consent", group.Request{Data: c.consentRow}, nil, func() error {
+			c.consented = true
+			return nil
+		})
+	}
+	if !c.built {
+		if !c.haveConsents {
+			var tags []byte
+			return r.prepareStep(c, "consents", empty, &tags, func() error {
+				if len(tags) != 32*(len(c.roster)-1) {
+					return invalid
+				}
+				c.consents, c.haveConsents = tags, true
+				return nil
+			})
+		}
+		if creator {
+			if c.packages == nil {
+				c.packages = make([][]byte, 0, len(c.roster)-1)
+			}
+			if i := len(c.packages) + 1; i < len(c.roster) {
+				var pkg []byte
+				return r.prepareStep(c, "packages", group.Request{Peer: c.roster[i].Entry}, &pkg, func() error {
+					if len(pkg) == 0 || len(pkg) > 32768 {
+						return invalid
+					}
+					c.packages = append(c.packages, pkg)
+					return nil
+				})
+			}
+			c.input = pack(c.packages)
+		} else if c.input == nil {
+			var welcome []byte
+			return r.prepareStep(c, "welcome", empty, &welcome, func() error {
+				if len(welcome) == 0 || len(welcome) > 256<<10 {
+					return invalid
+				}
+				c.input = welcome
+				return nil
+			})
 		}
 		if !r.trustsCandidate(c) {
 			return changed
 		}
-		b, e := core.call(build, c.round, tags, input)
+		b, e := core.call(build, c.round, c.consents, c.input)
+		c.consents, c.input, c.packages = nil, nil, nil
 		if e != nil {
 			return e
 		}
@@ -437,15 +431,17 @@ func (r *admission) advance(c *candidate) error {
 		c.built = true
 	}
 	if !c.pinned {
-		// Never hold gate across refreshMu, /sync or vault writes. The
-		// current round continues to renew independently during this step.
-		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
-		_, err := r.pinBuilt(ctx, c)
-		cancel()
+		batch, err := r.freezePins(c)
 		if err != nil {
 			return err
 		}
-		c.pinned = true
+		return r.runPreparation(c, "pin", func(ctx context.Context) error {
+			_, err := r.persistPins(ctx, batch)
+			return err
+		}, func() error {
+			c.pinned = true
+			return nil
+		})
 	}
 	if c.trustBoxes == nil {
 		if err := r.setCandidateTrust(c); err != nil {
@@ -460,16 +456,16 @@ func (r *admission) advance(c *candidate) error {
 		}
 	}
 	if creator && !c.published {
-		if e := r.query(c, "publish", group.Request{Data: c.welcome}, nil); e != nil {
-			return e
-		}
-		c.published = true
+		return r.prepareStep(c, "publish", group.Request{Data: c.welcome}, nil, func() error {
+			c.published = true
+			return nil
+		})
 	}
 	if !c.ready {
-		if e := r.query(c, "ready", group.Request{Hash: c.hash, Data: c.readyRow}, nil); e != nil {
-			return e
-		}
-		c.ready = true
+		return r.prepareStep(c, "ready", group.Request{Hash: c.hash, Data: c.readyRow}, nil, func() error {
+			c.ready = true
+			return nil
+		})
 	}
 	if !r.current.VerifyReady {
 		return nil
