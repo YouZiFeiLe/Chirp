@@ -110,7 +110,7 @@ Alice 和 Bob 加入同一房间后，两人的设备会通过 **OpenMLS `0x0022
 | **全链路后量子密码** | 外层 `WSS /v6/tunnel` 内嵌零降级 **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM TLS 1.3** 隧道、HTTP/2 与确定性 CBOR；离线站点根（`.chirproot`）、COSE_Sign1 设备证书链（≤8 层）、房内四包承诺-揭示 `ML-KEM-1024` PQ-SAS、两两 `pqKK` 与 **OpenMLS `0x0022`** 全链路无经典降级，并在 WebRTC 媒体层叠加 **DTLS 1.3 `X25519MLKEM768`** | [系统架构与隧道](https://chirp.youzifeile.com/reference/architecture) · [站点 PKI](https://chirp.youzifeile.com/reference/identity-and-pki) |
 | **60 秒无缝换钥 × 16 层二叉树语音棘轮** | 遵循 `chirp-voice-tree-v2`：哪怕房间成员纹丝不动，也每 **60 秒**自动重建 OpenMLS 群组——提前约 12 秒在后台预建下一轮、首份发言许可随 `switch` 捎带交付，正常换钥零断音（120 秒硬截止，减员或吊销 **0 ms** 立即止付）；单轮内每位发言者使用 **65,536 槽 16 层二叉树**（内存仅驻留 ≤17 个前沿节点）逐帧派生并原地清零 AES-256-GCM 叶钥，兼顾 32 槽 / 500 ms 乱序容忍与 37 字节 `audio_boxes` 静音清理 | [V6 后量子 E2EE](https://chirp.youzifeile.com/reference/e2ee-v6) |
 | **密码学消息来源可否认性** | 长期 `ML-DSA-87` 私钥绝不签发聊天、语音、登录或管理确认；每轮 OpenMLS 叶钥临时生成且不绑定长期证书；群聊基于 `pqKK` 为每位接收人计算独立对称 **`HMAC-SHA384`**，并内置 3 人边界测试与 **10 人离线可否认性模拟**（`TestRoomDeniabilitySimulation`） | [可否认性设计](https://chirp.youzifeile.com/reference/deniability) |
-| **共享加密核心形式化验证** | 围绕四端共用的 Rust 加密核心（`chirp-mls-native`）推进分批次形式化验证：以 **Kani**（`#[cfg(kani)]` 直证生产代码，绝不进入发布构建）+ **TLA+/TLC** 有限模型检测 + 共享 JSON 轨迹回放构建闭环；第一批次（阶段 1–4）已通过 **40 个 Kani 入口**、**203 个可达见证**、**11 组 TLC 配置**（970,533 去重状态）与 **81 项 Rust 回放**，真实拦下并修复 2 处边界时序缺陷；第二批次（阶段 5）已拆解 15 项任务，规划覆盖群聊链、`pqKK`/`SAS`（ProVerif）与 C-FFI（Miri） | [核心形式化验证](https://chirp.youzifeile.com/reference/formal-verification) · [`verification/mls/`](verification/mls/) |
+| **共享加密核心形式化验证** | 围绕四端共用的 Rust 加密核心（`chirp-mls-native`）推进分批次形式化验证：以 **Kani**（`#[cfg(kani)]` 直证生产代码，绝不进入发布构建）+ **TLA+/TLC** 有限模型检测 + 共享 JSON 轨迹回放与 `--mutations` 变异检查构建闭环；第一批次（阶段 1–4）已完成修复加固并由开发者复核签收，通过 **42 个 Kani 入口**、**234 个可达见证**、**11 组 TLC 配置**（1,962,901 去重状态）、**87 项 Rust 回放**（131 项单测）、**14 项自测**与 **3 项自动变异检查**，拦下并修复 4 处边界时序与提交缺陷及 2 处清理顺序问题；第二批次（阶段 5）已拆解 15 项任务，规划覆盖群聊链、`pqKK`/`SAS`（ProVerif）与 C-FFI（Miri） | [核心形式化验证](https://chirp.youzifeile.com/reference/formal-verification) · [`verification/mls/`](verification/mls/) |
 | **极小公网暴露、Room Security v1 与原生治理** | 彻底移除 Passkeys、独立 `authorization.db` 与公网 Web 管理台（外层 `/rtc`、`/admin` 固定返回 `404`）；单库 SQLite **`schema 102`**（目标 `3.54.1`），落地 `chirp-room-security-v1` 首包锁、有界 `CBOR-seq` 授权目录、资格自动准入与房内加密核验回报，支持全平台自助删除账号（`409 LAST_ADMIN` 保护 + CBOR `null` `0xf6`）；服务端运行在无 Shell `scratch` 非特权只读容器（`65532:65532`、`logging: { driver: none }` + 7 日 JSONL），全部治理收归应用内 **HTTP 428 二次确认空间管理** | [应用内空间管理](https://chirp.youzifeile.com/hosting/admin-console) · [安全评估](https://chirp.youzifeile.com/reference/security-audit) |
 | **四端原生 + 海盐 / 海岸设计** | Apple（macOS / iOS / iPadOS `27+`）、Android（`15+` Jetpack Compose M3）与 Windows（Win10 `1809+` / Win11 `x64`，`.NET 11` WinUI 3 + Go IPC）共用同一份 **Rust `1.101.0`** 核心（`CHIRP_FRAME_ABI = 2`，调用未修改上游 `openmls`）、**海盐 Salt / 海岸 Coast** 视觉体系与本机内置更新检查 | [海盐设计与共享内核](https://chirp.youzifeile.com/clients/shared-and-design) · [实机界面图集](https://chirp.youzifeile.com/guide/gallery) |
 
@@ -120,28 +120,28 @@ Alice 和 Bob 加入同一房间后，两人的设备会通过 **OpenMLS `0x0022
 
 为了给四端共用的 Rust 共享加密核心（[`chirp-mls-native`](Client/apple/MLS/native/Cargo.toml)）补上数学与机械层面的防线，Chirp 正在推进分批次的**形式化验证**工作。所有证明代码、TLA+ 状态机、共享轨迹与一键复验脚本均已公开收录在本仓库中，完整方法、验证边界与详细数据见 **[核心形式化验证文档](https://chirp.youzifeile.com/reference/formal-verification)**。
 
-- **三层闭环验证**：以 **Kani**（CBMC / CaDiCaL / Z3）直接验证生产 Rust 函数（全部证明模块仅由 `#[cfg(kani)]` 编入，绝不复制副本、绝不进入正式发布构建），以 **TLA+ / TLC** 穷举异步乱序与读写锁交错状态，再通过 **共享 JSON 轨迹回放**与反向对照实验确保模型与真实 Rust / C-FFI 实现逐拍对齐。
-- **第一批次（阶段 1–4）已完成本机复验并全部通过**：覆盖核验报告序号与修订冲突（`K1`/`R1`）、一次性票据与许可时限（`P1`）、16 层语音密钥树防重放与提交前复查（`V1`/`V2`）、原子换轮与五检查点交付回执（`A1`/`A2`）。共通过 **40 个 Kani 证明入口**、**203 个可达见证**、**11 组 TLC 有限模型配置**（独立累计 **970,533 个去重状态**与 **103 个路径见证**）、**81 项共享 Rust 回放**（全库 125 项 Rust 单测通过）与 **12 项验收脚本自测**，并真实拦下并修复了 **2 处边界时序缺陷**（最终采样失格时语音接收树提前消费叶钥；普通续租意外延长已在途的上一轮语音回执）。
-- **第二批次（阶段 5）已完成任务拆解，待实施**：规划 6 条主线 15 项任务（`5.01–5.15`），将验证范围扩展至全量密钥用途隔离、群聊消息链与 16 KiB 封包边界、`pqKK` 与短码 `SAS` 的 **ProVerif** 协议证明、身份状态与后量子 TLS 1.3 隧道、v2 `.chirpkey`/`.chirproot` 恢复文件，以及 60 个控制操作与 C-FFI 边界的 **Miri** 内存安全检查。
+- **三层闭环验证**：以 **Kani**（CBMC / CaDiCaL / Z3）直接验证生产 Rust 函数（全部证明模块仅由 `#[cfg(kani)]` 编入，绝不复制副本、绝不进入正式发布构建），以 **TLA+ / TLC** 穷举异步乱序与读写锁交错状态，再通过 **共享 JSON 轨迹回放**、内建 `--mutations` 自动变异检查与反向对照实验确保模型与真实 Rust / C-FFI 实现逐拍对齐。
+- **第一批次（阶段 1–4）已完成修复加固、本机复验，并由开发者 / 协议维护者复核签收**：覆盖核验报告序号与修订冲突（`K1`/`R1`）、一次性票据与许可时限（`P1`）、16 层语音密钥树防重放与提交前复查（`V1`/`V2`）、原子换轮与五检查点交付回执（`A1`/`A2`）。共通过 **42 个 Kani 证明入口**、**234 个可达见证**（14,288 / 14,395 项底层检查通过，0 项项目断言不可达）、**11 组 TLC 有限模型配置**（共生成 **26,006,419** 个状态，独立累计 **1,962,901 个去重状态**与 **124 个路径见证**）、**87 项共享 Rust 回放**（全库 **131 项** Rust 单测通过）、**14 项验收脚本自测**与 **3 项 `--mutations` 自动变异检查**；共真实拦下并修复了 **4 处边界时序与提交缺陷**（最终采样失格时语音接收树提前消费叶钥 `Receipt::check_receive_commit`、普通续租意外延长已在途的上一轮语音回执 `Receipt::for_delivery`、回执签发后许可先缩短再续租恢复有效期并新增不改 C ABI 的 32 槽 `ReceiptHistory`、短许可在最后采样被拒却提前提交音频与接收树进度 `Session::finish_permit` 暂存提交），另修正 **2 处清理顺序**（旧授权到期优先关闭会话、报告与音频状态末序号封装失败立即清零发送密钥），线协议、C ABI 与既有向量均保持不变。
+- **第二批次（阶段 5）已完成任务拆解，待实施**：以加固签收后的第一批次为基线，规划 6 条主线 15 项任务（`5.01–5.15`），将验证范围扩展至全量密钥用途隔离、群聊消息链与 16 KiB 封包边界、`pqKK` 与短码 `SAS` 的 **ProVerif** 协议证明、身份状态与后量子 TLS 1.3 隧道、v2 `.chirpkey`/`.chirproot` 恢复文件，以及 60 个控制操作与 C-FFI 边界的 **Miri** 内存安全检查。
 
 > [!NOTE]
-> **透明与边界说明**：第一批次协议规则仍待协议维护者独立复核；有限模型与有界证明无法替代独立第三方安全审计，完整信任假设与未覆盖边界见[证明边界说明](https://chirp.youzifeile.com/reference/formal-verification#boundaries)。
+> **透明与边界说明**：第一批次已由开发者 / 协议维护者完成复核与签收，但开发者签收、有限模型与有界证明均不能替代独立第三方商业安全审计；完整信任假设与未覆盖边界见[证明边界说明](https://chirp.youzifeile.com/reference/formal-verification#boundaries)。
 
 ### 仓库内的形式化验证文件
 
 | 验证层 | 仓库路径 | 主要内容 |
 | :--- | :--- | :--- |
-| **TLA+ 模型、共享轨迹与验收脚本** | [`verification/mls/`](verification/mls/) | [`Permit.tla`](verification/mls/Permit.tla)、[`Delivery.tla`](verification/mls/Delivery.tla)、[`Targets.tla`](verification/mls/Targets.tla)、[`Switch.tla`](verification/mls/Switch.tla)、[`Handoff.tla`](verification/mls/Handoff.tla) 及 11 组 `.cfg` 配置；抽象集合规格 [`ratchet.rs`](verification/mls/ratchet.rs)；共享轨迹 `*-traces.json`；一键复验脚本 [`verify.py`](verification/mls/verify.py) 与 12 项自测 [`test-verify.py`](verification/mls/test-verify.py) |
+| **TLA+ 模型、共享轨迹与验收脚本** | [`verification/mls/`](verification/mls/) | [`Permit.tla`](verification/mls/Permit.tla)、[`Delivery.tla`](verification/mls/Delivery.tla)、[`Targets.tla`](verification/mls/Targets.tla)、[`Switch.tla`](verification/mls/Switch.tla)、[`Handoff.tla`](verification/mls/Handoff.tla) 及 11 组 `.cfg` 配置；抽象集合规格 [`ratchet.rs`](verification/mls/ratchet.rs)；共享轨迹 `*-traces.json`；一键复验与 `--mutations` 变异脚本 [`verify.py`](verification/mls/verify.py)、14 项自测 [`test-verify.py`](verification/mls/test-verify.py)、独立 CBMC 2 槽诊断 [`diagnostics/cbmc-slot.c`](verification/mls/diagnostics/cbmc-slot.c) 及 [`.gitattributes`](.gitattributes) LF 换行固化 |
 | **Kani 证明模块（`#[cfg(kani)]`）** | [`Client/apple/MLS/native/src/`](Client/apple/MLS/native/src/) | [`reports/proofs.rs`](Client/apple/MLS/native/src/reports/proofs.rs)、[`reports/ledger/proofs.rs`](Client/apple/MLS/native/src/reports/ledger/proofs.rs)、[`reports/rotation/proofs.rs`](Client/apple/MLS/native/src/reports/rotation/proofs.rs)、[`voice/session/proofs.rs`](Client/apple/MLS/native/src/voice/session/proofs.rs)、[`voice/tree/proofs.rs`](Client/apple/MLS/native/src/voice/tree/proofs.rs)、[`voice/progress/proofs.rs`](Client/apple/MLS/native/src/voice/progress/proofs.rs) |
 | **共享轨迹 Rust / C-FFI 回放测试** | [`Client/apple/MLS/native/src/`](Client/apple/MLS/native/src/) | [`permit_replay.rs`](Client/apple/MLS/native/src/voice/session/tests/permit_replay.rs)、[`delivery_replay.rs`](Client/apple/MLS/native/src/voice/session/tests/delivery_replay.rs)、[`handoff_replay.rs`](Client/apple/MLS/native/src/voice/session/tests/handoff_replay.rs)、[`switch_replay.rs`](Client/apple/MLS/native/src/room/tests/report_rounds/switch_replay.rs)、[`rollover.rs`](Client/apple/MLS/native/src/reports/ledger/rollover.rs) |
 
 ### 本机一键复验（macOS / Linux）
 
-无需账号、服务端或私钥，可在公开源码上从零独立复跑第一批次全部证明、模型检测与回放测试（`--setup` 会按固定 SHA-256 下载并校验 Kani `0.69.0`、TLC `v1.8.0` 与 Z3 `4.15.4` 至 `.build/verification-mls/`，需要 Python 3.8+、Rust `1.101.0`、本机 C 工具链与 Java；详细环境与 SHA-256 输入指纹见[本机复验指南](https://chirp.youzifeile.com/reference/formal-verification#reproduce)）：
+无需账号、服务端或私钥，可在公开源码上从零独立复跑第一批次全部证明、模型检测、回放测试与 3 项 V1 变异对照（`--setup` 会按固定 SHA-256 下载并校验 Kani `0.69.0`、TLC `v1.8.0` 与 Z3 `4.15.4` 至 `.build/verification-mls/`；`--mutations` 为日常回归可选项；[`.gitattributes`](.gitattributes) 已固定全部 84 份验证输入为 LF 以确保跨平台 SHA-256 一致；需要 Python 3.8+、Rust `1.101.0`、本机 C 工具链与 Java，详细环境与最新指纹见[本机复验指南](https://chirp.youzifeile.com/reference/formal-verification#reproduce)）：
 
 ```sh
-python3 verification/mls/verify.py --setup
-python3 -B verification/mls/test-verify.py
+python3 verification/mls/verify.py --setup --mutations
+python3 -B verification/mls/test-verify.py -v
 ```
 
 ---
