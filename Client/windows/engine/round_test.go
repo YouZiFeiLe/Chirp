@@ -14,6 +14,31 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
+func TestWindowsEarlyPair(t *testing.T) {
+	r := &admission{entry: "self"}
+	for _, flight := range []int{1, 2} {
+		l := &link{flight: flight, initiated: flight == 1, received: map[int][]byte{}}
+		if flight == 2 {
+			l.received[1] = []byte{1}
+		}
+		c := &candidate{started: true, links: map[string]*link{"peer": l}, peers: map[string]peer{"peer": {}}}
+		ev := group.Event{From: "peer", Flight: flight + 1, Data: []byte{1, 2, 3}}
+		if err := r.exchangePair(c, ev); !errors.Is(err, invalid) {
+			t.Fatal("reply accepted before its predecessor was sent", err)
+		}
+		c.sending = "peer"
+		check(t, r.exchangePair(c, ev))
+		check(t, r.exchangePair(c, ev))
+		ev.Data[0] = 4
+		if err := r.exchangePair(c, ev); !errors.Is(err, changed) {
+			t.Fatal("different early duplicate", err)
+		}
+		if !bytes.Equal(l.early, []byte{1, 2, 3}) || l.received[ev.Flight] != nil || l.done || l.flight != flight {
+			t.Fatal("processed peer reply before HTTP acknowledgement")
+		}
+	}
+}
+
 // Exercise the Windows DLL calling convention and the actual six-buffer
 // permit path independently of the HTTP relay.
 func TestNativeSoloReports(t *testing.T) {

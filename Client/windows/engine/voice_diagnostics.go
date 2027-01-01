@@ -37,6 +37,7 @@ func (r *admission) logVoice() {
 	for {
 		select {
 		case <-r.ctx.Done():
+			r.logEnd(log)
 			r.flushVoiceDiagnostics(log)
 			return
 		case <-timer.C:

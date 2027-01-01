@@ -400,8 +400,8 @@ public sealed partial class MainPage
         var listenRow = Preference(listen);
         var pausedRow = Heading(T("收听房间 · 已暂停", "Room audio paused"), 14);
         var alerts = Stack(Heading(T("房间提示音", "Room alerts"), 16),
-            Preference(cuesSwitch, T("核验邀请和房间安全提示不受此开关影响。",
-                "This setting does not affect verification invitations or room security alerts.")));
+            Preference(cuesSwitch, T("关闭后，你离开房间、收到核验邀请或房间安全等级变化时仍有提示音。",
+                "You’ll still hear alerts for your own departure, verification invitations and security changes.")));
         alerts.Spacing = 6;
         alerts.VerticalAlignment = VerticalAlignment.Center;
         outputVolume.VerticalAlignment = VerticalAlignment.Center;

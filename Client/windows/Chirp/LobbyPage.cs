@@ -24,6 +24,7 @@ public sealed partial class MainPage
     private int roomUnread;
     private bool renderingRooms;
     private EntryAttempt? joining;
+    private RejoinMute? rejoinMute;
     private sealed class EntryAttempt(int login, string target, string previous, bool open)
     {
         internal readonly string Id = Guid.NewGuid().ToString("N");
@@ -510,7 +511,8 @@ public sealed partial class MainPage
         var maintenance = (lobby?["maintenance"]).Bool("active");
         var timing = maintenance ? MaintenanceTiming() : "";
         var attempt = joining is { Reporting: true } active && active.Target == id ? active : null;
-        var stamp = $"{room.ToJsonString()}|{Entry}|{call.Bool("formal")}|{routeSuspended}|{maintenance}|{timing}|{exchange != null}|{joining != null}|{attempt?.Id}|{attempt?.Reserving}|{attempt?.WantsMic}|{attempt?.Cancelled}";
+        var mutedReturn = rejoinMute?.Matches(state, id) == true;
+        var stamp = $"{room.ToJsonString()}|{Entry}|{call.Bool("formal")}|{routeSuspended}|{mutedReturn}|{maintenance}|{timing}|{exchange != null}|{joining != null}|{attempt?.Id}|{attempt?.Reserving}|{attempt?.WantsMic}|{attempt?.Cancelled}";
         if (roomDetailStamp == stamp) return;
         bool same = roomDetailId == id;
         var focused = same ? FocusedItem(roomDetail) : "";
@@ -549,17 +551,20 @@ public sealed partial class MainPage
         string hint = attempt != null ? EntryStatus(attempt) : current ? (call.Bool("formal") ? T("你正在此房间通话。", "You're in this call.") : T("你正在此房间候场。", "You're waiting to join this room.")) :
             canJoin && routeSuspended ? T("声音已暂停，加入后麦克风将保持静音。", "Audio is paused. Your mic will stay muted when you join.") :
             canJoin && call != null ? T("切换前会请你确认。接通新房间后默认开麦。", "You’ll confirm before switching. Your mic turns on when connected.") :
+            canJoin && mutedReturn ? T("重新加入后保持静音，可在通话中开麦。", "You’ll rejoin muted. You can unmute in the call.") :
             canJoin ? T("语音接通后默认开麦，候场期间不会采集声音。", "Your mic turns on when audio connects. It stays off while you wait.") :
             maintenance ? T($"暂停加入房间和发送新附件。{timing}。", $"Room entry and new uploads are paused. {timing}.") :
             exchange != null ? T("请先结束正在进行的核验。", "Finish the current verification first.") :
             !capacity.CanRequest ? T("房间已满，有空位后再加入。", "This room is full. Join when a place opens up.") : joining != null ? EntryStatus(joining) :
             T("请先取消原房间的候场申请。", "Cancel the current room request first.");
-        var icon = Glyph(current ? "\uE717" : canJoin ? "\uE720" : "\uE946", 16);
+        var micIcon = mutedReturn || routeSuspended ? "\uEC54" : "\uE720";
+        var icon = Glyph(current ? "\uE717" : canJoin ? micIcon : "\uE946", 16);
         var caution = attempt == null && !current && (maintenance || !capacity.CanRequest);
         icon.Style = Design(caution ? "ChirpAmberIcon" : "ChirpQuietIcon");
         var note = Line(Text(hint, 14, caution ? "ChirpAmberText" : attempt == null ? "ChirpSecondary" : "ChirpHeading"),
             attempt == null ? icon : new ProgressRing { Width = 18, Height = 18, IsActive = true });
         if (attempt != null) AutomationProperties.SetLiveSetting(note, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        else if (canJoin && !current) AutomationProperties.SetHelpText(button, hint);
         note.ColumnSpacing = 8;
         note.VerticalAlignment = VerticalAlignment.Center;
         var actions = Stack(capacityTitle, meter, Line(note, trailing: button));
@@ -814,7 +819,8 @@ public sealed partial class MainPage
         var owner = sessionNumber;
         var target = room.Str("room");
         var previous = Entry;
-        var attempt = joining = new EntryAttempt(owner, target, previous, !routeSuspended);
+        var open = RejoinMute.OpenOnJoin(state, target, rejoinMute, routeSuspended);
+        var attempt = joining = new EntryAttempt(owner, target, previous, open);
         var input = Identify(new PasswordBox
         {
             Header = T("房间密码", "Room password"), MaxLength = 256,
@@ -902,6 +908,7 @@ public sealed partial class MainPage
         if (joining != attempt || attempt.Cancelled || attempt.Login != sessionNumber || call != null ||
             attempt.Receipt is not { } receipt || attempt.Snapshot is not { } snapshot ||
             !receipt.Matches(sessionNumber, snapshot)) return;
+        rejoinMute = null;
         callMic = receipt;
         ClearAttempt(attempt);
         UpdateCall(snapshot);

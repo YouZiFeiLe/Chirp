@@ -42,7 +42,7 @@ type application struct {
 type continuity struct {
 	account, device string
 	previous        []byte
-	next            int64
+	next, regular   int64
 	attempts        int
 	expired         bool
 }
@@ -409,6 +409,30 @@ func (e *application) showSavedAfterDenial(err error, d *device) {
 	}
 }
 
+// One optional check halfway through a backoff interval, only after a
+// prompt TCP dial failure. Keep the original due time if the route is still
+// down. A late wake, a slow connection or a server-side attempt consumes
+// the regular slot instead. Never start concurrent login attempts.
+func (v *continuity) retry(start, now int64, err error) bool {
+	quick := errors.Is(err, failedDial{}) && now >= start && now-start <= 500
+	regular := v.regular
+	v.regular = 0
+	if quick && regular-now >= 500 {
+		v.next = regular
+		return true
+	}
+	if v.attempts >= 6 {
+		return false
+	}
+	v.attempts++
+	delay := min(15000, int64(1000)<<v.attempts)
+	v.next = now + delay
+	if quick {
+		v.regular, v.next = v.next, now+delay/2
+	}
+	return true
+}
+
 func (e *application) reconnect(ctx context.Context, idle bool) error {
 	v := e.resume
 	if v == nil || v.expired != idle || e.l != nil || e.site == nil {
@@ -423,6 +447,7 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 	if idle {
 		cond = loginCondition{idle: true}
 	}
+	start := ticks()
 	err := e.login(ctx, a.Active, cond)
 	if err == nil {
 		return nil
@@ -432,9 +457,8 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 		clear(v.previous)
 		v.previous = nil
 		v.expired = true
-	} else if !idle && transient(err) && v.attempts < 6 {
-		v.attempts++
-		v.next = ticks() + min(15000, int64(1000)<<v.attempts)
+	} else if !idle && transient(err) && v.retry(start, ticks(), err) {
+		return err
 	} else {
 		e.dropContinuity()
 		if !idle {

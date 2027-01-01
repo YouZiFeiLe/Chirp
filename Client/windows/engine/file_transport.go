@@ -141,10 +141,7 @@ func (f *library) chunk(ctx context.Context, a store.Attachment, index, offset i
 		return fileInvalid
 	}
 	q := fileRequest{ID: a.ID, Index: index, Method: "PUT"}
-	var body io.Reader
-	if put {
-		body = bytes.NewReader(buf)
-	} else {
+	if !put {
 		q.Method = "GET"
 		q.Range = fmt.Sprintf("bytes=%d-%d", offset, offset+n-1)
 	}
@@ -166,6 +163,13 @@ func (f *library) chunk(ctx context.Context, a store.Attachment, index, offset i
 	// No redirect, cookie jar or URL from the response. One ticket, one attempt.
 	transport := f.r.l.t
 	endpoint := fmt.Sprintf("%s/v6/transfers/%s/chunks/%d", transport.site.Origin, t.Transfer, index)
+	var body io.ReadCloser
+	if put {
+		body = newUploadBody(ctx, buf, f.speed)
+		// Do can return before the transport has finished reading, e.g.
+		// on an early error response. Fence access to the caller's buffer.
+		defer body.Close()
+	}
 	req, e := http.NewRequestWithContext(ctx, q.Method, endpoint, body)
 	if e != nil {
 		return fileInvalid
@@ -173,6 +177,7 @@ func (f *library) chunk(ctx context.Context, a store.Attachment, index, offset i
 	req.Header.Set("Authorization", "Bearer "+t.Token)
 	req.Header.Set("Cache-Control", "no-store")
 	if put {
+		req.ContentLength = n
 		req.Header.Set("Content-Type", "application/octet-stream")
 	} else {
 		req.Header.Set("Range", q.Range)
@@ -220,35 +225,149 @@ func (f *library) chunk(ctx context.Context, a store.Attachment, index, offset i
 
 const fastFileRate = 8 << 20
 const reducedFileRate = 512 << 10
+const congestedFileRate = 256 << 10
+
+// The outer HTTP upload is a single authenticated 1 MiB PUT. Pacing only
+// between chunks still lets an entire chunk fill the upstream queue. Feed
+// it in small slices, preserving the ticket, digest and Content-Length.
+type uploadBody struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	data   *bytes.Reader
+	speed  func() int64
+	next   time.Time
+}
+
+func newUploadBody(ctx context.Context, buf []byte, speed func() int64) *uploadBody {
+	ctx, cancel := context.WithCancel(ctx)
+	return &uploadBody{ctx: ctx, cancel: cancel, data: bytes.NewReader(buf), speed: speed}
+}
+
+func (b *uploadBody) Close() error {
+	b.cancel()
+	b.mu.Lock()
+	b.data = nil
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *uploadBody) Read(buf []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.data == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if b.data.Len() == 0 || len(buf) == 0 {
+		return b.data.Read(buf)
+	}
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if d := time.Until(b.next); d > 0 {
+		if err := waitFor(b.ctx, d); err != nil {
+			return 0, err
+		}
+	}
+	// Let even an in-progress PUT yield to control traffic. Stop feeding
+	// the socket when permission or media is missing. A prolonged pause
+	// must end this attempt before the server's 15 s chunk idle timeout.
+	// sendPart checks the committed prefix before obtaining another ticket.
+	rate := b.speed()
+	if rate == 0 {
+		until := time.Now().Add(8 * time.Second)
+		for rate == 0 {
+			if !time.Now().Before(until) {
+				return 0, offline
+			}
+			if err := waitFor(b.ctx, 100*time.Millisecond); err != nil {
+				return 0, err
+			}
+			rate = b.speed()
+		}
+	}
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := b.data.Read(buf[:min(len(buf), 32<<10)])
+	b.next = time.Now().Add(time.Duration(n) * time.Second / time.Duration(rate))
+	return n, err
+}
+
+// Called under gate. A slow permit also matters in an empty room, where
+// there are no subscribed peer tracks from which to infer packet loss.
+func (r *admission) fileRate(now time.Duration) int64 {
+	if now < r.traffic.severeUntil || r.grant > 0 && r.grant-now.Milliseconds() <= 1000 {
+		return 0
+	}
+	if p := r.renewals; p != nil && p.inFlight {
+		age := now - p.started
+		if age >= time.Second {
+			return 0
+		}
+		if age >= 250*time.Millisecond {
+			return congestedFileRate
+		}
+	}
+	if r.traffic.slow {
+		return congestedFileRate
+	}
+	return fastFileRate
+}
 
 func (f *library) speed() int64 {
 	r := f.r
 	r.gate.Lock()
 	ready := r.allowed() && !r.interrupted
+	speed := r.fileRate(continuousTime())
 	r.gate.Unlock()
-	if !ready {
+	if !ready || speed == 0 {
 		return 0
 	}
-	speed := int64(fastFileRate)
 	if media, ok := r.media.(*rtc); ok {
-		if !media.available() {
-			return 0
-		}
-		media.mu.Lock()
-		defer media.mu.Unlock()
-		for _, s := range media.slots {
-			if s.track == nil || s.publication == nil || s.publication.IsMuted() {
-				continue
-			}
-			if s.quality == "LOST" {
-				return 0
-			}
-			if s.quality == "POOR" || freshReception(s.measured, ticks()) && s.jitter != nil && *s.jitter >= 40 {
-				speed = reducedFileRate
-			}
-		}
+		speed = min(speed, media.attachmentRate())
 	}
 	return speed
+}
+
+func (m *rtc) attachmentRate() int64 {
+	if !m.available() {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := ticks()
+	speed := m.localFileRate(now)
+	for _, s := range m.slots {
+		if s.track == nil || s.publication == nil || s.publication.IsMuted() {
+			continue
+		}
+		speed = min(speed, s.remoteFileRate(now))
+	}
+	return speed
+}
+
+func (m *rtc) localFileRate(now int64) int64 {
+	if m.localQuality == "LOST" {
+		return 0
+	}
+	if m.localQuality == "POOR" || freshReception(m.measured, now) && m.rtt != nil && *m.rtt >= 250 {
+		return reducedFileRate
+	}
+	return fastFileRate
+}
+
+func (s *reception) remoteFileRate(now int64) int64 {
+	if s.quality == "LOST" {
+		return 0
+	}
+	if freshReception(s.lossAt, now) {
+		return congestedFileRate
+	}
+	if s.quality == "POOR" || freshReception(s.measured, now) && s.jitter != nil && *s.jitter >= 40 {
+		return reducedFileRate
+	}
+	return fastFileRate
 }
 
 type bucket struct {

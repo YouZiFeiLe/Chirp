@@ -1,16 +1,29 @@
 # Requires Build-Native.ps1 -Test and a local LiveKit server binary.
 param(
     [Parameter(Mandatory)][string]$LiveKit,
-    [ValidateSet('E01','E02','Both','Soak','Mixed','Loss','DTLS')][string]$Case = 'Both',
+    [ValidateSet('E01','E02','Both','Soak','Mixed','Loss','WeakNetwork','WeakRotation','DTLS')][string]$Case = 'Both',
     [ValidateSet(2,11,100)][int]$Rounds = 11,
     [string]$Serial,
     [int]$AdbPort,
     [switch]$Race,
     [switch]$ProtocolRace,
+    [switch]$SweepDownloads,
+    [switch]$SweepJoins,
+    [switch]$LongDownloads,
+    [switch]$RepeatImmediate,
+    [switch]$WeakPath,
     [switch]$RequireHybridDTLS
 )
 $ErrorActionPreference = 'Stop'
 if ($Race -and $ProtocolRace) { throw 'Choose either -Race or -ProtocolRace' }
+if ($SweepDownloads -and $Case -ne 'WeakNetwork') { throw '-SweepDownloads requires -Case WeakNetwork' }
+if ($SweepJoins -and $Case -notin @('WeakNetwork','WeakRotation')) { throw '-SweepJoins requires -Case WeakNetwork or WeakRotation' }
+if ($SweepJoins -and $SweepDownloads) { throw 'Vary either the join time or the download start time in a single run' }
+if ($LongDownloads -and $Case -ne 'WeakNetwork') { throw '-LongDownloads requires -Case WeakNetwork' }
+if ($RepeatImmediate -and (!$LongDownloads -or $SweepDownloads -or $SweepJoins)) {
+    throw '-RepeatImmediate requires -Case WeakNetwork -LongDownloads without a sweep'
+}
+if ($WeakPath -and $Case -ne 'Soak') { throw '-WeakPath requires -Case Soak' }
 if ($Case -ne 'Soak' -and $PSBoundParameters.ContainsKey('Rounds')) { throw '-Rounds requires -Case Soak' }
 if ($Case -eq 'Soak' -and ($Race -or $ProtocolRace)) { throw 'Run Soak separately from race detection' }
 if ($Case -eq 'Mixed' -and ($Serial -notmatch '^emulator-[0-9]{4,5}$' -or $AdbPort -lt 1024 -or $AdbPort -gt 65535 -or $Race -or $ProtocolRace)) {
@@ -18,17 +31,30 @@ if ($Case -eq 'Mixed' -and ($Serial -notmatch '^emulator-[0-9]{4,5}$' -or $AdbPo
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $server = (Resolve-Path -LiteralPath $LiveKit).Path
+$previousSweep = $env:CHIRP_TEST_DOWNLOAD_SWEEP
+$previousJoins = $env:CHIRP_TEST_JOIN_SWEEP
+$previousLong = $env:CHIRP_TEST_LONG_DOWNLOADS
+$previousImmediate = $env:CHIRP_TEST_REPEAT_IMMEDIATE
 Push-Location $root
 try {
+    $env:CHIRP_TEST_DOWNLOAD_SWEEP = [string][int]$SweepDownloads.IsPresent
+    $env:CHIRP_TEST_JOIN_SWEEP = [string][int]$SweepJoins.IsPresent
+    $env:CHIRP_TEST_LONG_DOWNLOADS = [string][int]$LongDownloads.IsPresent
+    $env:CHIRP_TEST_REPEAT_IMMEDIATE = [string][int]$RepeatImmediate.IsPresent
     $dest = (Resolve-Path .build/winui-native).Path
     $id = [guid]::NewGuid().ToString('N')
     $run = New-Item -ItemType Directory -Path (Join-Path $root ".build/p11/media-$id")
     if ($Case -ne 'Mixed') {
         $env:CHIRP_TEST_TRACE = (New-Item -ItemType Directory -Path (Join-Path $root ".build/room-rotation/R11/media-$id")).FullName
         Write-Output "Anonymous observations in .build/room-rotation/R11/media-$id"
-        dotnet build Client/windows/tests/DesktopBehavior.csproj -c Release --nologo
+        # A long soak keeps its codec loaded. Don't overwrite a DLL in use
+        # when a weak-link case starts with a newer working tree.
+        $codec = Join-Path $run 'codec'
+        dotnet build Client/windows/tests/DesktopBehavior.csproj -c Release --nologo --output $codec
         if ($LASTEXITCODE) { throw 'Desktop codec build failed' }
-        $env:CHIRP_TEST_CODEC = (Resolve-Path 'Client/windows/tests/bin/Release/net11.0-windows10.0.26100.0/win-x64/DesktopBehavior.dll').Path
+        # The app host resolves native Opus next to the executable just
+        # like the desktop client. Running the DLL via dotnet can fall back.
+        $env:CHIRP_TEST_CODEC = (Resolve-Path "$codec/DesktopBehavior.exe").Path
     }
     $env:CHIRP_WINDOWS_CORE_CHECKS = (Resolve-Path "$dest/CoreChecks/CoreChecks.dll").Path
     $env:CHIRP_TEST_LIVEKIT = $server
@@ -125,7 +151,7 @@ import (
         'pub.SetMuted(muted)' = 'pub.SetMuted(muted)
         traceMark(r, "publication", group, traceUS(), obj{"muted": muted})'
     })
-    if ($Case -eq 'Loss') {
+    if ($Case -in @('Loss', 'WeakNetwork', 'WeakRotation') -or $WeakPath) {
         $media = $files[(Resolve-Path 'Client/windows/engine/media.go').Path]
         $body = Get-Content -LiteralPath $media -Raw -Encoding utf8
         $readLoop = 'for r.ctx.Err() == nil && current() {'
@@ -167,10 +193,26 @@ import (
     if valid && ticks() < d.until {'
     }
     Add-MediaObservation 'room.go' @{
+        'err := r.l.t.post(ctx, "/room/heartbeat", r.address(), nil)' = 'beatUS := traceUS()
+            err := r.l.t.post(ctx, "/room/heartbeat", r.address(), nil)
+            traceMark(r, "heartbeat", "", beatUS, obj{"done": traceUS(), "success": err == nil})'
         'func(e group.Event) error {' = 'func(e group.Event) error {
             traceDecision(r, e, "switch")'
         'err := r.activateRound(c, e, received)' = 'err := r.activateRound(c, e, received)
     if err == nil { traceDecision(r, e, "activated") }'
+    }
+    Add-MediaObservation 'expiry.go' @{
+        'func (r *admission) watchExpiry() {' = 'func (r *admission) watchExpiry() {
+        defer traceEnd(r)'
+    }
+    if ($Case -in @('WeakNetwork','WeakRotation') -or $WeakPath) {
+        Add-MediaObservation 'authority.go' @{
+            'p.nextWindow = now + p.interval/2' = 'p.nextWindow = now + p.interval/2
+            traceMark(&admission{}, "recovery", "", traceUS(), obj{"advanceMS":(p.regular-now).Milliseconds()})'
+            'err := action(l.ctx)' = 'pollUS := traceUS()
+            err := action(l.ctx)
+            traceMark(&admission{}, "background", "", pollUS, obj{"interval":interval.Milliseconds(),"done":traceUS(),"success":err==nil})'
+        }
     }
     Add-MediaObservation 'confirmation.go' @{
         'c.tQ = continuousTime()' = 'c.tQ = continuousTime()
@@ -189,8 +231,8 @@ import (
     $obsolete = 'return r.finishPermit(loop, sequence, a, start, token, p, e)'
     Add-MediaObservation 'permit.go' ([ordered]@{
         $renew = $renew.Replace(') error {', ') (renewErr error) {')
-        'loop.schedule(start, continuousTime(), err, r.nextEvidenceExpiry())' = 'wasQuick := loop.quick != 0
-        loop.schedule(start, continuousTime(), err, r.nextEvidenceExpiry())
+        'r.scheduleRenewal(loop, start, continuousTime(), err)' = 'wasQuick := loop.quick != 0
+        r.scheduleRenewal(loop, start, continuousTime(), err)
         if !wasQuick && loop.next < start+time.Second {
             traceMark(r, "regularAdvance", r.live.name, traceUS(), obj{"intervalMS":(loop.next-start).Milliseconds(),"leftMS":r.nextEvidenceExpiry()-ticks()})
         }'
@@ -251,6 +293,7 @@ import (
         $info.UseShellExecute = $false
         $info.WorkingDirectory = $PWD.Path
         $info.Environment['CHIRP_TEST_SOAK_ROUNDS'] = [string]$Rounds
+        $info.Environment['CHIRP_TEST_SOAK_WEAK'] = [string][int]$WeakPath.IsPresent
         $parentMinutes = if ($Rounds -eq 100) { 130 } else { 20 }
         foreach ($arg in @('-test.v','-test.count=1',"-test.timeout=${parentMinutes}m",'-test.run',$tests)) {
             $info.ArgumentList.Add($arg)
@@ -274,6 +317,10 @@ import (
     }
 } finally {
     Pop-Location
+    $env:CHIRP_TEST_DOWNLOAD_SWEEP = $previousSweep
+    $env:CHIRP_TEST_JOIN_SWEEP = $previousJoins
+    $env:CHIRP_TEST_LONG_DOWNLOADS = $previousLong
+    $env:CHIRP_TEST_REPEAT_IMMEDIATE = $previousImmediate
     if ($run -and (Resolve-Path -LiteralPath $run.FullName).Path -eq (Join-Path $root ".build/p11/media-$id")) {
         Remove-Item -LiteralPath $run.FullName -Force -Recurse
     }

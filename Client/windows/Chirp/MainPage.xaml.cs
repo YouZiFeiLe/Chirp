@@ -244,7 +244,13 @@ public sealed partial class MainPage : Page
                 case "file" when Online && Entry != "" && value.Str("entry") == Entry: TransferUpdated(value!); break;
                 case "left" when value.Str("entry") != "" &&
                     (value.Str("entry") == Entry || value.Str("entry") == joining?.Entry):
-                    if (value.Str("entry") == Entry) EndCall();
+                    if (value.Str("entry") == Entry)
+                    {
+                        if (callMic is { On: true } mic && !audio.ClosedWithEntry(mic.Entry, mic.Epoch))
+                            mic.Mute();
+                        rejoinMute = RejoinMute.Remember(state, sessionNumber, call, callMic, value.Str("reason"));
+                        EndCall();
+                    }
                     else if (joining is { } ended) ClearAttempt(ended);
                     if (value.Str("reason") is { Length: > 0 } reason)
                         Notice(Error(reason), reason is "TRUST_REPORT_INVALID" or
@@ -272,7 +278,9 @@ public sealed partial class MainPage : Page
         if (closed || stopped || locking || lockedByOS || next is null || !order.Advance(next)) return;
         var wasOnline = me != null;
         if (wasOnline != (next["me"] != null)) LinkNotice.IsOpen = false;
-        if (wasOnline && (next?["me"].Str("id") != me.Str("id") || next.Str("scope") != state.Str("scope"))) ResetSession();
+        if (rejoinMute?.AppliesTo(next) == false) rejoinMute = null;
+        if (wasOnline && (next?["me"].Str("id") != me.Str("id") || next.Str("scope") != state.Str("scope")))
+            ResetSession(reconnecting: next.Bool("reconnecting"));
         state = next;
         me = state?["me"];
         if (state?["clock"] is { } reading) ShowClock(reading);
@@ -424,8 +432,9 @@ public sealed partial class MainPage : Page
             _ = Run(Refresh, false);
         }
     }
-    private void ResetSession()
+    private void ResetSession(bool reconnecting = false)
     {
+        if (!reconnecting) rejoinMute = null;
         sessionNumber++;
         DisarmLaunch();
         ClearSavedProgress();

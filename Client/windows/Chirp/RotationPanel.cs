@@ -116,8 +116,8 @@ public sealed partial class MainPage
             var lifetime = remaining < 60 ? T($"{remaining} 秒", $"{remaining}s") :
                 T($"{remaining / 60} 分 {remaining % 60} 秒", $"{remaining / 60}m {remaining % 60}s");
             var state = HasPermit ? T("通话已端到端加密", "Encrypted end to end") : Phase(call);
-            permit.Text = HasPermit ? T($"当前许可剩余 {lifetime}。若许可到期后未续期，语音和消息会暂停。",
-                $"Current permission expires in {lifetime}. Calls and messages pause if it isn’t renewed.") : Phase(call);
+            permit.Text = HasPermit ? T($"当前许可剩余 {lifetime}。若未能及时续期，将退出房间。",
+                $"If permission isn’t renewed in {lifetime}, you’ll leave the room.") : Phase(call);
             details.Visibility = Visible(view != null);
             stateHint.Visibility = Visible(view == null);
             if (view is not { } timeline)

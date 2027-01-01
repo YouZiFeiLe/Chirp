@@ -17,6 +17,7 @@ type eventSink func(string, any)
 type timedEvent struct {
 	event    group.Event
 	received time.Duration
+	logEpoch uint64
 }
 type snapshot struct {
 	*group.State
@@ -62,9 +63,13 @@ type admission struct {
 	leaveError                     error
 	events                         chan timedEvent
 	resume, expiry, dirty, waiting chan struct{}
+	preparation                    <-chan preparationResult
+	aborting                       <-chan error
 	confirmation                   <-chan confirmationResult
 	retry                          <-chan time.Time
 	view                           atomic.Pointer[snapshot]
+	switchTime                     atomic.Int64 // local receipt, for background poll scheduling only
+	heartbeatPending               atomic.Bool  // scheduling hint only
 	media                          roomMedia
 	files                          contentHandler
 	mediaStarted                   bool
@@ -89,6 +94,7 @@ type admission struct {
 	security                              securityState
 	replacing                             *replacement
 	renewals                              *permitLoop
+	traffic                               roomTraffic
 	delivery                              uint64
 	previousPeers                         map[string]receiveBinding
 	receiveOnly                           bool
@@ -148,13 +154,13 @@ func (r *admission) start() {
 			select {
 			case <-r.ctx.Done():
 				return nil
-			case r.events <- timedEvent{e, continuousTime()}:
+			case r.events <- timedEvent{event: e, received: continuousTime(), logEpoch: r.l.t.log.epoch()}:
 				return nil
 			default:
 				return failure("ROOM_STREAM_OVERFLOW")
 			}
 		})
-		r.stop(err)
+		r.end("events", err)
 	})
 	r.wg.Go(r.logVoice)
 	r.wg.Go(r.heartbeat)
@@ -173,34 +179,47 @@ func (r *admission) heartbeat() {
 			return
 		case <-ticker.C:
 			if ticks()-last >= 6000 {
-				r.stop(noRoom)
+				r.end("heartbeat", noRoom)
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.ctx, 1750*time.Millisecond)
+			start := continuousTime()
+			r.heartbeatPending.Store(true)
 			err := r.l.t.post(ctx, "/room/heartbeat", r.address(), nil)
+			r.heartbeatPending.Store(false)
 			cancel()
+			done := continuousTime()
 			if err == nil {
 				last = ticks()
 			} else if !transient(err) || ticks()-last >= 5000 {
-				r.stop(err)
+				r.end("heartbeat", err)
 				return
+			}
+			if err != nil || done-start >= 500*time.Millisecond {
+				r.gate.Lock()
+				r.traffic.congested(done, err != nil || done-start >= time.Second)
+				r.gate.Unlock()
 			}
 		}
 	}
 }
 func (r *admission) release(ctx context.Context) error {
+	return r.l.releaseEntry(ctx, r.room, r.entry)
+}
+func (l *login) releaseEntry(ctx context.Context, room, entry string) error {
 	var reply struct {
 		Entry    string `cbor:"entry_id"`
 		Released string `cbor:"released"`
 	}
-	e := r.l.t.post(ctx, "/room/leave", r.address(), &reply)
+	request := obj{"room": room, "entry_id": entry}
+	e := l.t.post(ctx, "/room/leave", request, &reply)
 	if transient(e) && ctx.Err() == nil {
-		e = r.l.t.post(ctx, "/room/leave", r.address(), &reply)
+		e = l.t.post(ctx, "/room/leave", request, &reply)
 	}
 	if e != nil {
 		return e
 	}
-	if reply.Entry != r.entry || reply.Released != "admission" && reply.Released != "reservation" && reply.Released != "absent" {
+	if reply.Entry != entry || reply.Released != "admission" && reply.Released != "reservation" && reply.Released != "absent" {
 		return changed
 	}
 	return nil
@@ -250,12 +269,30 @@ func (r *admission) loop() {
 		case <-r.ctx.Done():
 			return
 		case ev := <-r.events:
+			r.logEventWait(ev)
 			err = r.receive(ev)
 			if err == nil && ev.event.Kind == "switch" {
 				continue // activation publishes once, a replay changes nothing
 			}
+		case err = <-r.aborting:
+			r.cancelCandidateWork()
+		case reply := <-r.preparation:
+			r.cancelCandidateWork()
+			if r.awaitingRemoval() {
+				continue
+			}
+			var wait bool
+			wait, err = r.prepared(reply)
+			if err != nil {
+				err = r.failedCandidate(err)
+				wait = true
+			}
+			if wait && err == nil {
+				r.requestView()
+				continue
+			}
 		case reply := <-r.confirmation:
-			r.cancelConfirmation()
+			r.cancelCandidateWork()
 			if !r.awaitingRemoval() {
 				if err = r.confirmed(reply); err != nil {
 					err = r.failedCandidate(err)
@@ -425,6 +462,7 @@ func (r *admission) clearActive() error {
 	r.security.warning, r.security.waitUntil = 0, 0
 	r.unbind()
 	r.live = nil
+	r.switchTime.Store(0)
 	r.prior = ""
 	r.grant, r.grace = 0, 0
 	r.rotation = nil
@@ -461,12 +499,12 @@ func (r *admission) apply(s *group.State, received int64) error {
 		if formal || find(old.Members, r.entry) != nil || old.CandidateKind != "" && old.CandidateKind != "add" || r.next != nil && r.next.checked {
 			return changed
 		}
+		r.cancelCandidateWork()
 		if r.entered {
 			if e = r.l.t.core.run(roomLeave); e != nil {
 				return e
 			}
 		}
-		r.cancelConfirmation()
 		r.current = nil
 		old = nil
 		r.entered = false
@@ -609,7 +647,7 @@ func (r *admission) switchTo(e group.Event, received time.Duration) error {
 	for entry, p := range c.peers {
 		r.links[entry] = p.bundle
 	}
-	r.cancelConfirmation()
+	r.cancelCandidateWork()
 	r.next = nil
 	s := &group.State{VoiceProfile: group.VoiceProfile, Session: e.Session, Revision: e.Revision, Members: e.Members, Active: e.Round, Hash: e.Hash, Waiting: []group.WaitingEntry{}}
 	waitingAt := received.Milliseconds()
@@ -619,6 +657,7 @@ func (r *admission) switchTo(e group.Event, received time.Duration) error {
 		waitingAt = r.view.Load().received
 	}
 	r.current = s
+	r.switchTime.Store(int64(received))
 	r.view.Store(newSnapshot(s, waitingAt, r.view.Load()))
 	r.recheckVerification()
 	// The grade, reliable notification and voice barrier now belong to

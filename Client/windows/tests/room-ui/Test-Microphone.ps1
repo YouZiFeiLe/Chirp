@@ -294,6 +294,39 @@ Test-MicStep reconnect 'entry=-'
 Test-MicStep reply
 Test-MicStep open 'entry=-*intent=False input=False permit=False live=False'
 Start-MicJoin
+Test-MicStep waiting
+Test-MicStep reply 'intent=True input=False'
+Invoke-Ui focus LeaveButton | Out-Null
+Test-MicStep ready 'held=mute-*live=False'
+Test-MicStep reply 'intent=True input=False'
+Test-MicStep open 'live=True'
+Test-MicStep lease 'entry=-*intent=False input=False permit=False live=False'
+Invoke-Scenario dismiss
+Wait-Element JoinRoom
+Test-MicStep joinHint '默认开麦'
+Start-MicJoin
+Test-MicStep waiting
+Test-MicStep reply 'intent=True input=False'
+Invoke-Ui focus LeaveButton | Out-Null
+Test-MicStep ready 'held=mute-*live=False'
+Test-MicStep open 'live=False'
+Test-MicStep reply 'live=True'
+Invoke-Control MicButton
+Test-MicMuted
+Test-MicStep lost 'entry=-*intent=False input=False permit=False live=False'
+Invoke-Scenario dismiss
+Test-MicStep recoverLogin 'entry=-*intent=False input=False permit=False live=False'
+Wait-Element JoinRoom
+Test-MicStep joinHint '保持静音'
+Start-MicJoin
+Test-MicStep read 'held=enter-*choice=False'
+Test-MicStep waiting
+Test-MicStep reply 'intent=False input=False'
+Test-MicStep ready 'held=-*intent=False input=False permit=False live=False'
+Test-MicMuted
+Test-MicStep left 'entry=-'
+Write-Output 'PASS explicit rejoin after expiry or disconnect respects the last confirmed microphone choice'
+Start-MicJoin
 Test-MicStep reply
 Test-MicStep waiting
 Test-MicStep protect 'intent=False input=False permit=False live=False'

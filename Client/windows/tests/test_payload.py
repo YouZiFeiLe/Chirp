@@ -208,7 +208,7 @@ class ReleaseFiles(unittest.TestCase):
 
     def test_room_sounds(self):
         for lang in ("CN", "EN"):
-            for cue in ("Join", "Left", "Warning", "SecurityRestored"):
+            for cue in ("Join", "Left", "Discon", "Warning", "SecurityRestored"):
                 name = f"{cue}{lang}.mp3"
                 path = self.folder / "Assets/Sounds" / lang / name
                 original = path.read_bytes()

@@ -79,7 +79,7 @@ func (r *admission) watchExpiry() {
 			r.revision++
 		}
 		if err != nil {
-			r.stop(err)
+			r.end("expiry", err)
 		}
 		r.gate.Unlock()
 		if err != nil {

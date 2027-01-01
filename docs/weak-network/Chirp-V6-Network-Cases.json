@@ -1,0 +1,1655 @@
+{
+  "formatVersion": 2,
+  "baseline": "Chirp V6 8e96da80",
+  "units": "ms",
+  "description": "评审与测试数据，不包含执行代码、凭据、设备标识或用户内容。T 组为合成时钟，含基线、A、B、C、Windows 单人与多人预期。S 组为共同安全和行为断言，W 组为 Windows 专项验收场景。实际执行范围见同目录 windows.md。",
+  "timingRules": [
+    "上一成功普通请求从取票前的 t=0 起算。historyMs 由旧到新，最后一项也是上一请求完成时刻，触发条件只看末四个。beginsInWindow 为候选发起前 5000 ms 内已执行 64 的次数，包括 t=0。在此测试中各候选时刻的计数假定相同。",
+    "原计划为 max(1000, 上次耗时+150)，给出 existingDueMs 时取更早。A、B、C 各自独立运行，定义见方案第 5 节。nextCostMs 从下一次取票前到宿主安全提交，假设不随发起时刻变化。",
+    "planMs 为计算出的计划时刻，未执行安全截止截断。marginMs 为 oldDeadlineMs - planMs - nextCostMs，仅用于算术对照。in_time 仅表示有时间完成，其他安全条件仍须另验。miss 表示来不及，stop_before_send 表示计划时刻已到或晚于截止，禁止真正发起。",
+    "除指定条件外，均为同一活动轮的普通续期，许可、授权、轮有效，关掉额外失败重试，没有其他唤醒、退避或更早限制。缺省有效样本数可少于四次。",
+    "Windows 专项 W 组在普通成功后采用单人 500 ms、多人 750 ms 目标，保留最早原计划，发起间隔从取票前起算。单人只有在心跳仍在途、这次耗时至少 750 ms 且许可剩余大于 1250 ms 时预留 50 ms。heartbeatPending 缺省为 false。多人普通成功后预留 50 ms，完成时许可余量不超过 max(300 ms, 本次耗时 + 50 ms) 则取消该间隔。定时器与已排队的控制唤醒合并。冷却时不提前。多人房在 5 秒内已有 7 次取票时跳过可选提前。单人无对端报告。"
+  ],
+  "timingCases": [
+    {
+      "id": "T01",
+      "scenario": "健康网络",
+      "historyMs": [
+        31,
+        34,
+        32,
+        35
+      ],
+      "nextCostMs": 40,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": 1960,
+          "outcome": "in_time"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": 1960,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": 1960,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 2160,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 2460,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 2210,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T02",
+      "scenario": "没有预兆，下一请求耗时 2100",
+      "historyMs": [
+        34,
+        33,
+        32,
+        34
+      ],
+      "nextCostMs": 2100,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 400,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 150,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T03",
+      "scenario": "连续 1100 和 1800",
+      "historyMs": [
+        1100
+      ],
+      "nextCostMs": 1800,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1250,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1250,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1150,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 1250,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1100,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1150,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T04",
+      "scenario": "上次 700，下一次 2100",
+      "historyMs": [
+        700
+      ],
+      "nextCostMs": 2100,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 850,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 850,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 700,
+          "marginMs": 200,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 150,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T05",
+      "scenario": "健康状态，提交恰好等于旧截止",
+      "historyMs": [
+        30
+      ],
+      "nextCostMs": 2000,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 200,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 500,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 250,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T06",
+      "scenario": "临界值 500 也触发，一毫秒余量",
+      "historyMs": [
+        500
+      ],
+      "nextCostMs": 2199,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -199,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 800,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 301,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 51,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T07",
+      "scenario": "两个样本恰为 250",
+      "historyMs": [
+        250,
+        40,
+        250,
+        50
+      ],
+      "nextCostMs": 2200,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -200,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 300,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T08",
+      "scenario": "仅有一个样本达到 250",
+      "historyMs": [
+        249,
+        45,
+        499,
+        44
+      ],
+      "nextCostMs": 1900,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 300,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 600,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 350,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T09",
+      "scenario": "650 时 A、B 相同",
+      "historyMs": [
+        650
+      ],
+      "nextCostMs": 2000,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 800,
+          "marginMs": 200,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 200,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 200,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 650,
+          "marginMs": 350,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 250,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T10",
+      "scenario": "850 时 A 已没有提前量",
+      "historyMs": [
+        850
+      ],
+      "nextCostMs": 2050,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 900,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 1000,
+          "marginMs": -50,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 850,
+          "marginMs": 100,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 900,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T11",
+      "scenario": "原证据计划已经更早",
+      "historyMs": [
+        510,
+        42
+      ],
+      "nextCostMs": 2210,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "existingDueMs": 760,
+      "expected": {
+        "baseline": {
+          "planMs": 760,
+          "marginMs": 30,
+          "outcome": "in_time"
+        },
+        "A": {
+          "planMs": 760,
+          "marginMs": 30,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 760,
+          "marginMs": 30,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 760,
+          "marginMs": 30,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 290,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 40,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T12",
+      "scenario": "最近五秒已发七次，关闭本次可选提前",
+      "historyMs": [
+        550,
+        50
+      ],
+      "nextCostMs": 2100,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 7,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 400,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        }
+      }
+    },
+    {
+      "id": "T13",
+      "scenario": "冷却中，回到原计划",
+      "historyMs": [
+        550,
+        35
+      ],
+      "nextCostMs": 2100,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": true,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_multi": {
+          "planMs": 1000,
+          "marginMs": -100,
+          "outcome": "miss"
+        }
+      }
+    },
+    {
+      "id": "T14",
+      "scenario": "更短的授权或硬截止，全部错过",
+      "historyMs": [
+        500,
+        80
+      ],
+      "nextCostMs": 300,
+      "oldDeadlineMs": 1100,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -200,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 300,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T15",
+      "scenario": "上次很快，当前提交在原截止前一毫秒",
+      "historyMs": [
+        40
+      ],
+      "nextCostMs": 1999,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": 1,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 201,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 501,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 251,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T16",
+      "scenario": "第五个样本已移出滚动窗口",
+      "historyMs": [
+        800,
+        31,
+        31,
+        31,
+        31
+      ],
+      "nextCostMs": 2110,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -110,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -110,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": -110,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 90,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 390,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 140,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T17",
+      "scenario": "上次耗时 1022，A 无法提前",
+      "historyMs": [
+        168,
+        451,
+        1151,
+        1022
+      ],
+      "nextCostMs": 1850,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1172,
+          "marginMs": -22,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1172,
+          "marginMs": -22,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1072,
+          "marginMs": 78,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 1172,
+          "marginMs": -22,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1022,
+          "marginMs": 128,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1072,
+          "marginMs": 78,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T18",
+      "scenario": "在当前截止前根本无法发起",
+      "historyMs": [
+        40
+      ],
+      "nextCostMs": 35,
+      "oldDeadlineMs": 800,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -235,
+          "outcome": "stop_before_send"
+        },
+        "A": {
+          "planMs": 1000,
+          "marginMs": -235,
+          "outcome": "stop_before_send"
+        },
+        "B": {
+          "planMs": 1000,
+          "marginMs": -235,
+          "outcome": "stop_before_send"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": -35,
+          "outcome": "stop_before_send"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 265,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 15,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T19",
+      "scenario": "最近五秒已发六次，仍可提前",
+      "historyMs": [
+        500,
+        40
+      ],
+      "nextCostMs": 2150,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 6,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -150,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 800,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 800,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 500,
+          "marginMs": 350,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 750,
+          "marginMs": 100,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T20",
+      "scenario": "提前量只有 38 毫秒",
+      "historyMs": [
+        736,
+        651,
+        1546,
+        812
+      ],
+      "nextCostMs": 2020,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -20,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 962,
+          "marginMs": 18,
+          "outcome": "in_time"
+        },
+        "B": {
+          "planMs": 862,
+          "marginMs": 118,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 962,
+          "marginMs": 18,
+          "outcome": "in_time"
+        },
+        "W_solo": {
+          "planMs": 812,
+          "marginMs": 168,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 862,
+          "marginMs": 118,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T21",
+      "scenario": "心跳在途，普通成功耗时刚低于 750 ms",
+      "historyMs": [
+        749
+      ],
+      "nextCostMs": 2200,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "heartbeatPending": true,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -200,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 899,
+          "marginMs": -99,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 899,
+          "marginMs": -99,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 749,
+          "marginMs": 51,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 799,
+          "marginMs": 1,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T22",
+      "scenario": "心跳在途，普通成功耗时恰为 750 ms",
+      "historyMs": [
+        750
+      ],
+      "nextCostMs": 2200,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "heartbeatPending": true,
+      "expected": {
+        "baseline": {
+          "planMs": 1000,
+          "marginMs": -200,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 900,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 900,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "W_multi": {
+          "planMs": 800,
+          "marginMs": 0,
+          "outcome": "miss"
+        }
+      }
+    },
+    {
+      "id": "T23",
+      "scenario": "心跳在途，许可只剩 1250 ms",
+      "historyMs": [
+        1250
+      ],
+      "nextCostMs": 1230,
+      "oldDeadlineMs": 2500,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "heartbeatPending": true,
+      "expected": {
+        "baseline": {
+          "planMs": 1400,
+          "marginMs": -130,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1400,
+          "marginMs": -130,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1300,
+          "marginMs": -30,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1400,
+          "marginMs": -130,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1250,
+          "marginMs": 20,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1250,
+          "marginMs": 20,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T24",
+      "scenario": "心跳在途，许可还剩 1251 ms",
+      "historyMs": [
+        1249
+      ],
+      "nextCostMs": 1230,
+      "oldDeadlineMs": 2500,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "heartbeatPending": true,
+      "expected": {
+        "baseline": {
+          "planMs": 1399,
+          "marginMs": -129,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1399,
+          "marginMs": -129,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1299,
+          "marginMs": -29,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1399,
+          "marginMs": -129,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1299,
+          "marginMs": -29,
+          "outcome": "miss"
+        },
+        "W_multi": {
+          "planMs": 1249,
+          "marginMs": 21,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T25",
+      "scenario": "多人再经历一次等长等待仍有余量",
+      "historyMs": [
+        1474
+      ],
+      "nextCostMs": 1470,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1624,
+          "marginMs": -94,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1624,
+          "marginMs": -94,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1524,
+          "marginMs": 6,
+          "outcome": "in_time"
+        },
+        "C": {
+          "planMs": 1624,
+          "marginMs": -94,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1474,
+          "marginMs": 56,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1524,
+          "marginMs": 6,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T26",
+      "scenario": "多人再等一次同等耗时恰好到期",
+      "historyMs": [
+        1475
+      ],
+      "nextCostMs": 1475,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1625,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1625,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1525,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1625,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1475,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1475,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    },
+    {
+      "id": "T27",
+      "scenario": "双人连续两次长等待，取消中间的 50 ms",
+      "historyMs": [
+        1480
+      ],
+      "nextCostMs": 1470,
+      "oldDeadlineMs": 3000,
+      "beginsInWindow": 4,
+      "cooldown": false,
+      "expected": {
+        "baseline": {
+          "planMs": 1630,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "A": {
+          "planMs": 1630,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "B": {
+          "planMs": 1530,
+          "marginMs": 0,
+          "outcome": "miss"
+        },
+        "C": {
+          "planMs": 1630,
+          "marginMs": -100,
+          "outcome": "miss"
+        },
+        "W_solo": {
+          "planMs": 1480,
+          "marginMs": 50,
+          "outcome": "in_time"
+        },
+        "W_multi": {
+          "planMs": 1480,
+          "marginMs": 50,
+          "outcome": "in_time"
+        }
+      }
+    }
+  ],
+  "decisionCases": [
+    {
+      "id": "S01",
+      "scenario": "原生返回前后跨过截止",
+      "given": "D=3000，2990 收到回包，2999 开始 65，3001 才回到宿主提交",
+      "expected": "不得发布新权限，立即停用和清理，期间无新开放的收发"
+    },
+    {
+      "id": "S02",
+      "scenario": "新 TTL 已恰好用尽",
+      "given": "旧授权仍有效，s=1000，ttl_ms=600，1600 处理回复",
+      "expected": "不可安装本次许可，不能延长旧许可，之后严格按已有资格和期限处理"
+    },
+    {
+      "id": "S03",
+      "scenario": "新许可更短",
+      "given": "D旧=3000，s=1000，ttl_ms=500，1200 合法提交，其他约束更晚",
+      "expected": "D新=1500，重排看门狗，1500 即停用"
+    },
+    {
+      "id": "S04",
+      "scenario": "当前 403 和后到成功",
+      "given": "当前轮在 1800 收到明确 DENIED，旧状态或重复成功在 1900 到达",
+      "expected": "立即停旧权限，无接收宽限，无瞬时故障重试，不因迟到结果重开"
+    },
+    {
+      "id": "S05",
+      "scenario": "匹配 409 先于切换",
+      "given": "已验且已发确认，身份与摘要全匹配，后续 switch 带首份许可",
+      "expected": "立即停旧发送并废票，只保留原有合法接收期限。等有序决定，无许可激活并立即新票申请"
+    },
+    {
+      "id": "S06",
+      "scenario": "切换先于旧响应",
+      "given": "合法切换已完成，旧请求分别晚到 200、403、409 或取消",
+      "expected": "旧请求回调无权更改新轮。独立的当前撤权事件仍立即生效"
+    },
+    {
+      "id": "S07",
+      "scenario": "错误的 409",
+      "given": "依次变更场次、本人、原轮、替换轮、摘要或确认实际已发标记之一",
+      "expected": "当前请求不得当作合法替换，不启用候选，不得通过网络重试绕过校验"
+    },
+    {
+      "id": "S08",
+      "scenario": "首份许可阈值",
+      "given": "其余连续条件满足，激活时实际余量分别为 1000 和 1001",
+      "expected": "前者无许可激活并立即普通申请，后者才允许首装，仍须通过本机安全门槛"
+    },
+    {
+      "id": "S09",
+      "scenario": "旧帧接收边界",
+      "given": "切换允许 1000 旧接收宽限，已排队 750，原许可只余 120",
+      "expected": "从处理时起至多余 120，取所有更早限制，等号失效，撤权与减员无宽限"
+    },
+    {
+      "id": "S10",
+      "scenario": "事件中断",
+      "given": "许可还余 1800，房间事件流先 EOF，心跳随后成功",
+      "expected": "停止本次房间，不沿用旧流或旧票，不自动重入"
+    },
+    {
+      "id": "S11",
+      "scenario": "用户意愿覆盖旧回调",
+      "given": "提交前用户静音，随后设备就绪、媒体重连和迟到开麦完成",
+      "expected": "旧意愿无效，不恢复采集或发送"
+    },
+    {
+      "id": "S12",
+      "scenario": "休眠和时间变化",
+      "given": "含休眠时钟越过截止，墙钟回拨。另测墙钟向前跨签名授权截止",
+      "expected": "恢复先核期限，无过期帧和旧凭据复用，任一约束到期即停"
+    },
+    {
+      "id": "S13",
+      "scenario": "拥塞",
+      "given": "多人连续首装后第一次补发收到 429 BUSY，紧接用户唤醒",
+      "expected": "停止余下快速交换，不追发，不绕过退避，关闭额外加速"
+    },
+    {
+      "id": "S14",
+      "scenario": "连续不可达",
+      "given": "750 开始完全断网，3100 才能得到回复，D旧=3000",
+      "expected": "所有组均须在 3000 失效，不补发旧音频和旧聊天"
+    },
+    {
+      "id": "S15",
+      "scenario": "核验证据用尽",
+      "given": "许可仍有效，核验或音频回声已被挤出，或等于 5 秒发送上限或 3 秒接收上限",
+      "expected": "对应证明不能刷新或提升等级，原有降级与警告规则生效"
+    },
+    {
+      "id": "S16",
+      "scenario": "退出与重入交错",
+      "given": "旧号的离房回执、迟到快照或请求取消在新入房后到达",
+      "expected": "不得关闭新会话、误开麦或充当新号许可，未核实旧号释放时不走快捷重入"
+    },
+    {
+      "id": "S17",
+      "scenario": "单次明确传输失败",
+      "given": "独立重试实验开启，s=1000，1100 明确结束且可重试，原计划 2000，D旧=3000，最近最大成功耗时 400，其余允许",
+      "expected": "在 1250 复核所有权后最多提前尝试一次，用新票，后续连续失败不再加速"
+    },
+    {
+      "id": "S18",
+      "scenario": "重试余量恰等于估值",
+      "given": "其余同 S17，D旧=1750，1250 剩余 500，估值也是 500",
+      "expected": "不加速，按原规则等待，1750 到期即停，不等待原计划到 2000"
+    },
+    {
+      "id": "S19",
+      "scenario": "普通请求未结束",
+      "given": "单次等待达 1000，活跃许可尚有时间，旧请求仍可能成功",
+      "expected": "不并发、不提前废票，按旧截止与请求预算中更早者处理"
+    },
+    {
+      "id": "S20",
+      "scenario": "切换后迟到回执",
+      "given": "旧帧取得受限回执后，新轮又成功续期",
+      "expected": "旧回执原截止不得向后移动，再次使用必须逐帧复核"
+    },
+    {
+      "id": "W01",
+      "scenario": "同房重进，之前开麦",
+      "given": "已正式入房并开麦，网络异常离房。用户再次点击加入原房。",
+      "expected": "用户点击前不申请、不采集。旧权限无效，新位置与快照匹配且许可、媒体、前台和设备就绪才按原选择开启一次。"
+    },
+    {
+      "id": "W02",
+      "scenario": "同房重进，之前静音",
+      "given": "已静音或在掉线前取消开麦，包含引擎尚未返回静音回执的情况。",
+      "expected": "重进保留静音。密码对话框取消、预检失败、预留失败不消耗选择。本人重新开麦后才采集。"
+    },
+    {
+      "id": "W03",
+      "scenario": "完整断线及身份变化",
+      "given": "断网后账号自动恢复，另测跨账号、站点、设备、主动退出和换房。",
+      "expected": "同身份明确重入原房沿用选择。无自动入房，不跨身份、房间或主动结束边界继承。"
+    },
+    {
+      "id": "W04",
+      "scenario": "上行拥塞",
+      "given": "附件上传时单人房的许可等待从 250 ms 上升到 1000 ms，之后链路恢复。",
+      "expected": "先限制附件速率，再暂停新分块和在途 PUT 的后续读取。恢复期不集中补发，取消生效，结果不明要核对已提交前缀并换新票。"
+    },
+    {
+      "id": "W05",
+      "scenario": "普通请求挤满本地名额",
+      "given": "普通请求饱和，另一普通请求在队列等待时取消，并发发送许可及心跳。",
+      "expected": "控制请求不等普通名额。取消请求不会发送，所有普通名额归还。"
+    },
+    {
+      "id": "W06",
+      "scenario": "跨轮收到 429",
+      "given": "许可 429 后发生换轮，或连续忙碌后恢复。",
+      "expected": "保留必要首发及已有的快速交换，不额外提前。忙碌结束后至少经过 10 秒且连续 3 次普通成功才恢复加速，快速交换不能代替普通成功。"
+    },
+    {
+      "id": "W07",
+      "scenario": "公网时段故障",
+      "given": "与请求无关的绝对时段出现上行、下行或双向阻塞。",
+      "expected": "在合法窗口内完成则保持会话。超过截止或有序流结束即停止，迟到成功不能续权。"
+    },
+    {
+      "id": "W08",
+      "scenario": "诊断授权变化",
+      "given": "慢请求期间关闭或清除记录并重新启用，后续出现新的终止原因。",
+      "expected": "旧样本不得写回。开启记录后只保留数值、固定枚举，不保存网络地址和身份或媒体。"
+    },
+    {
+      "id": "W09",
+      "scenario": "清理回执丢失或串号",
+      "given": "旧位置已在服务端释放，客户端连续丢失回执。随后注入错误位置回执和新预留返回旧位置的响应。",
+      "expected": "先停用本机收发。仅在原登录下使用原房和位置号核对释放或 absent。未确认不预留，收到旧位置号不能开启新通话。"
+    },
+    {
+      "id": "W10",
+      "scenario": "新成员等待期间，建组回复被阻塞",
+      "given": "原有两人，第三人申请。依次阻塞 offer、pair、同步信任写入回执，阻塞期间原成员发送两条消息。",
+      "expected": "两条消息按序到达。申请人不能提前通信。释放后进入三人新轮，或撤回后原轮继续。迟到结果不复活已撤销的申请。"
+    },
+    {
+      "id": "W11",
+      "scenario": "握手事件先于本机请求确认",
+      "given": "预期对端的下一步握手事件早到。另测不匹配、重复、冲突内容和撤回。",
+      "expected": "只暂存当前步骤可接受的一个后继，内容有上限。先确认本步，再验证后继。冲突、跨代、无关数据不能推进状态。"
+    },
+    {
+      "id": "W12",
+      "scenario": "已开始的加密分块上传",
+      "given": "第一段送出后让许可回包等待 1450 ms。另测持续暂停 8 秒与关闭时仍在等待读取。",
+      "expected": "慢时限速，严重时停止继续填充，恢复后文件逐字节相同。超时结束本次尝试，关闭后不能再读原缓冲区。"
+    },
+    {
+      "id": "W13",
+      "scenario": "上下行拥塞与本地静音",
+      "given": "在有充足许可余量时，分别阻塞 TCP 下行 2300、上行 2300、上行 1200 加下行 2400、双向 3400。上行阻塞时用户静音。",
+      "expected": "短时阻塞后仍为原轮，保留用户最新选择。双向跨过截止即停止，迟到数据不能使旧发送器恢复。"
+    },
+    {
+      "id": "W14",
+      "scenario": "控制拥塞叠加语音丢包",
+      "given": "两端同房，双向发出合成语音，注入 5% 语音丢包，再依次阻塞控制下行 1850、上行 1750、上行 950 加下行 1800。",
+      "expected": "每一段都命中指定方向，双方有效语音计数增加。两端保持原位置、原轮、开麦，新许可推进。之后文字和附件校验通过，清理无残留。"
+    },
+    {
+      "id": "W15",
+      "scenario": "同房下载或外部下载器占满瓶颈",
+      "given": "在隔离路由上由其他进程分别占满上行和下行，再叠加 Chirp 文件、通话和切换。比较短队列与长队列。",
+      "expected": "记录真实排队、许可余量、交付间隔、退出原因。Chirp 只调度自身请求。不能假定控制流能抢占系统或路由队列，超过截止必须停用。"
+    },
+    {
+      "id": "W16",
+      "scenario": "真实公网长尾与网络切换",
+      "given": "两条不同运营商线路，分别覆盖高峰、网卡切换、休眠恢复、NAT 映射变化和长时间单向无响应。",
+      "expected": "原隧道与有序流连续且授权有效时继续。断流或过期时停用。网络恢复或账号重登都不能自行重进或开启麦克风。"
+    },
+    {
+      "id": "W17",
+      "scenario": "持续下载共享带宽",
+      "given": "4 路隔离 HTTP 下载各读取 192 KiB，每次最多排入 16 KiB，与房间的 TCP 下行共用 128 KiB/s 的队列。分别跑单人房和 5% 语音丢包的双人房。",
+      "expected": "必须测到至少 3 次房间数据排队，最长至少 250 ms。单人仍能续期并收缩附件流量。双人房两方向通过验证的语音数持续增加，保持原轮。"
+    },
+    {
+      "id": "W18",
+      "scenario": "媒体专用链路受损",
+      "given": "控制正常。单独模拟近期抖动和本机媒体 RTT 升高，对端未静音音轨的序号每十帧留一个缺口，再恢复连续。另测计数回退、负值、过旧、首次采样和更换音轨。",
+      "expected": "只对新鲜的相邻有效样本判断。最近至少 20 个期望包中缺失至少 2 个且占比达到 5% 时，附件上限 256 KiB/s。没有新丢包持续 3 秒则取消该项约束。不据此断房、静音、改核验或主动重订阅。"
+    },
+    {
+      "id": "W19",
+      "scenario": "许可繁忙与首因记录",
+      "given": "测试网关明确返回一次 429 BUSY，连续触发 15 次唤醒。独立试验中先慢 350 ms，再阻塞 3500 ms，启用内存测试日志。",
+      "expected": "429 不能被唤醒绕过，恢复后仍在原轮。慢请求具有分段耗时，到期记录只有一个，来源为看门狗或许可。清空记录不接收旧队列样本。"
+    },
+    {
+      "id": "W20",
+      "scenario": "单人房长时间通话",
+      "given": "正常组与受阻组同时连接各自的隔离服务端，持续 12 分钟。每分钟切换一次静音，受阻组每分钟在约 14.6、29.5、44.7、59.6 秒处阻塞上行 1200、下行 1850、双向 1400、双向 600。",
+      "expected": "真实目录刷新、授权和自然换钥持续推进。检查意外退出、漏停和旧意愿覆盖。静音时无语音交付，正常结束能释放席位。"
+    },
+    {
+      "id": "W21",
+      "scenario": "网卡临时无路由后的账号恢复",
+      "given": "以原登录标记恢复，模拟 500 ms 内 TCP 拨号失败、延迟唤醒、繁忙、信任失败和账号切换。另测恢复中锁定、停止重连和退出。",
+      "expected": "只有快速 TCP 拨号明确失败才在每段退避中途多试一次。到达服务器、结果不明、慢失败及取消不触发额外尝试。恢复仍需重新完成站点和设备校验，不抢占新登录，不主动进房或开麦。"
+    },
+    {
+      "id": "W22",
+      "scenario": "许可已回包，本机仍在等待",
+      "given": "临时网关先把一份普通许可缩短为 1200 ms。下一次立即回复，在客户端分别持有房间锁和原生调用锁至旧截止后 60 ms。另测第一份缩短为 350 ms，或在第二份仍及时的回包中写入非法 refresh_ms=500。",
+      "expected": "分段日志证明回包早于旧截止，两种本机延迟均按 GROUP_LEASE_EXPIRED 结束且不能交付语音。350 ms 时不再发下一次。非法刷新间隔在截止前仍按 INVALID 拒绝，不重试。"
+    },
+    {
+      "id": "W23",
+      "scenario": "Windows 与未改变节奏的 Android 同房",
+      "given": "在隔离服务端连接 Windows 协议进程和 Android 主机协议实现。双方互发文字与跨分块附件，在受限、已核验状态分别经历自然换钥，交换本机麦克风和收听选择。双方轮流发起核验。",
+      "expected": "文字和文件双向一致，双方新轮、身份、回声、核验与本地选择符合各自协议断言。不以主机测试替代手机音频或跨平台媒体验收。"
+    },
+    {
+      "id": "W24",
+      "scenario": "三人持续通话与换钥",
+      "given": "独立的三个 Windows 协议进程接入本地 LiveKit，三对全部核验。连续发送合成语音，经历 11 次自然换钥，每轮检查语音、解码和六个方向的文字。",
+      "expected": "每轮都维持三个位置和核验状态，六个方向均有认证语音及正确消息。最终三进程正常退出，网关无遗留位置或媒体别名。"
+    },
+    {
+      "id": "W25",
+      "scenario": "下载、语音和控制同时挤占下行",
+      "given": "本机 WebRTC 应答端把加密 UDP 数据报与房间控制 TCP 及四路 HTTP 下载交给同一条 128 KiB/s 队列。竞争期间每十个 RTP 包丢一个。保持每 20 ms 提交合成音频。",
+      "expected": "控制和 UDP 等待均至少一次达到 250 ms。至少 250 个 RTP 进入模拟链路，下载期间至少 180 个音频包认证交付，记录最长交付间隔。控制与媒体都触发附件让路，拥塞解除后回到正常速率，原房许可继续推进。"
+    },
+    {
+      "id": "W26",
+      "scenario": "服务端已处理，连续两次许可回执丢失",
+      "given": "两人房，旧许可充足且尚无冷却。网关分别在处理完成后重置两个许可 HTTP/2 流，保留有序事件流。第一次丢回执时本机静音。",
+      "expected": "第一次失败后至少等 150 ms，尽早以新票重试。第二次失败按原节奏退避。三个连续票序号不同，成功安装前许可截止不变。第三次成功后仍为原房、原轮和静音。"
+    },
+    {
+      "id": "W27",
+      "scenario": "现场拥塞序列与合成尾部响应",
+      "given": "单人房按每组给出的顺序延迟五次许可回包。前四个数字取自设计 §2.1，最后一个为已等待时间加 25 ms 的实验假设，单位均为毫秒。",
+      "delaysMs": [
+        [
+          165,
+          365,
+          1764,
+          482,
+          2025
+        ],
+        [
+          168,
+          451,
+          1151,
+          1022,
+          1853
+        ],
+        [
+          34,
+          33,
+          32,
+          34,
+          2025
+        ],
+        [
+          736,
+          651,
+          1546,
+          812,
+          2025
+        ],
+        [
+          1023,
+          883,
+          1195,
+          912,
+          1960
+        ]
+      ],
+      "expected": "隔离低时延环境中五组均不并发取票，保持同一轮和原开麦状态。记录观察到的新许可与旧截止的时间差。若运行环境使总耗时超过截止，仍必须停用，并记录未通过的试验。"
+    },
+    {
+      "id": "W28",
+      "scenario": "连续慢成功与恰好到期",
+      "given": "在隔离低延迟单人房中，许可额外依次耗时 1100 和 1850 ms，再分别测 1100 加 1900 ms。另测成功定时器与本机控制唤醒同时就绪。",
+      "expected": "前组省去固定的完成后等待，仍有时间安装下一份。后组已用完 3000 ms，拒绝交付并按期停用。同一时刻的两个触发合并成一份新票，不取消在途请求和安全检查。"
+    },
+    {
+      "id": "W29",
+      "scenario": "上行写阻塞时处理已收到的下行许可",
+      "given": "单人通话的许可回复已到 TCP 层，暂停读取。发起另一次心跳并阻塞它的首笔写入，然后恢复读取，仍不放开上行。",
+      "expected": "隔离环境在 600 ms 内安装完整有效的新许可。全程保留同一轮。上行受阻期间点静音，放开后心跳和下一次续期成功，麦克风仍关闭。若流不完整或过期，禁止交付。"
+    },
+    {
+      "id": "W30",
+      "scenario": "改变下载启动时点",
+      "given": "W14 后分别追加 0、50、125、250、375、500、750、1000、1250、1500、1750、2000 ms，再执行 W17 的四路下载。服务端每次 TCP 写入都单独排队，另有 5% 双向音频丢包。",
+      "expected": "每次都独立检查两个方向下载期间各至少 200 个已认证包，原房原轮继续，文字、文件和离房清理通过。保留每个启动偏移的结果和失败原因。任何超过许可窗口的样本都要停用并计为本项保持失败。"
+    },
+    {
+      "id": "W31",
+      "scenario": "长下载叠加非对称拥塞、5% 语音丢包与例行换钥",
+      "given": "两个独立 Windows 协议进程已相互核验并开麦。4 路下载各 2304 KiB，以 2 KiB 为单位和服务端 TCP 下行共享 128 KiB/s 队列。在本轮开始后 14600、30900、47700、59700 ms 分别施加上行 1200、下行 1500、上行 900 加下行 1500、下行 550 ms 的阻塞。保持下载到换钥后至少 5 秒。",
+      "expected": "实际命中各方向阻塞。换钥前后各 5 秒每份快照均为原位置、媒体可用、开麦、已核验且收听状态正确。双向在旧轮各认证至少 2200 包，新轮各至少 200 包。验证文字、275000 字节附件和离房清理。若证明到期，应按 W34 降级并将本项计为保持失败。"
+    },
+    {
+      "id": "W32",
+      "scenario": "不同时间入房，后台目录检查和换钥错峰",
+      "given": "记本机收到并验证通过的切换时刻为 0，预计下一次例行切换为 60000 ms。枚举 15 秒身份和 20 秒资料检查的原定时点，覆盖临界前后 1 ms、未安装、已退出、提前失败、连续失败和定时器晚到。",
+      "expected": "身份检查在原定 55000 至 62000 ms 时提前至 54000，资料检查在原定 58000 至 62000 ms 时提前至 57000。区间外不改。提前的身份检查若遇瞬时错误且原时点未到，保留原时点。不得延期、并发重做、延长授权或改变每秒的本机到期检查。"
+    },
+    {
+      "id": "W33",
+      "scenario": "离房通知在管道线程和界面线程之间排队",
+      "given": "已开麦。先在管道侧收到 left，界面在消费 left 前又处理一次音频更新。在两个阶段均触发旧采集回调。重复测试静音、强制停止、锁屏、耗尽、迟来的本机静音、其他位置、登录恢复和同房重进。",
+      "expected": "管道侧立即撤销收发，不能输出旧帧。单纯离房不会把已确认的开麦选择改成静音。同一身份明确重进后仍须重新获取许可并确认设备。静音和其他独立撤销优先，旧许可、旧命令和未确认开麦都不能开启采集。"
+    },
+    {
+      "id": "W34",
+      "scenario": "首次核验证明确实早于语音许可到期",
+      "given": "已核验双人房自然切换，在客户端安装有时限的首份许可和证明后，扣住下一份常规回复直到该证明到期，再恢复有效交换。另测切换到达时证明已经过期、首份许可过短和没有首份许可。",
+      "expected": "未取得新证明时必须及时撤下已核验及已过期的对端麦克风和收听状态。语音仅在自身许可有效时继续。新证明核验通过后才恢复状态。不得延长旧证明、伪造开关、发送旧轮语音或复用过期许可。"
+    },
+    {
+      "id": "W35",
+      "scenario": "双人房仅一端线路反复抖动，另一端不断发来消息",
+      "given": "两端已核验并开麦。只让甲的 TCP 下行与 4 路各 512 KiB 的下载共享 128 KiB/s 队列，每次排入 4 KiB。乙每次连发两条，甲切换静音，收到两条后回复一条。六轮的下行和后续上行分别额外阻塞 350/180、1050/320、280/850、750/600、1100/200、460/920 ms。",
+      "expected": "每轮两个方向均实际遇阻。甲切换时本机合成帧立即按新状态处理。12 条来信及 6 条回复按序送达，收件人正确且无重复。双方保持原轮，甲的许可推进。下载结束后恢复正常速率，核验仍有效，甲最后一次开麦选择保持。"
+    },
+    {
+      "id": "W36",
+      "scenario": "相同的公网阻塞跨越不同续期时点",
+      "given": "单人房已开麦，以一次足额许可的起点为零。将原隧道上的有限回复同时拦到指定时刻。阻塞窗口为 [0,2700)、[0,3300)、[400,3100)、[700,3400) ms，窗口结束时刻不随请求平移。许可和心跳都须命中。",
+      "expected": "前两项分别保持和到期，第三项两版都到期。第四项 Windows W 在约第 500 ms 已额外续期，保持原房和开麦。基线未能在第 700 ms 前续期，于第 3000 ms 到期停用。到期时不得使用旧发送器。"
+    },
+    {
+      "id": "W37",
+      "scenario": "单人房下载与心跳同时挤占下行",
+      "given": "启用登录后的后台身份刷新，单人开麦。分别在就绪后 0、75、260、425、600、875、1075、1250、1500、1700、1830、1950 ms 启动四路各 384 KiB 的 HTTP 下载。与网关的每次 TCP 写入共用 128 KiB/s 队列，每次下载排入 16 KiB。",
+      "expected": "每个时点都实际排队。许可推进、原轮保留、仍能交付新语音帧，结束后限速解除。单人正常时不人为延迟续期。心跳在途、慢成功和足够余量同时存在时才预留短间隔，另核对 T21～T24。"
+    },
+    {
+      "id": "W38",
+      "scenario": "语音、控制和下载同时挤占下行，跨后台身份刷新",
+      "given": "两端启用常规后台身份检查。接收方 TCP、WebRTC 应答端 UDP 和四路各 1152 KiB 的 HTTP 下载共用 128 KiB/s 队列。每十个在队的 RTP 包丢一个。开始后 9.1、13.7、18.8、29.6 秒再阻塞 TCP，上下行分别为 600/0、0/850、490/720、0/730 ms。",
+      "expected": "两端身份时限均推进，上下行都命中阻塞。下载期间至少 1600 个 RTP 入统计，至少 1300 个包通过认证交付。确认因媒体与控制拥塞触发降速、恢复后两种限速均已解除、仍在原轮。另记最长交付间隔。"
+    },
+    {
+      "id": "W39",
+      "scenario": "下载加倍，复测身份检查与许可竞争",
+      "given": "W30 维持原有三段阻塞、语音丢包及十二个时点，把每路下载改为 384 KiB。另用可控时钟核对距上次身份检查启动至少 1 秒、两次采纳恢复通知至少间隔 7.5 秒、换轮后 5 秒与下次换轮前 6 秒的保护、原定时刻、提前失败和离房。单测第 5000 ms 前 1 ns、第 5000、5850、54000 ms 的通知。另在三段阻塞刚解除时立即启动四路下载，重复 12 次。",
+      "expected": "每方向在下载期间至少 400 个认证包，原位置、麦克风、后续双向文字与附件有效。额外身份检查仅能提前，快速恢复信号不积压，不挤占预定换钥保护窗口，提前失败仍保留原时刻和硬截止。额外追测长时间没有恢复间隙的情况，若错过许可必须立即停用并单列。"
+    },
+    {
+      "id": "W40",
+      "scenario": "持续下载时封禁，验证停发先于旧许可到期",
+      "given": "单人房开麦并启用身份刷新。客户端下行与四路各 1152 KiB 下载共享 128 KiB/s，持续 25 秒以上。确认身份目录已刷新、可以发出语音帧。旧许可还剩至少 1.5 秒时，测试管理员从独立的健康连接提交账号封禁。",
+      "expected": "在原许可截止之前通话已停止，禁止用原轮封装语音或重新开麦。放开网络后等一秒再核对一次。记录受阻次数、最长排队、停用时间和停用时剩余的旧许可时间。"
+    },
+    {
+      "id": "W41",
+      "scenario": "单人房持续下载跨过自然换钥",
+      "given": "单人开麦，保留身份和资料监视器。四个 HTTP 请求各下载 2304 KiB，接收端 TCP 读取与下载共用 128 KiB/s 的队列，每路每次排入 16 KiB。约在第 9、11.5、35.5、38、55、68 秒切换麦克风，下载期间每 100 ms 尝试交付一个合成帧。",
+      "expected": "下载结束前至少换轮一次且每次静音都有效。身份目录的本机有效期至少推进 30 秒，观察到至少 36 个不同许可时限、400 个可交付帧和 6 次开关。最终仍是原位置，开麦有效，附件速率恢复。"
+    },
+    {
+      "id": "W42",
+      "scenario": "双向竞争叠加不规则公网卡顿",
+      "given": "单人开麦，保留后台检查。在客户端收发方向分别设置 128 KiB/s 的队列。下行从第 0 秒竞争 4 MiB，上行从第 4 秒竞争 3 MiB。每方向用四个 HTTP 流，每次各占 4 KiB。用 PCG(20270101, 1～8) 生成 34 个独立于许可的时间段，每段 850～1150 ms，前 100～800 ms 阻塞上行、下行或双向。",
+      "expected": "逐个种子记录是否保留原房和开麦。严格保持用例要求真实读写都多次被阻塞，至少观察到 20 个许可截止，授权有推进、附件降速并暂停过，最后解除限速。失败要单列，不把安全停用计为通话保持。"
+    },
+    {
+      "id": "W43",
+      "scenario": "网关每次写入都受阻的持续压力边界",
+      "given": "W37 从第 0 毫秒开始，每路下载增加到 768 KiB，每次仍为 16 KiB，持续约 24 秒。",
+      "expected": "将原房保持和安全分别记录为独立结果。保持时应观察到至少 8 个许可截止并能继续交付语音。若确因授权到期中止，核对最近观察的截止、立即停发和拒绝重开麦，队列恢复后再等一秒复查。任何其他终止均失败，安全断言通过不代表通话保持。"
+    },
+    {
+      "id": "W44",
+      "scenario": "双人房连续慢回复耗尽让路间隔",
+      "given": "两人已经同轮。第一次许可处理后再等 1480 ms，第二次再等 1470 ms。分别对照固定留 50 ms 和按上次实测耗时判断余量。另见 T25～T27。",
+      "expected": "仍有机会用新回执按期续权时，省掉放不下的 50 ms。成功后仍在同一轮，麦克风保持并可交付语音。若总耗时已经用完旧许可则必须停发，单列为保持失败。"
+    },
+    {
+      "id": "W45",
+      "scenario": "上行连续阻塞时减少单次请求的写入次数",
+      "given": "区分单次慢写、两次恰好相隔 2 秒、2 秒内两次实际写入耗时至少 50 ms、恢复 2 秒。分别送入完整的 HTTP/2 请求头、结束流的头、正文、拆开的帧、后续字节像头的正文、TLS 反馈。令后续写入、定时写入各失败一次，另测先关闭。",
+      "expected": "仅在重复慢写后，完整的小请求头才允许暂存一份内层 TLS 密文。下一次输出立即按原顺序一同发送，否则由 1 ms 定时器发出。不得等待请求正文再定时，不存明文。关闭后不再发送。定时写失败须关闭连接，同步失败须返回错误。不能重排、重复或越过写错误续发。"
+    },
+    {
+      "id": "W46",
+      "scenario": "较大的目录回复和较小的许可同时抵达同一条接收队列",
+      "given": "在内存连接中一次写入 18243 和 594 字节，上层先取 18432 字节再取余下部分。另试仅到达一字节、读取超时、阻塞读取时关闭、关闭前仍有未读数据，以及拨号失败。用 W38 覆盖实际隧道。",
+      "expected": "一笔底层读取就能拿到已排好的两段内容，按序逐字节一致，预读缓冲最多 32 KiB。短消息立即交付，不等缓冲区填满。拨号错误、代理目标和读取截止保留，关闭可打断阻塞并丢弃预读余量。TLS、WebSocket、HTTP/2 和许可校验仍各自执行。"
+    },
+    {
+      "id": "W47",
+      "scenario": "短控制回复和语音在同一条按字节排队的链路上竞争",
+      "given": "保持 W38 的四路下载、双向短时阻塞和每十个 RTP 丢一个。独立读取加密 TCP 流，每段不超过 1400 字节，最多排 48 段，和 UDP 及下载共用 128 KiB/s 队列。按进入队列的顺序和长度计算放行时间。应用多次读取同一段不重新排队。",
+      "expected": "至少 100 段实际参与竞争，且观察到连续多段排队。按 W38 核对双端目录更新、四次波动期间实际出现上下行阻塞、原房和许可、认证语音包数及附件节奏恢复。区分保住房间和听感无中断。"
+    },
+    {
+      "id": "W48",
+      "scenario": "同一三人房在反复下载和双向抖动中连续自然换钥",
+      "given": "Soak 加 WeakPath。三个 Windows 协议进程接入本机 LiveKit，核验三对关系，均开麦，六个语音方向各注入约 5% RTP 丢失。从首轮第 12 秒开始，四路 HTTP 下载持续到最后一轮，分块 2 KiB，共用 128 KiB/s 下行。每轮以实际切换为起点，在第 14.6、30.9、47.7、59.7 秒分别堵上行 1200 ms、下行 1500 ms、上行 900 ms 同时下行 1500 ms、下行 550 ms。演练 2 轮，回归 11 轮。",
+      "expected": "每段阻塞的实际起点最多早 1 ms、晚 100 ms，设定方向均实际受阻。每个观测周期下载至少 3 MiB，至少 100 次写入排队，换钥前后各 5 秒仍有下载竞争。维持三个原位置，三端在同一条轮换链上，逐轮验证 6 个方向的语音和文字，控制状态与核验等级不丢。使用 measure_room_rotation.py --expect-rounds 11 --require-continuity 核对换钥次数、许可安装和初始证明截止前的双项回报。全程统计掉房、短暂待确认和媒体空隙，分别报告。"
+    }
+  ]
+}

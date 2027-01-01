@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
@@ -49,6 +50,7 @@ type lobbySnapshot struct {
 }
 type login struct {
 	active       atomic.Pointer[admission]
+	lastExit     roomExit // Only the application control loop accesses this, never carried to a new login.
 	automatic    bool
 	fromSaved    bool
 	sessionID    string // Local UI confirmation scope, fresh even on reconnect.
@@ -68,6 +70,7 @@ type login struct {
 	profiles     atomic.Pointer[map[string]store.MemberProfile]
 	lobby        atomic.Pointer[lobbySnapshot]
 	trustChanged chan struct{}
+	trustWindow  chan struct{} // unbuffered, a busy scan cannot accumulate work
 }
 
 func (t *tunnel) signIn(ctx context.Context, v *vault, d *device, cond loginCondition) (*login, error) {
@@ -79,7 +82,8 @@ func (t *tunnel) signIn(ctx context.Context, v *vault, d *device, cond loginCond
 	if e != nil {
 		return nil, e
 	}
-	l := &login{t: t, v: v, own: d, user: m, marker: marker, sessionID: hx(id()), trustChanged: make(chan struct{}, 1)}
+	l := &login{t: t, v: v, own: d, user: m, marker: marker, sessionID: hx(id()),
+		trustChanged: make(chan struct{}, 1), trustWindow: make(chan struct{})}
 	l.ctx, l.cancel = context.WithCancelCause(context.Background())
 	success := false
 	defer func() {
@@ -300,6 +304,61 @@ func (l *login) friendsView() obj {
 	return obj{"used": d.book.used, "limit": trustLimit, "friends": friends, "blacklist": blacklist,
 		"sequence": sequence, "deadline": min(d.until, ticks()+d.remaining())}
 }
+
+// One monitor owns this schedule. An early poll that fails can still use
+// its original slot. Slow successful polls count from the start, not EOF.
+type directoryPoll struct {
+	interval, lead time.Duration
+	regular, due   time.Duration
+	nextWindow     time.Duration
+}
+
+// A brief recovery can be a good time to run the next identity scan.
+// A scheduled scan may have started during the stall. Allow a new scan
+// one second later, but space recovery hints at least half a period apart.
+// Leave both sides of a switch and previously advanced polls alone.
+func (p *directoryPoll) advance(l *login, now time.Duration) bool {
+	if p.due != p.regular || now < p.nextWindow || now < p.regular-p.interval+time.Second || now >= p.due {
+		return false
+	}
+	r := l.active.Load()
+	if r == nil || r.ctx.Err() != nil {
+		return false
+	}
+	switched := time.Duration(r.switchTime.Load())
+	// The initial exchange has a five-second observation window. The
+	// six-second lead before the *next* switch also covers a slow scan.
+	// Using that lead on both sides discarded brief recoveries at 5–6 s.
+	if switched == 0 || now < switched+5*time.Second || now >= switched+group.Rotate-p.lead {
+		return false
+	}
+	p.due = now
+	p.nextWindow = now + p.interval/2
+	return true
+}
+
+func (p *directoryPoll) schedule(l *login, start time.Duration, err error) {
+	if err != nil && p.due < p.regular && start < p.regular {
+		p.due = p.regular
+		return
+	}
+	p.regular = start + p.interval
+	p.due = p.regular
+	// A trust scan takes several sequential round trips. Keep the scan
+	// and profile read out of the initial proof exchange. Use only the
+	// local receipt of an installed switch, never display metadata. A
+	// wrong prediction can only advance a poll. No lock on the room.
+	r := l.active.Load()
+	if err != nil || r == nil || r.ctx.Err() != nil {
+		return
+	}
+	switched := time.Duration(r.switchTime.Load())
+	target := switched + group.Rotate
+	if switched > 0 && p.due >= target-p.lead+time.Second && p.due <= target+2*time.Second {
+		p.due = target - p.lead
+	}
+}
+
 func (l *login) watch(onUpdate func(string, any)) {
 	l.wg.Go(func() {
 		e := readEvents(l.ctx, l.t, "/events", obj{}, func(state httpapi.LobbyState) error {
@@ -311,27 +370,40 @@ func (l *login) watch(onUpdate func(string, any)) {
 		})
 		l.cancel(e)
 	})
-	monitor := func(interval time.Duration, action func(context.Context) error, publish bool) {
-		timer := time.NewTicker(interval)
+	monitor := func(interval, lead time.Duration, recovery <-chan struct{}, action func(context.Context) error) {
+		poll := directoryPoll{interval: interval, lead: lead}
+		poll.schedule(l, continuousTime(), nil)
+		timer := time.NewTimer(poll.due - continuousTime())
 		defer timer.Stop()
+		window := recovery
 		for {
 			select {
 			case <-l.ctx.Done():
 				return
-			case <-timer.C:
-				if err := action(l.ctx); err != nil {
-					if !transient(err) || l.auth.Load().remaining() <= 0 {
-						l.cancel(err)
-						return
-					}
-				} else if publish {
-					onUpdate("friends", l.friendsView())
+			case <-window:
+				if !poll.advance(l, continuousTime()) {
+					continue
 				}
+			case <-timer.C:
 			}
+			start := continuousTime()
+			err := action(l.ctx)
+			if err == nil {
+				window = recovery
+				onUpdate("friends", l.friendsView())
+			} else if !transient(err) || l.auth.Load().remaining() <= 0 {
+				l.cancel(err)
+				return
+			} else {
+				// No optional polls until a scheduled one succeeds.
+				window = nil
+			}
+			poll.schedule(l, start, err)
+			timer.Reset(poll.due - continuousTime())
 		}
 	}
 	l.wg.Go(func() {
-		monitor(15*time.Second, func(ctx context.Context) error {
+		monitor(15*time.Second, 6*time.Second, l.trustWindow, func(ctx context.Context) error {
 			err := l.refreshTrust(ctx)
 			// An identity conflict quarantines the affected entries, without
 			// renewing the old grant or terminating unrelated live peers.
@@ -340,10 +412,23 @@ func (l *login) watch(onUpdate func(string, any)) {
 				return nil
 			}
 			return err
-		}, true)
+		})
 	})
-	l.wg.Go(func() { monitor(20*time.Second, l.readProfiles, true) })
-	l.wg.Go(func() { monitor(time.Second, func(context.Context) error { return l.requireCurrent() }, false) })
+	l.wg.Go(func() { monitor(20*time.Second, 3*time.Second, nil, l.readProfiles) })
+	l.wg.Go(func() {
+		timer := time.NewTicker(time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-timer.C:
+				if l.requireCurrent() != nil {
+					return
+				}
+			}
+		}
+	})
 }
 
 type observation struct {

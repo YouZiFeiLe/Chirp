@@ -205,7 +205,11 @@ type gradeKey struct {
 
 func newMediaRoom(t *testing.T, n int, password bool) *mediaRoom {
 	t.Helper()
-	f := gateway(t)
+	return mediaRoomAt(t, gateway(t), n, password)
+}
+
+func mediaRoomAt(t *testing.T, f *fixture, n int, password bool) *mediaRoom {
+	t.Helper()
 	m := &mediaRoom{t: t, f: f, room: "friends", paths: map[mediaPath]*mediaStats{}, send: make([]string, n), changes: map[gradeKey]int64{}}
 	m.stopSFU = localSFU(t, f)
 	m.firstSend = map[string]int64{}
@@ -218,7 +222,8 @@ func newMediaRoom(t *testing.T, n int, password bool) *mediaRoom {
 		defer m.mu.Unlock()
 		m.trace.save(t)
 	})
-	m.codec = exec.CommandContext(t.Context(), "dotnet", os.Getenv("CHIRP_TEST_CODEC"), "--room-codec")
+	m.codec = exec.CommandContext(t.Context(), os.Getenv("CHIRP_TEST_CODEC"), "--room-codec")
+	m.codec.Stderr = os.Stderr
 	var err error
 	m.input, err = m.codec.StdinPipe()
 	check(t, err)
@@ -712,10 +717,15 @@ func (m *mediaRoom) rotate(n int, old string) string {
 			t.Fatal("scheduled switch overdue")
 		}
 		time.Sleep(500 * time.Millisecond)
+		// Each process reports its own switch. A peer that is still on the
+		// previous, verified round would also satisfy readyRoster's counters.
+		switched := true
 		for _, p := range m.clients[:n] {
 			p.rpc("state", nil)
+			g, _ := p.view["group"].(string)
+			switched = switched && g != "" && g != old
 		}
-		if g := m.clients[0].view["group"]; g != nil && g != old {
+		if switched {
 			break
 		}
 	}
@@ -901,7 +911,13 @@ func TestLiveKitSoak(t *testing.T) {
 	}
 	_, _, parent := soakBudgets()
 	checkSoakDeadline(t, parent)
-	m := newMediaRoom(t, 3, false)
+	var m *mediaRoom
+	var link *busyListener
+	if os.Getenv("CHIRP_TEST_SOAK_WEAK") == "1" {
+		m, link = competingMediaRoom(t, 3)
+	} else {
+		m = newMediaRoom(t, 3, false)
+	}
 	for i := range 3 {
 		m.join(i)
 		m.ready(i+1, 0)
@@ -917,12 +933,27 @@ func TestLiveKitSoak(t *testing.T) {
 		m.mic(i, true)
 	}
 	stop := m.play(3, false)
+	var endDownloads func()
+	if link != nil {
+		defer m.finishWeakCall(stop)
+		endDownloads = m.sustainedDownloads(link, group, rounds)
+		defer endDownloads()
+	}
 	for i := range rounds {
 		t.Logf("scheduled attempt %d/%d", i+1, rounds)
-		next := m.rotate(3, group)
-		m.decode(3, group, false)
-		m.text(3)
+		var next string
+		if link != nil {
+			next = m.congestedRotation(link, group, 3, true)
+			m.decode(3, group, false)
+		} else {
+			next = m.rotate(3, group)
+			m.decode(3, group, false)
+			m.text(3)
+		}
 		group = next
+	}
+	if endDownloads != nil {
+		endDownloads()
 	}
 	stop()
 	m.decode(3, group, false)
@@ -930,6 +961,20 @@ func TestLiveKitSoak(t *testing.T) {
 		m.checkEvents(i, "verified")
 	}
 	m.end()
+	if link != nil {
+		for i := range 3 {
+			lost := 0
+			for _, row := range m.trace.tracks {
+				if row["slot"] == i && row["kind"] == "loss" {
+					lost += len(row["times"].([]any))
+				}
+			}
+			t.Logf("endpoint %d, injected %d RTP losses", i, lost)
+			if lost < 200*rounds {
+				t.Error("missing repeated media loss", i)
+			}
+		}
+	}
 	t.Log("three protocol children exited cleanly")
 }
 

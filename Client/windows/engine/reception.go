@@ -15,8 +15,31 @@ func (a *reception) reset(group string) {
 	a.group = group
 	a.sampled, a.measured, a.verified, a.rejectedAt, a.blockedSince = 0, 0, 0, 0, 0
 	a.packets, a.rejected = 0, 0
+	a.received, a.lossAt = 0, 0
 	a.loss, a.jitter, a.rtt = nil, nil, nil
 }
+
+// WebRTC reports cumulative counters per SSRC. Only the increase between
+// consecutive samples can throttle a file. Duplicates or delayed packets
+// can decrease the estimate, even below zero. Never use this as a reason
+// to unsubscribe, stop voice, or change the participant's security state.
+func (a *reception) sampleLoss(now int64, received uint32, lost int32) {
+	if a.loss == nil || !freshReception(a.measured, now) || now <= a.measured ||
+		received < a.received || lost < *a.loss || received == 0 || a.group == "" {
+		a.lossAt = 0
+	} else {
+		dropped := int64(lost - *a.loss)
+		total := int64(received-a.received) + dropped
+		if dropped >= 2 && total >= 20 && dropped*100 >= total*5 {
+			a.lossAt = now
+		}
+	}
+	a.received, a.measured, a.loss = received, now, nil
+	if received > 0 && lost >= 0 {
+		a.loss = &lost
+	}
+}
+
 func (a *reception) observe(group string, now int64) {
 	if a.group != group || !freshReception(a.sampled, now) {
 		a.reset(group)

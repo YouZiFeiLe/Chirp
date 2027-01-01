@@ -207,6 +207,8 @@ func (r *admission) applyIntent() error {
 // One worker per live round, one ticket at a time. All scheduling state is
 // protected by gate. A cancelled worker never owns a later round's wakeup.
 type permitLoop struct {
+	permitPacing
+	timing            *permitTiming
 	cancel            context.CancelFunc
 	wakeup            chan struct{}
 	next              time.Duration
@@ -216,7 +218,7 @@ type permitLoop struct {
 }
 
 func (p *permitLoop) wake() {
-	if p == nil || p.quick != 0 {
+	if p == nil || p.quick != 0 || p.backoff {
 		return
 	}
 	select {
@@ -324,12 +326,13 @@ func (r *admission) permits(ctx context.Context, loop *permitLoop) {
 		case <-timer.C:
 		case <-loop.wakeup:
 		}
+		awake := continuousTime()
 		r.gate.Lock()
 		if r.renewals != loop || ctx.Err() != nil {
 			r.gate.Unlock()
 			return
 		}
-		if delay := loop.next - continuousTime(); loop.quick > 0 && delay > 0 {
+		if delay := loop.wait(continuousTime(), time.Duration(r.grant)*time.Millisecond); delay > 0 {
 			timer.Reset(delay)
 			r.gate.Unlock()
 			continue
@@ -337,18 +340,30 @@ func (r *admission) permits(ctx context.Context, loop *permitLoop) {
 		loop.sequence++
 		loop.inFlight = true
 		start := continuousTime()
+		log := r.l.t.log
+		loop.timing = nil
+		if g := log.epoch(); g != 0 {
+			m := &permitTiming{epoch: g, start: start, wait: (start - awake).Microseconds()}
+			if loop.next > 0 {
+				m.late = max(0, (awake - loop.next).Microseconds())
+			}
+			m.oldLeft = max(0, r.grant*1000-start.Microseconds())
+			loop.timing = m
+		}
 		err := r.renewPermit(ctx, loop, loop.sequence, start.Milliseconds())
 		loop.inFlight = false
 		if r.renewals != loop || ctx.Err() != nil {
 			r.gate.Unlock()
+			loop.timing.record(log, err, true)
 			return
 		}
 		if err != nil && !transient(err) {
-			r.stop(err)
+			r.end("permit", err)
 			r.gate.Unlock()
+			loop.timing.record(log, err, false)
 			return
 		}
-		loop.schedule(start, continuousTime(), err, r.nextEvidenceExpiry())
+		r.scheduleRenewal(loop, start, continuousTime(), err)
 		timer.Reset(loop.next - continuousTime())
 		if loop.waiting {
 			loop.waiting = false
@@ -358,8 +373,21 @@ func (r *admission) permits(ctx context.Context, loop *permitLoop) {
 			}
 		}
 		r.gate.Unlock()
+		loop.timing.record(log, err, false)
 		r.requestView()
 	}
+}
+
+// The ABI maps a ticket rejected at its deadline to the same result as
+// invalid input. Recheck elapsed time after a blocking native operation.
+// Keep fatal native errors and unexpired invalid responses terminal.
+func (r *admission) permitCallError(err error) error {
+	if err == invalid {
+		if _, deadline := r.timeLeft(); deadline != nil {
+			return deadline
+		}
+	}
+	return err
 }
 
 // Enter and return with gate held. Only the HTTP exchange runs unlocked.
@@ -369,12 +397,16 @@ func (r *admission) renewPermit(ctx context.Context, loop *permitLoop, sequence 
 		return err
 	}
 	if _, err := r.syncLocalMask(); err != nil {
+		return r.permitCallError(err)
+	}
+	if _, err := r.timeLeft(); err != nil {
 		return err
 	}
 	state := r.localAudio()
+	loop.begin(continuousTime())
 	data, e := r.l.t.core.call(permitBegin, key(a.name), []byte{state})
 	if e != nil {
-		return e
+		return r.permitCallError(e)
 	}
 	var token []byte
 	var boxes, trust [][]byte
@@ -389,12 +421,29 @@ func (r *admission) renewPermit(ctx context.Context, loop *permitLoop, sequence 
 		}
 	}
 	q := group.ReportRequest{Request: group.Request{Room: r.room, Entry: r.entry, Round: a.name, Session: a.session, AudioBoxes: &boxes}, TrustBoxes: trust}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// Start the budget before creating the native ticket. Queueing, posting
+	// and processing the reply all spend the same remaining time.
+	left, err := r.timeLeft()
+	if err != nil {
+		return err
+	}
+	budget := min(time.Duration(left)*time.Millisecond, time.Duration(start+3000)*time.Millisecond-continuousTime())
+	if budget <= 0 {
+		return offline
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	var p permit
 	r.gate.Unlock()
+	ctx = loop.timing.trace(ctx)
 	e = r.l.t.post(ctx, "/room/group/permit", q, &p)
+	if loop.timing != nil {
+		loop.timing.reply = loop.timing.elapsed()
+	}
 	r.gate.Lock()
+	if loop.timing != nil {
+		loop.timing.relocked = loop.timing.elapsed()
+	}
 	return r.finishPermit(loop, sequence, a, start, token, p, e)
 }
 
@@ -428,13 +477,17 @@ func (r *admission) finishPermit(loop *permitLoop, sequence uint64, a *activeRou
 			r.wg.Go(func() { r.requireReplacement(a, false) })
 			return nil
 		}
-		if status(e, 429) && errors.Is(e, busy) || transient(e) && !errors.As(e, new(*serviceError)) {
+		if status(e, 429) && errors.Is(e, busy) {
+			return e
+		}
+		if transient(e) && !errors.As(e, new(*serviceError)) {
+			loop.transportFailed = !errors.Is(e, context.Canceled)
 			return offline
 		}
 		return invalid
 	}
 	if _, err := r.syncLocalMask(); err != nil {
-		return err
+		return r.permitCallError(err)
 	}
 	if !bytes.Equal(p.Session, a.session) || p.Entry != r.entry || p.Round != a.name || p.TTL < 1 || p.TTL > 3000 || p.Refresh != 1000 ||
 		!validTrustBoxes(p.TrustBoxes, len(a.members)-1, true) || p.Boxes == nil || len(p.Boxes) != len(a.members)-1 || !p.Rotation.valid(a.name, len(a.members)) {
@@ -445,6 +498,9 @@ func (r *admission) finishPermit(loop *permitLoop, sequence uint64, a *activeRou
 			return invalid
 		}
 	}
+	if _, err := r.timeLeft(); err != nil {
+		return err
+	}
 	now := ticks()
 	until := min(start+p.TTL, a.deadline, now+r.l.auth.Load().remaining())
 	if now >= until {
@@ -452,7 +508,8 @@ func (r *admission) finishPermit(loop *permitLoop, sequence uint64, a *activeRou
 	}
 	result, e := r.l.t.core.call(permitFinish, key(a.name), token, scalar(uint64(p.TTL)), scalar(uint64(p.Refresh)), pack(p.Boxes), pack(p.TrustBoxes))
 	if e != nil {
-		if e != nativeError && ticks() >= until {
+		e = r.permitCallError(e)
+		if e == invalid && ticks() >= until {
 			return offline
 		}
 		return e
@@ -478,13 +535,25 @@ func (r *admission) finishPermit(loop *permitLoop, sequence uint64, a *activeRou
 		}
 		audio[m.Entry] = audioStatus{int(row[0]), min(until, now+row[1])}
 	}
+	if _, err := r.timeLeft(); err != nil {
+		return err
+	}
 	if !r.authorizedRound() || ticks() >= until {
 		return stale
 	}
+	old := r.grant
 	r.grant = until
 	r.audio = audio
 	if err := r.sampleSecurity(); err != nil {
 		return err
+	}
+	// The native commit and the host commit share the gate. Neither may
+	// bridge an expired grant, including time spent processing reports.
+	if now := ticks(); now >= until || old > 0 && now >= old {
+		return failure("GROUP_LEASE_EXPIRED")
+	}
+	if !r.authorizedRound() {
+		return stale
 	}
 	r.rotation = &rotationSample{rotation: p.Rotation, requested: start, expires: until}
 	r.revision++

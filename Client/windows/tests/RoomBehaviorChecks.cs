@@ -115,6 +115,49 @@ internal static class RoomBehaviorChecks
             }
         }
         Console.WriteLine("PASS microphone RPC ordering, revocation, scope and rebuild intent");
+        {
+            var login = JsonNode.Parse("""{"scope":"site","me":{"account":"a","id":"d"}}""")!;
+            var reconnect = JsonNode.Parse("""{"scope":"site","reconnecting":true}""")!;
+            var view = room.DeepClone();
+            view["muted"] = true;
+            var mic = new CallMicrophone(1, "lobby", "b", true);
+            RejoinMute? Remember(string reason = "GROUP_LEASE_EXPIRED") =>
+                RejoinMute.Remember(login, 1, view, mic, reason);
+            bool Open(RejoinMute? saved, bool suspended = false) =>
+                RejoinMute.OpenOnJoin(login, "lobby", saved, suspended);
+            Check(mic.Observe(1, view) && mic.Waiting && !Open(Remember()), "waiting counted as an open mic");
+            mic.Request("first", 1);
+            view["muted"] = false;
+            Check(mic.Observe(1, view) && !Open(Remember()), "unacknowledged unmute survived a disconnect");
+            mic.Acknowledge();
+            Check(mic.On && Open(Remember()) && !Open(Remember(), true), "open rejoin or suspended route");
+            foreach (var field in new[] { "interrupted", "muted", "exhausted" })
+            {
+                view[field] = true;
+                Check(!Open(Remember()), $"restored a mic after {field}");
+                view[field] = false;
+            }
+            mic.Mute(); // A delayed unmuted snapshot must lose to the local choice.
+            var saved = Remember()!;
+            Check(!Open(saved) && saved.AppliesTo(reconnect) && !saved.Matches(reconnect, "lobby") &&
+                !saved.AppliesTo(JsonNode.Parse("""{"scope":"site","expired":true}""")) &&
+                RejoinMute.OpenOnJoin(login, "other", saved, false), "mute did not stay scoped to one room and login");
+            foreach (var field in new[] { "scope", "account", "id" })
+            {
+                var other = login.DeepClone();
+                (field == "scope" ? other : other["me"]!)[field] = "different";
+                Check(!saved.AppliesTo(other) && !saved.Matches(other, "lobby"), $"mute crossed {field}");
+            }
+            foreach (var reason in new[] { "CONNECTION_LOST", "ROOM_STREAM_OVERFLOW", "ROOM_UNAVAILABLE",
+                                            "BUSY", "INTERNAL", "REQUEST_FAILED",
+                                            "MEDIA_CONNECTION_FAILED", "MEDIA_NEGOTIATION_TIMEOUT" })
+                Check(!Open(Remember(reason)), $"forgot mute on {reason}");
+            Check(Remember("") == null && Remember("DENIED") == null && Remember("IDENTITY_CHANGED") == null &&
+                RejoinMute.Remember(login, 2, view, mic, "CONNECTION_LOST") == null, "carried a stale or revoked choice");
+            var next = new CallMicrophone(2, "lobby", "new", Open(saved));
+            Check(!next.Wanted && !next.On && !next.Bound(2, view), "replayed a command from a previous entry");
+        }
+        Console.WriteLine("PASS scoped microphone choice on explicit rejoin and interrupted or stale opens");
         var pairs = security.List("pairs");
         RoomSecurity View() => RoomSecurity.Read(room, 200);
         var start = View();

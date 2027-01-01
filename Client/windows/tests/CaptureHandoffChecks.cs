@@ -71,6 +71,36 @@ internal static class CaptureHandoffChecks
                 throw new InvalidOperationException("mute lost independent playback");
         }
         Console.WriteLine("PASS reader before dispatcher, no background open, delayed RPC and snapshot across four fences");
+        foreach (var cause in new[] { "left", "mute", "forced", "suspend", "exhausted", "late mute", "new entry" })
+        {
+            using var audio = new AudioService();
+            audio.BeginEntry("self");
+            long epoch = audio.CaptureEpoch;
+            var initial = Snapshot("self", "a", AudioService.Now + 3000, 1);
+            audio.BeforeDispatch("room", initial);
+            if (!audio.ConfirmCapture(epoch, initial)) throw new InvalidOperationException("Initial capture");
+            audio.BeforeDispatch("left", new JsonObject { ["entry"] = "foreign" });
+            if (audio.ClosedWithEntry("self", epoch) || !audio.Permitted("self", "a"))
+                throw new InvalidOperationException("Foreign departure changed the local microphone");
+            switch (cause)
+            {
+                case "mute": audio.RevokeCapture(); break;
+                case "suspend": audio.Suspend(); break;
+                case "forced": case "exhausted":
+                    var update = Snapshot("self", "a", AudioService.Now + 3000, 2);
+                    update[cause == "forced" ? "muted" : "exhausted"] = true;
+                    audio.BeforeDispatch("room", update);
+                    break;
+            }
+            audio.BeforeDispatch("left", initial);
+            if (cause == "late mute") audio.RevokeCapture();
+            if (cause == "new entry") audio.BeginEntry("other");
+            if (audio.ClosedWithEntry("self", epoch) != (cause == "left") ||
+                audio.ClosedWithEntry("foreign", epoch) || audio.ClosedWithEntry("self", epoch - 1) ||
+                audio.ConfirmCapture(epoch, initial) || audio.Permitted("self", "a") || audio.CanPlay("self", "a"))
+                throw new InvalidOperationException("Departure lost a privacy decision or revived a permit after " + cause);
+        }
+        Console.WriteLine("PASS departure keeps only confirmed intent and never revives access after revocation");
     }
 
     // Opt-in hardware check. Only group labels and timestamps enter the queue.

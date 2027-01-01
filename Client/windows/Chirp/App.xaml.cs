@@ -79,6 +79,7 @@ public partial class App : Application
             await main.Page.Shutdown();
             if (Protocol is not null) await Protocol.DisposeAsync();
             await routesStopped;
+            await Audio.DisconnectDone;
         }
         finally
         {

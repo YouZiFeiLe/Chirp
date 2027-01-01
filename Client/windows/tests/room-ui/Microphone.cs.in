@@ -172,16 +172,37 @@ public sealed partial class MainPage
         {
             case "init":
                 testMicrophone = true;
+                state = FixtureRow(new {scope="isolated", me});
                 lobby!.List("rooms").Add(FixtureRow(new {room="other", name="Lake",capacity=10,members=new int[0]}));
                 RefreshLobby(true);
                 Owner.BringToFront();
                 break;
             case "read": break;
+            case "joinHint":
+                var button = FindFixtureElement<Microsoft.UI.Xaml.Controls.Button>(this, "JoinRoom");
+                return Microsoft.UI.Xaml.Automation.AutomationProperties.GetHelpText(button);
             case "reply": case "expired": case "foreign": case "ROOM_RELEASE_UNCONFIRMED": case "DENIED": case "NO_PERMIT":
                 Reply(mode); break;
             case "left":
                 OnNotification("left", FixtureRow(new { entry=Entry }));
                 break;
+            case "lease": case "lost":
+            {
+                var departure = FixtureRow(new { entry=Entry,
+                    reason=mode == "lease" ? "GROUP_LEASE_EXPIRED" : "CONNECTION_LOST" });
+                var frames = packets;
+                var pulse = audio.Pulse();
+                // The pipe reader has already stopped audio. A queued room tick
+                // can run on the dispatcher just before it handles the departure.
+                audio.BeforeDispatch("left", departure);
+                pulse();
+                ApplyAudio();
+                pulse();
+                if (packets != frames || audio.Permitted(Entry, Group) || audio.CanPlay(Entry, Group))
+                    throw new InvalidOperationException("Departed microphone or speaker is still live");
+                OnNotification("left", departure);
+                break;
+            }
             case "pulse": audio.Pulse()(); break;
             case "save": oldPulse=audio.Pulse(); oldFailure=audio.Fail(); break;
             case "late": oldPulse!(); oldFailure!(); break;
@@ -236,11 +257,17 @@ public sealed partial class MainPage
                     throw new InvalidOperationException("Lost local privacy decision on stale renewal");
                 break;
             }
-            case "reconnect":
+            case "reconnect": case "recoverLogin":
                 var identity = me!.DeepClone();
                 var rooms = lobby!.DeepClone();
-                ResetSession();
-                AcceptState(FixtureRow(new {sequence=++revision,me=identity,lobby=rooms}));
+                if (mode == "recoverLogin")
+                {
+                    var retry = FixtureRow(new {sequence=++revision, scope="isolated", reconnecting=true});
+                    audio.BeforeDispatch("session", retry);
+                    AcceptState(retry);
+                }
+                else ResetSession();
+                AcceptState(FixtureRow(new {sequence=++revision,scope="isolated",me=identity,lobby=rooms}));
                 break;
             default: Snapshot(mode); break;
         }

@@ -25,6 +25,7 @@ public sealed partial class MainPage
         "CONFIRMATION_EXPIRED" => T("确认已过期。请检查最新状态后重新操作。", "Confirmation expired. Check the current state and start again."),
         "ROOM_CHANGED" => T("房间已更名、密码要求已变更或房间已移除。请核对大厅后重新加入。", "The room name or password requirement changed, or the room was removed. Review it in the lobby before joining again."),
         "CONNECTION_LOST" => T("与服务器的连接已中断，请检查网络、系统时间和服务器状态。", "Couldn't maintain a connection. Check the network, system time and server status."),
+        "GROUP_LEASE_EXPIRED" => T("安全许可已到期，已退出房间。请重新加入。", "Call permission expired. You’ve left the room. Please rejoin."),
         "PROFILE_REQUIRED" or "PROFILE_MISMATCH" => T("应用与服务器的协议版本不匹配。请确认双方都已更新后再连接。", "The app and server use incompatible protocol versions. Make sure both are up to date before reconnecting."),
         "CONTENT_PAUSED" => T("房间许可暂不可用。请等待成员与密钥核验完成。", "Room permission is unavailable. Wait for membership and key checks."),
         "ACCOUNT_DELETION_UNAVAILABLE" => T("这台服务器暂时无法删除账号。请联系管理员确认服务是否可用。", "This server can’t delete accounts right now. Ask an administrator to check the service."),

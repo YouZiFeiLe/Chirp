@@ -105,6 +105,15 @@ public sealed partial class MainPage
             RequireSound(expected.Length > 0 && audio.Pull(expected.Length).SequenceEqual(expected) && audio.AlertsDone.IsCompleted &&
                 soundReceipts.IsEmpty, "Missing, repeated or acknowledged upgrade");
         }
+        async Task CheckDisconnect()
+        {
+            for (int i = 0; call != null && i < 50; i++) await Task.Delay(20);
+            var expected = expectedSounds.CopyDisconnect(english);
+            RequireSound(call == null && !audio.HasInput && expected.Length > 0 &&
+                audio.Pull(expected.Length).SequenceEqual(expected), "Missing or incorrect local disconnect sound");
+            RequireSound(audio.Pull(960).All(s => s == 0) && captureStarts == 1, "Repeated disconnect or restarted mic");
+            await audio.DisconnectDone.WaitAsync(TimeSpan.FromSeconds(1));
+        }
         switch (mode)
         {
             case "setup":
@@ -233,11 +242,31 @@ public sealed partial class MainPage
                     audio.OutputId = "virtual";
                     audio.Master = 100;
                     audio.EndpointMute(false);
+                    if (id == 15) await CheckDisconnect();
                     RequireSound(audio.Pull(960).All(s => s == 0) && audio.AlertsDone.IsCompleted, "Stale replay");
                 }
                 FixtureRoom("pairDone", 1);
                 RequireSound(audio.Pull(960).All(s => s == 0), "Replayed in another call");
                 return "PASS text fallback, deafen, zero volume, system mute, no output, render failure, leave before first pull";
+            case "departures":
+                RequireSound(!english && DesktopStorage.GetInt("sounds", 1) == 0, "Expected Chinese UI, presence off");
+                await CheckDisconnect(); // confirmed Leave button
+                FixtureRoom("queued");
+                await Leave();
+                RequireSound(call == null && audio.Pull(960).All(s => s == 0), "Announced a cancelled wait");
+                FixtureRoom("pairDone", 1);
+                var left = FixtureRow(new { entry = Entry, reason = "GROUP_LEASE_EXPIRED" });
+                audio.BeforeDispatch("left", left);
+                OnNotification("left", left);
+                OnNotification("left", left);
+                await CheckDisconnect();
+                FixtureRoom("solo", 1);
+                var offline = FixtureRow(new { sequence = 1L, reconnecting = true });
+                audio.BeforeDispatch("session", offline);
+                OnNotification("session", offline);
+                OnNotification("left", left);
+                await CheckDisconnect();
+                return "PASS local departure on confirmed leave, lease expiry and reconnect, no duplicate, waiting sound or mic";
             default: throw new InvalidOperationException(mode);
         }
         return "ready";

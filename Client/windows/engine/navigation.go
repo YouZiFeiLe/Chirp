@@ -13,6 +13,32 @@ type roomPlan struct {
 	until                             int64
 }
 
+// The previous room is already unusable locally. Keep only enough information
+// to confirm its exact removal on the next explicit entry attempt. A lost
+// leave receipt must not cause a reservation to reuse an old admission.
+type roomExit struct {
+	room, entry string
+	pending     bool
+}
+
+func (r *admission) rememberExit(err error) {
+	r.l.lastExit = roomExit{room: r.room, entry: r.entry, pending: err != nil}
+}
+
+func (l *login) confirmExit(ctx context.Context) error {
+	x := &l.lastExit
+	if !x.pending {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := l.releaseEntry(ctx, x.room, x.entry); err != nil {
+		return failure("ROOM_RELEASE_UNCONFIRMED")
+	}
+	x.pending = false
+	return nil
+}
+
 // Check the lobby fields shown to the user. After leaving, only reserve may
 // decide capacity: an event may still count the previous place for this login.
 func (p *roomPlan) validate(l *login, checkSpace bool) error {
@@ -64,6 +90,14 @@ func (e *application) preflight(ctx context.Context, a arguments) (any, error) {
 	}()
 	if err := p.validate(e.l, r != nil); err != nil {
 		return nil, err
+	}
+	if e.l.lastExit.pending {
+		if err := e.l.confirmExit(ctx); err != nil {
+			return nil, err
+		}
+		if err := p.validate(e.l, r != nil); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := e.l.preflight(ctx, a.Room, a.Password, false); err != nil {
 		return nil, err
@@ -122,6 +156,10 @@ func (e *application) enter(ctx context.Context, a arguments) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if entry == e.l.lastExit.entry {
+		e.l.lastExit.pending = true
+		return nil, failure("ROOM_RELEASE_UNCONFIRMED")
+	}
 	r := e.l.admission(p.room, entry, e.media(), e.notify)
 	err = ctx.Err()
 	if err == nil {
@@ -131,7 +169,9 @@ func (e *application) enter(ctx context.Context, a arguments) (any, error) {
 		r.stop(context.Canceled)
 		clean, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		if releaseErr := r.release(clean); releaseErr != nil {
+		releaseErr := r.release(clean)
+		r.rememberExit(releaseErr)
+		if releaseErr != nil {
 			e.notify("warning", obj{"error": "ROOM_RELEASE_UNCONFIRMED"})
 			return nil, failure("ROOM_RELEASE_UNCONFIRMED")
 		}
@@ -169,6 +209,7 @@ func (e *application) leave(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := r.leave(ctx)
+	r.rememberExit(err)
 	if err != nil && e.l != nil && e.l.ctx.Err() == nil {
 		e.notify("warning", obj{"error": "ROOM_RELEASE_UNCONFIRMED"})
 	}

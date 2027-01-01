@@ -147,7 +147,7 @@ def check_build():
 
 def room_sounds():
     expected = {f"Sounds/{lang}/{cue}{lang}.mp3" for lang in ("CN", "EN")
-                for cue in ("Join", "Left", "Warning", "SecurityRestored")}
+                for cue in ("Join", "Left", "Discon", "Warning", "SecurityRestored")}
     root = WINDOWS.parent / "VoiceFiles"
     files = {"Sounds/" + p.relative_to(root).as_posix(): p for p in root.rglob("*.mp3")}
     require(files.keys() == expected, f"Unexpected or missing room recordings: {files.keys() ^ expected}")

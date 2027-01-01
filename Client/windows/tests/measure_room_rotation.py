@@ -183,7 +183,7 @@ def measure(path):
     return report
 
 
-def check_soak(report, rounds):
+def check_soak(report, rounds, *, require_continuity=False):
     """Require one chain of three callers. Never count a restart or a partial round."""
     windows = report["windows"]
     entries = {w["entry"] for w in windows}
@@ -218,6 +218,12 @@ def check_soak(report, rounds):
                 raise ValueError("missing activation or ordinary permit observation")
             if len(w["controls"]) != 3 or {c["id"] for c in w["controls"]} != entries:
                 raise ValueError("incomplete or duplicated controls")
+            if require_continuity:
+                label = f"entry {entry}, round {old}"
+                if not w["samples"] or any(w[k] for k in ("pending", "notReady", "unavailable", "held")):
+                    raise ValueError(f"interrupted switch at {label}")
+                if any(c[k] for c in w["controls"] for k in ("mic", "listening", "micOff", "listeningOff")):
+                    raise ValueError(f"missing or disabled controls at {label}")
             grants += init["grantMS"] > 0
             for c in w["controls"]:
                 if c["id"] not in peers:
@@ -226,6 +232,9 @@ def check_soak(report, rounds):
                 if (init["proofMS"] > 0 and None not in echo
                         and max(echo) < init["installed"] + 1000 * init["proofMS"]):
                     echoes += 1
+    if require_continuity and (grants != 3 * rounds or echoes != 6 * rounds):
+        raise ValueError(f"permit or proof missed its deadline, grants {grants}/{3 * rounds}, "
+                         f"timely echoes {echoes}/{6 * rounds}")
     return grants, echoes
 
 
@@ -285,7 +294,11 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="Compare against existing R01 summaries without rewriting them")
     parser.add_argument("--expect-rounds", type=int, choices=(2, 11, 100),
                         help="Check a single three-person Soak trace against its requested length")
+    parser.add_argument("--require-continuity", action="store_true",
+                        help="Also require timely proofs, uninterrupted readiness and active controls at each switch")
     args = parser.parse_args()
+    if args.require_continuity and not args.expect_rounds:
+        parser.error("--require-continuity requires --expect-rounds")
     directory = args.directory
     files = sorted(p for p in directory.glob("TestLiveKit*.json") if not p.name.endswith(".summary.json"))
     if not files:
@@ -297,7 +310,16 @@ if __name__ == "__main__":
         if len(files) != 1 or files[0].stem != "TestLiveKitSoak":
             parser.error("expected only TestLiveKitSoak.json")
         rounds = args.expect_rounds
-        grants, echoes = check_soak(reports[0], rounds)
+        grants, echoes = check_soak(reports[0], rounds, require_continuity=args.require_continuity)
+        if args.require_continuity:
+            windows = reports[0]["windows"]
+            gaps = [p["gap"] for w in windows for p in w["paths"] if p["kind"] == "auth"]
+            margins = [w["firstPermit"]["installed"] + 1000 * w["firstPermit"]["proofMS"]
+                       - max(c["trustMSEchoUS"], c["audioMSEchoUS"])
+                       for w in windows for c in w["controls"] if c["id"] != w["entry"]]
+            print("Cutover snapshots", sum(w["samples"] for w in windows),
+                  "max authenticated gap (us)", max(gaps), "min echo margin (us)", min(margins),
+                  "pending intervals before cutover windows", sum(len(w["earlierPending"]) for w in windows))
         print(f"{rounds} scheduled rounds, grants {grants}/{3 * rounds}, "
               f"both echoes before initial deadline {echoes}/{6 * rounds}")
     if args.baseline:

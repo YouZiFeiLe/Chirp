@@ -31,6 +31,7 @@ import (
 type rtcPeer struct {
 	*rtc
 	g          *fixture
+	udp        net.PacketConn
 	remote     string
 	failure    chan error
 	track      chan *webrtc.TrackLocalStaticSample
@@ -147,6 +148,12 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 	var settings webrtc.SettingEngine
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
+	if p.udp != nil {
+		mux := webrtc.NewICEUDPMux(nil, p.udp)
+		defer mux.Close()
+		settings.SetICEUDPMux(mux)
+		settings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	}
 	// Match LiveKit's answering role for the Go SDK. TestLiveKitDTLS covers
 	// hybrid negotiation, while this peer offers only X25519.
 	if err := settings.SetAnsweringDTLSRole(webrtc.DTLSRoleServer); err != nil {
@@ -298,16 +305,24 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 }
 func beginWebRTC(t *testing.T, stall string) (*admission, *rtcPeer, *roomTest, string, <-chan []byte) {
 	t.Helper()
-	g := gateway(t)
+	return beginWebRTCAt(t, stall, gateway(t), nil, nil)
+}
+
+func beginWebRTCAt(t *testing.T, stall string, g *fixture, udp net.PacketConn, observe func(*testing.T, *login)) (*admission, *rtcPeer, *roomTest, string, <-chan []byte) {
+	t.Helper()
 	a, _ := g.register(t, "Dawn", nil)
 	b, _ := g.register(t, "Dusk", a)
 	check(t, a.refresh(t.Context()))
+	if observe != nil {
+		observe(t, a)
+		observe(t, b)
+	}
 	other := enterTest(t, b)
 	other.liveRound(t, 1)
 	ctx := t.Context()
 	entry, err := a.preflight(ctx, "friends", "", true)
 	check(t, err)
-	m := &rtcPeer{g: g, rtc: newRTC(), remote: other.entry, failure: make(chan error, 1),
+	m := &rtcPeer{g: g, udp: udp, rtc: newRTC(), remote: other.entry, failure: make(chan error, 1),
 		track: make(chan *webrtc.TrackLocalStaticSample, 2), uplink: make(chan []byte, 16), localMute: make(chan bool, 4),
 		stall: stall, paused: make(chan struct{}), hideLocal: stall == ""}
 	down := make(chan []byte, 8)
@@ -529,6 +544,67 @@ func TestAdmittedWebRTC(t *testing.T) {
 		t.Fatal("mute timeout")
 	}
 	check(t, r.leave(ctx))
+}
+
+// Leave holes in RTP sequence numbers before the real receiver's statistics
+// interceptor. Unlike the post-SDK media probe this exercises loss detection.
+func TestWebRTCFilePriority(t *testing.T) {
+	r, m, other, group, down := beginWebRTC(t, "")
+	m.revealLocal()
+	var remote *webrtc.TrackLocalStaticSample
+	select {
+	case remote = <-m.track:
+	case e := <-m.failure:
+		t.Fatal(e)
+	case <-time.After(10 * time.Second):
+		t.Fatal("missing subscription")
+	}
+	check(t, other.intent(group, "mute", false))
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(12 * time.Second)
+	sent, heard := 0, 0
+	var pressure int64
+	for {
+		select {
+		case e := <-m.failure:
+			t.Fatal(e)
+		case <-timeout:
+			t.Fatal("missing loss signal or recovery", sent, heard, pressure, m.diagnostic(other.entry, group))
+		case <-r.ctx.Done():
+			t.Fatal(context.Cause(r.ctx))
+		case <-down:
+			heard++
+		case <-ticker.C:
+			sent++
+			var holes uint16
+			if pressure == 0 && sent%10 == 0 {
+				holes = 1
+			}
+			other.sealVoice(group, []byte{0xf8, 0xff, 0xfe}, func(data []byte) {
+				check(t, remote.WriteSample(media.Sample{Data: data, Duration: 20 * time.Millisecond, PrevDroppedPackets: holes}))
+			})
+			m.mu.Lock()
+			slot := m.slots[other.entry]
+			loss := slot != nil && freshReception(slot.lossAt, ticks())
+			m.mu.Unlock()
+			speed := m.attachmentRate()
+			if pressure == 0 && loss {
+				if speed != congestedFileRate || heard < 20 {
+					t.Fatal("file traffic did not yield", speed, heard)
+				}
+				pressure = ticks()
+				t.Log("reduced file rate during RTP loss", speed, "after", heard, "frames")
+			}
+			if pressure != 0 && ticks()-pressure >= receptionWindow && speed == fastFileRate && heard > 150 {
+				if m.diagnostic(other.entry, group)["verified"] != true {
+					t.Fatal("voice stopped during pressure recovery")
+				}
+				t.Log("recovered file rate", speed, "after", heard, "frames")
+				return
+			}
+		}
+	}
 }
 
 func TestReceptionBoundaries(t *testing.T) {
