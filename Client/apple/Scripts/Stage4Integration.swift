@@ -525,6 +525,29 @@ extension NativeIdentityChecks {
     print("iOS protected launch choice saved and interrupted without signing out")
     try [String(getpid()), withReceipt.bundle.account.hexString, originalID.hexString, unsentID.hexString]
         .joined(separator: "\n").write(to: dir.appending(path: "recovery-relaunch"), atomically: true, encoding: .utf8)
+    #elseif os(macOS) && SWIFT_PACKAGE && DEBUG
+    // Use the disposable gateway and in-memory test identity. The Mac
+    // command-line fixture must not modify the user's Keychain or routes.
+    let paths = ConnectionPaths(), window = RecoveryWindow()
+    _ = paths.update(.wired)
+    try #require(paths.update(.wifi))
+    _ = try await childAPI.currentIdentity(device, deadline: .now + .seconds(4))
+    let marker = try #require(childAPI.loginContinuity)
+    let oldLogin = childAPI.loginID
+    _ = paths.update(.unavailable)
+    childAPI.close(POSIXError(.ENOTCONN))
+    _ = try window.remaining()
+    try #require(paths.update(.wifi))
+    try await paths.waitForRoute()
+    try window.begin()
+    let resumedConnection = try await connect(childAPI.generation)
+    defer { resumedConnection.close() }
+    let renewed = try await resumedConnection.finishLogin(device, challenge: resumedConnection.loginChallenge(device), mode: .resume(marker))
+    try #require(renewed.admin && resumedConnection.loginID != oldLogin && resumedConnection.loginContinuity == marker)
+    let targets = try await resumedConnection.statusTargets(own: childOwn)
+    _ = try window.remaining()
+    print("Mac: wired/Wi-Fi migration kept the live login, then a dropped socket resumed only the same device")
+    try await checkMacRoomReturn(resumedConnection, device, targets, dir)
     #endif
 }
 
@@ -540,6 +563,49 @@ private func until(timeout: Duration = .seconds(5), source: SourceLocation = #_s
         try #require(ContinuousClock.now < end, "Timed out waiting for a state change", sourceLocation: source)
         try await Task.sleep(for: .milliseconds(15))
     }
+}
+
+private func checkPacedAttachment(_ left: GroupSession, _ right: GroupSession, directory: URL) async throws {
+    let cache = AttachmentCache(directory: directory.appending(path: "paced"))
+    let sender = try cache.begin(), receiver = try cache.begin()
+    defer { cache.end(sender); cache.end(receiver) }
+    let content = Data(repeating: 0x71, count: 160 * 1024)
+    let source = directory.appending(path: "transfer.bin")
+    try content.write(to: source)
+    defer { try? FileManager.default.removeItem(at: source) }
+    let info = AttachmentInfo(audience: try #require(left.audience), id: UUID().uuidString.lowercased().replacing("-", with: ""),
+                              roomID: left.admission.roomID, sender: left.admission.entryID, name: "transfer.bin",
+                              mimeType: "application/octet-stream", size: Int64(content.count),
+                              digest: String(repeating: "0", count: 96), hasThumbnail: false)
+    let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    try sender.register(info, key: key)
+    let sealed = try AttachmentCrypto.encrypt(source: source, info: info, lease: sender)
+    try receiver.register(sealed, key: key)
+    let budget = AttachmentBandwidth()
+    await budget.update(.limited)
+    let outgoing = AttachmentTransport(api: left.api, admission: left.admission, bandwidth: budget)
+    let incoming = AttachmentTransport(api: right.api, admission: right.admission, bandwidth: budget)
+    defer { outgoing.close(); incoming.close() }
+    let subscription = incoming.events()
+    defer { subscription.cancel() }
+    var stream = subscription.events.makeAsyncIterator()
+    _ = try #require(try await stream.next())
+    _ = try await outgoing.create(sealed, round: #require(left.active))
+    let start = ContinuousClock.now
+    let verify: @Sendable () async throws -> Void = {
+        try await MainActor.run {
+            guard left.permitted, right.permitted, left.audience == info.audience,
+                  right.audience == info.audience else { throw ClientFailure(.groupStateChanged) }
+        }
+    }
+    let uploaded = try await outgoing.upload(sealed, lease: sender, authorize: verify) { _ in }
+    try #require(uploaded.uploaded_chunks == 1 && start.duration(to: .now) >= .milliseconds(500))
+    try await incoming.download(sealed, lease: receiver, authorize: verify) { _ in }
+    var copy = Data()
+    try AttachmentCrypto.decrypt(info: sealed, lease: receiver) { copy.append($0) }
+    try #require(copy == content)
+    _ = try await incoming.received(sealed)
+    print("Swift ⇄ Go: paced single-ticket PUT and ranged GET preserved the encrypted attachment")
 }
 
 private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient, _ peer: LocalDevice, directory: URL) async throws -> FriendDevice {
@@ -571,6 +637,54 @@ private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient
     left.localAudio = { active }
     left.start()
     try await until { left.permitted && left.activeMembers.count == 1 }
+
+    #if os(macOS) && SWIFT_PACKAGE && DEBUG
+    // Reserve the ordinary capacity at the same gate used by the real
+    // transport. The queued identity read must not block a renewal or beat.
+    do {
+        let end = ContinuousClock.now + .seconds(4)
+        try await until { a.admission.used == 1 }
+        var held = [TunnelAdmission.Slot]()
+        defer { for slot in held { a.admission.release(slot) } }
+        for _ in 0..<27 { held.append(try await a.admission.acquire("/profiles", until: end)) }
+        let probe = Task { try await a.currentIdentity(local, deadline: end) }
+        defer { probe.cancel() }
+        try await until { a.admission.queued == 1 }
+        let previous = try #require(left.lease)
+        let beat = ControlRequest(.heartbeat)
+        var sent = false
+        let result = try await a.request("/room/heartbeat", .map(left.admission.fields), deadline: end,
+                                         timing: beat, written: { sent = true })
+        try #require(result.0 == 200 && result.1 == .map([:]))
+        try await until { sent && (left.lease ?? previous) > previous }
+        try #require(left.permitted && a.admission.queued == 1)
+        try #require(beat.timing.writerMS != nil && beat.timing.writtenMS != nil &&
+                     beat.timing.headersMS != nil && beat.timing.responseMS != nil)
+        a.admission.release(held.removeLast())
+        _ = try await probe.value
+        print("Mac: queued identity probe, permit and heartbeat passed through the same WebSocket and HTTP/2 writer")
+    }
+    do {
+        let hold = directory.appending(path: "hold-permit-replies")
+        let old = try #require(left.lease)
+        var renewal: ContinuousClock.Instant?
+        left.measureStage = { stage in
+            guard stage == "request", renewal == nil else { return }
+            renewal = .now
+            _ = FileManager.default.createFile(atPath: hold.path, contents: nil)
+        }
+        defer { left.measureStage = nil; try? FileManager.default.removeItem(at: hold) }
+        try await until { renewal != nil }
+        let began = try #require(renewal)
+        let interval = (old - .seconds(3)).duration(to: began)
+        try #require(interval >= .milliseconds(795) && interval < .milliseconds(950))
+        try await Task.sleep(until: began + .milliseconds(2_060), clock: .continuous)
+        try FileManager.default.removeItem(at: hold)
+        try await until { left.stopped || (left.lease ?? old) > old }
+        try #require(!left.stopped && left.permitted)
+        print("Mac: real 2060 ms reply hold survived an ordinary renewal after", interval)
+    }
+    #endif
 
     // A reservation grants neither media nor a verification invitation.
     let right = try await join(b, peer, nil)
@@ -705,6 +819,7 @@ private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient
     try #require(left.audience == firstScope && right.audience == firstScope)
     try await chat("verified")
     print("Swift ⇄ Go: unverified admission, pinning, room SAS, reports, encrypted trust and chat passed")
+    try await checkPacedAttachment(left, right, directory: directory)
     #if os(macOS) && SWIFT_PACKAGE && DEBUG
     let nativeReceiver = try #require(right.media)
     try #require(nativeReceiver.restrict(microphone: false, listening: true))
@@ -900,6 +1015,72 @@ private func checkLobby(_ admin: APIClient, member: APIClient, current: TrustedD
     #expect(try await admin.request("/me").0 == 200)
 }
 
+#if os(macOS) && SWIFT_PACKAGE && DEBUG
+private func checkMacRoomReturn(_ api: APIClient, _ device: LocalDevice,
+                                _ targets: [StatusDirectory.Account], _ dir: URL) async throws {
+    let name = "Mac reentry", password = "isolated gateway"
+    try await api.confirmAdmin(api.prepareAdmin("/admin/room/create", ["name": .text(name)]))
+    let preview = try await LobbySnapshot(api.post("/state"))
+    let id = try #require(preview.rooms.first { $0.name == name }?.id)
+    try await api.confirmAdmin(api.prepareAdmin("/admin/room/password", ["room": .text(id), "password": .text(password)]))
+    let app = try await ApplicationSession(roomTestLogin: api, device: device, targets: targets)
+    defer { app.disconnect() }
+    let room = try #require(app.rooms.first { $0.id == id && $0.passwordRequired })
+    let audio = CallAudioController(hardware: nil)
+    var connections = 0
+    func makeCall() -> CallController {
+        connections += 1
+        return CallController(media: VerificationMedia(), audio: audio,
+                              cache: AttachmentCache(directory: dir.appending(path: "mac-return")),
+                              sounds: RoomPresenceSounds(makePlayer: { _ in VerificationCue(hold: false) }),
+                              requestMicrophoneAccess: { true })
+    }
+    try await app.join(room, password: password, makeController: makeCall)
+    let first = try #require(app.call)
+    try await until { first.isConnected && first.isMicrophoneEnabled && !first.isChangingMicrophone }
+    let entry = try #require(first.chat.admission)
+    let before = api.receivedResponses
+    app.simulateRoute(.wired)
+    app.simulateRoute(.wifi)
+    try await until { api.receivedResponses > before }
+    try #require(app.call === first && first.isMicrophoneEnabled)
+    let hold = dir.appending(path: "hold-permit-replies")
+    try Data().write(to: hold)
+    defer { try? FileManager.default.removeItem(at: hold) }
+    try await until(timeout: .seconds(8)) { !first.hasSession }
+    try FileManager.default.removeItem(at: hold)
+    try #require(first.recoverableLoss == .lease)
+    try await until(timeout: .seconds(8)) { app.call?.isConnected == true && app.call?.isMicrophoneEnabled == true }
+    let second = try #require(app.call)
+    try #require(app.failure == nil && second.chat.admission?.entry != entry.entry && connections == 2)
+    second.muteIfNeeded()
+    try await until { second.isMuted && !second.isChangingMicrophone }
+    second.event(.reconnecting)
+    try await until { app.call?.isConnected == true }
+    let third = try #require(app.call)
+    try #require(third.isMuted && !third.wantsMicrophone && connections == 3)
+    print("Mac: deadline expired, password preflight and fresh admission restored the confirmed microphone, next signal loss stayed muted")
+    third.toggleMicrophone()
+    try await until { third.isMicrophoneEnabled && !third.isChangingMicrophone }
+    third.event(.disconnected)
+    app.mainWindowClosed()
+    try await until { app.call?.isConnected == true }
+    let quiet = try #require(app.call)
+    try #require(connections == 4 && quiet.isMuted && !quiet.wantsMicrophone)
+    print("Mac: closing the main window during backoff suppressed automatic capture")
+
+    // A replacement password must be checked by the gateway. It cannot be
+    // inferred from the unchanged password-required bit in the lobby.
+    try await api.confirmAdmin(api.prepareAdmin("/admin/room/password", ["room": .text(id), "password": .text("changed password")]))
+    quiet.event(.disconnected)
+    try await until { app.failure != nil && !app.busy && app.roomJoin == nil }
+    try #require(app.failure == ClientFailure(.denied, httpStatus: 403))
+    try #require(app.signedIn && app.call == nil && connections == 4)
+    try await api.confirmAdmin(api.prepareAdmin("/admin/room/delete", ["room": .text(id)]))
+    print("Mac: changed password stopped automatic reentry without creating another call")
+}
+#endif
+
 #if os(iOS)
 private func checkFirstActivation(_ pal: LocalDevice, member: APIClient, backup: URL, password: Data,
                                   freshApp: () async throws -> ApplicationSession,
@@ -989,19 +1170,25 @@ private func checkRegistrationRetry(_ newcomer: APIClient, password: Data,
     retryRegistration.disconnect()
 }
 
-// Exercise the production app, Keychain, signed directory, friend CAS and
-// room reports together. No LiveKit connection or audio devices are needed.
+#endif
+
+// The production controller uses this device-free media double after a
+// real admission and the first verified permit from the test gateway.
 @MainActor private final class VerificationMedia: CallMedia {
     var isConnected = false
     var isMicrophoneEnabled = false
+    var failToConnect = false
     var isAudioReady: Bool { isConnected }
-    func connect(api: APIClient, admission: RoomAdmission) async throws { isConnected = true }
+    func connect(api: APIClient, admission: RoomAdmission) async throws {
+        if failToConnect { throw URLError(.networkConnectionLost) }
+        isConnected = true
+    }
     func update(_ group: GroupSession) throws {
         if group.active == nil && group.entries.isEmpty && !isConnected {
             try #require(!group.permitted && group.audience == nil)
         }
     }
-    func invalidate() { isConnected = false }
+    func invalidate() { isConnected = false; isMicrophoneEnabled = false }
     func stop() async {}
     func suspendAudio() {}
     func resumeAudio() async throws {}
@@ -1012,6 +1199,9 @@ private func checkRegistrationRetry(_ newcomer: APIClient, password: Data,
     }
     func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws {}
     func setVoiceActivation(_ control: VoiceActivationControl) {}
+    #if os(macOS)
+    func setOutputDeviceID(_ id: String?) throws {}
+    #endif
     func retryAudio(for entries: Set<String>) {}
     func setPlayback(_ playback: CallPlayback) {}
 }
@@ -1028,6 +1218,7 @@ private func checkRegistrationRetry(_ newcomer: APIClient, password: Data,
     func setOutputDeviceID(_ id: String?) {}
 }
 
+#if os(iOS)
 private func checkRoomVerification(_ b: ApplicationSession, _ d: ApplicationSession, label: String, dir: URL) async throws {
     let restored = VerificationCue(hold: false)
     let warning = VerificationCue(hold: false)
@@ -1268,15 +1459,68 @@ private func checkSilentRecovery(site: ServerConnection, dir: URL, device: Local
     #expect(app.api !== beforeLogin && app.api?.site == site)
     try #require(app.signedIn && app.isAdmin && app.trust.devices == [trusted])
     let active = try #require(app.api)
+    #if DEBUG
+    app.simulateRoute(.wifi)
+    let prior = active.receivedResponses
+    app.simulateRoute(.cellular)
+    app.simulateRoute(.cellular)
+    try await until { active.receivedResponses > prior }
+    try #require(app.signedIn && app.api === active)
+    #endif
     app.enteredBackground()
     #expect(app.checkingOnWake)
     app.checkOnWake()
     try await until { !app.checkingOnWake }
     try #require(app.api === active && app.signedIn)
+    #if DEBUG
+    let audio = CallAudioController(hardware: nil)
+    var connections = 0
+    var failConnections = false
+    func makeCall() -> CallController {
+        connections += 1
+        let media = VerificationMedia()
+        media.failToConnect = failConnections
+        return CallController(media: media, audio: audio,
+                              cache: AttachmentCache(directory: dir.appending(path: "migration-cache")),
+                              sounds: RoomPresenceSounds(makePlayer: { _ in VerificationCue(hold: false) }),
+                              requestMicrophoneAccess: { true })
+    }
+    func joinWithFakeAudio() async throws -> CallController {
+        let room = try #require(app.rooms.first { $0.id == "friends" })
+        try await app.join(room, password: "", makeController: makeCall)
+        let call = try #require(app.call)
+        try await until { call.isConnected }
+        return call
+    }
+    func automaticReturn(after old: CallController) async throws -> CallController {
+        try await until(timeout: .seconds(12)) {
+            app.call !== old && app.call?.isConnected == true && app.call?.entry.screen == .call
+        }
+        try #require(!old.hasSession && !old.isMicrophoneEnabled && app.failure == nil)
+        return try #require(app.call)
+    }
+    let originalCall = try await joinWithFakeAudio()
+    let originalEntry = try #require(originalCall.chat.admission)
+    try await until { originalCall.isMicrophoneEnabled && !originalCall.isChangingMicrophone }
+    let speaking = active.receivedResponses
+    app.simulateRoute(.wifi)
+    try await until { active.receivedResponses > speaking }
+    try #require(app.call === originalCall && originalCall.isConnected && originalCall.isMicrophoneEnabled)
+    originalCall.muteIfNeeded()
+    try await until { originalCall.isMuted && !originalCall.isMicrophoneEnabled }
+    app.simulateRoute(.wifi)
+    let stable = active.receivedResponses
+    app.simulateRoute(.cellular)
+    try await until { active.receivedResponses > stable }
+    try #require(app.api === active && app.call === originalCall && originalCall.isConnected && originalCall.isMuted)
+    #endif
     // A suspended WebSocket can fail with POSIX ENOTCONN. Recovery must
     // use a fresh challenge without unlocking the Keychain a second time.
     try await pauseSensor(dir)
     app.becameInactive()
+    #if DEBUG
+    app.simulateRoute(.unavailable)
+    #endif
     active.close(POSIXError(.ENOTCONN))
     try await until { app.reconnecting }
     #expect(app.device == nil && !app.isAdmin && app.rooms.isEmpty)
@@ -1284,8 +1528,85 @@ private func checkSilentRecovery(site: ServerConnection, dir: URL, device: Local
     app.becameInactive()
     #expect(app.reconnecting && !app.signedIn)
     app.checkOnWake()
+    #if DEBUG
+    app.simulateRoute(.wifi)
+    #endif
     try await until { app.signedIn && !app.reconnecting }
-    try #require(app.api !== active && app.failure == nil && app.isAdmin && app.trust.devices == [trusted])
+    try #require(app.api !== active && app.failure == nil && app.isAdmin && app.trust.devices == [trusted] &&
+                 app.device?.bundle == device.bundle)
+    #if DEBUG
+    try #require(!originalCall.hasSession && !originalCall.isMicrophoneEnabled)
+    let reentered = try await automaticReturn(after: originalCall)
+    try #require(reentered.chat.admission?.entry != originalEntry.entry && reentered.isMuted &&
+                 !reentered.isMicrophoneEnabled && !reentered.wantsMicrophone && connections == 2)
+    print("iOS: Wi-Fi/cellular migration preserved a live call, conditional login restored the original room muted")
+    let resumed = try #require(app.api), restoredEntry = try #require(reentered.chat.admission)
+    reentered.toggleMicrophone()
+    try await until { reentered.isMicrophoneEnabled && !reentered.isChangingMicrophone }
+    reentered.event(.disconnected)
+    try #require(app.call == nil && app.api === resumed && app.signedIn && !reentered.isMicrophoneEnabled)
+    try #require(reentered.confirmedOpenAtExit && app.roomJoin != nil)
+    let reopened = try await automaticReturn(after: reentered)
+    try await until { reopened.isMicrophoneEnabled && !reopened.isChangingMicrophone }
+    try #require(reopened.chat.admission?.entry != restoredEntry.entry && app.api === resumed && connections == 3)
+
+    // The proxy holds only replies. The gateway still receives heartbeats,
+    // so an expired local permit can be released by its original entry.
+    let hold = dir.appending(path: "delay-room-replies")
+    try Data().write(to: hold)
+    defer { try? FileManager.default.removeItem(at: hold) }
+    try await until(timeout: .seconds(8)) { !reopened.hasSession }
+    try FileManager.default.removeItem(at: hold)
+    try #require(reopened.recoverableLoss == .lease && app.api === resumed)
+    let afterExpiry = try await automaticReturn(after: reopened)
+    try await until { afterExpiry.isMicrophoneEnabled && !afterExpiry.isChangingMicrophone }
+    try #require(connections == 4 && app.api === resumed)
+    print("iOS: real delayed permit expired, fresh admission restored only the confirmed microphone")
+
+    try Data().write(to: dir.appending(path: "drop-live-tunnel"))
+    let afterDrop = try await automaticReturn(after: afterExpiry)
+    try await until { afterDrop.isMicrophoneEnabled && !afterDrop.isChangingMicrophone }
+    try #require(connections == 5 && app.api !== resumed)
+    print("iOS: the proxy dropped the active socket, login and room recovered in order")
+
+    // A new reservation or even a new permit cannot grant three more
+    // attempts while the replacement media is still failing to connect.
+    failConnections = true
+    afterDrop.event(.disconnected)
+    try await until(timeout: .seconds(15)) { !app.busy && app.roomJoin == nil && app.call == nil && app.failure != nil }
+    try #require(connections == 8 && app.signedIn)
+    failConnections = false
+    let restored = try #require(app.api)
+    let count = restored.receivedResponses
+    app.simulateRoute(.cellular)
+    app.simulateRoute(.wifi)
+    try await until { restored.receivedResponses > count }
+    try await Task.sleep(for: .milliseconds(550))
+    try #require(connections == 8 && app.call == nil && app.roomJoin == nil)
+    app.failure = nil
+    let manual = try await joinWithFakeAudio()
+    try #require(connections == 9)
+    manual.event(.disconnected)
+    app.cancelJoin(try #require(app.roomJoin))
+    try await until { !app.busy && app.roomJoin == nil }
+    try await Task.sleep(for: .milliseconds(550))
+    try #require(app.call == nil && connections == 9)
+    print("iOS: three failed media connections exhausted one budget, manual reentry and cancellation worked")
+
+    let kicked = try await joinWithFakeAudio()
+    let place = try #require(kicked.chat.admission)
+    let admin = try #require(app.api)
+    try await admin.confirmAdmin(admin.prepareAdmin("/admin/room/kick", place.fields))
+    try await until { app.call == nil && !app.busy }
+    try await Task.sleep(for: .milliseconds(650))
+    try #require(app.signedIn && app.api === admin && app.call == nil && app.roomJoin == nil && connections == 10)
+    app.failure = nil
+    let leaving = try await joinWithFakeAudio()
+    leaving.leave()
+    await leaving.cleanup?.value
+    try #require(app.call == nil && app.roomJoin == nil && connections == 11)
+    print("iOS: an administrator kick and explicit exit never rejoined")
+    #endif
     try resumeSensor(dir)
     print("iOS resumed a dropped background tunnel without another local unlock")
     try await until { app.revoked.contains(revokedID) }

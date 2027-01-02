@@ -81,6 +81,11 @@ import Foundation
     }
     let api: APIClient
     let admission: RoomAdmission
+    let network: RoomNetwork
+    var pressureChanged: () -> Void = {}
+    var attachmentPolicy: AttachmentNetworkPolicy {
+        network.policy(lease: permitted ? lease : nil)
+    }
     private(set) var core: MLSClient
     private(set) var media: NativeVoice?
     private let local: LocalDevice
@@ -134,6 +139,7 @@ import Foundation
     private(set) var awaitingSwitch = false
     private var permitDenied = false
     private(set) var stopped = false
+    private(set) var allowsRejoin = false
     private(set) var active: String?
     // Remember just the identifier. A delayed duplicate from the previous
     // round has no chat grace and must never advance the new receive chain.
@@ -175,6 +181,7 @@ import Foundation
 
     init(api: APIClient, admission: RoomAdmission, local: LocalDevice, trust: RoomTrust) throws {
         self.api = api
+        self.network = RoomNetwork(api.diagnostics)
         self.admission = admission
         self.local = local
         self.trust = trust
@@ -244,7 +251,7 @@ import Foundation
 
     private var authorizedMediaRound: Bool {
         guard !stopped, api.isOpen, media?.hasFailed == false, matchesActiveRoster, let hardDeadline else { return false }
-        return ContinuousClock.now < min(hardDeadline, authDeadline)
+        return trust.current && ContinuousClock.now < min(hardDeadline, authDeadline)
     }
     var permitted: Bool {
         guard let lease else { return false }
@@ -328,15 +335,21 @@ import Foundation
         }
     }
 
-    private func sampleSecurity() throws {
-        guard let active, let scope = activeScope, !awaitingSwitch else { return }
+    private func securityRows(installing deadline: ContinuousClock.Instant? = nil) throws -> (ReportScope, [TrustRow])? {
+        guard let active, let scope = activeScope, !awaitingSwitch else { return nil }
         guard authorizedMediaRound, let mask = activeMask, try reportMask(members) == mask,
               let hardDeadline else { throw ClientFailure(.groupStateChanged) }
         let start = ContinuousClock.now
         let view = try core.trustView(round: Data(hex: active, count: 32))
-        let cap = min(authDeadline, hardDeadline, lease ?? hardDeadline, evidenceBound ?? hardDeadline)
+        let cap = min(authDeadline, hardDeadline, deadline ?? lease ?? hardDeadline,
+                      deadline ?? evidenceBound ?? hardDeadline)
         let rows = try scope.rows(view, mask: mask, at: start, until: cap)
         try checkDeadlines()
+        return (scope, rows)
+    }
+
+    private func sampleSecurity() throws {
+        guard let (scope, rows) = try securityRows() else { return }
         if let change = tracker.update(scope: scope, rows: rows, at: .now) { securityChanged(change) }
     }
 
@@ -392,15 +405,15 @@ import Foundation
         // It can withdraw entries immediately, never authorize a replacement.
         api.onRoomRemoval = { [weak self] room, entry in
             guard let self, !stopped, admission.roomID == room else { return }
-            if let entry { api.onMemberRemoval? { $0.entry == entry } }
-            else { fail(ClientFailure(.groupStateChanged)) }
+            if let entry, entry != admission.entry { api.onMemberRemoval? { $0.entry == entry } }
+            else { fail(ClientFailure(.groupStateChanged), source: .removal) }
         }
         api.onMemberRemoval = { [weak self] matches in
             guard let self, !stopped else { return }
             let removed = Set(members.filter(matches).map(\.entry))
             let cancelled = Set((snapshot?.reservations ?? []).filter(matches).map(\.entry))
             if removed.contains(admission.entry) || cancelled.contains(admission.entry) {
-                fail(ClientFailure(.groupStateChanged))
+                fail(ClientFailure(.groupStateChanged), source: .removal)
                 return
             }
             withdrawn.formUnion(cancelled)
@@ -421,26 +434,40 @@ import Foundation
         stream = Task { [weak self, api] in
             do {
                 let (status, value) = try await api.request("/room/events", .map(eventFields), onStreamEnd: { [weak self] error in
-                    self?.fail(error ?? ClientFailure(.groupUnavailable))
+                    self?.fail(error ?? ClientFailure(.groupUnavailable), source: .roomStream)
                 }, onEvent: { [weak self] event in
                     guard let self, !stopped else { return }
                     do { try receive(event) } catch { fail(error); throw error }
                 })
                 throw status == 200 ? ClientFailure(.groupUnavailable) : api.failure(status, value)
-            } catch { self?.fail(error) }
+            } catch { self?.fail(error, source: .roomStream) }
         }
         heartbeat = Task { [weak self, api] in
             do {
+                var scheduled = ContinuousClock.now
                 while self?.stopped == false {
-                    let wake = ContinuousClock.now + .seconds(2)
-                    try await api.post("/room/heartbeat", fields)
-                    try await Task.sleep(until: wake, clock: .continuous)
+                    let beat = ControlRequest(.heartbeat, scheduled: scheduled, previous: self?.lease,
+                                              hard: self?.hardDeadline, log: api.diagnostics.log)
+                    self?.network.begin(beat)
+                    scheduled = beat.start + .seconds(2)
+                    do {
+                        let (status, value) = try await api.request("/room/heartbeat", .map(fields), timing: beat)
+                        guard status == 200 else { throw api.failure(status, value) }
+                        guard value == .map([:]) else { throw ClientFailure(.invalidResponse) }
+                    } catch {
+                        self?.network.finish(beat, error: error)
+                        throw error
+                    }
+                    guard self?.stopped == false else { return }
+                    self?.network.finish(beat)
+                    self?.pressureChanged()
+                    try await Task.sleep(until: scheduled, clock: .continuous)
                     // A missing peer stream may have opened after a rejected
                     // first flight. Retry that exact ciphertext, never re-key it.
                     try self?.updateReports(retry: true)
                     self?.schedule()
                 }
-            } catch { self?.fail(error) }
+            } catch { self?.fail(error, source: .heartbeat) }
         }
     }
 
@@ -450,21 +477,23 @@ import Foundation
         let subscription = stream
         stream = nil
         stop()
-        return Task { [api, admission] in
-            defer { subscription?.cancel() }
-            return try await api.leaveRoom(admission)
-        }
+        return api.withdraw(admission, closing: subscription)
     }
 
-    func stop() {
+    func stop() { stop(keepingSubscription: false) }
+
+    private func stop(keepingSubscription: Bool) {
         guard !stopped else { return }
+        recordEnd(.user, failure: nil)
         stopped = true
         // leaveRoom revokes this admission's voice synchronously, before
         // releasing the room. Invalidate callbacks before cancelling workers.
         core.leaveRoom()
         media = nil
-        stream?.cancel()
-        stream = nil
+        if !keepingSubscription {
+            stream?.cancel()
+            stream = nil
+        }
         heartbeat?.cancel()
         heartbeat = nil
         senders.values.forEach { $0.cancel() }
@@ -480,10 +509,34 @@ import Foundation
         retryingRequest = nil
         pinned.removeAll()
     }
-    private func fail(_ error: Error) {
+    func recordEnd(_ source: RoomEndSource, failure: ClientFailure?) {
+        if network.firstEnd == nil {
+            allowsRejoin = !permitDenied && trust.current && authDeadline > .now && media?.hasFailed != true
+        }
+        network.end(source, failure: failure, lease: lease, hard: hardDeadline)
+    }
+
+    private func fail(_ error: Error, source: RoomEndSource = .unknown) {
         guard !stopped else { return }
-        stop()
+        let failure = ClientFailure.capture(error, fallback: .v6Verification)
+        let reason: RoomEndSource
+        if api.interrupted { reason = .tunnel }
+        else if let specific = RoomEndSource.specific(failure) { reason = specific }
+        else if failure.code == ClientErrorCode.groupLeaseExpired.rawValue {
+            reason = hardDeadline.map { $0 <= .now && $0 <= (lease ?? $0) } == true ? .roundExpired : .leaseExpired
+        } else if error is MLSError || failure.code == ClientErrorCode.invalidMediaLease.rawValue { reason = .protocolFailure }
+        else { reason = source }
+        recordEnd(reason, failure: failure)
+        if error is CancellationError || (error is URLError && !RecoverableRoomLoss.isNetworkError(error)) {
+            allowsRejoin = false
+        }
+        // Keep the inert subscription until the controller has taken it for
+        // the exact leave. Cancelling it first would race server-side cleanup
+        // and make a local lease timeout indistinguishable from removal.
+        stop(keepingSubscription: true)
         failed(error)
+        stream?.cancel()
+        stream = nil
     }
 
     private var keyDeadline: ContinuousClock.Instant? {
@@ -493,12 +546,17 @@ import Foundation
     private func checkDeadlines() throws {
         let now = ContinuousClock.now
         guard api.isOpen, media?.hasFailed != true else { throw ClientFailure(.groupUnavailable) }
-        guard authDeadline > now else { throw ClientFailure(.authorizationStale) }
+        guard authDeadline > now, trust.current else { throw ClientFailure(.authorizationStale) }
         if let keyDeadline, keyDeadline <= now { throw ClientFailure(.groupLeaseExpired) }
         if let c = candidate, let deadline = c.deadline, deadline <= now {
             guard !c.accepting else { throw ClientFailure(.groupStateChanged) }
             try cancelPreparation(c)
         }
+    }
+
+    func recheckDeadlines() {
+        guard !stopped else { return }
+        do { try checkDeadlines() } catch { fail(error) }
     }
 
     // A heartbeat or permit request can itself be waiting on the network.
@@ -527,12 +585,13 @@ import Foundation
     }
 
     private func receive(_ event: CBOR) throws {
+        let started = ContinuousClock.now, receivedAt = api.eventReceivedAt ?? started
+        defer { network.event(received: receivedAt, started: started) }
         try checkDeadlines()
         switch try event.field("kind").string {
         case "state":
             try apply(GroupSnapshot(event.field("state")))
         case "switch":
-            let receivedAt = ContinuousClock.now
             func install() throws {
                 let digest = SHA256.hash(data: event.data)
                 guard !decisions.contains(digest) else { return }
@@ -796,6 +855,7 @@ import Foundation
             if graceUntil <= .now { gracePeers.removeAll() }
             c.worker?.cancel()
             renewal?.cancel()
+            network.retirePermit()
             renewal = nil
             try setCandidateMask(c)
             let round = try Data(hex: c.id, count: 32)
@@ -877,6 +937,7 @@ import Foundation
     }
 
     private func revoke() {
+        network.retirePermit()
         renewal?.cancel()
         renewal = nil
         continuousFrom = nil
@@ -902,6 +963,7 @@ import Foundation
     func sendFailed(in round: String) async {
         guard active == round, !awaitingSwitch else { return }
         renewal?.cancel()
+        network.retirePermit()
         do { try await requireSuperseded(round, otherwise: ClientFailure(.chatSendFailed)) }
         catch { if active == round { fail(error) } }
     }
@@ -976,7 +1038,8 @@ import Foundation
 
     private func renew(_ round: String) {
         renewal?.cancel()
-        let loop = PermitLoop(continuous: continuousFrom != nil, peers: entries.count - 1)
+        network.retirePermit()
+        let loop = PermitLoop(continuous: continuousFrom != nil, peers: entries.count - 1, cadence: network.cadence)
         renewal = loop
         loop.job = Task { [weak self, api, admission, weak loop] in
             guard let loop else { return }
@@ -990,18 +1053,34 @@ import Foundation
                     guard self?.matchesActiveRoster == true, let session = self?.snapshot?.session else {
                         throw ClientFailure(.groupStateChanged)
                     }
-                    loop.begin()
                     let started = ContinuousClock.now
+                    let sample = ControlRequest(.permit, start: started, scheduled: loop.next,
+                                                previous: self?.lease, hard: self?.hardDeadline, log: api.diagnostics.log)
+                    sample.ordinary = loop.ordinary
+                    self?.network.begin(sample)
+                    loop.begin(at: started)
+                    guard let authorization = self?.authDeadline, let hard = sample.hard else {
+                        throw ClientFailure(.groupStateChanged)
+                    }
+                    let limit = min(sample.previous ?? hard, hard, authorization)
                     self?.measured("request")
                     let code = self?.permitted == true ? self?.localAudio()?.code ?? 0 : 0
                     guard current(), let request = try self?.core.beginPermit(round: id, state: code) else { return }
                     guard try request.boxes.items.count + 1 == self?.entries.count else { throw MLSError.invalid }
+                    sample.timing.ticketMS = sample.elapsed()
                     let grant: MediaPermit?
+                    var failure: Error?
                     do {
                         grant = try await api.permit(admission, session: session, round: round, boxes: request.boxes,
-                                                     trustBoxes: request.trustBoxes, requested: started)
+                                                     trustBoxes: request.trustBoxes, requested: started,
+                                                     until: limit, timing: sample) { [weak self] in
+                            guard current(), let self, self.snapshot?.session == session, self.matchesActiveRoster
+                            else { throw CancellationError() }
+                            try self.checkDeadlines()
+                        }
                     } catch let replacement as RoundReplacement {
                         guard current(), let self else { return }
+                        network.finish(sample, error: replacement)
                         try checkDeadlines()
                         guard matchesActiveRoster, let c = candidate, let snapshot, c.preparing(in: snapshot),
                               c.kind == .rotate || c.kind == .add, trustsTarget(c), linksReady(c),
@@ -1013,27 +1092,48 @@ import Foundation
                         return
                     } catch let e as ClientFailure where e == ClientFailure(.denied, httpStatus: 403) {
                         guard current() else { return }
+                        self?.network.finish(sample, error: e)
                         try await self?.requireSuperseded(round, otherwise: e, allowReplacement: false)
                         return
                     } catch {
                         guard current() else { return }
-                        guard ClientFailure.capture(error).canRetryPermit else { throw error }
+                        guard ClientFailure.capture(error).canRetryPermit else {
+                            self?.network.finish(sample, error: error)
+                            throw error
+                        }
+                        failure = error
                         try self?.checkDeadlines()
                         grant = nil
                     }
                     guard current(), self?.snapshot?.session == session else { return }
                     var success = false
-                    if let grant { success = try self?.install(grant, round: id, ticket: request.ticket) == true }
+                    if let grant {
+                        sample.timing.ttlMS = grant.ttl
+                        do {
+                            success = try self?.install(grant, round: id, ticket: request.ticket, sample: sample) == true
+                            if !success { failure = ClientFailure(.groupLeaseExpired) }
+                        } catch {
+                            self?.network.finish(sample, error: error)
+                            throw error
+                        }
+                    }
                     guard current() else { return }
                     let evidence = [self?.security.expires, self?.reports.values.map(\.expires).min()].compactMap { $0 }.min()
-                    loop.complete(start: started, done: .now, success: success, evidence: evidence)
+                    let done = ContinuousClock.now
+                    let baseline = loop.complete(start: started, done: done, success: success, evidence: evidence,
+                                                 busy: (failure as? ClientFailure)?.httpStatus == 429)
+                    if success, sample.ordinary {
+                        sample.timing.scheduledAdvanceMS = milliseconds(loop.next.duration(to: baseline))
+                    }
+                    self?.network.finish(sample, error: failure, at: done, planned: baseline)
+                    self?.pressureChanged()
                     await loop.pause()
                 }
-            } catch { if !Task.isCancelled, self?.renewal === loop, self?.active == round { self?.fail(error) } }
+            } catch { if !Task.isCancelled, self?.renewal === loop, self?.active == round { self?.fail(error, source: .permit) } }
         }
     }
 
-    private func install(_ grant: MediaPermit, round: Data, ticket: Data) throws -> Bool {
+    private func install(_ grant: MediaPermit, round: Data, ticket: Data, sample: ControlRequest) throws -> Bool {
         try checkDeadlines()
         let peers = entries.filter { $0 != admission.entry }
         guard matchesActiveRoster, let hardDeadline, try grant.boxes.items.count == peers.count,
@@ -1041,22 +1141,37 @@ import Foundation
             throw ClientFailure(.invalidMediaLease)
         }
         guard grant.deadline > .now else { return false }
+        let native = ContinuousClock.now
         let result = try core.finishPermit(round: round, ticket: ticket, ttl: grant.ttl,
                                            refresh: MediaPermit.refreshMS, boxes: grant.boxes, trustBoxes: grant.trustBoxes)
+        sample.timing.nativeMS = milliseconds(native.duration(to: .now))
+        measured("permitNative")
         try checkDeadlines()
         let until = min(grant.deadline, hardDeadline, authDeadline)
         guard until > .now else { throw ClientFailure(.groupLeaseExpired) }
-        lease = until
-        evidenceBound = nil
-        measured("grant")
-        rotation = grant.rotation
-        reports.removeAll()
+        var nextReports = [String: AudioReport]()
         for (peer, item) in zip(peers, result) {
             if let item, let status = RoomAudioStatus(code: item.state) {
-                reports[peer.hexString] = (status, min(item.expires, until))
+                nextReports[peer.hexString] = (status, min(item.expires, until))
             }
         }
-        try sampleSecurity()
+        // Keep the old deadline until all native work and evidence validation
+        // finish. A response received in time cannot revive an expired lease.
+        guard let (scope, rows) = try securityRows(installing: until) else { throw ClientFailure(.groupStateChanged) }
+        measured("permitPublish")
+        try checkDeadlines()
+        guard !stopped, matchesActiveRoster, !awaitingSwitch, active == round.hexString, activeScope == scope
+        else { throw ClientFailure(.groupStateChanged) }
+        let now = ContinuousClock.now
+        guard now < until, now < (sample.previous ?? until), now < (lease ?? until)
+        else { throw ClientFailure(.groupLeaseExpired) }
+        lease = until
+        evidenceBound = nil
+        rotation = grant.rotation
+        reports = nextReports
+        if let change = tracker.update(scope: scope, rows: rows, at: now) { securityChanged(change) }
+        sample.timing.newRemainingMS = milliseconds(now.duration(to: until))
+        measured("grant")
         armExpiry()
         try changed()
         return true
@@ -1136,11 +1251,16 @@ import Foundation
 
     private func prepare<T: Sendable>(_ c: Candidate, _ work: @escaping @Sendable (MLSClient) throws -> T) async throws -> T {
         try requireCurrent(c)
-        let result: T = try await withCheckedThrowingContinuation { done in
-            preparation.async { [core] in done.resume(with: Result { try work(core) }) }
+        let queued = ContinuousClock.now
+        let (wait, result): (Duration, Result<T, Error>) = await withCheckedContinuation { done in
+            preparation.async { [core] in
+                let wait = queued.duration(to: .now)
+                done.resume(returning: (wait, Result { try work(core) }))
+            }
         }
+        network.preparation(wait: wait)
         try requireCurrent(c)
-        return result
+        return try result.get()
     }
 
     private func advance(_ c: Candidate) async throws {
@@ -1212,7 +1332,10 @@ import Foundation
             if let (flight, bytes) = links[e]?.outbound {
                 do {
                     try await Self.retryBusy(whileCurrent: retryAddition) {
-                        try await api.sendPair(admission, session: session, round: c.id, peer: e, flight: flight, data: bytes)
+                        try await api.sendPair(admission, session: session, round: c.id, peer: e, flight: flight, data: bytes) {
+                            try self.requireCurrent(c)
+                            guard hasPlace() else { throw WaitingForState() }
+                        }
                     }
                 } catch let error as ClientFailure where error.httpStatus == 409 && error.isTransientRoomFailure {
                     try requireCurrent(c)
@@ -1231,7 +1354,10 @@ import Foundation
             let v: CBOR
             do {
                 v = try await Self.retryBusy(whileCurrent: retryAddition) {
-                    try await api.group(admission, op, round: c.id, fields: fields)
+                    try await api.group(admission, op, round: c.id, fields: fields) {
+                        try self.requireCurrent(c)
+                        guard hasPlace(), self.linksReady(c) else { throw WaitingForState() }
+                    }
                 }
             }
             catch let e as ClientFailure where c.entries.count > 1 && e.httpStatus == 409 &&
@@ -1346,7 +1472,12 @@ import Foundation
         } send: { written in
             guard let body = c.acceptBody else { throw MLSError.rejected }
             measured("accept")
-            let (status, value) = try await api.request("/room/group/accept", body, deadline: .now + .seconds(5), written: written)
+            let (status, value) = try await api.request("/room/group/accept", body, deadline: .now + .seconds(5), recheck: {
+                try self.requireCurrent(c)
+                guard self.snapshot?.verifyReady == true, c.ready, hasPlace(), self.linksReady(c),
+                      c.kind != .rotate || self.sameBase(c) else { throw MLSError.rejected }
+                try self.core.checkTrust(round: round)
+            }, written: written)
             try requireCurrent(c)
             guard status == 200 else { throw api.failure(status, value) }
             guard value == .map([:]) else { throw MLSError.invalid }

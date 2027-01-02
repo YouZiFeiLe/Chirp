@@ -130,7 +130,12 @@ final class AttachmentTransport: AttachmentServing {
                 progress: @escaping @Sendable (Double) async -> Void) async throws -> RemoteAttachment {
         guard info.sender == admission.entryID else { throw ClientFailure(.attachmentInvalid) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(900))
-        try lease.check(); try await authorized(authorize, until: deadline)
+        let check: @Sendable () async throws -> Void = {
+            try lease.check()
+            try await authorize()
+            try lease.check()
+        }
+        try await authorized(check, until: deadline)
         // Never re-encrypt on retry. Validate this exact sealed file and compare
         // every server-committed prefix hash before skipping a single byte.
         try await attachmentWork(on: Self.verification) {
@@ -150,18 +155,19 @@ final class AttachmentTransport: AttachmentServing {
         await progress(Double(offset) / Double(info.ciphertextSize))
         if remote.state.isUploaded { return remote }
         for index in remote.uploaded_chunks..<remote.chunkCount {
-            try lease.check(); try await authorized(authorize, until: deadline)
+            try await bandwidth.waitUntilActive(deadline: deadline) { try await self.authorized(check, until: deadline) }
             let count = Int(min(Int64(Self.chunkBytes), info.ciphertextSize - offset))
             let data = try AttachmentCrypto.read(file, count: count)
-            try await bandwidth.acquire(count, deadline: deadline); try lease.check()
-            try await retrying(until: min(deadline, .now + .seconds(30)), operation: "uploadChunk") { attempt in
-                if attempt > 0 { try await self.bandwidth.acquire(count, deadline: deadline) }
-                try await authorize()
-                try lease.check()
+            let end = min(deadline, ContinuousClock.now + .seconds(30))
+            try await retrying(until: end, operation: "uploadChunk") { attempt in
+                if attempt > 0 { try await self.bandwidth.waitUntilActive(deadline: end, check: check) }
+                try await check()
                 var request = try await self.request(info.id, transfer: remote.transferID, index: index, method: "PUT")
+                try await self.bandwidth.waitUntilActive(deadline: end, check: check)
                 request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                request.httpBody = data
-                _ = try await self.responses.perform(request, session: self.session, maxBytes: 0)
+                request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
+                try await self.responses.upload(request, session: self.session, data: data,
+                                                bandwidth: self.bandwidth, deadline: end, check: check)
             }
             try lease.check(); offset += Int64(count)
             await progress(Double(offset) / Double(info.ciphertextSize))
@@ -212,7 +218,7 @@ final class AttachmentTransport: AttachmentServing {
         var partialBytes = 0
         if next < remote.chunkCount, length < UInt64(info.ciphertextSize),
            length < UInt64(offset) + UInt64(Self.chunkBytes) {
-            partialBytes = Int(length - UInt64(offset)) / 65536 * 65536
+            partialBytes = Int(length - UInt64(offset)) / 32768 * 32768
         }
         try output.truncate(atOffset: UInt64(offset) + UInt64(partialBytes))
         await progress(Double(offset + Int64(partialBytes)) / Double(info.ciphertextSize))
@@ -222,15 +228,16 @@ final class AttachmentTransport: AttachmentServing {
             var chunk = try AttachmentCrypto.read(output, count: partialBytes)
             while chunk.count < count {
                 let start = chunk.count, index = next, transfer = remote.transferID
-                let size = try await bandwidth.acquire(upTo: count - start, direction: .download, deadline: deadline, check: check)
-                let part = AttachmentChunkPart(offset: start, count: size, total: count)
-                let bytes = try await retrying(until: min(deadline, .now + .seconds(30)), operation: "downloadChunk") { attempt in
-                    if attempt > 0 {
-                        var left = size
-                        while left > 0 { left -= try await self.bandwidth.acquire(upTo: left, direction: .download, deadline: deadline, check: check) }
-                    }
+                let first = try await bandwidth.acquire(upTo: count - start, direction: .download, deadline: deadline, check: check)
+                let end = min(deadline, ContinuousClock.now + .seconds(30))
+                let bytes = try await retrying(until: end, operation: "downloadChunk") { attempt in
+                    // A retry can shrink the range without losing the verified offset.
+                    let size = attempt == 0 ? first : try await self.bandwidth.acquire(
+                        upTo: first, direction: .download, deadline: end, check: check)
+                    let part = AttachmentChunkPart(offset: start, count: size, total: count)
                     try await check()
                     let r = try await self.request(info.id, transfer: transfer, index: index, method: "GET", range: part.rangeHeader)
+                    try await self.bandwidth.waitUntilActive(deadline: end, check: check)
                     return try await self.responses.perform(r, session: self.session, maxBytes: size, part: part)
                 }
                 try await check()
@@ -323,6 +330,60 @@ struct AttachmentChunkPart: Sendable {
     }
 }
 
+/// Only the producer touches the output end. URLSession can claim the input
+/// once. A retry must create a new pipe and obtain a fresh transfer ticket.
+private final class AttachmentUploadPipe: @unchecked Sendable {
+    private static let slice = 32 * 1024
+    private let output: OutputStream
+    private let lock = NSLock()
+    private var input: InputStream?
+
+    init() throws {
+        var reader: InputStream?, writer: OutputStream?
+        Stream.getBoundStreams(withBufferSize: Self.slice, inputStream: &reader, outputStream: &writer)
+        guard let reader, let writer else { throw ClientFailure(.attachmentUnavailable) }
+        input = reader
+        output = writer
+    }
+
+    func take() -> InputStream? {
+        lock.withLock {
+            defer { input = nil }
+            return input
+        }
+    }
+
+    func write(_ data: Data, bandwidth: AttachmentBandwidth, deadline: ContinuousClock.Instant,
+               check: @escaping @Sendable () async throws -> Void) async throws {
+        output.open()
+        defer { output.close() }
+        var offset = 0
+        while offset < data.count {
+            let count = min(Self.slice, data.count - offset)
+            try await bandwidth.acquire(count, deadline: deadline, check: check)
+            let end = offset + count
+            while offset < end {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                guard output.hasSpaceAvailable else {
+                    guard output.streamStatus == .open || output.streamStatus == .writing else {
+                        throw output.streamError ?? URLError(.networkConnectionLost)
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                    continue
+                }
+                try await check()
+                try Task.checkCancellation()
+                let written = data.withUnsafeBytes { buffer in
+                    output.write(buffer.bindMemory(to: UInt8.self).baseAddress! + offset, maxLength: end - offset)
+                }
+                guard written > 0 else { throw output.streamError ?? URLError(.networkConnectionLost) }
+                offset += written
+            }
+        }
+    }
+}
+
 /// URLSession delivers bounded buffers instead of iterating every byte through
 /// an async iterator. All requests share the session's connection pool.
 final class AttachmentResponseDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -351,13 +412,39 @@ final class AttachmentResponseDelegate: NSObject, URLSessionDataDelegate, @unche
     }
 
     func perform(_ request: URLRequest, session: URLSession, maxBytes: Int, part: AttachmentChunkPart? = nil) async throws -> Data {
-        let response = AttachmentResponse(maxBytes: maxBytes, part: part)
+        try await perform(request, session: session, maxBytes: maxBytes, part: part, upload: nil)
+    }
+
+    func upload(_ request: URLRequest, session: URLSession, data: Data, bandwidth: AttachmentBandwidth,
+                deadline: ContinuousClock.Instant, check: @escaping @Sendable () async throws -> Void) async throws {
+        let pipe = try AttachmentUploadPipe()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await pipe.write(data, bandwidth: bandwidth, deadline: deadline, check: check)
+            }
+            group.addTask {
+                _ = try await self.perform(request, session: session, maxBytes: 0, part: nil, upload: pipe)
+            }
+            defer { group.cancelAll() }
+            while try await group.next() != nil {}
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    needNewBodyStream completionHandler: @escaping @Sendable (InputStream?) -> Void) {
+        let pipe = lock.withLock { requests[task.taskIdentifier]?.upload }
+        completionHandler(pipe?.take())
+    }
+
+    private func perform(_ request: URLRequest, session: URLSession, maxBytes: Int,
+                         part: AttachmentChunkPart?, upload: AttachmentUploadPipe?) async throws -> Data {
+        let response = AttachmentResponse(maxBytes: maxBytes, part: part, upload: upload)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 let task = lock.withLock { () -> URLSessionDataTask? in
                     guard !closed else { return nil }
-                    let task = session.dataTask(with: request)
+                    let task = upload == nil ? session.dataTask(with: request) : session.uploadTask(withStreamedRequest: request)
                     // Publish the continuation before the task can be observed
                     // by close() or receive a cancellation completion callback.
                     response.prepare(task, continuation: continuation)
@@ -400,6 +487,7 @@ final class AttachmentResponseDelegate: NSObject, URLSessionDataDelegate, @unche
 }
 
 private final class AttachmentResponse: @unchecked Sendable {
+    let upload: AttachmentUploadPipe?
     private let lock = NSLock()
     private let maxBytes: Int
     private let part: AttachmentChunkPart?
@@ -411,7 +499,8 @@ private final class AttachmentResponse: @unchecked Sendable {
     private var cancelled = false
     private var failure: Error?
 
-    init(maxBytes: Int, part: AttachmentChunkPart?) {
+    init(maxBytes: Int, part: AttachmentChunkPart?, upload: AttachmentUploadPipe?) {
+        self.upload = upload
         self.maxBytes = maxBytes; self.part = part; limit = maxBytes
     }
     func prepare(_ task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {

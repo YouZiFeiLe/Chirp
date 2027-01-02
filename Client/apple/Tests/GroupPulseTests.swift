@@ -328,13 +328,14 @@ func confirmingRotationFixture(accepted: UInt64 = 2) throws -> RoomRotation {
                       evidence: origin + .milliseconds(expires))
         return origin.duration(to: loop.next)
     }
-    #expect(next(elapsed: 150, expires: 1200) == .milliseconds(900))
-    #expect(next(elapsed: 310, expires: 1200) == .milliseconds(840))
-    #expect(next(elapsed: 520, expires: 1450) == .milliseconds(950))
+    let normal: Duration = PermitCadence.Target.platform == .macOS ? .milliseconds(800) : .milliseconds(850)
+    #expect(next(elapsed: 150, expires: 1200) == normal)
+    #expect(next(elapsed: 310, expires: 1200) == min(normal, .milliseconds(840)))
+    #expect(next(elapsed: 520, expires: 1450) == .milliseconds(800))
     #expect(next(elapsed: 310, expires: 620) == .milliseconds(460))
-    #expect(next(elapsed: 310, expires: 610) == .seconds(1))
+    #expect(next(elapsed: 310, expires: 610) == normal)
     #expect(next(elapsed: 310, expires: 1200, success: false) == .seconds(1))
-    #expect(next(elapsed: 310, expires: 3000) == .seconds(1))
+    #expect(next(elapsed: 310, expires: 3000) == normal)
 }
 
 @Test func securityWarningSpansRevocationAndLeaseReplacementUntilAcknowledged() throws {

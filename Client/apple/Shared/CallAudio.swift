@@ -19,6 +19,23 @@ struct CallAudioDevice: Identifiable, Equatable, Sendable {
     let name: String
 }
 
+#if os(macOS)
+/// The selection can remain "system" while macOS replaces an unplugged
+/// microphone. Require a known physical device before inferring its loss.
+struct DefaultAudioInput {
+    private var bound: String?
+
+    mutating func refresh(selected: String, system: String?, available: [CallAudioDevice]) -> Bool {
+        guard selected == "system" else { bound = nil; return false }
+        let previous = bound
+        guard let system, available.contains(where: { $0.id == system }) else { return false }
+        bound = system
+        guard let previous, previous != system else { return false }
+        return !available.contains { $0.id == previous }
+    }
+}
+#endif
+
 /// Device names and IDs are UI-only. This type deliberately isn't Codable.
 struct CallAudioSnapshot: Equatable, Sendable {
     var inputs: [CallAudioDevice] = []
@@ -54,7 +71,7 @@ struct CallAudioSnapshot: Equatable, Sendable {
 }
 
 enum CallAudioSystemEvent: Equatable, Sendable {
-    case routeChanged, interrupted, mixedInputInterrupted, takenOverByAnotherApp, systemSleep
+    case routeChanged, inputLost, interrupted, mixedInputInterrupted, takenOverByAnotherApp, systemSleep
     case resumeRecommended, resumeDeclined, servicesReset
 }
 
@@ -160,6 +177,10 @@ final class CallAudioController: ObservableObject {
     var onOutputChange: ((String?) -> Void)?
     #endif
     var onSystemEvent: (@MainActor (CallAudioSystemEvent) -> Void)?
+    // Input loss during a gap between controllers must also disarm a
+    // previously confirmed microphone choice.
+    private(set) var inputGeneration = UUID()
+    private(set) var interruptionGeneration = UUID()
     private let hardware: (any CallAudioHardware)?
     private var starting: Task<Void, Error>?
     private var metering: Task<Void, Never>?
@@ -193,10 +214,13 @@ final class CallAudioController: ObservableObject {
                 #if os(macOS)
                 onOutputChange?(snapshot.outputID == "system" ? nil : snapshot.outputID)
                 #endif
-            case let .failed(failure): error = failure; _ = cancelTest()
+            case let .failed(failure): inputGeneration = UUID(); error = failure; _ = cancelTest()
             case let .system(event):
                 switch event {
-                case .interrupted, .mixedInputInterrupted, .takenOverByAnotherApp, .systemSleep, .servicesReset: _ = cancelTest()
+                case .inputLost, .interrupted, .mixedInputInterrupted, .takenOverByAnotherApp, .systemSleep, .servicesReset:
+                    inputGeneration = UUID()
+                    if event != .inputLost { interruptionGeneration = UUID() }
+                    _ = cancelTest()
                 default: break
                 }
                 onSystemEvent?(event)

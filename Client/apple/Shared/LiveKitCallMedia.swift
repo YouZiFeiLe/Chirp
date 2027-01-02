@@ -204,22 +204,45 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         try check()
         self.api = api
         let roomID = admission.roomID, entry = admission.entryID
-        try await room.connectChirp { [weak self] offer in
-            guard let self else { throw CancellationError() }
-            return try await self.openSignal(api: api, room: roomID, entry: entry, offer: offer)
+        do {
+            try await room.connectChirp { [weak self] offer in
+                guard let self else { throw CancellationError() }
+                return try await self.openSignal(api: api, room: roomID, entry: entry, offer: offer)
+            }
+        } catch let error as LiveKitError where Self.isNetworkDisconnect(error) {
+            throw ClientFailure(.networkFailure)
         }
         try check()
         guard ownsTransform else { throw ClientFailure(.secureTransportMissing) }
     }
 
-    private func openSignal(api: APIClient, room: String, entry: String, offer: Data?) throws -> ChirpSignal {
+    private func openSignal(api: APIClient, room: String, entry: String, offer: Data?) async throws -> ChirpSignal {
         try check()
         guard signal == nil, !adapter.isRetired else { throw ClientFailure(.secureTransportMissing) }
         let retire: @Sendable () -> Void = { [contentGate, adapter] in
             contentGate.revoke()
             adapter.retire()
         }
-        let stream = try api.openSignal(room: room, entry: entry, offer: offer, onEnd: retire)
+        func stillCurrent() throws {
+            try check()
+            guard signal == nil, self.api === api, !adapter.isRetired else { throw CancellationError() }
+        }
+        let stream = try await api.openSignal(room: room, entry: entry, offer: offer,
+                                              recheck: stillCurrent) { [weak self, weak api] error in
+            retire()
+            // A signal reset can precede the SDK delegate by several actor
+            // turns. A local close or whole-tunnel failure has its own cause.
+            guard !(error is CancellationError), let api, api.isOpen, self?.api === api else { return }
+            if RecoverableRoomLoss.isNetworkError(error) {
+                self?.emit(.disconnected)
+            } else if error is URLError {
+                self?.emit(.failed(.init(.voiceConnectionFailed)))
+            } else {
+                self?.emit(.failed(.capture(error, fallback: .voiceConnectionFailed)))
+            }
+        }
+        do { try stillCurrent() }
+        catch { api.closeSignal(stream.id); throw error }
         signal = stream
         let id = stream.id
         return ChirpSignal(messages: stream.messages, send: { bytes in
@@ -820,8 +843,23 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             }
         }
     }
+    // The SDK also reports removals and permission changes here, sometimes
+    // before the ordered room event. Its .network wrapper can contain TLS
+    // errors or cancellation, so validate the original cause when available.
+    static func isNetworkDisconnect(_ error: LiveKitError?) -> Bool {
+        guard let error else { return false }
+        switch error.type {
+        case .network, .timedOut, .serverPingTimedOut:
+            guard let cause = error.internalError else { return true }
+            return RecoverableRoomLoss.isNetworkError(cause)
+        default: return false
+        }
+    }
+
     nonisolated func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
-        Task { @MainActor [weak self] in self?.emit(.disconnected) }
+        Task { @MainActor [weak self] in
+            self?.emit(Self.isNetworkDisconnect(error) ? .disconnected : .failed(.init(.voiceDisconnected)))
+        }
     }
     nonisolated func room(_ room: Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
         Task { @MainActor [weak self] in

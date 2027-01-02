@@ -69,10 +69,12 @@ struct CallReceptionSample: Sendable, Equatable {
     }
     @ObservationIgnored private var waitingSince = [Publication: ContinuousClock.Instant]()
     @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var recentLoss = false
 
     func reset() {
         guard sample != nil else { return }
         sample = nil
+        recentLoss = false
         waitingSince.removeAll()
         updateDelayed([])
     }
@@ -85,6 +87,7 @@ struct CallReceptionSample: Sendable, Equatable {
             guard next.sampledAt >= sample.sampledAt else { return }
             if !sample.isCurrent(at: next.sampledAt) { waitingSince.removeAll() }
         } else { waitingSince.removeAll() }
+        recentLoss = sample.map { next.hasRecentLoss(since: $0) } ?? false
         sample = next
         var pending = [Publication: ContinuousClock.Instant]()
         for track in next.tracks where !track.muted && (!track.subscribed || !track.playable) {
@@ -101,6 +104,11 @@ struct CallReceptionSample: Sendable, Equatable {
     func retrying(_ entries: Set<String>) {
         waitingSince = waitingSince.filter { !entries.contains($0.key.entry) }
         updateDelayed(delayed.subtracting(entries))
+    }
+
+    func attachmentPolicy(phase: CallPhase, at now: ContinuousClock.Instant = .now) -> AttachmentNetworkPolicy {
+        guard let sample, sample.isCurrent(at: now) else { return .forCall(phase: phase, tracks: []) }
+        return max(.forCall(phase: phase, tracks: sample.tracks), recentLoss ? .limited : .normal)
     }
 
     private func updateDelayed(_ affected: Set<String>) {

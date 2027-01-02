@@ -118,9 +118,9 @@ extension APIClient {
         return try await currentIdentity(local)
     }
 
-    func currentIdentity(_ local: LocalDevice) async throws -> (name: String, admin: Bool) {
+    func currentIdentity(_ local: LocalDevice, deadline: ContinuousClock.Instant? = nil) async throws -> (name: String, admin: Bool) {
         let cert = try native.verify(local.bundle)
-        let me = try await post("/me")
+        let me = try await post("/me", deadline: deadline)
         guard try me.field("account").blob == local.bundle.account, try me.field("device").blob == cert.id else { throw MLSError.rejected }
         return try (me.field("name").string, me.field("is_admin").flag)
     }

@@ -62,6 +62,7 @@ final class RoomAttachmentController: ObservableObject {
     private var admission: RoomAdmission?
     private var transport: (any AttachmentServing)?
     private var bandwidth = AttachmentBandwidth()
+    private var control: (@MainActor @Sendable () -> AttachmentNetworkPolicy)?
     private var authorize: (@Sendable () async throws -> Void)?
     private var audience: (@MainActor () throws -> AttachmentAudience)?
     private var announce: Announce?
@@ -106,18 +107,20 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     func begin(login: APIClient, admission: RoomAdmission,
+               control: (@MainActor @Sendable () -> AttachmentNetworkPolicy)? = nil,
                authorize: @escaping @Sendable () async throws -> Void,
                audience: @escaping @MainActor () throws -> AttachmentAudience,
                announce: @escaping Announce) {
         end()
         self.login = login; self.admission = admission
+        self.control = control
         self.authorize = authorize; self.audience = audience; self.announce = announce
         createTransport()
     }
 
     private func createTransport() {
         guard let login, let admission else { return }
-        bandwidth = AttachmentBandwidth()
+        bandwidth = AttachmentBandwidth(control: control)
         transport = makeTransport(login, admission, bandwidth)
         updatePolicy(networkPolicy)
         do { lease = try cache.begin(); startEvents() } catch { self.error = ClientFailure(.attachmentCacheFailed) }
@@ -142,7 +145,7 @@ final class RoomAttachmentController: ObservableObject {
 
     func end() {
         stop()
-        login = nil; admission = nil; authorize = nil; audience = nil; announce = nil
+        login = nil; admission = nil; control = nil; authorize = nil; audience = nil; announce = nil
     }
 
     func cacheWasCleared() {

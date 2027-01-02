@@ -77,8 +77,17 @@ import UIKit
     private var warningID: UUID?
     private var participants = [CallMediaParticipant]()
     private var closed = false
+    private var confirmedMicrophone = false
+    var canStart: Bool { !closed && group == nil }
     var onEnd: ((ClientFailure?) -> Void)?
+    var onAdmission: (() -> Void)?
+    var onReady: (() -> Void)?
+    var onEntryMute: (() -> Void)?
+    var onDeparture: ((RoomPresenceSounds, Task<Void, Never>) -> Void)?
     var onRelease: ((Result<ReleasedPlace, ClientFailure>) -> Void)?
+    private(set) var confirmedOpenAtExit = false
+    private(set) var admittedAtExit = false
+    private(set) var recoverableLoss: RecoverableRoomLoss?
     var isConnected: Bool { phase == .active && group?.permitted == true && media.isConnected }
     // The active roster stays identifiable during a same-roster permit renewal.
     // Availability to send is checked separately, including at sealing time.
@@ -225,9 +234,11 @@ import UIKit
         session.securityChanged = { [weak self] level in self?.announce(level) }
         session.localAudio = { [weak self] in self?.localAudio }
         session.changed = { [weak self] in try self?.update() }
+        session.pressureChanged = { [weak self] in self?.updateAttachmentPolicy() }
         session.failed = { [weak self] error in
             guard let self else { return }
-            let failure = ClientFailure.capture(error, fallback: .v6Verification)
+            let failure = RecoverableRoomLoss.isNetworkError(error) ?
+                ClientFailure.capture(error, fallback: .networkFailure) : ClientFailure.capture(error, fallback: .v6Verification)
             // A closed stream cannot tell expiry from removal. Do not claim
             // that a waiting applicant was speaking or that a specific timer fired.
             let ended: [ClientErrorCode] = [.groupUnavailable, .groupStateChanged, .denied]
@@ -242,6 +253,8 @@ import UIKit
     func updateTrust(_ trust: RoomTrust) {
         group?.updateTrust(trust)
     }
+
+    func recheckDeadlines() { group?.recheckDeadlines() }
 
     // Arm before a changed callback can install the next capture window.
     // The gate also expires independently of audio output and the main actor.
@@ -314,7 +327,10 @@ import UIKit
         }
         if group.active != nil && !attached {
             attached = true
-            attachments.begin(login: group.api, admission: group.admission, authorize: { [weak self] in
+            onAdmission?()
+            attachments.begin(login: group.api, admission: group.admission, control: { [weak self] in
+                self?.attachmentPolicy ?? .paused
+            }, authorize: { [weak self] in
                 guard let self else { throw CancellationError() }; try await self.authorizeTransfer()
             }, audience: { [weak self] in
                 guard let audience = self?.attachmentAudience else { throw ClientFailure(.groupStateChanged) }
@@ -343,7 +359,12 @@ import UIKit
                     try await media.connect(api: group.api, admission: group.admission)
                     connectionFinished = true
                     try update()
-                } catch { if !closed { leave(.capture(error, fallback: .voiceConnectionFailed)) } }
+                } catch {
+                    guard !closed else { return }
+                    if RecoverableRoomLoss.isNetworkError(error) { leave(.capture(error, fallback: .networkFailure)) }
+                    else if error is URLError { leave(.init(.voiceConnectionFailed)) }
+                    else { leave(.capture(error, fallback: .voiceConnectionFailed)) }
+                }
             }
         }
         let connected = group.permitted && media.isConnected
@@ -354,12 +375,17 @@ import UIKit
         case .call: connected ? .active : .securing
         }
         if phase != next { phase = next }
+        if entry.screen == .call, isConnected, let ready = onReady {
+            onReady = nil
+            ready()
+            guard !closed else { return }
+        }
         // Consume the intent once. An interruption, manual cancellation,
         // denial or subsequent re-key must never request a second unmute.
         if openingOnEntry && isConnected && audioInterruption == nil && !changingMicrophone {
             // Starting voice processing can stop and restart the already warm output.
             sounds.waitingForEntryMicrophone = true
-            changeMicrophone(.unmute)
+            changeMicrophone(.unmute, origin: .entry)
         }
         watchAudioStart(waiting: entry.screen == .connecting && connected && connectionFinished && audioInterruption == nil)
         updateRecoveryNotice(waiting: entry.screen == .call && group.waitingForMediaPermit && audioInterruption == nil)
@@ -370,8 +396,14 @@ import UIKit
         updateAttachmentPolicy()
     }
 
+    private var attachmentPolicy: AttachmentNetworkPolicy {
+        max(group?.attachmentPolicy ?? .paused, reception.attachmentPolicy(phase: phase))
+    }
+
     private func updateAttachmentPolicy() {
-        let policy = AttachmentNetworkPolicy.forCall(phase: phase, tracks: reception.sample?.tracks ?? [])
+        let current = attachmentPolicy
+        // The two reduced rates share the existing low-speed indicator.
+        let policy: AttachmentNetworkPolicy = current == .limited ? .constrained : current
         if policy != attachments.networkPolicy { attachments.updatePolicy(policy) }
     }
 
@@ -457,13 +489,33 @@ import UIKit
     func leave(_ failure: ClientFailure? = nil) { _ = endCall(failure) }
 
     func leaveForSwitch(from source: RoomAdmission) async throws {
-        guard source == chat.admission, let withdrawal = endCall(nil) else { throw ClientFailure(.groupStateChanged) }
-        await cleanup?.value
-        _ = try await withdrawal.value
+        guard source == chat.admission, let api = group?.api, endCall(nil) != nil, let release = api.withdrawal,
+              release.place == source else { throw ClientFailure(.groupStateChanged) }
+        try await release.confirm(on: api, retry: false)
     }
 
-    private func endCall(_ failure: ClientFailure?) -> Task<ReleasedPlace, Error>? {
+    private func endCall(_ failure: ClientFailure?, signalLost: Bool = false) -> Task<ReleasedPlace, Error>? {
         guard !closed else { return nil }
+        admittedAtExit = attached
+        // A transport teardown can remove the SDK publication before its
+        // disconnect callback. Only a completed unmute can survive that race.
+        let publicationGone = !media.isConnected && (signalLost || group?.api.interrupted == true)
+        confirmedOpenAtExit = attached && !isMuted && confirmedMicrophone && !openingOnEntry &&
+            !changingMicrophone && !isChangingAudioPreset && audioInterruption == nil &&
+            (isMicrophoneEnabled || publicationGone)
+        let source: RoomEndSource = switch failure?.code {
+        case nil: .user
+        case ClientErrorCode.audioTakenOver.rawValue: .system
+        case ClientErrorCode.voiceDisconnected.rawValue, ClientErrorCode.voiceConnectionFailed.rawValue: .signal
+        case ClientErrorCode.networkFailure.rawValue, ClientErrorCode.networkTimeout.rawValue,
+             ClientErrorCode.networkUnavailable.rawValue: .tunnel
+        default: failure.flatMap(RoomEndSource.specific) ?? .unknown
+        }
+        group?.recordEnd(source, failure: failure)
+        if let group, group.allowsRejoin, audioInterruption == nil {
+            recoverableLoss = .classify(group.network.firstEnd, failure, signalLost: signalLost)
+        }
+        onReady = nil
         closed = true
         watchAudioStart(waiting: false)
         updateRecoveryNotice(waiting: false)
@@ -477,6 +529,11 @@ import UIKit
         let backgroundTask = failure == ClientFailure(.audioTakenOver) ? RoomWithdrawalTask() : nil
         #endif
         let withdrawal = group?.withdraw()
+        let stop = Task { [media] in await media.stop() }
+        group?.api.withdrawal?.draining(stop)
+        if attached, audioInterruption == nil, source != .system, group?.network.firstEnd != .system {
+            onDeparture?(sounds, stop)
+        }
         group = nil
         attachments.end()
         chat.end()
@@ -490,11 +547,10 @@ import UIKit
         phase = .idle
         isMuted = true
         audioInterruption = nil
-        cleanup = Task { [media, onRelease] in
+        cleanup = Task { [onRelease] in
             #if os(iOS)
             defer { backgroundTask?.end() }
             #endif
-            let stop = Task { await media.stop() }
             if let withdrawal {
                 let result = await withdrawal.result.mapError { ClientFailure.capture($0) }
                 onRelease?(result)
@@ -502,6 +558,7 @@ import UIKit
             await stop.value
         }
         onEnd?(failure)
+        onEnd = nil
         return withdrawal
     }
 
@@ -509,10 +566,11 @@ import UIKit
         guard !closed else { return }
         switch event {
         case .disconnected, .reconnecting, .reconnected:
-            leave(ClientFailure(attached && entry.screen != .call ? .voiceConnectionFailed : .voiceDisconnected))
+            _ = endCall(ClientFailure(attached && entry.screen != .call ? .voiceConnectionFailed : .voiceDisconnected),
+                        signalLost: true)
         case .failed(let failure): leave(failure)
         case .microphonePermissionRevoked:
-            changeMicrophone(.mute, reason: ClientFailure(.microphonePermissionRequired))
+            changeMicrophone(.mute, origin: .permission, reason: ClientFailure(.microphonePermissionRequired))
         case .participants(let list): participants = list
         case .trackDiagnostics(let sample, let subscriptionFailed):
             if let group, group.permitted, !group.awaitingSwitch, let round = group.active,
@@ -534,8 +592,17 @@ import UIKit
                 return
             }
         case .audioSystem(.routeChanged): break
+        case .audioSystem(.inputLost):
+            if wantsMicrophone {
+                changeMicrophone(.mute, origin: .inputLost, reason: ClientFailure(.audioDeviceChangeFailed))
+            }
+            return
         case .audioSystem(.systemSleep):
-            if group != nil { leave(ClientFailure(.voiceDisconnected)) }
+            if group != nil {
+                group?.recordEnd(.system, failure: ClientFailure(.voiceDisconnected))
+                if wantsMicrophone { changeMicrophone(.mute, origin: .sleep) }
+                leave(ClientFailure(.voiceDisconnected))
+            }
             return
         case .audioSystem(.resumeRecommended), .audioSystem(.resumeDeclined):
             // A recommendation can arrive after a failed activation or a previous
@@ -552,7 +619,7 @@ import UIKit
             sounds.stop()
             resuming?.cancel()
             media.suspendAudio()
-            if wantsMicrophone || changingMicrophone { changeMicrophone(.mute) }
+            if wantsMicrophone || changingMicrophone { changeMicrophone(.mute, origin: .interruption) }
             audioInterruption = .needsUser
         case .audioStatus(let selected, let confirmed):
             guard !isMuted, isMicrophoneEnabled, !isChangingAudioPreset, selected == audioPreset else { return }
@@ -610,17 +677,25 @@ import UIKit
         // Locking the screen backgrounds the app. The track can already be
         // unmuted while its audio preset is still being confirmed.
         guard !closed, openingOnEntry || (changingMicrophone && !isMuted && !isMicrophoneEnabled) else { return }
-        changeMicrophone(.mute)
+        changeMicrophone(.mute, origin: .background)
     }
 
     func muteForWindowClose() {
         guard !closed, changingMicrophone || wantsMicrophone else { return }
-        changeMicrophone(.mute)
+        changeMicrophone(.mute, origin: .window)
     }
 
-    private func changeMicrophone(_ action: MicrophoneAction, reason: ClientFailure? = nil) {
+    private func changeMicrophone(_ action: MicrophoneAction, origin: MicrophoneOrigin = .user, reason: ClientFailure? = nil) {
+        let log = group?.api.diagnostics.log ?? .shared
+        let generation = log.recordingGeneration
+        let decision = MicrophoneDecision(origin: origin, opening: action == .unmute, admitted: attached,
+                                          authorized: group?.permitted == true, transitioning: changingMicrophone)
+        log.record(.audio, "microphone", outcome: .started, failure: reason,
+                   details: .microphone(decision), generation: generation)
+        if openingOnEntry && action == .mute { onEntryMute?() }
         openingOnEntry = false
         changingMicrophone = true
+        confirmedMicrophone = false
         if presetState != .pending { presetState = .pending }
         microphoneChanges.apply(action, to: media, authorize: { [weak self] in
             guard let self else { throw CancellationError() }
@@ -630,8 +705,11 @@ import UIKit
             self?.canPrepareMicrophone == true && self?.audioInterruption == nil
         }, finish: { [weak self] failure in
             guard let self else { return }
+            log.record(.audio, "microphone", outcome: failure == nil ? .succeeded : .failed, failure: failure,
+                       details: .microphone(decision), generation: generation)
             changingMicrophone = false
             if failure != nil { isMuted = true }
+            confirmedMicrophone = failure == nil && !isMuted && isMicrophoneEnabled
             // The latest change also finishes a cancelled or denied entry unmute.
             sounds.waitingForEntryMicrophone = false
             refreshMembers()
@@ -728,7 +806,10 @@ import UIKit
         let submission = Task {
             do {
                 try Task.checkCancellation()
-                _ = try await group.api.group(group.admission, "chat", round: round, fields: ["data": .bytes(packet)])
+                _ = try await group.api.group(group.admission, "chat", round: round, fields: ["data": .bytes(packet)]) {
+                    guard !self.closed, self.group === group, group.active == round, group.permitted,
+                          !group.awaitingSwitch, group.audience != nil else { throw ClientFailure(.recipientsChanged) }
+                }
                 guard !closed else { throw CancellationError() }
                 sending = nil
                 chat.finish(id, succeeded: true)

@@ -48,6 +48,11 @@ import Observation
     private(set) var cancellingJoin = false
     @ObservationIgnored private var joining: UUID?
     @ObservationIgnored private var leaving: Task<Void, Never>?
+    @ObservationIgnored private weak var stoppingAudio: RoomWithdrawal?
+    @ObservationIgnored private var departure: Task<Void, Never>?
+    @ObservationIgnored private var microphoneChoice = RoomMicrophoneChoice()
+    @ObservationIgnored private var roomRejoin: RoomRejoin?
+    @ObservationIgnored private var clearingSession = false
     private var authorization: AuthorizationRefresh?
     var ownDevice: TrustedDevice? { authorization?.own }
     var draft: Enrollment? { didSet { replacingFingerprint = nil } }
@@ -84,7 +89,7 @@ import Observation
     private(set) var needsManualSignIn = false
     var invite: String {
         didSet {
-            if openingSavedSite { signInManually() }
+            if openingSavedSite || reconnecting { signInManually() }
             mayResume = false
             needsManualSignIn = false
             savedLogin = nil
@@ -207,14 +212,16 @@ import Observation
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var inactive = false
     @ObservationIgnored private var wakeCheck: Task<Void, Never>?
+    @ObservationIgnored private let paths = ConnectionPaths()
     private(set) var checkingOnWake = false
-    private struct InterruptedLogin {
+    @MainActor private struct InterruptedLogin {
         enum Step {
             case silent(LocalDevice, previous: Data)
-            case unlock(DeviceBundle, previous: Data?)
+            case unlock(DeviceBundle)
         }
         let site: ServerConnection
         let step: Step
+        let window = RecoveryWindow()
     }
     private var interruptedLogin: InterruptedLogin?
     @ObservationIgnored private var recovery: Task<Void, Never>?
@@ -224,6 +231,12 @@ import Observation
 
     func run(joiningRoom roomID: String? = nil, _ action: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
+        if reconnecting { signInManually() }
+        if roomID != nil { finishRoomRejoin(CancellationError()) }
+        perform(joiningRoom: roomID, action)
+    }
+
+    private func perform(joiningRoom roomID: String?, _ action: @escaping @MainActor () async throws -> Void) {
         if let roomID { roomJoin = RoomJoin(roomID: roomID) }
         busy = true; failure = nil
         let token = epoch
@@ -233,6 +246,7 @@ import Observation
                     if let roomID, call?.chat.admission?.roomID != roomID { roomJoin = nil }
                     cancellingJoin = false
                     busy = false; operation = nil
+                    resumeRoomIfNeeded()
                 }
             }
             do { try Task.checkCancellation(); try await action() }
@@ -248,6 +262,7 @@ import Observation
     func mainWindowClosed() {
         // A reservation can finish after close, before a call controller even exists.
         roomJoin?.startMuted = true
+        roomRejoin?.mute()
         call?.muteForWindowClose()
     }
     #endif
@@ -256,6 +271,7 @@ import Observation
     // its exact receipt and released it. Never cancel an unrelated action.
     func cancelJoin(_ attempt: RoomJoin) {
         guard roomJoin == attempt else { return }
+        finishRoomRejoin(CancellationError())
         // The receipt may have arrived between drawing the button and tapping it.
         if let call, call.chat.admission?.roomID == attempt.roomID { call.leave(); return }
         cancellingJoin = true
@@ -265,6 +281,7 @@ import Observation
     /// Cancel a preflight or reservation in flight, then let its exact leave
     /// receipt come back on the still-open tunnel. A live call withdraws synchronously.
     func leaveForTermination() -> Task<Void, Never>? {
+        finishRoomRejoin(CancellationError())
         let pendingJoin = roomJoin.flatMap { attempt in
             attempt.roomID != call?.chat.admission?.roomID ? operation : nil
         }
@@ -349,8 +366,8 @@ import Observation
         try loadSignInChoice(connection.site)
         failure = nil
     }
-    func disconnect() {
-        clearSession()
+    func disconnect(cause: ClientFailure? = nil) {
+        clearSession(cause: cause)
         api?.close(); api = nil
     }
 
@@ -374,10 +391,16 @@ import Observation
         }.value
     }
 
-    private func clearSession() {
+    private func clearSession(recovering: Bool = false, cause: ClientFailure? = nil) {
+        clearingSession = true
+        defer { clearingSession = false }
+        let keepRoom = recovering && (cause.map(RecoverableRoomLoss.transport) ?? !signedIn)
+        if signedIn {
+            log.record(.account, "sessionEnded", outcome: cause == nil ? .succeeded : .failed, failure: cause)
+        }
         epoch = UUID(); operation?.cancel(); operation = nil; busy = false
+        if !recovering { paths.stop() }
         savingRegistrationBackup = false
-        roomJoin = nil; cancellingJoin = false
         openingSavedSite = false; needsManualSignIn = false
         launchContext?.invalidate(); launchContext = nil
         recovery?.cancel(); recovery = nil; interruptedLogin = nil
@@ -386,7 +409,13 @@ import Observation
         for task in monitors { task.cancel() }; monitors.removeAll()
         stopPairing()
         joining = nil
-        call?.leave()
+        // The synchronous end callback must still see a user cancellation
+        // or a pending switch away from the room that lost its tunnel.
+        call?.leave(cause)
+        roomJoin = nil; cancellingJoin = false
+        if !keepRoom { finishRoomRejoin(CancellationError()) }
+        else if let plan = roomRejoin { finishRoomAttempt(plan, error: cause ?? ClientFailure(.networkFailure)) }
+        if !recovering { microphoneChoice = RoomMicrophoneChoice() }
         authorization = nil
         signedIn = false; isAdmin = false; device = nil; draft = nil
         certificateExpiry = nil; certificateReminder = nil
@@ -724,6 +753,9 @@ import Observation
         let snapshot = try await LobbySnapshot(api.post("/state"))
         try current(api); try checkDeadline()
         try networkClock.requireReady()
+        if let saved = interruptedLogin, case .silent = saved.step {
+            try checkSilentIdentity(saved, local, api)
+        }
         try applyLobby(snapshot, own: own)
         if let unlock {
             // Recheck the promoted identity after the final network wait.
@@ -747,7 +779,14 @@ import Observation
         interruptedLogin = nil; recovery = nil; needsManualSignIn = false
         recoveryContext?.invalidate(); recoveryContext = nil
         startMonitors(api, local, own: own)
+        paths.start(changed: { [weak self] in self?.routeChanged() }, sleeping: { [weak self] in
+            self?.becameInactive()
+            self?.finishRoomRejoin(CancellationError())
+            self?.roomJoin?.startMuted = true
+            self?.call?.event(.audioSystem(.systemSleep))
+        }, waking: { [weak self] in self?.checkOnWake() })
         syncAvatars()
+        resumeRoomIfNeeded()
     }
     private func applyLobby(_ snapshot: LobbySnapshot, own: TrustedDevice) throws {
         try snapshot.validateRecipient(own)
@@ -816,16 +855,21 @@ import Observation
     }
     func becameInactive() {
         inactive = true
-        wakeCheck?.cancel()
+        if roomRejoin != nil, call == nil, roomJoin != nil { operation?.cancel() }
+        departure?.cancel(); departure = nil
+        wakeCheck?.cancel(); wakeCheck = nil
         // A second lock can suspend a recovery mid-challenge. Discard that
         // attempt, but don't cancel the system prompt when it takes focus.
         guard let saved = interruptedLogin, recovery != nil, !unlockingForRecovery else { return }
-        disconnect()
+        clearSession(recovering: true)
+        api?.close(); api = nil
         interruptedLogin = saved
     }
 
     func enteredBackground() {
         becameInactive()
+        roomJoin?.startMuted = true
+        roomRejoin?.mute()
         call?.cancelPendingMicrophone()
         if unlockingForRecovery || launchContext != nil || openingSavedSite {
             signInManually(ClientFailure(.localUnlockFailed))
@@ -839,23 +883,77 @@ import Observation
         let wasInactive = inactive
         inactive = false
         if reconnecting { resumeIfNeeded(); return }
-        guard signedIn, let api, let device else { return }
+        guard signedIn, let api else { return }
         do { try checkDeadline() } catch { ended(api, error: error); return }
+        call?.recheckDeadlines()
+        resumeRoomIfNeeded()
         guard wasInactive else { return }
+        probeConnection()
+    }
+
+    private func routeChanged() {
+        guard signedIn, let api, deletingOn !== api else { return }
+        do { try checkDeadline() } catch { ended(api, error: error); return }
+        call?.recheckDeadlines()
+        guard paths.available, !inactive else { return }
+        probeConnection()
+    }
+
+    #if DEBUG
+    func simulateRoute(_ route: ConnectionPaths.Route) {
+        if paths.update(route) { routeChanged() }
+    }
+
+    #if os(macOS) && SWIFT_PACKAGE
+    /// The command-line gateway checks have a real, authenticated test login
+    /// but must never write it to the Mac user's Keychain. No app target
+    /// includes this initializer.
+    convenience init(roomTestLogin api: APIClient, device: LocalDevice, targets: [StatusDirectory.Account]) async throws {
+        self.init(savedInvite: "", networkClock: api.networkClock)
+        guard api.loginContinuity != nil else { throw ClientFailure(.loginIncomplete) }
+        let started = ContinuousClock.now
+        let own = try TrustedDevice(device.bundle, api.native.verify(device.bundle))
+        let me = try await api.currentIdentity(device, deadline: started + .seconds(4))
+        let directory = try await AuthorizationRefresh.read(own: own, core: api.native, targets: { targets }) { account, device, root in
+            try await api.verifiedStatus(account: account, device: device, root: root, minimum: 0)
+        }
+        let snapshot = try await LobbySnapshot(api.post("/state"))
+        try acceptDeadline(directory.expires, started: started)
+        try applyLobby(snapshot, own: own)
+        self.api = api
+        self.device = device
+        authorization = directory
+        isAdmin = me.admin
+        signedIn = true
+    }
+    #endif
+    #endif
+
+    private func probeConnection() {
+        guard wakeCheck == nil, signedIn, let api, let device, deletingOn !== api else { return }
         // A suspended socket can still look open. Probe it without disturbing
         // a healthy room, its microphone or an in-progress verification.
-        wakeCheck?.cancel()
+        let received = api.receivedResponses
         wakeCheck = Task {
+            defer { if !Task.isCancelled { wakeCheck = nil } }
             do {
-                if checkingOnWake {
-                    try await Self.withRecoveryTimeout(.seconds(4)) { _ = try await api.currentIdentity(device) }
-                } else {
-                    _ = try await api.currentIdentity(device)
-                }
+                try current(api)
+                _ = try await api.currentIdentity(device, deadline: .now + .seconds(4))
                 try current(api)
                 try checkDeadline()
                 checkingOnWake = false
-            } catch { ended(api, error: error) }
+            } catch {
+                guard self.api === api, !Task.isCancelled else { return }
+                // A local queue timeout or reset of this probe alone is not
+                // evidence of tunnel loss when authenticated traffic continued.
+                let localBacklog = error as? ClientFailure == ClientFailure(.tunnelBusy)
+                if api.isOpen, authorizationCurrent,
+                   localBacklog || (Self.transportInterrupted(error) && api.receivedResponses != received) {
+                    checkingOnWake = false
+                    return
+                }
+                ended(api, error: error)
+            }
         }
     }
 
@@ -868,11 +966,21 @@ import Observation
             default: return false
             }
         }
-        if (error as NSError).domain == NSPOSIXErrorDomain { return true }
+        let system = error as NSError
+        if system.domain == NSPOSIXErrorDomain {
+            switch POSIXErrorCode(rawValue: Int32(clamping: system.code)) {
+            case .ENETDOWN, .ENETUNREACH, .ENETRESET, .ECONNABORTED, .ECONNRESET, .EPIPE,
+                 .ENOTCONN, .ETIMEDOUT, .ECONNREFUSED, .EHOSTDOWN, .EHOSTUNREACH: return true
+            default: return false
+            }
+        }
         guard let failure = error as? ClientFailure else { return false }
+        if let status = failure.httpStatus {
+            return (500...599).contains(status) && failure.code == ClientErrorCode.httpFailure.rawValue
+        }
         return [.networkFailure, .networkTimeout, .networkUnavailable].contains { (code: ClientErrorCode) in
             failure.code == code.rawValue
-        } || failure.httpStatus.map { (500...599).contains($0) } == true
+        }
     }
 
     private func ended(_ connection: APIClient, error: any Error) {
@@ -883,22 +991,23 @@ import Observation
             deletionStreamFailure = .capture(error)
             return
         }
-        #if os(iOS)
         let expired = (error as? ClientFailure) == ClientFailure(.authorizationStale) && !authorizationCurrent
         if signedIn, let device, let previous = connection.loginContinuity, expired || Self.transportInterrupted(error) {
             // Withdraw expired privileges and stop the room before revalidating.
-            disconnect()
+            let cause = ClientFailure.capture(error, fallback: .networkFailure)
+            clearSession(recovering: true, cause: cause)
+            if !RecoverableRoomLoss.isNetworkError(error) { finishRoomRejoin(error) }
+            connection.close(); api = nil
             failure = nil
             interruptedLogin = InterruptedLogin(site: connection.site, step: .silent(device, previous: previous))
             resumeIfNeeded()
             return
         }
-        #endif
         signInManually(.capture(error))
     }
 
     func signInManually(_ reason: ClientFailure? = nil) {
-        disconnect()
+        disconnect(cause: reason)
         mayResume = false
         needsManualSignIn = true
         failure = reason
@@ -920,46 +1029,84 @@ import Observation
         let token = epoch
         recovery = Task {
             do {
-                try await networkClock.verify()
                 switch saved.step {
                 case .silent(let device, let previous):
-                    try await Self.withRecoveryTimeout(.seconds(8)) {
-                        do { try await self.restore(saved.site, device, previous: previous) }
-                        catch {
+                    try await Self.withRecoveryTimeout(saved.window.remaining()) {
+                        try await self.paths.waitForRoute()
+                        try await self.networkClock.verify()
+                        while true {
+                            if let retry = saved.window.retryAt { try await Task.sleep(until: retry, clock: .continuous) }
+                            try await self.paths.waitForRoute()
                             try Task.checkCancellation()
-                            guard Self.transportInterrupted(error) else { throw error }
-                            self.api?.close(); self.api = nil
-                            try await Task.sleep(for: .milliseconds(400))
-                            try await self.restore(saved.site, device, previous: previous)
+                            guard self.epoch == token, !self.inactive, !self.signedIn else { throw CancellationError() }
+                            try saved.window.begin()
+                            let span = self.log.begin()
+                            do {
+                                try await self.restore(saved, device, previous: previous)
+                                self.log.finish(span, .account, "restoreLogin")
+                                return
+                            } catch {
+                                self.log.finish(span, .account, "restoreLogin", error: error)
+                                try Task.checkCancellation()
+                                guard self.epoch == token, !self.signedIn, saved.window.retry(error) else { throw error }
+                                self.api?.close(); self.api = nil
+                            }
                         }
                     }
-                case .unlock(let expected, let previous):
-                    try await unlockAndRestore(saved.site, expected: expected, previous: previous)
+                case .unlock(let expected):
+                    try await networkClock.verify()
+                    try await unlockAndRestore(saved.site, expected: expected)
                 }
             } catch {
                 guard epoch == token, !Task.isCancelled, reconnecting else { return }
-                let expired = error is APIClient.ForgottenLogin
-                guard case .silent(let device, let previous) = saved.step,
-                      expired || Self.transportInterrupted(error) else {
+                if let api, api.isOpen, api.loginContinuity == nil,
+                   error as? ClientFailure == ClientFailure(.identityChanged) {
+                    // The selected credential changed before the challenge.
+                    // Leave the verified, unauthenticated login options usable.
+                    clearSession()
+                    loadPairingReminder(api.site)
+                    needsManualSignIn = true
+                    failure = .capture(error)
+                    return
+                }
+                guard case .silent(let device, _) = saved.step, error is APIClient.ForgottenLogin else {
                     signInManually(.capture(error))
                     return
                 }
                 // A forgotten login leaves a verified, unauthenticated tunnel.
                 // Drop all other connections and the in-memory identity.
-                if expired { clearSession() } else { disconnect() }
-                interruptedLogin = InterruptedLogin(site: saved.site, step: .unlock(device.bundle, previous: expired ? nil : previous))
+                clearSession(recovering: true)
+                finishRoomRejoin(CancellationError())
+                microphoneChoice = RoomMicrophoneChoice()
+                interruptedLogin = InterruptedLogin(site: saved.site, step: .unlock(device.bundle))
                 resumeIfNeeded()
             }
         }
     }
 
-    private func restore(_ site: ServerConnection, _ local: LocalDevice, previous: Data) async throws {
-        let connection = try await open(site)
-        let me = try await conditionalLogin(connection, local, mode: .resume(previous), check: {})
+    private func checkSilentIdentity(_ saved: InterruptedLogin, _ local: LocalDevice, _ api: APIClient) throws {
+        try current(api)
+        guard !inactive, interruptedLogin?.window === saved.window, saved.site == api.site,
+              !local.activating, local.pendingRequest == nil else { throw ClientFailure(.identityChanged) }
+        let index = try DeviceIdentityStore.accountIndex(saved.site)
+        guard index.selected == local.bundle.account, let identity = index.account(local.bundle.account)?.saved
+        else { throw ClientFailure(.identityChanged) }
+        try identity.requireMatch(local, core: api.native)
+        try DeviceIdentityStore.history(saved.site, local.bundle.account).requireAllowed(identity.pin.device)
+        _ = try saved.window.remaining()
+    }
+
+    private func restore(_ saved: InterruptedLogin, _ local: LocalDevice, previous: Data) async throws {
+        let connection = try await open(saved.site)
+        try checkSilentIdentity(saved, local, connection)
+        let me = try await conditionalLogin(connection, local, mode: .resume(previous)) {
+            try checkSilentIdentity(saved, local, connection)
+        }
+        try checkSilentIdentity(saved, local, connection)
         try await acceptRestoredSession(connection, local, me: me)
     }
 
-    private func unlockAndRestore(_ site: ServerConnection, expected: DeviceBundle, previous: Data?) async throws {
+    private func unlockAndRestore(_ site: ServerConnection, expected: DeviceBundle) async throws {
         // Don't prompt while offline or before verifying the original site.
         if api == nil || api?.interrupted == true {
             try await Self.withRecoveryTimeout(.seconds(8)) { _ = try await self.open(site) }
@@ -991,7 +1138,7 @@ import Observation
         }
         defer { context.invalidate() }
         try await Self.withRecoveryTimeout(.seconds(15)) {
-            try await self.resumeUnlocked(connection, local, previous: previous, context: context, choice: nil)
+            try await self.resumeUnlocked(connection, local, previous: nil, context: context, choice: nil)
         }
     }
 
@@ -1082,7 +1229,10 @@ import Observation
         do { response = try await api.post("/profiles") }
         catch {
             try Task.checkCancellation()
-            guard hasSnapshot, transportInterrupted(error) else { throw error }
+            let failure = ClientFailure.capture(error)
+            let temporary = failure.code == ClientErrorCode.internalError.rawValue &&
+                (500...599).contains(failure.httpStatus ?? 0)
+            guard hasSnapshot, temporary || failure == ClientFailure(.tunnelBusy) || transportInterrupted(error) else { throw error }
             return nil
         }
         return try response.items.map(MemberChoice.init)
@@ -1211,8 +1361,131 @@ import Observation
         return checked
     }
 
+    private func armRoomDeadline(_ plan: RoomRejoin) {
+        plan.timer?.cancel()
+        let end = plan.attemptDeadline ?? plan.deadline
+        plan.timer = Task { [weak self, weak plan] in
+            do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+            guard let self, let plan, roomRejoin === plan else { return }
+            if let call {
+                // Negotiation or audio alone can stall without a transport
+                // failure. Do not infer another network loss from that.
+                call.leave(ClientFailure(.joinEnded))
+            } else {
+                if roomJoin?.roomID == plan.visit.roomID { operation?.cancel() }
+                let timeout = ClientFailure(.networkTimeout)
+                finishRoomRejoin(timeout)
+                if signedIn { failure = timeout }
+            }
+        }
+    }
+
+    private func finishRoomAttempt(_ plan: RoomRejoin, error: (any Error)?) {
+        plan.endAttempt()
+        log.finish(plan.span, .room, "rejoin", error: error)
+        plan.span = nil
+        if roomRejoin === plan { armRoomDeadline(plan) }
+    }
+
+    private func finishRoomRejoin(_ error: (any Error)?) {
+        guard let plan = roomRejoin else { return }
+        roomRejoin = nil
+        plan.timer?.cancel()
+        finishRoomAttempt(plan, error: error)
+    }
+
+    private func checkRejoin(_ plan: RoomRejoin, on connection: APIClient) throws {
+        try current(connection)
+        guard roomRejoin === plan, !inactive, !cancellingJoin else { throw CancellationError() }
+        guard !plan.interrupted else { throw ClientFailure(.audioTakenOver) }
+        guard connection.isOpen else { throw ClientFailure(.networkFailure) }
+        guard signedIn, deletingOn == nil, plan.visit.site == connection.site, plan.visit.owner == ownDevice,
+              authorization?.allowed[plan.visit.owner.id]?.peer == plan.visit.owner else {
+            throw ClientFailure(.identityChanged)
+        }
+        try checkDeadline()
+        guard .now < (plan.attemptDeadline ?? plan.deadline) else { throw ClientFailure(.networkTimeout) }
+        guard maintenance?.active != true else { throw ClientFailure(.maintenance) }
+        guard rooms.contains(where: plan.visit.matches) else { throw ClientFailure(.groupStateChanged) }
+    }
+
+    // Use the ordinary join operation so Cancel, termination and an in-flight
+    // reservation have exactly the same semantics on a manual and automatic try.
+    private func resumeRoomIfNeeded() {
+        guard let plan = roomRejoin, !clearingSession, !busy, !inactive, !reconnecting,
+              signedIn, let api, api.isOpen, call == nil, joining == nil else { return }
+        guard plan.attempts < RoomRejoin.maximum, .now < plan.deadline else {
+            finishRoomRejoin(ClientFailure(.networkTimeout))
+            failure = ClientFailure(.networkTimeout)
+            return
+        }
+        perform(joiningRoom: plan.visit.roomID) { [self] in
+            do {
+                try checkRejoin(plan, on: api)
+                try await Task.sleep(for: plan.delay())
+                try checkRejoin(plan, on: api)
+                try plan.begin()
+                armRoomDeadline(plan)
+                let details = RoomRejoinDetails(cause: plan.cause, attempt: plan.attempts,
+                                                loginRestored: plan.prior.loginID != api.loginID)
+                plan.span = log.begin(.room, "rejoin", details: .rejoin(details))
+                try await Self.withRecoveryTimeout(.seconds(8)) { try await self.paths.waitForRoute() }
+                try checkRejoin(plan, on: api)
+                guard let room = rooms.first(where: plan.visit.matches) else { throw ClientFailure(.groupStateChanged) }
+                try await enter(room, password: plan.visit.password, replacing: nil, restoring: plan,
+                                makeController: plan.visit.makeController)
+            } catch {
+                guard roomRejoin === plan, self.api === api else { return }
+                let attempted = plan.attemptDeadline != nil
+                finishRoomAttempt(plan, error: error)
+                if Task.isCancelled && inactive { return }
+                let retryable = attempted && RecoverableRoomLoss.isNetworkError(error)
+                if !retryable || plan.attempts >= RoomRejoin.maximum || plan.deadline <= .now {
+                    finishRoomRejoin(error)
+                    if !(error is CancellationError) { failure = .capture(error) }
+                }
+            }
+        }
+    }
+
+    private func roomEnded(_ controller: CallController, visit: RoomVisit, on connection: APIClient?,
+                           error: ClientFailure?) {
+        let previous = roomRejoin
+        let wasLive = controller.entry.screen == .call
+        let switching = roomJoin.map { $0.roomID != visit.roomID } ?? false
+        if !switching { roomJoin = nil }
+        guard let error, let cause = controller.recoverableLoss, !switching, !cancellingJoin,
+              wasLive || previous?.visit === visit, signedIn, deletingOn == nil,
+              let connection, api === connection, let release = connection.withdrawal,
+              release.place.roomID == visit.roomID, authorizationCurrent, maintenance?.active != true else {
+            finishRoomRejoin(error ?? CancellationError())
+            if let error { failure = error }
+            return
+        }
+        if let previous {
+            finishRoomAttempt(previous, error: error)
+            guard previous.attempts < RoomRejoin.maximum, .now < previous.deadline else {
+                finishRoomRejoin(error)
+                failure = error
+                return
+            }
+            previous.lost(release, admitted: controller.admittedAtExit)
+        } else {
+            let plan = RoomRejoin(visit: visit, cause: cause, prior: release, open: controller.confirmedOpenAtExit)
+            roomRejoin = plan
+            armRoomDeadline(plan)
+        }
+        resumeRoomIfNeeded()
+    }
+
     func join(_ room: LobbyRoom, password: String, replacing source: RoomAdmission? = nil,
-              makeController: () -> CallController) async throws {
+              makeController: @escaping @MainActor () -> CallController) async throws {
+        guard roomRejoin == nil else { throw ClientFailure(.groupStateChanged) }
+        try await enter(room, password: password, replacing: source, restoring: nil, makeController: makeController)
+    }
+
+    private func enter(_ room: LobbyRoom, password: String, replacing source: RoomAdmission?, restoring plan: RoomRejoin?,
+                       makeController: @escaping @MainActor () -> CallController) async throws {
         guard let api, let device, signedIn, joining == nil else { throw ClientFailure(.groupStateChanged) }
         guard maintenance?.active != true else { throw ClientFailure(.maintenance) }
         let attempt = UUID()
@@ -1228,7 +1501,21 @@ import Observation
         } else {
             guard call == nil else { throw ClientFailure(.groupStateChanged) }
             checked = nil
-            await leaving?.value
+            let end = ContinuousClock.now + .seconds(5)
+            // A fresh login never replays the previous connection's leave,
+            // but its local audio device may still be draining.
+            if let stoppingAudio, stoppingAudio.loginID != api.loginID {
+                try await stoppingAudio.waitForAudio(until: end)
+            }
+            if plan != nil, case .failure(let failure) = api.withdrawal?.outcome,
+               !RecoverableRoomLoss.transport(failure) { throw failure }
+            try await api.withdrawal?.confirm(on: api, until: end)
+            if let plan {
+                try checkRejoin(plan, on: api)
+                try plan.checkRelease(on: api)
+                try await plan.visit.audio.prepareForCall()
+                try checkRejoin(plan, on: api)
+            }
         }
         try current(api)
         try checkDeadline()
@@ -1239,12 +1526,28 @@ import Observation
         // Once the user has tapped, let preflight and reserve resolve capacity
         // and reuse. A lobby update can lag behind this login's own place.
         guard maintenance?.active != true else { throw ClientFailure(.maintenance) }
-        let entry: RoomAdmission
-        if let checked { entry = try await api.reserve(checked) }
-        else { entry = try await api.reserve(room: room.id, password: password) }
+        let preflight: APIClient.RoomPreflight
+        let recheck: (@MainActor () throws -> Void)?
+        if let plan { recheck = { [self] in try checkRejoin(plan, on: api) } }
+        else { recheck = nil }
+        if let checked { preflight = checked }
+        else {
+            preflight = try await api.preflight(room: room.id, password: password, until: plan?.attemptDeadline,
+                                                recheck: recheck)
+        }
+        try current(api)
+        try checkDeadline()
+        guard joining == attempt, call == nil, maintenance?.active != true,
+              let ready = rooms.first(where: { $0.id == room.id }), ready.name == room.name,
+              ready.passwordRequired == room.passwordRequired else { throw ClientFailure(.groupStateChanged) }
+        let entry = try await api.reserve(preflight, fresh: true, until: plan?.attemptDeadline, recheck: recheck)
         do {
             try current(api)
             try checkDeadline()
+            if let plan {
+                try checkRejoin(plan, on: api)
+                guard !plan.entries.contains(entry.entry) else { throw ClientFailure(.groupStateChanged) }
+            }
             guard joining == attempt, call == nil, let authorization, let expiry else { throw ClientFailure(.groupStateChanged) }
             let session = try GroupSession(api: api, admission: entry, local: device,
                                            trust: RoomTrust(authorization, friends: trust, pins: book, expires: expiry))
@@ -1260,25 +1563,58 @@ import Observation
                 try await self.pinBuilt(peers, whileCurrent: check)
             }
             let controller = makeController()
+            guard controller.canStart else { throw ClientFailure(.groupStateChanged) }
+            let visit = plan?.visit ?? RoomVisit(site: api.site, owner: authorization.own, room: room,
+                                                 password: password, audio: controller.audio, makeController: makeController)
             controller.attachments.setMaintenance(maintenance?.active == true)
             call = controller
+            controller.onAdmission = { [weak self] in
+                self?.microphoneChoice.entered(room.id)
+                self?.departure?.cancel()
+                self?.departure = nil
+            }
+            controller.onDeparture = { [weak self] sounds, stopped in
+                guard let self, !inactive else { return }
+                departure?.cancel()
+                departure = sounds.departure(after: stopped)
+            }
             controller.onVerificationChange = { [weak self] in self?.checkRoomVerification() }
             controller.onRelease = { [weak self, weak api] result in
-                guard let self, let api, self.api === api, signedIn, call == nil, failure == nil else { return }
+                guard let self, let api, self.api === api, signedIn, call == nil, failure == nil,
+                      roomRejoin == nil, api.withdrawal?.place == entry else { return }
                 if case .failure(let error) = result { failure = error }
             }
-            controller.onEnd = { [weak self, weak controller] error in
-                guard let self, call === controller else { return }
-                leaving = controller?.cleanup
+            controller.onEnd = { [weak self, weak controller, weak api] error in
+                guard let self, let controller, call === controller else { return }
+                leaving = controller.cleanup
+                stoppingAudio = api?.withdrawal
+                microphoneChoice.left(room.id, admitted: controller.admittedAtExit,
+                                      failure: error, confirmedOpen: controller.confirmedOpenAtExit)
                 if pairing?.request?.room != nil { stopPairing() }
                 call = nil
-                if roomJoin?.roomID == room.id { roomJoin = nil }
                 checkRoomVerification()
-                if let error { failure = error }
+                roomEnded(controller, visit: visit, on: api, error: error)
             }
-            controller.start(session, openMicrophone: !inactive && roomJoin?.startMuted != true)
+            if let plan {
+                // Cancelling an unmute while media is still connecting must
+                // carry over if this attempt also loses its connection.
+                controller.onEntryMute = { [weak plan] in plan?.mute() }
+                controller.onReady = { [weak self, weak controller, weak api, weak plan] in
+                    guard let self, let controller, let api, let plan, roomRejoin === plan,
+                          call === controller else { return }
+                    do {
+                        try checkRejoin(plan, on: api)
+                        if !plan.openMicrophone { controller.cancelPendingMicrophone() }
+                        finishRoomRejoin(nil)
+                    } catch {
+                        controller.leave(.capture(error, fallback: .joinEnded))
+                    }
+                }
+            }
+            let wantsOpen = plan?.openMicrophone ?? microphoneChoice.allowsEntry(in: room.id)
+            controller.start(session, openMicrophone: !inactive && roomJoin?.startMuted != true && wantsOpen)
         } catch {
-            _ = try await Task { try await api.leaveRoom(entry) }.value
+            _ = await api.withdraw(entry).result
             throw error
         }
     }

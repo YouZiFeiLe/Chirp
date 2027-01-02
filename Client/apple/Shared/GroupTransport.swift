@@ -61,23 +61,26 @@ struct MediaPermit {
 }
 
 extension APIClient {
-    func sendPair(_ admission: RoomAdmission, session: Data, round: String, peer: Data, flight: Int, data: Data) async throws {
+    func sendPair(_ admission: RoomAdmission, session: Data, round: String, peer: Data, flight: Int, data: Data,
+                  recheck: (() throws -> Void)? = nil) async throws {
         _ = try await group(admission, "pair", round: round, fields: [
             "session": .bytes(session), "peer": .text(peer.hexString), "flight": .uint(UInt64(flight)), "data": .bytes(data)
-        ])
+        ], recheck: recheck)
     }
 
     func group(_ admission: RoomAdmission, _ op: String, round: String? = nil,
-               fields: [String: CBOR] = [:]) async throws -> CBOR {
+               fields: [String: CBOR] = [:], deadline: ContinuousClock.Instant? = nil,
+               recheck: (() throws -> Void)? = nil) async throws -> CBOR {
         var q = admission.fields
         if let round { q["round"] = .text(round) }
         // Empty creator packages and singleton tags are omitted on the wire.
         for (key, value) in fields where value != .bytes(Data()) { q[key] = value }
-        return try await post("/room/group/" + op, q)
+        return try await post("/room/group/" + op, q, deadline: deadline, recheck: recheck)
     }
 
     func permit(_ admission: RoomAdmission, session: Data, round: String, boxes: CBOR, trustBoxes: CBOR,
-                requested: ContinuousClock.Instant = .now) async throws -> MediaPermit {
+                requested: ContinuousClock.Instant = .now, until limit: ContinuousClock.Instant? = nil,
+                timing: ControlRequest? = nil, recheck: (() throws -> Void)? = nil) async throws -> MediaPermit {
         var fields = admission.fields
         fields["session"] = .bytes(session)
         fields["round"] = .text(round)
@@ -87,8 +90,9 @@ extension APIClient {
               try boxes.items.allSatisfy({ $0 == .null }) || boxes.items.allSatisfy({ $0 != .null }),
               trustBoxes.validBoxes(count: peerCount, size: 42) else { throw ClientFailure(.invalidMediaLease) }
         fields["trust_boxes"] = trustBoxes
+        let end = requested + .milliseconds(MediaPermit.maximumMS)
         let (status, response) = try await request("/room/group/permit", .map(fields),
-                                                   deadline: requested + .milliseconds(MediaPermit.maximumMS))
+                                                  deadline: min(end, limit ?? end), recheck: recheck, timing: timing)
         if status == 409, case .map(let reply) = response, reply["code"] == .text("ROUND_REPLACED") {
             guard Set(reply.keys) == ["code", "session", "entry_id", "round", "replacement", "hash"],
                   reply["session"] == .bytes(session), reply["entry_id"] == .text(admission.entryID),
@@ -107,18 +111,18 @@ extension APIClient {
 enum ReleasedPlace: String { case reservation, admission, absent }
 
 extension APIClient {
-    func leaveRoom(_ admission: RoomAdmission) async throws -> ReleasedPlace {
+    func leaveRoom(_ admission: RoomAdmission, until deadline: ContinuousClock.Instant? = nil) async throws -> ReleasedPlace {
         // A lost reply can be checked by repeating this exact idempotent
         // withdrawal. "absent" confirms release but says nothing about order.
         let reply: CBOR
-        do { reply = try await post("/room/leave", admission.fields) }
+        do { reply = try await post("/room/leave", admission.fields, deadline: deadline) }
         catch {
             let failure = ClientFailure.capture(error)
             guard isOpen, failure.isTransientRoomFailure else { throw error }
-            reply = try await post("/room/leave", admission.fields)
+            reply = try await post("/room/leave", admission.fields, deadline: deadline)
         }
-        guard try reply.field("entry_id").string == admission.entryID,
-              let released = try ReleasedPlace(rawValue: reply.field("released").string)
+        guard case .map(let fields) = reply, fields.count == 2, fields["entry_id"] == .text(admission.entryID),
+              case .text(let value) = fields["released"], let released = ReleasedPlace(rawValue: value)
         else { throw ClientFailure(.invalidResponse) }
         return released
     }
@@ -143,6 +147,7 @@ extension APIClient {
     let revision: UInt64
     private var answers = [Data: Answer]()
     private var sending: Task<Void, Never>?
+    var isSending: Bool { sending != nil }
 
     init(_ snapshot: GroupSnapshot) {
         session = snapshot.session
@@ -168,7 +173,7 @@ extension APIClient {
             changed = true
         }
         if changed { cancel() }
-        guard sending == nil, changed || retryPending else { return }
+        guard !isSending, changed || retryPending else { return }
         let pending = peers.compactMap { answers[$0.entry] }.filter { !$0.acknowledged }
         guard !pending.isEmpty else { return }
         let fields: [String: CBOR] = [
@@ -180,8 +185,12 @@ extension APIClient {
             guard !Task.isCancelled else { return }
             guard deadline > .now else { self?.sending = nil; return }
             do {
-                let reply = try await api.group(admission, "report", fields: fields)
+                let reply = try await api.group(admission, "report", fields: fields,
+                                                deadline: min(deadline, .now + .seconds(30))) {
+                    guard trust.current, deadline > .now else { throw URLError(.timedOut) }
+                }
                 guard !Task.isCancelled, let self else { return }
+                guard trust.current, deadline > .now else { sending = nil; return }
                 guard reply == .map([:]) else { throw ClientFailure(.invalidResponse) }
                 for answer in pending { answers[answer.peer.entry]?.acknowledged = true }
                 sending = nil
@@ -248,6 +257,9 @@ extension APIClient {
 @MainActor final class PermitLoop {
     typealias Instant = ContinuousClock.Instant
     private var quick: Int
+    var ordinary: Bool { quick == 0 && !wake }
+    private let cadence: PermitCadence
+    private var ordinaryInFlight = false
     private var backoff = false
     private var wake = false
     private var sleeper: Task<Void, Never>?
@@ -256,7 +268,10 @@ extension APIClient {
     private(set) var completions: UInt64 = 0
     var job: Task<Void, Never>?
 
-    init(continuous: Bool, peers: Int) { quick = continuous && peers > 0 ? 4 : 0 }
+    init(continuous: Bool, peers: Int, cadence: PermitCadence = PermitCadence()) {
+        quick = continuous && peers > 0 ? 4 : 0
+        self.cadence = cadence
+    }
     func cancel() {
         job?.cancel()
         job = nil
@@ -270,12 +285,17 @@ extension APIClient {
         wake = true
         sleeper?.cancel()
     }
-    func begin() {
+    func begin(at start: Instant = .now) {
+        // All tickets consume the rolling budget, including rapid exchanges
+        // and user wakeups. Only ordinary successes adjust the next timer.
+        cadence.start(start)
+        ordinaryInFlight = ordinary
         inFlight = true
         wake = false
         backoff = false
     }
-    func complete(start: Instant, done: Instant, success: Bool, evidence: Instant?) {
+    @discardableResult
+    func complete(start: Instant, done: Instant, success: Bool, evidence: Instant?, busy: Bool = false) -> Instant {
         inFlight = false
         completions &+= 1
         backoff = !success
@@ -295,6 +315,10 @@ extension APIClient {
             quick = 0
             if backoff { wake = false }
         }
+        let baseline = next
+        if !success { cadence.failed(busy: busy, at: done) }
+        else if ordinaryInFlight { next = cadence.next(start: start, done: done, planned: baseline) }
+        return baseline
     }
     func pause() async {
         guard !wake, !Task.isCancelled, next > .now else { return }

@@ -165,6 +165,7 @@ struct AuthorizationRefresh {
 /// entry cannot tell us whether a new friendship verification is needed.
 struct RoomTrust {
     private let authorization: AuthorizationRefresh
+    var current: Bool { expires > .now && Date().timeIntervalSince1970 < Double(authorization.expires) }
     let verified: [Data: VerifiedFriend]
     let expires: ContinuousClock.Instant
 
@@ -188,11 +189,11 @@ struct RoomTrust {
         guard authorization.sid == site.sid, authorization.origin == site.origin,
               authorization.own == own, authorization.allowed[own.id]?.peer == own
         else { throw ClientFailure(.identityChanged) }
-        guard expires > .now else { throw ClientFailure(.authorizationStale) }
+        guard current else { throw ClientFailure(.authorizationStale) }
     }
 
     func authorized(_ member: RoomMember) -> TrustedDevice? {
-        guard expires > .now, let device = authorization.allowed[member.device]?.peer,
+        guard current, let device = authorization.allowed[member.device]?.peer,
               device.id == member.device, device.account == member.account else { return nil }
         return device
     }
@@ -218,6 +219,6 @@ struct RoomTrust {
         guard record.peer.account == member.account, record.peer.id == member.device,
               record.bundle.account == member.account, record.bundle.root == record.peer.root, !record.bundle.chain.isEmpty
         else { return .blocked }
-        return expires > .now ? .eligible : .unavailable
+        return current ? .eligible : .unavailable
     }
 }
