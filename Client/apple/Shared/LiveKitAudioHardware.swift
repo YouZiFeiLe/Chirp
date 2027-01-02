@@ -75,6 +75,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
     private var changingRoute = false
     #if os(iOS)
     private var outputPreference: CallAudioOutput = .system
+    private var observedInput: String?
     #endif
     private var captureProcessor: CaptureAudioProcessor?
     private var voiceActivation = VoiceActivationControl()
@@ -84,6 +85,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
     private let makeTestPlayer: (Data) throws -> AVAudioPlayer
     #if os(macOS)
     private var preparedDevices = false
+    private var defaultInput = DefaultAudioInput()
     private var preparingDevices: Task<Void, Error>?
     #endif
     var isTestPlaying: Bool { player?.isPlaying == true }
@@ -104,7 +106,20 @@ final class LiveKitAudioHardware: CallAudioHardware {
         self.makeTestPlayer = makeTestPlayer
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in Task { @MainActor [weak self] in await self?.refresh() } }
         #if os(iOS)
-        observe(AVAudioSession.routeChangeNotification) { [weak self] _ in
+        observe(AVAudioSession.routeChangeNotification) { [weak self] notification in
+            // Route discovery and output changes are not input loss. Only
+            // retire the input that was actually bound to the previous route.
+            if let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
+               let route = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription,
+               let removed = route.inputs.first?.uid {
+                MainActor.assumeIsolated {
+                    guard let self, self.observedInput == removed, !self.changingRoute,
+                          !AVAudioSession.sharedInstance().currentRoute.inputs.contains(where: { $0.uid == removed }) else { return }
+                    self.observedInput = nil
+                    self.onEvent?(.system(.inputLost))
+                }
+            }
             Task { @MainActor [weak self] in await self?.refresh() }
         }
         observe(AVAudioSession.availableInputsChangeNotification) { [weak self] _ in
@@ -160,9 +175,9 @@ final class LiveKitAudioHardware: CallAudioHardware {
         observers.append((center, center.addObserver(forName: name, object: nil, queue: .main, using: action)))
     }
 
-    private func readDevices() async -> CallAudioSnapshot? {
+    #if os(macOS)
+    private func readDevices() async -> (CallAudioSnapshot, String?)? {
         guard !changingRoute else { return nil }
-        #if os(macOS)
         let input = preferredInput, output = preferredOutput
         return try? await CallAudioQueue.perform {
             let manager = AudioManager.shared
@@ -175,16 +190,11 @@ final class LiveKitAudioHardware: CallAudioHardware {
             snapshot.inputName = inputs.first { input == "system" ? $0.isDefault : $0.deviceId == input }?.name ?? ""
             snapshot.outputName = outputs.first { output == "system" ? $0.isDefault : $0.deviceId == output }?.name ?? ""
             snapshot.route = Self.macOutputRoute(snapshot.outputID)
-            return snapshot
+            let systemInput = input == "system" ? try? AudioHardwareSystem.shared.defaultInputDevice?.uid : nil
+            return (snapshot, systemInput)
         }
-        #else
-        var snapshot = CallAudioSnapshot()
-        Self.readRoute(into: &snapshot)
-        return snapshot
-        #endif
     }
 
-    #if os(macOS)
     // Use the actual terminal, including the current system default. Device
     // names are user-editable and cannot reliably distinguish headphones.
     private nonisolated static func macOutputRoute(_ id: String) -> CallAudioRoute {
@@ -222,9 +232,13 @@ final class LiveKitAudioHardware: CallAudioHardware {
         var snapshot: CallAudioSnapshot
         #if os(macOS)
         let input = preferredInput, output = preferredOutput
-        guard let result = await readDevices() else { return }
+        guard let (result, systemInput) = await readDevices() else { return }
         guard revision == snapshotRevision, input == preferredInput, output == preferredOutput else { return }
+        if defaultInput.refresh(selected: input, system: systemInput, available: result.inputs) {
+            onEvent?(.system(.inputLost))
+        }
         if input != "system", !result.inputs.contains(where: { $0.id == input }) {
+            if previous?.inputID == input { onEvent?(.system(.inputLost)) }
             do { try await selectInput("system"); fallback = true; await refresh() }
             catch {
                 if input == preferredInput, output == preferredOutput { onEvent?(.devices(result)) }
@@ -244,10 +258,15 @@ final class LiveKitAudioHardware: CallAudioHardware {
         #else
         let session = AVAudioSession.sharedInstance()
         snapshot = CallAudioSnapshot()
+        observedInput = session.currentRoute.inputs.first?.uid
         snapshot.inputs = (session.availableInputs ?? []).map {
             .init(id: $0.uid, name: $0.portName)
         }
-        if preferredInput != "system", !snapshot.inputs.contains(where: { $0.id == preferredInput }) {
+        // A playback-only session can report no available inputs at all.
+        // Do not invalidate a still-bound input during that transition.
+        if preferredInput != "system", session.category == .playAndRecord,
+           observedInput != preferredInput, !snapshot.inputs.contains(where: { $0.id == preferredInput }) {
+            if previous?.inputID == preferredInput { onEvent?(.system(.inputLost)) }
             do { try session.setPreferredInput(nil); snapshot.fellBackToDefault = true }
             catch { onEvent?(.failed(ClientFailure(.audioDeviceChangeFailed))) }
         }

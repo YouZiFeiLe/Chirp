@@ -26,6 +26,11 @@ enum LogDetails: Sendable {
     case version
     case voiceDrops(count: UInt64)
     case omitted(count: Int)
+    case control(ControlTiming)
+    case controlSummary(ControlSummary)
+    case roomEnd(RoomEndDetails)
+    case rejoin(RoomRejoinDetails)
+    case microphone(MicrophoneDecision)
 
     func json() throws -> String {
         let data: Data
@@ -36,6 +41,11 @@ enum LogDetails: Sendable {
             data = try JSONEncoder().encode(["sample_rate_hz": rate, "channels": channels, "rnnoise": denoising ? 1 : 0])
         case let .voiceDrops(count): data = try JSONEncoder().encode(["count": count])
         case let .omitted(count): data = try JSONEncoder().encode(["count": count])
+        case let .control(value): data = try JSONEncoder().encode(value)
+        case let .controlSummary(value): data = try JSONEncoder().encode(value)
+        case let .roomEnd(value): data = try JSONEncoder().encode(value)
+        case let .rejoin(value): data = try JSONEncoder().encode(value)
+        case let .microphone(value): data = try JSONEncoder().encode(value)
         case .version:
             let os = ProcessInfo.processInfo.operatingSystemVersion
             let client = ClientVersion()
@@ -138,9 +148,9 @@ final class ClientLog: @unchecked Sendable {
         return epoch == 0 ? nil : Span(generation: epoch)
     }
 
-    func begin(_ category: LogCategory, _ name: StaticString) -> Span? {
+    func begin(_ category: LogCategory, _ name: StaticString, details: LogDetails? = nil) -> Span? {
         guard let span = begin() else { return nil }
-        record(category, name, outcome: .started, generation: span.generation)
+        record(category, name, outcome: .started, details: details, generation: span.generation)
         return span
     }
 

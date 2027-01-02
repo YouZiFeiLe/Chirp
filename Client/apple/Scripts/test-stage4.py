@@ -100,7 +100,7 @@ async def run(directory, pkg, sim=None, *, ui=False):
             incoming, upstream = await asyncio.open_connection("127.0.0.1", port)
             async def forward(src, dst):
                 while block := await src.read(65536):
-                    # The Mac permit test holds replies after local activation.
+                    # Hold replies after local activation on either platform.
                     # Requests, including heartbeats, still reach the real gateway.
                     while dst is writer and (directory / "hold-permit-replies").exists():
                         await asyncio.sleep(.01)
@@ -214,6 +214,16 @@ async def hosted(directory, sim, env, binary, drop_connections, *, ui):
                 (fixture / "sensor-paused").touch()
             else:
                 await asyncio.to_thread(simctl, "spawn", sim, "notifyutil", "-p", "com.apple.BiometricKit_Sim.pearl.match")
+            if not ui:
+                hold = directory / "hold-permit-replies"
+                if (fixture / "delay-room-replies").exists():
+                    hold.touch()
+                else:
+                    hold.unlink(missing_ok=True)
+                disconnect = fixture / "drop-live-tunnel"
+                if disconnect.exists():
+                    disconnect.unlink()
+                    drop_connections()
             await asyncio.sleep(.6)
     driver = asyncio.create_task(operate())
     try:

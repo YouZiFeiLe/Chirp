@@ -20,6 +20,8 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         didSet { latestAdminReview = nil }
     }
     var latestAdminReview: UUID?
+    var withdrawal: RoomWithdrawal?
+    var joinedEntries = Set<Data>()
     var onRoomRemoval: ((String, Data?) -> Void)?
     var onAuthorizationChange: ((Result<Void, Error>) -> Void)?
     var onProfileChange: ((MemberChoice) -> Void)?
@@ -28,6 +30,10 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     var outerDelegate: (any URLSessionDelegate)? { session.delegate }
     private let socket: URLSessionWebSocketTask
     private let h2: TunnelHTTP2
+    let admission = TunnelAdmission()
+    let diagnostics = NetworkDiagnostics()
+    private(set) var receivedResponses: UInt64 = 0
+    private(set) var eventReceivedAt: ContinuousClock.Instant?
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
     private struct Outgoing {
@@ -51,6 +57,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         let onStreamEnd: ((Error?) -> Void)?
         let done: CheckedContinuation<(Int, CBOR), any Error>
         var timeout: Task<Void, Never>?
+        var timing: ControlRequest?
         var pendingWrite: (TunnelHTTP2.BodyWrite, () -> Void)?
         init(_ path: String, _ onEvent: ((CBOR) throws -> Void)?, _ onStreamEnd: ((Error?) -> Void)?,
              _ done: CheckedContinuation<(Int, CBOR), any Error>) {
@@ -177,6 +184,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         guard !closed else { return }
         latestAdminReview = nil
         state = error is CancellationError ? .closed : .interrupted
+        admission.close()
         reader?.cancel(); writer?.cancel()
         socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
         native.cancelSAS(); native.closeTLS(); h2.close(); outgoing.removeAll()
@@ -185,6 +193,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         for s in pending { s.finish(.failure(error)) }
         for stream in signals.values { stream.finish(error) }
         signals.removeAll()
+        diagnostics.flushAll()
     }
     private func flush() throws {
         let plain = try h2.drain()
@@ -201,6 +210,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             for response in streams.values {
                 if let (marker, acknowledge) = response.pendingWrite, marker.drained {
                     response.pendingWrite = nil
+                    if let timing = response.timing { timing.timing.writerMS = timing.elapsed() }
                     outgoing[outgoing.count - 1].written.append(acknowledge)
                 }
             }
@@ -222,13 +232,16 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         }
     }
     private func receive(_ data: Data) throws {
+        let receivedAt = ContinuousClock.now
         let plain = try native.feedTLS(data)
         let tls = try native.drainTLS()
         if !tls.isEmpty { outgoing.append(Outgoing(bytes: tls)) }
-        try accept(plain)
+        try accept(plain, receivedAt: receivedAt)
     }
-    private func accept(_ plain: Data) throws {
-        for event in try h2.receive(plain) {
+    private func accept(_ plain: Data, receivedAt: ContinuousClock.Instant = .now) throws {
+        let events = try h2.receive(plain)
+        admission.negotiate(h2.maxConcurrentStreams)
+        for event in events {
             switch event {
             case let .headers(id, status, type, length, end):
                 if let signal = signals[id] {
@@ -240,6 +253,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
                     continue
                 }
                 guard let s = streams[id] else { continue }
+                if let timing = s.timing { timing.timing.headersMS = timing.elapsed() }
                 let directory = s.path == ChirpProtocol.directoryPath
                 if s.path == ChirpProtocol.profilePath {
                     switch status {
@@ -274,6 +288,8 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
                 if s.path == ChirpProtocol.profilePath, s.received > 32 { throw ClientFailure(.profileMismatch) }
                 if s.path == ChirpProtocol.directoryPath, s.received > 8 * 1024 * 1024 { throw ClientFailure(.directoryLimit) }
                 if let deliver = s.onEvent, status == 200 {
+                    eventReceivedAt = receivedAt
+                    defer { eventReceivedAt = nil }
                     do { try s.events.receive(body, ended: end, deliver: deliver) }
                     catch { abort(id, error, reset: !end); continue }
                 } else {
@@ -289,6 +305,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         try flush()
     }
     private func finish(_ id: Int, _ s: Response) throws {
+        if let timing = s.timing { timing.timing.responseMS = timing.elapsed() }
         guard let status = s.status else { throw MLSError.invalid }
         guard s.expected == nil || s.received == s.expected else { throw MLSError.invalid }
         if s.path == ChirpProtocol.profilePath, s.body != ChirpProtocol.declaration.data {
@@ -296,6 +313,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         }
         let v: CBOR = s.onEvent != nil && status == 200 ? .null : try CBOR.decode(s.body)
         guard streams.removeValue(forKey: id) != nil else { return }
+        if status == 200 { receivedResponses &+= 1 }
         s.finish(.success((status, v)))
     }
     private func abort(_ id: Int, _ error: any Error, reset: Bool) {
@@ -305,26 +323,63 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     }
     func request(_ path: String, _ body: CBOR = .map([:]), intent: String? = nil,
                  deadline: ContinuousClock.Instant? = nil,
+                 recheck: (() throws -> Void)? = nil,
+                 timing: ControlRequest? = nil,
                  written: (() -> Void)? = nil,
                  onStreamEnd: ((Error?) -> Void)? = nil,
                  onEvent: ((CBOR) throws -> Void)? = nil) async throws -> (Int, CBOR) {
-        guard !closed, streams.count < 32 else { throw ClientFailure(closed ? .networkFailure : .tunnelBusy) }
+        let read = ControlKind.directoryRead(path).flatMap {
+            diagnostics.log.recordingGeneration == 0 ? nil : ControlRequest($0, log: diagnostics.log)
+        }
+        let sample = timing ?? read
+        do {
+            let response = try await perform(path, body, intent: intent, deadline: deadline, recheck: recheck,
+                                             timing: sample, written: written, onStreamEnd: onStreamEnd, onEvent: onEvent)
+            if let sample { sample.timing.resumedMS = sample.elapsed() }
+            if let read { diagnostics.finish(read, error: response.0 == 200 ? nil : failure(response.0, response.1)) }
+            return response
+        } catch {
+            if let read { diagnostics.finish(read, error: error) }
+            throw error
+        }
+    }
+
+    private func perform(_ path: String, _ body: CBOR, intent: String?, deadline: ContinuousClock.Instant?,
+                         recheck: (() throws -> Void)?, timing: ControlRequest?, written: (() -> Void)?,
+                         onStreamEnd: ((Error?) -> Void)?, onEvent: ((CBOR) throws -> Void)?) async throws -> (Int, CBOR) {
+        let end = deadline ?? .now + .seconds(30)
+        let long = onEvent != nil && path != ChirpProtocol.directoryPath
+        timing?.waitingSince = .now
+        timing?.timing.streams = admission.used
+        timing?.timing.queued = admission.queued
+        let slot = try await admission.acquire(path, long: long, until: end)
+        defer { admission.release(slot) }
+        timing?.admitted(used: admission.used, queued: admission.queued)
         try Task.checkCancellation()
-        if let deadline, deadline <= .now { throw URLError(.timedOut) }
+        guard !closed else { throw ClientFailure(.networkFailure) }
+        try recheck?()
+        guard end > .now else { throw URLError(.timedOut) }
         #if DEBUG
         if let testRequest {
             written?()
             return try await testRequest(path, body, onEvent)
         }
         #endif
-        let marker = written.map { _ in TunnelHTTP2.BodyWrite() }
-        let id = try h2.request(authority: site.authority, path: path, body: body.data, intent: intent, marker: marker)
+        let marker = written != nil || (timing?.generation ?? 0) != 0 ? TunnelHTTP2.BodyWrite() : nil
+        let encoded = body.data
+        guard end > .now else { throw URLError(.timedOut) }
+        let id = try h2.request(authority: site.authority, path: path, body: encoded, intent: intent, marker: marker)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let s = Response(path, onEvent, onStreamEnd, continuation); streams[id] = s
-                if let marker, let written { s.pendingWrite = (marker, written) }
-                if onEvent == nil || deadline != nil {
-                    let end = deadline ?? .now + .seconds(30)
+                s.timing = timing
+                if let marker {
+                    s.pendingWrite = (marker, {
+                        if let timing { timing.timing.writtenMS = timing.elapsed() }
+                        written?()
+                    })
+                }
+                if !long || deadline != nil {
                     s.timeout = Task { [weak self] in
                         do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
                         self?.abort(id, URLError(.timedOut), reset: true)
@@ -334,8 +389,10 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             }
         } onCancel: { Task { @MainActor in self.abort(id, CancellationError(), reset: true) } }
     }
-    @discardableResult func post(_ path: String, _ body: [String: CBOR] = [:]) async throws -> CBOR {
-        let (status, value) = try await request(path, .map(body))
+    @discardableResult func post(_ path: String, _ body: [String: CBOR] = [:],
+                                 deadline: ContinuousClock.Instant? = nil,
+                                 recheck: (() throws -> Void)? = nil) async throws -> CBOR {
+        let (status, value) = try await request(path, .map(body), deadline: deadline, recheck: recheck)
         guard status == 200 else { throw failure(status, value) }
         return value
     }
@@ -353,11 +410,11 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
 @MainActor final class RoomSignal {
     let id: Int
     var ready = false
-    private var onEnd: (() -> Void)?
+    private var onEnd: ((Error) -> Void)?
     private var pending = Data()
     private let pipe = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(32))
     var messages: AsyncThrowingStream<Data, Error> { pipe.stream }
-    init(id: Int, onEnd: @escaping () -> Void) {
+    init(id: Int, onEnd: @escaping (Error) -> Void) {
         self.id = id
         self.onEnd = onEnd
     }
@@ -367,7 +424,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         self.onEnd = nil
         ready = false
         // Stop media before buffered signals and asynchronous room delegates drain.
-        onEnd()
+        onEnd(error)
         pipe.continuation.finish(throwing: error)
     }
 
@@ -386,11 +443,21 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 extension APIClient {
-    func openSignal(room: String, entry: String, offer: Data?, onEnd: @escaping () -> Void) throws -> RoomSignal {
+    func openSignal(room: String, entry: String, offer: Data?, recheck: () throws -> Void,
+                    onEnd: @escaping (Error) -> Void) async throws -> RoomSignal {
+        let slot = try await admission.acquire("/room/signal", long: true, until: .now + .seconds(30))
+        var handedOff = false
+        defer { if !handedOff { admission.release(slot) } }
+        try Task.checkCancellation()
+        try recheck()
         guard !closed, signals.isEmpty else { throw ClientFailure(.voiceConnectionFailed) }
         let id = try h2.openSignal(authority: site.authority, room: room, entry: entry, offer: offer)
-        let signal = RoomSignal(id: id, onEnd: onEnd)
+        let signal = RoomSignal(id: id) { [admission] error in
+            onEnd(error)
+            admission.release(slot)
+        }
         signals[id] = signal
+        handedOff = true
         do { try flush() } catch { close(error); throw error }
         return signal
     }

@@ -1,6 +1,7 @@
 import ChirpMLS
 import Foundation
 import Observation
+import Synchronization
 
 private let voiceProfile = CBOR.text(ChirpProtocol.voice)
 
@@ -83,11 +84,14 @@ extension APIClient {
     }
 
     /// This request never reserves a place, even while the caller is still in another room.
-    func preflight(room: String, password: String) async throws -> RoomPreflight {
+    func preflight(room: String, password: String, until deadline: ContinuousClock.Instant? = nil,
+                   recheck: (() throws -> Void)? = nil) async throws -> RoomPreflight {
         guard RoomAdmission.validID(room) else { throw MLSError.invalid }
         var request: [String: CBOR] = ["room": .text(room), "voice_profile": voiceProfile]
         if !password.isEmpty { request["password"] = .text(password) }
-        guard try await post("/room/preflight", request) == .map([:]) else { throw MLSError.invalid }
+        guard try await post("/room/preflight", request, deadline: deadline, recheck: recheck) == .map([:]) else {
+            throw MLSError.invalid
+        }
         try Task.checkCancellation()
         return RoomPreflight(connection: self, room: room, fields: request)
     }
@@ -96,15 +100,33 @@ extension APIClient {
         try await reserve(preflight(room: room, password: password))
     }
 
-    func reserve(_ request: RoomPreflight) async throws -> RoomAdmission {
+    func reserve(_ request: RoomPreflight, fresh: Bool = false, until deadline: ContinuousClock.Instant? = nil,
+                 recheck: (@MainActor () throws -> Void)? = nil) async throws -> RoomAdmission {
         guard request.connection === self else { throw ClientFailure(.groupStateChanged) }
         try Task.checkCancellation()
-        // Once the write starts, keep its receipt even on cancellation. Only
-        // that exact entry may be released, including if promotion won.
-        let entry = try await Task { try await post("/room/reserve", request.fields).string }.value
+        // Cancellation may still win while queued. Once encoding starts the
+        // independent task must get the exact receipt, even if promotion wins.
+        let claimed = Atomic(false)
+        let reservation = Task {
+            try await post("/room/reserve", request.fields, deadline: deadline, recheck: {
+                try recheck?()
+                if claimed.exchange(true, ordering: .relaxed) { throw CancellationError() }
+            }).string
+        }
+        let entry = try await withTaskCancellationHandler {
+            try await reservation.value
+        } onCancel: {
+            if !claimed.exchange(true, ordering: .relaxed) { reservation.cancel() }
+        }
         let admission = try RoomAdmission(roomID: request.room, entry: Data(hex: entry, count: 32))
+        // The protocol also supports an idempotent raw reservation. An
+        // explicit new visit must never subscribe to the same entry twice.
+        if fresh && !joinedEntries.insert(admission.entry).inserted {
+            _ = await withdraw(admission).result
+            throw ClientFailure(.groupStateChanged)
+        }
         if Task.isCancelled {
-            _ = try await Task { try await leaveRoom(admission) }.value
+            _ = await withdraw(admission).result
             throw CancellationError()
         }
         return admission

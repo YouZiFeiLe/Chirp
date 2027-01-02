@@ -436,7 +436,10 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
 
 @MainActor @Test func signalRequiresHeadersAndPreservesFramingAcrossReads() async throws {
     var ended = 0
-    let signal = RoomSignal(id: 1) { ended += 1 }
+    let signal = RoomSignal(id: 1) { error in
+        #expect(error is CancellationError)
+        ended += 1
+    }
     #expect(throws: MLSError.self) { try signal.receive(Data([0])) }
     signal.ready = true
     try signal.receive(Data([0, 0]))
@@ -457,11 +460,11 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
 
 @MainActor @Test func signalRejectsInvalidLengthsAndQueueOverflow() throws {
     for length in [Data(count: 4), Data([0, 4, 0, 1]), Data(repeating: 255, count: 4)] {
-        let s = RoomSignal(id: 3) {}
+        let s = RoomSignal(id: 3) { _ in }
         s.ready = true
         #expect(throws: MLSError.self) { try s.receive(length) }
     }
-    let s = RoomSignal(id: 5) {}
+    let s = RoomSignal(id: 5) { _ in }
     s.ready = true
     for _ in 0..<32 { try s.receive(Data([0, 0, 0, 1, 1])) }
     #expect(throws: MLSError.self) { try s.receive(Data([0, 0, 0, 1, 2])) }
@@ -495,6 +498,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     var chatReply: (() async -> (Int, CBOR))?
     var files: ((String, CBOR) throws -> (Int, CBOR))?
     private(set) var heartbeats = [String: Int]()
+    var heartbeatReply: (() async throws -> (Int, CBOR))?
     var leave: ((CBOR) async throws -> (Int, CBOR))?
     private var admitted = Set<String>()
     private var revision: UInt64 = 1
@@ -556,7 +560,11 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                 for await _ in events {}
                 return (200, .null)
             }
-            if path == "/room/heartbeat" { heartbeats[id, default: 0] += 1; return (200, .map([:])) }
+            if path == "/room/heartbeat" {
+                heartbeats[id, default: 0] += 1
+                if let heartbeatReply { return try await heartbeatReply() }
+                return (200, .map([:]))
+            }
             if path == "/room/leave" {
                 if let leave { return try await leave(body) }
                 let kind = admitted.contains(id) ? "admission" : "reservation"
@@ -2133,10 +2141,22 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     let directory = AuthorizationRefresh(sid: api.site.sid, origin: api.site.origin, expires: UInt64.max,
                                          own: own, allowed: [own.id: (own, bundle)])
     let trust = RoomTrust(directory, friends: FriendList(version: 0, devices: []), pins: .init(), expires: now + .seconds(60))
+    // The actor can be busy running parallel room tests before the report
+    // task starts. Observe its completion, not a short-lived queue length.
     let sender = WaitingReports(a)
     defer { sender.cancel() }
+    let short = RoomTrust(directory, friends: FriendList(version: 0, devices: []), pins: .init(),
+                          expires: .now + .milliseconds(500))
+    api.admission.negotiate(0)
     try sender.update(request, api: api, admission: RoomAdmission(roomID: "friends", entry: member.entry),
-                      trust: trust, retryPending: false) { _ in Issue.record("Unexpected report failure") }
+                      trust: short, retryPending: false) { _ in Issue.record("Expiry of a queued report ended the room") }
+    #expect(sender.isSending)
+    try await wait { !sender.isSending }
+    #expect(ContinuousClock.now >= short.expires && api.admission.queued == 0)
+    api.admission.negotiate(32)
+    #expect(sent == nil && api.admission.used == 0)
+    try sender.update(request, api: api, admission: RoomAdmission(roomID: "friends", entry: member.entry),
+                      trust: trust, retryPending: true) { _ in Issue.record("Unexpected report failure") }
     try await wait { sent != nil }
     #expect(try sent?.data == sample("report").data)
     #expect(sent?.data.hexString == samples["report"])
@@ -4199,3 +4219,159 @@ func entryCueSurvivesSlowMicrophonePermission(granted: Bool) async throws {
     call.toggleListening()
     #expect(media.fences.count == 3 && !output.playing)
 }
+
+#if DEBUG
+@MainActor @Suite struct RoomNetworkLifecycleTests {
+    @Test(.serialized, arguments: ["permitNative", "permitPublish"])
+    func expiredDuringPermitInstallationCannotPublishOrResume(stage: String) async throws {
+        let relay = RoomRelay()
+        defer { relay.close() }
+        let group = try await relay.join()
+        let tx = try transmitter(group)
+        var blocked = false, published = false
+        group.measureStage = { step in
+            if step == stage {
+                blocked = true
+                // Stop the main executor after the reply, before host publication.
+                // The normal expiry task cannot run while this callback is busy.
+                Thread.sleep(forTimeInterval: 0.10)
+            }
+            if step == "grant" { published = true }
+        }
+        relay.ttl = 75
+        group.audioChanged()
+        try await wait { group.stopped }
+        #expect(blocked && !published && group.lease == nil && group.network.firstEnd == .leaseExpired)
+        #expect(!tx.permitted && !group.permitted)
+    }
+
+    @Test(.serialized, arguments: ["heartbeat", "stream", "signal", "user", "sleep", "authorization"])
+    func firstRoomFailureWinsOverLateSignalAndRelease(source: String) async throws {
+        let relay = RoomRelay(), gate = ReplyGate(), output = TestCueOutput()
+        let media = InterruptionMedia(), call = output.call(media)
+        var playback: Task<Void, Never>?
+        call.onDeparture = { sounds, stopped in
+            #expect(playback == nil)
+            playback = sounds.departure(after: stopped)
+        }
+        relay.heartbeatReply = {
+            await gate.wait()
+            return (503, .text("INTERNAL"))
+        }
+        defer { gate.release(); call.leave(); relay.close(); playback?.cancel() }
+        let group = try await relay.join(call: call, openMicrophone: true)
+        try await wait { call.isConnected && call.isMicrophoneEnabled && !call.isChangingMicrophone && gate.count == 1 }
+        let expected: RoomEndSource
+        switch source {
+        case "heartbeat": expected = .heartbeat; gate.release()
+        case "stream": expected = .roomStream; relay.disconnect(group)
+        case "signal":
+            expected = .signal
+            let signal = RoomSignal(id: 3) { _ in call.event(.disconnected) }
+            signal.finish(URLError(.networkConnectionLost))
+            #expect(group.stopped && group.network.firstEnd == .signal)
+            relay.disconnect(group)
+        case "authorization": expected = .authorization; call.leave(.init(.identityBlacklisted))
+        case "user": expected = .user; call.toggleListening(); call.leave()
+        default: expected = .system; call.event(.audioSystem(.systemSleep))
+        }
+        try await wait { group.stopped && !call.hasSession }
+        call.event(.disconnected)
+        call.leave(.init(.networkFailure))
+        gate.release()
+        await call.cleanup?.value
+        await playback?.value
+        #expect(!media.isMicrophoneEnabled && group.network.firstEnd == expected)
+        #expect(call.recoverableLoss == (source == "signal" ? .signal : nil))
+        #expect(output.roster.filter { $0 == .departed }.count == (source == "sleep" ? 0 : 1))
+        #expect(relay.heartbeats[group.admission.entryID] == 1)
+    }
+
+    @Test func waitingCancellationDoesNotAnnounceACompletedVisit() async throws {
+        let relay = RoomRelay(), output = TestCueOutput()
+        let call = output.call()
+        call.onDeparture = { _, _ in Issue.record("Departure from an unadmitted place") }
+        defer { call.leave(); relay.close() }
+        _ = try await relay.join()
+        _ = try await relay.join(call: call, waiting: true)
+        call.leave()
+        await call.cleanup?.value
+        #expect(!call.admittedAtExit && !call.confirmedOpenAtExit)
+    }
+
+    @Test func cancellingEntryMicrophoneBeforeAnotherNetworkFailureDisarmsTheNextTry() async throws {
+        let relay = RoomRelay(), media = InterruptionMedia(), hold = ReplyGate()
+        let call = TestCueOutput().call(media)
+        defer { hold.release(); call.leave(); relay.close() }
+        media.onConnect = { await hold.wait() }
+        var openOnRetry = true
+        call.onEntryMute = { openOnRetry = false }
+        _ = try await relay.join(call: call, openMicrophone: true)
+        try await wait { call.isAdmitted && hold.count == 1 }
+        try #require(call.wantsMicrophone && call.entry.screen == .connecting)
+        call.muteIfNeeded()
+        call.event(.disconnected)
+        hold.release()
+        await call.cleanup?.value
+        #expect(call.recoverableLoss == .signal && !openOnRetry && !media.microphoneCalls.contains(true))
+    }
+
+    @Test(.serialized, arguments: ["kick", "revoke", "user", "system", "audio", "permission", "lost", "pending", "open"])
+    func onlyConfirmedAudioSurvivesAnActualNetworkLoss(source: String) async throws {
+        let relay = RoomRelay(), media = InterruptionMedia(), barrier = ReplyGate()
+        let call = TestCueOutput().call(media)
+        defer { barrier.release(); call.leave(); relay.close() }
+        if source == "pending" { media.beforeUnmute = { await barrier.wait() } }
+        let group = try await relay.join(call: call, openMicrophone: true)
+        try await wait {
+            call.entry.screen == .call && (source == "pending" ? barrier.count == 1 :
+                                            call.isMicrophoneEnabled && !call.isChangingMicrophone)
+        }
+        switch source {
+        case "kick": group.api.onRoomRemoval?(group.admission.roomID, group.admission.entry)
+        case "revoke": group.api.onMemberRemoval? { $0.entry == group.admission.entry }
+        case "user": call.leave()
+        case "system": call.event(.audioSystem(.takenOverByAnotherApp))
+        case "audio": call.event(.failed(.init(.voiceDisconnected)))
+        case "permission": call.event(.microphonePermissionRevoked)
+        case "lost": call.event(.audioSystem(.inputLost))
+        case "open":
+            // The SDK may already have removed its local publication.
+            media.isConnected = false
+            await media.stop()
+        default: break
+        }
+        call.event(.disconnected)
+        barrier.release()
+        await call.cleanup?.value
+        let recoverable = ["permission", "lost", "pending", "open"].contains(source)
+        #expect(call.recoverableLoss == (recoverable ? .signal : nil))
+        if recoverable { #expect(call.confirmedOpenAtExit == (source == "open")) }
+        #expect(!call.hasSession && !media.isMicrophoneEnabled && !group.permitted)
+    }
+
+    @Test(.serialized, arguments: [false, true])
+    func lostInputRequiresExplicitUnmuteButDiscoveryKeepsTheEntryIntent(pending: Bool) async throws {
+        let relay = RoomRelay(), media = InterruptionMedia(), opening = ReplyGate()
+        let call = TestCueOutput().call(media)
+        defer { opening.release(); call.leave(); relay.close() }
+        if pending { media.beforeUnmute = { await opening.wait() } }
+        _ = try await relay.join(call: call, openMicrophone: true)
+        try await wait { pending ? opening.count == 1 : (call.isMicrophoneEnabled && !call.isChangingMicrophone) }
+        call.event(.audioSystem(.routeChanged))
+        #expect(call.wantsMicrophone && media.microphoneCalls == [true])
+        call.event(.audioSystem(.inputLost))
+        #expect(call.isMuted && !call.wantsMicrophone)
+        opening.release()
+        try await wait { !call.isChangingMicrophone }
+        call.event(.audioSystem(.routeChanged))
+        call.event(.audioReady)
+        #expect(call.isConnected && !call.isMicrophoneEnabled && media.microphoneCalls == [true, false])
+        #expect(call.error == ClientFailure(.audioDeviceChangeFailed))
+        media.beforeUnmute = nil
+        call.toggleMicrophone()
+        try await wait { call.isMicrophoneEnabled && !call.isChangingMicrophone }
+        #expect(media.microphoneCalls == [true, false, true])
+    }
+}
+#endif

@@ -15,6 +15,9 @@ import NIOHTTP2
     private var next = 1
     private let epoch = NIODeadline.now()
     private var closed = false
+    // Only received SETTINGS change the peer's limit. A zero temporarily
+    // stops new streams without cancelling any existing requests.
+    public private(set) var maxConcurrentStreams = 32
 
     public init() throws {
         channel = EmbeddedChannel(handler: NIOHTTP2Handler(mode: .client, initialSettings: [
@@ -128,6 +131,10 @@ import NIOHTTP2
                 if n > 0 {
                     self.frame(.rootStream, .windowUpdate(windowSizeIncrement: n))
                     if !d.endStream { self.frame(frame.streamID, .windowUpdate(windowSizeIncrement: n)) }
+                }
+            case .settings(.settings(let values)):
+                for setting in values where setting.parameter == .maxConcurrentStreams {
+                    maxConcurrentStreams = setting.value
                 }
             case .rstStream: events.append(.reset(id))
             case .goAway, .pushPromise: throw MLSError.unavailable

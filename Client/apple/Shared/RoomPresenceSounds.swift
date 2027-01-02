@@ -4,6 +4,7 @@ import Foundation
 enum RoomPresenceSound: String, CaseIterable, Sendable {
     case joined = "Join"
     case left = "Left"
+    case departed = "Discon"
     case limited = "Warning"
     case restored = "SecurityRestored"
     case invitation = "VerificationNeeded"
@@ -163,6 +164,23 @@ final class RoomPresenceSounds {
     }
 
     func silenceMembership() { cancel { $0.sound.ordinary } }
+
+    // The application owns this short-lived output after the old call has
+    // disappeared. Never wait for the HTTP receipt or reopen a capture route.
+    func departure(after stopped: Task<Void, Never>) -> Task<Void, Never> {
+        let expiry = ContinuousClock.now + .seconds(3)
+        return Task {
+            await stopped.value
+            guard !Task.isCancelled, .now < expiry, volume > 0 else { return }
+            stop()
+            guard let player = play(Pending(sound: .departed, deadline: nil)) else { return }
+            defer { if current?.player === player { stopCurrent() } }
+            let end = ContinuousClock.now + .seconds(4)
+            while player.isPlaying && .now < end {
+                do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+            }
+        }
+    }
 
     private func defaultDeadline(for sound: RoomPresenceSound, at instant: ContinuousClock.Instant) -> ContinuousClock.Instant? {
         #if os(iOS)

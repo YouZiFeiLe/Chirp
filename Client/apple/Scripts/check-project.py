@@ -114,7 +114,7 @@ for platform in ("macOS", "iOS"):
     require(APPLE / "Shared/Resources/Sounds/VerificationNeeded.m4a" in resources,
             f'{app["name"]}: missing invitation cue')
     for lang in ("CN", "EN"):
-        for cue in ("Join", "Left", "Warning", "SecurityRestored"):
+        for cue in ("Join", "Left", "Discon", "Warning", "SecurityRestored"):
             sound = f"{cue}{lang}.mp3"
             path = APPLE.parent / "VoiceFiles" / lang / sound
             require(path.is_file() and path in resources, f'{app["name"]}: missing room sound {sound}')
