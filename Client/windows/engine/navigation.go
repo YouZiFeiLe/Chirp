@@ -32,7 +32,7 @@ func (l *login) confirmExit(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := l.releaseEntry(ctx, x.room, x.entry); err != nil {
+	if _, err := l.releaseEntry(ctx, x.room, x.entry); err != nil {
 		return failure("ROOM_RELEASE_UNCONFIRMED")
 	}
 	x.pending = false
@@ -48,7 +48,10 @@ func (p *roomPlan) validate(l *login, checkSpace bool) error {
 	if ticks() >= p.until {
 		return failure("CONFIRMATION_EXPIRED")
 	}
-	s := l.lobby.Load()
+	return p.validateLobby(l.lobby.Load(), checkSpace)
+}
+
+func (p *roomPlan) validateLobby(s *lobbySnapshot, checkSpace bool) error {
 	if s == nil {
 		return noRoom
 	}
@@ -81,6 +84,9 @@ func (e *application) preflight(ctx context.Context, a arguments) (any, error) {
 	r := e.room.Load()
 	if r == nil && a.Entry != "" || r != nil && (a.Entry != r.entry || a.Room == r.room || r.ctx.Err() != nil || r.viewData()["formal"] != true) {
 		return nil, noRoom
+	}
+	if r == nil {
+		e.forgetVisit()
 	}
 	p := &roomPlan{token: hx(id()), room: a.Room, entry: a.Entry, name: a.Name, attempt: a.Attempt, password: []byte(a.Password), until: ticks() + 60000}
 	defer func() {
@@ -150,14 +156,18 @@ func (e *application) enter(ctx context.Context, a arguments) (any, error) {
 	if err := p.validate(e.l, false); err != nil {
 		return nil, err
 	}
+	return e.reserve(ctx, p, nil)
+}
+
+func (e *application) reserve(ctx context.Context, p *roomPlan, retry *roomRejoin) (any, error) {
 	// Once a reserve is sent we need its receipt even if Cancel arrives.
 	// The transport bounds the write and response independently of the UI.
 	entry, err := e.l.preflight(context.WithoutCancel(ctx), p.room, string(p.password), true)
 	if err != nil {
 		return nil, err
 	}
-	if entry == e.l.lastExit.entry {
-		e.l.lastExit.pending = true
+	if entry == e.l.lastExit.entry || retry != nil && retry.entries[entry] {
+		e.l.lastExit = roomExit{room: p.room, entry: entry, pending: true}
 		return nil, failure("ROOM_RELEASE_UNCONFIRMED")
 	}
 	r := e.l.admission(p.room, entry, e.media(), e.notify)
@@ -171,11 +181,19 @@ func (e *application) enter(ctx context.Context, a arguments) (any, error) {
 		defer stop()
 		releaseErr := r.release(clean)
 		r.rememberExit(releaseErr)
-		if releaseErr != nil {
+		if releaseErr != nil || retry != nil && r.leaveKind == "absent" {
 			e.notify("warning", obj{"error": "ROOM_RELEASE_UNCONFIRMED"})
 			return nil, failure("ROOM_RELEASE_UNCONFIRMED")
 		}
 		return nil, err
+	}
+	if retry == nil {
+		e.forgetVisit()
+		e.visit = newRoomVisit(e.l, p)
+	} else {
+		retry.entries[entry] = true
+		r.readyBy = p.until
+		r.rejoinDone = retry.finish
 	}
 	r.files = newLibrary(r, e.cache)
 	e.room.Store(r)
@@ -184,6 +202,11 @@ func (e *application) enter(ctx context.Context, a arguments) (any, error) {
 	return obj{"entry": entry, "room": p.room}, nil
 }
 func (e *application) leave(ctx context.Context) error {
+	e.forgetVisit()
+	return e.exitRoom(ctx, nil)
+}
+
+func (e *application) exitRoom(ctx context.Context, offer obj) error {
 	e.forgetPlan()
 	r := e.room.Swap(nil)
 	if r == nil {
@@ -204,13 +227,17 @@ func (e *application) leave(ctx context.Context) error {
 	}
 	// Do not let an in-flight room snapshot arrive after its terminal event.
 	r.render.Lock()
-	e.notify("left", obj{"entry": r.entry, "reason": reason})
+	event := obj{"entry": r.entry, "reason": reason}
+	if offer != nil {
+		event["rejoin"] = offer
+	}
+	e.notify("left", event)
 	r.render.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := r.leave(ctx)
 	r.rememberExit(err)
-	if err != nil && e.l != nil && e.l.ctx.Err() == nil {
+	if offer == nil && err != nil && e.l != nil && e.l.ctx.Err() == nil {
 		e.notify("warning", obj{"error": "ROOM_RELEASE_UNCONFIRMED"})
 	}
 	return err

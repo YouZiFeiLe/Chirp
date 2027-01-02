@@ -15,7 +15,7 @@ class MediaPermitTest {
     private val key = Rotation(3, "scheduled_rotation", 1, 2, 60_000, 2_001,
         3, hexId(4), RoundKind.rotate, 3, false, 2, 0, 1_000, 4_000)
 
-    @Test fun sharedBaselineVectorsKeepTheExistingCadenceAndRefuseExpiredWork() {
+    @Test fun sharedVectorsCheckBothOriginalAndWeakNetworkSchedules() {
         val cases = Json.parseToJsonElement(vector("Chirp-V6-Network-Cases.json").decodeToString())
             .jsonObject.getValue("timingCases").jsonArray
         assertEquals((1..27).map { "T" + it.toString().padStart(2, '0') },
@@ -23,21 +23,28 @@ class MediaPermitTest {
         for (item in cases) {
             val row = item.jsonObject
             val id = row.getValue("id").jsonPrimitive.content
-            val expected = row.getValue("expected").jsonObject.getValue("baseline").jsonObject
-            val done = row.getValue("historyMs").jsonArray.last().jsonPrimitive.long
+            val history = row.getValue("historyMs").jsonArray.map { it.jsonPrimitive.long }
+            val done = history.last()
             val deadline = row.getValue("oldDeadlineMs").jsonPrimitive.long
-            val loop = PermitLoop(false, 1)
-            loop.begin()
-            loop.complete(0, done, true, row["existingDueMs"]?.jsonPrimitive?.long?.plus(300))
-            val margin = deadline - loop.next - row.getValue("nextCostMs").jsonPrimitive.long
-            val outcome = when {
-                loop.next >= deadline -> "stop_before_send"
-                margin <= 0 -> "miss"
-                else -> "in_time"
+            val cadence = PermitCadence()
+            val loop = PermitLoop(false, 1, cadence)
+            if (row.getValue("cooldown").jsonPrimitive.boolean) cadence.failed(0, true)
+            history.dropLast(1).forEach { cadence.next(0, it, 1000) }
+            repeat(row.getValue("beginsInWindow").jsonPrimitive.int - 1) { cadence.ticket(0) }
+            loop.begin(0)
+            val baseline = loop.complete(0, done, true, row["existingDueMs"]?.jsonPrimitive?.long?.plus(300))
+            for ((policy, next) in listOf("baseline" to baseline, "A" to loop.next)) {
+                val expected = row.getValue("expected").jsonObject.getValue(policy).jsonObject
+                val margin = deadline - next - row.getValue("nextCostMs").jsonPrimitive.long
+                val outcome = when {
+                    next >= deadline -> "stop_before_send"
+                    margin <= 0 -> "miss"
+                    else -> "in_time"
+                }
+                assertEquals(id, expected.getValue("planMs").jsonPrimitive.long, next)
+                assertEquals(id, expected.getValue("marginMs").jsonPrimitive.long, margin)
+                assertEquals(id, expected.getValue("outcome").jsonPrimitive.content, outcome)
             }
-            assertEquals(id, expected.getValue("planMs").jsonPrimitive.long, loop.next)
-            assertEquals(id, expected.getValue("marginMs").jsonPrimitive.long, margin)
-            assertEquals(id, expected.getValue("outcome").jsonPrimitive.content, outcome)
         }
     }
 
@@ -49,11 +56,11 @@ class MediaPermitTest {
             var start = 0L
             for (cost in history) {
                 start = loop.next
-                loop.begin()
+                loop.begin(start)
                 loop.complete(start, start + kotlin.math.ceil(cost).toLong(), true, null)
             }
-            assertEquals(1000L, loop.next - start)
-            loop.begin()
+            assertEquals(if (history.any { it >= 500 }) 800L else 1000L, loop.next - start)
+            loop.begin(loop.next)
             val deadline = start + 3000
             for (blackout in listOf(0, 400, 700, 750)) {
                 assertTrue(start + blackout <= loop.next)
@@ -67,8 +74,38 @@ class MediaPermitTest {
                     assertEquals(ControlStop.lease, probe.stop)
                 }
             }
-            assertThrows(IllegalStateException::class.java) { loop.begin() }
+            assertThrows(IllegalStateException::class.java) { loop.begin(loop.next) }
         }
+    }
+
+    @Test fun onlyOrdinarySuccessesAccelerateAndRateLimitsSurviveRoundChanges() {
+        val cadence = PermitCadence()
+        var loop = PermitLoop(false, 0, cadence)
+        fun request(start: Long, cost: Long, ok: Boolean = true, busy: Boolean = false): Long {
+            loop.begin(start)
+            loop.complete(start, start + cost, ok, null, busy)
+            return loop.next - start
+        }
+        assertEquals(800L, request(0, 500))
+        assertEquals(1000L, request(800, 10, ok = false, busy = true))
+        loop = PermitLoop(false, 1, cadence)
+        repeat(3) { assertEquals(1000L, request(1800L + 1000L * it, 500)) }
+        assertEquals(1000L, request(10_309, 500))
+        assertEquals(800L, request(11_309, 500))
+        assertEquals(1000L, request(12_109, 20, ok = false, busy = true))
+        assertEquals(1000L, request(22_129, 500))
+        assertEquals(1000L, request(23_129, 40))
+        assertEquals(800L, request(24_129, 40))
+        loop = PermitLoop(true, 1, cadence)
+        repeat(4) { request(it * 500L, 500) }
+        assertEquals(1000L, request(2500, 40))
+        assertEquals(800L, request(2900, 500))
+        assertEquals(1000L, request(3700, 40)) // seven tickets in the last five seconds
+        loop = PermitLoop(false, 1, cadence)
+        assertEquals(1000L, request(4900, 40))
+        assertEquals(800L, request(5900, 500))
+        assertEquals(1000L, request(6700, 40, ok = false))
+        assertEquals(1000L, request(7700, 40))
     }
 
     @Test fun countdownConsumesTransitAndSleepAndNeverActivatesANewKey() {

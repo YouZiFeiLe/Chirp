@@ -95,6 +95,8 @@ func (c command) interrupts(other command) bool {
 	switch c.Op {
 	case "cancelEnter":
 		return c.Args.Attempt != "" && c.Args.Attempt == other.Args.Attempt && (other.Op == "preflight" || other.Op == "enter")
+	case "cancelRejoin":
+		return other.Op == "rejoin" && c.Args.ID != "" && c.Args.ID == other.Args.ID
 	case "stopReconnect":
 		return other.Op == "reconnect" || other.Op == "resumeIdle" || other.Op == "resumeSaved"
 	case "leave":
@@ -136,7 +138,7 @@ func (e *application) serve(ctx context.Context, src io.Reader, w *writer) {
 				w.answer(cmd.ID, nil, err)
 				continue
 			}
-			if cmd.Op == "cancelEnter" || cmd.Op == "leave" || cmd.urgent() {
+			if cmd.Op == "cancelEnter" || cmd.Op == "cancelRejoin" || cmd.Op == "leave" || cmd.urgent() {
 				calls.Range(func(_, v any) bool {
 					item := v.(queued)
 					if cmd.interrupts(item.command) {
@@ -251,7 +253,7 @@ func (e *application) serve(ctx context.Context, src io.Reader, w *writer) {
 		case <-session:
 			e.loginEnded()
 		case <-room:
-			_ = e.leave(ctx)
+			e.roomEnded(ctx)
 		case result := <-exchange:
 			e.nextSAS(result)
 		case <-poll.C:

@@ -119,6 +119,18 @@ class AccountContinuationTest {
         }
     }
 
+    @Test fun recoveryCarriesOnlyAMuteRestrictionForTheExactSiteAndDevice() {
+        val interrupted = MainViewModel.Recovery(site, alice, ByteArray(32), false)
+        interrupted.mutedRoom = "friends"
+        for (attempt in listOf(interrupted, interrupted.forUnlock(true), interrupted.forUnlock(false))) {
+            assertEquals("friends", attempt.restriction(site, alice))
+            assertNull(attempt.restriction(site, bob))
+            assertNull(attempt.restriction(site.copy(pin = hexId(99, 48)), alice))
+            assertNull(attempt.restriction(site, alice.copy(fingerprint = hexId(99, 48))))
+            attempt.close()
+        }
+    }
+
     @Test fun restoringALoginNeverClaimsAnUnacknowledgedChangeWasSuccessful() {
         val token = ByteArray(32) { 7 }
         val lost = MainViewModel.Recovery(site, alice, token, checkLastChange = true)

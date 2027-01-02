@@ -66,6 +66,10 @@ func (l *clientLog) epoch() uint64 {
 }
 
 func (l *clientLog) measure(op logOp) func(error) {
+	return l.measureWithDetails(op, nil)
+}
+
+func (l *clientLog) measureWithDetails(op logOp, details obj) func(error) {
 	g := l.epoch()
 	if g == 0 || op.name == "" {
 		return func(error) {}
@@ -74,6 +78,9 @@ func (l *clientLog) measure(op logOp) func(error) {
 	return func(err error) {
 		us := time.Since(start).Microseconds()
 		row := logEntry{op: op, duration: &us, outcome: "succeeded"}
+		if details != nil {
+			row.details = details
+		}
 		var remote *serviceError
 		if errors.As(err, &remote) {
 			status := remote.status

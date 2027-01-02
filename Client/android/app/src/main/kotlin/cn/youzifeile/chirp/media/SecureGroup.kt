@@ -33,8 +33,8 @@ internal class GroupSession(
     private var permitAttempt = 0L
     private var eventAttempt = 0L
 
-    fun observeEnd(source: EndSource, code: String? = null, local: Boolean = false) {
-        ending.observe(source, code, local)
+    fun observeEnd(source: EndSource, code: String? = null, local: Boolean = false, network: Boolean = false) {
+        ending.observe(source, code, local, network)
         ending.report(everAdmitted, lease)
     }
     private var trust = initial.also {
@@ -67,10 +67,16 @@ internal class GroupSession(
     private var entered = false
     private var stream: Job? = null
     private var renewal: PermitLoop? = null
+    private val cadence = PermitCadence()
     private val audioReports = AudioReports()
     private var lastCheck = 0L
     private var expiry: Job? = null
     private var permitDenied = false
+    private var eligibleAtStop = false
+    // A denial or expired authority wins even if a different worker saw a network failure first.
+    val allowsRejoin get() = if (stopped) eligibleAtStop else
+        !permitDenied && removal == null && elapsed() < minOf(trust.until, hardDeadline ?: Long.MAX_VALUE)
+    var withdrawOnFailure = false
     private var retiredChatRound: String? = null
     private var confirmation: String? = null
     private var activeInput: RoundInputs? = null
@@ -309,7 +315,8 @@ internal class GroupSession(
         stream = scope.launch {
             try {
                 withContext(StreamFailure { e ->
-                    ending.observe(if (api.isOpen) EndSource.roomStream else EndSource.tunnel, e.clientFailure().code)
+                    ending.observe(if (api.isOpen) EndSource.roomStream else EndSource.tunnel, e.clientFailure().code,
+                        network = e.roomTransportFailure(api))
                 }) {
                     api.events("/room/events", place.eventFields) { event ->
                         val arrived = elapsed()
@@ -416,8 +423,12 @@ internal class GroupSession(
                 !api.isOpen -> EndSource.tunnel
                 else -> source
             }
-            observeEnd(reason, code)
-            close()
+            val network = error.roomTransportFailure(api)
+            observeEnd(reason, code, network = network)
+            eligibleAtStop = allowsRejoin && (network || reason == EndSource.leaseExpired && error is ChirpException && error.status == 0)
+            // Cancel local media and the native group immediately. On a live login the owner
+            // withdraws this exact place before cancelling the inert ordered stream.
+            stop(keepStream = withdrawOnFailure && eligibleAtStop && api.isOpen)
             failed(error)
         }
     }
@@ -900,7 +911,7 @@ internal class GroupSession(
         cancelRenewal()
         val round = input.id
         val native = core
-        val loop = PermitLoop(continuousFrom != null, input.peers)
+        val loop = PermitLoop(continuousFrom != null, input.peers, cadence)
         renewal = loop
         fun current() = !stopped && core === native && renewal === loop && activeInput === input && !awaitingSwitch
         loop.job = scope.launch(start = CoroutineStart.LAZY) {
@@ -909,9 +920,9 @@ internal class GroupSession(
                     val wake = elapsed()
                     checkDeadlines()
                     verify(matches, "GROUP_STATE_CHANGED")
-                    val sequence = loop.begin()
-                    fun ownsRequest() = isActive && current() && loop.inFlight && sequence == loop.sequence
                     val start = elapsed()
+                    val sequence = loop.begin(start)
+                    fun ownsRequest() = isActive && current() && loop.inFlight && sequence == loop.sequence
                     val old = lease
                     val probe = ControlProbe(ControlKind.permit, ++permitAttempt, elapsed, start,
                         loop.next.takeIf { it > 0 } ?: wake, wake, old, input.kind)
@@ -975,7 +986,7 @@ internal class GroupSession(
                     }
                     if (!ownsRequest()) return@launch
                     val evidence = listOfNotNull(securityTracker.expires, reports.values.minOfOrNull { it.second }).minOrNull()
-                    loop.complete(start, elapsed(), success, evidence)
+                    loop.complete(start, elapsed(), success, evidence, busy = (failure as? ChirpException)?.status == 429)
                     while (isActive && current()) {
                         val wait = loop.next - elapsed()
                         if (wait <= 0 || withTimeoutOrNull(wait) { loop.wake.receive() } != null) break

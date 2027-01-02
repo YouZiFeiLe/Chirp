@@ -31,6 +31,12 @@ func (r *admission) timeLeft() (int64, error) {
 		}
 		left = min(left, r.deniedAt+3000-now)
 	}
+	if r.readyBy != 0 && !r.connected.Load() {
+		if now >= r.readyBy {
+			return 0, failure("MEDIA_NEGOTIATION_TIMEOUT")
+		}
+		left = min(left, r.readyBy-now)
+	}
 	return left, nil
 }
 

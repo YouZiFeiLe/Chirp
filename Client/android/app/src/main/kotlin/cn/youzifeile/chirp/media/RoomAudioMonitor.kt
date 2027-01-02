@@ -166,6 +166,7 @@ internal class RoomAudioMonitor(
     }
 
     // A diagnostic sample must never bind a recorder or change the input fence.
+    val inputWasLost get() = observed?.lost?.get() != false
     fun observedInputMatches(): Boolean? {
         val owner = observed ?: return null
         return !owner.lost.get() && owner.recorder === captureModule?.let(ChirpAudioDeviceRoutes::recordingSource) &&

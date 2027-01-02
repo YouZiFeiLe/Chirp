@@ -3,7 +3,6 @@ package cn.youzifeile.chirp.data
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -149,8 +148,11 @@ private class TlsSocket(private val core: NativeCore) : WebSocketListener(), Tun
     private val opened = CompletableDeferred<Unit>()
     private val socket = AtomicReference<WebSocket?>()
     private val tls = Any()
-    private val stopped = AtomicBoolean()
-    override val isOpen get() = !stopped.get()
+    // A WebSocket failure can surface as EOF, cancellation or TUNNEL_CLOSED on every H2 stream.
+    // Record the first close atomically so later callbacks cannot relabel a deliberate shutdown.
+    private val stopped = AtomicReference<Boolean?>()
+    override val isOpen get() = stopped.get() == null
+    override val networkLost get() = stopped.get() == true
     override val source = incoming.source.buffer()
     override val sink = object : Sink {
         override fun timeout() = Timeout.NONE
@@ -171,7 +173,7 @@ private class TlsSocket(private val core: NativeCore) : WebSocketListener(), Tun
         val request = Request.Builder().url("wss://" + core.site.authority + "/v6/tunnel").build()
         val webSocket = client.newWebSocket(request, this)
         socket.compareAndSet(null, webSocket)
-        if (stopped.get()) {
+        if (!isOpen) {
             socket.compareAndSet(webSocket, null)
             webSocket.cancel()
         }
@@ -187,7 +189,7 @@ private class TlsSocket(private val core: NativeCore) : WebSocketListener(), Tun
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
         socket.compareAndSet(null, webSocket)
-        if (socket.get() !== webSocket || stopped.get()) { webSocket.cancel(); return }
+        if (socket.get() !== webSocket || !isOpen) { webSocket.cancel(); return }
         try { synchronized(tls) { send(core.call(Op.TLS_DRAIN)) } }
         catch (e: Exception) { stop(e) }
     }
@@ -217,12 +219,13 @@ private class TlsSocket(private val core: NativeCore) : WebSocketListener(), Tun
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) = stop(ChirpException("INVALID_RESPONSE"))
-    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = stop(t)
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+        stop(t, response == null && t is Exception && (t is java.io.EOFException || t.roomTransportFailure()))
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = cancel()
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = cancel()
     override fun cancel() = stop(null)
-    private fun stop(error: Throwable?) {
-        if (stopped.getAndSet(true)) return
+    private fun stop(error: Throwable?, network: Boolean = false) {
+        if (!stopped.compareAndSet(null, network)) return
         socket.getAndSet(null)?.cancel()
         incoming.cancel()
         // Keep handshake failures distinct from an interrupted socket. Never
@@ -277,6 +280,7 @@ internal interface Gateway : TunnelRequests {
 
 internal interface TunnelRequests {
     val traffic: Traffic? get() = null
+    val networkLost: Boolean get() = false
     val isOpen: Boolean
     suspend fun statusTargets(own: DeviceRef): List<StatusAccount>
     suspend fun request(path: String, wire: ByteArray, intent: String? = null): Reply
@@ -291,6 +295,7 @@ internal interface TunnelRequests {
 
 internal interface TunnelSocket : BufferedSocket {
     val isOpen: Boolean
+    val networkLost: Boolean get() = false
 }
 
 internal class Tunnel(
@@ -344,6 +349,7 @@ internal class TunnelHttp2 private constructor(
     }
 
     override val isOpen get() = socket.isOpen
+    override val networkLost get() = socket.networkLost
     override val traffic = Traffic()
     private val slots = StreamAdmission()
     private val directorySequence = java.util.concurrent.atomic.AtomicLong()

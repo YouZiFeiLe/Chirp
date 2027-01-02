@@ -49,9 +49,19 @@ type failedDial struct{}
 func (failedDial) Error() string { return offline.Error() }
 func (failedDial) Unwrap() error { return offline }
 
+// A timed out TCP dial is still transport evidence, but never qualifies
+// for the extra fast probe reserved for prompt connection failures.
+type dialTimeout struct{}
+
+func (dialTimeout) Error() string { return offline.Error() }
+func (dialTimeout) Unwrap() error { return offline }
+
 func dialFailure(ctx context.Context, err error) error {
 	var op *net.OpError
-	if ctx.Err() == nil && errors.As(err, &op) && op.Op == "dial" && op.Net == "tcp" && !op.Timeout() {
+	if ctx.Err() == nil && errors.As(err, &op) && op.Op == "dial" && op.Net == "tcp" {
+		if op.Timeout() {
+			return dialTimeout{}
+		}
 		return failedDial{}
 	}
 	return offline
@@ -413,8 +423,10 @@ func (t *tunnel) request(ctx context.Context, path string, data []byte, intent s
 	if resp.StatusCode != 200 {
 		defer resp.Body.Close()
 		b, e := limited(resp.Body, maxResponse)
+		// A stalled or truncated error body cannot turn a known refusal
+		// into a retryable transport timeout.
 		if e != nil {
-			return nil, e
+			return nil, errors.Join(serviceFailure(resp.StatusCode, nil), e)
 		}
 		if resp.Header.Get("Content-Type") != cborType {
 			b = nil

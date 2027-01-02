@@ -156,8 +156,30 @@ internal static class RoomBehaviorChecks
                 RejoinMute.Remember(login, 2, view, mic, "CONNECTION_LOST") == null, "carried a stale or revoked choice");
             var next = new CallMicrophone(2, "lobby", "new", Open(saved));
             Check(!next.Wanted && !next.On && !next.Bound(2, view), "replayed a command from a previous entry");
+            var id = Guid.NewGuid().ToString("N");
+            var offer = new JsonObject { ["id"] = id, ["room"] = "lobby", ["number"] = 1L,
+                ["next"] = 500L, ["until"] = 60100L };
+            var pending = new RoomReturn(id, saved, 60100, true);
+            Check(pending.Matches(login, offer, 100) && pending.Matches(reconnect, offer, 60099) &&
+                !pending.Matches(login, offer, 60100) && !pending.Matches(login, offer, 99), "return window changed");
+            foreach (var field in new[] { "scope", "account", "id" })
+            {
+                var other = login.DeepClone();
+                (field == "scope" ? other : other["me"]!)[field] = "different";
+                Check(!pending.Matches(other, offer, 101), $"automatic return crossed {field}");
+            }
+            foreach (var field in new[] { "room", "id", "number", "until", "next" })
+            {
+                var altered = offer.DeepClone();
+                altered[field] = field is "room" or "id" ? JsonValue.Create("other") :
+                    JsonValue.Create(field == "number" ? 4L : 60101L);
+                Check(!pending.Matches(login, altered, 101), $"accepted foreign return {field}");
+            }
+            offer["number"] = 3L;
+            pending.Mute();
+            Check(pending.Matches(login, offer, 59000) && !pending.Open, "retry restored a revoked opening");
         }
-        Console.WriteLine("PASS scoped microphone choice on explicit rejoin and interrupted or stale opens");
+        Console.WriteLine("PASS scoped microphone choice, automatic return identity, budget and stale replies");
         var pairs = security.List("pairs");
         RoomSecurity View() => RoomSecurity.Read(room, 200);
         var start = View();

@@ -33,6 +33,7 @@ public sealed partial class MainPage
     internal bool KeepInTray => DesktopStorage.GetInt("tray", 1) == 1;
     internal void HideToTray()
     {
+        StopReturning();
         InterruptUnlock();
         exchange?.Resume?.TrySetResult(false);
         Dialogs.Dismiss(XamlRoot);
@@ -108,12 +109,16 @@ public sealed partial class MainPage
     });
     private void InputUnavailable()
     {
+        returnBlocked = true;
+        StopReturning();
         MuteLocally();
         LogAudio("captureFailed");
         MicrophoneIssue();
     }
     private void RenderFailed()
     {
+        returnBlocked = true;
+        StopReturning();
         LogAudio("renderFailed");
         Notice(Error("AUDIO_OUTPUT_FAILED"), InfoBarSeverity.Warning);
     }
@@ -129,6 +134,7 @@ public sealed partial class MainPage
 
     private void MuteLocally()
     {
+        roomReturn?.Mute();
         captureAction++;
         Volatile.Write(ref mayCapture, false);
         callMic?.Mute();
@@ -289,6 +295,7 @@ public sealed partial class MainPage
                 audio.StartCapture(id, resolvedInput);
             }
             bool live = audio.Live(Entry);
+            if (live && audio.Playing) returnBlocked = false;
             choice.Started |= live;
             Volatile.Write(ref mayCapture, live);
         }
@@ -311,7 +318,7 @@ public sealed partial class MainPage
         try
         {
             if (routeSuspended || lockedByOS) audio.Reset();
-            else audio.FinishCall(call.Bool("formal"), english);
+            else audio.FinishCall(call.Bool("formal") && roomReturn == null, english);
         }
         catch (Exception) { LogAudio("deviceChanged"); }
         audio.Listen = true;
@@ -371,6 +378,7 @@ public sealed partial class MainPage
     }
     private async Task SuspendAudio()
     {
+        StopReturning();
         interruption++;
         routeSuspended = true;
         audio.Suspend();
@@ -457,6 +465,8 @@ public sealed partial class MainPage
         var input = AudioService.ActiveId(true, next.Input); var output = AudioService.ActiveId(false, next.Output);
         if (next.Input.Length > 0 && input.Length == 0 || next.Output.Length > 0 && output.Length == 0)
         {
+            returnBlocked = true;
+            StopReturning();
             RevokeEntryMic();
             MuteLocally();
             throw new IOException("AUDIO_DEVICE_UNAVAILABLE");
@@ -464,6 +474,11 @@ public sealed partial class MainPage
         if (next == previous && input == resolvedInput && output == resolvedOutput) return;
         var needInput = next.Input != previous.Input || input != resolvedInput;
         var needOutput = next.Output != previous.Output || output != resolvedOutput;
+        if (needInput || needOutput)
+        {
+            returnBlocked = true;
+            StopReturning();
+        }
         var changePreset = next.Preset != previous.Preset;
         if (changePreset)
             audio.ValidateProcessing(next.Preset != AudioService.SoftwarePreset, next.Preset != AudioService.SystemCommunicationsPreset);

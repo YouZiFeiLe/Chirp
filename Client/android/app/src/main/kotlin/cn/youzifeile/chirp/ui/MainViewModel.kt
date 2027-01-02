@@ -62,6 +62,8 @@ internal class MainViewModel(
     private var selectedRoom: String? = null
     private var joining: RoomAttempt? = null
     private var joinExpiry: Job? = null
+    private var rejoin: RoomRejoin? = null
+    private var rejoinExpiry: Job? = null
     private var wake: Job? = null
     private var adminExpiry: Job? = null
     private var enrollment: Enrollment? = null
@@ -89,7 +91,10 @@ internal class MainViewModel(
     internal class Recovery(
         val site: Site, val ref: DeviceRef, val previous: ByteArray?, private val checkLastChange: Boolean,
     ) {
+        var mutedRoom: String? = null
         fun forUnlock(forgetPrevious: Boolean) = Recovery(site, ref, if (forgetPrevious) null else previous?.copyOf(), checkLastChange)
+            .also { it.mutedRoom = mutedRoom }
+        fun restriction(site: Site, owner: DeviceRef) = mutedRoom?.takeIf { site == this.site && owner == ref }
 
         // A successful login does not settle a write whose reply was lost. No
         // action, challenge or request body is carried into the restored session.
@@ -182,6 +187,7 @@ internal class MainViewModel(
                 if (command === coroutineContext[Job]) {
                     command = null
                     mutable.update { it.copy(busy = null, cancellingJoin = false) }
+                    resumeRoom()
                 }
             }
         }
@@ -198,14 +204,21 @@ internal class MainViewModel(
             else completedJoin?.let { leave(it, confirmed = false) }
             return
         }
-        if (current.busy == Operation.Recovering) clearRecovery()
-        if (current.busy?.joining == true) {
+        val action = current.busy ?: return
+        val cancelling = command
+        if (action == Operation.Recovering) {
+            rejoin?.let(calls::cancelReturn)
+            clearRecovery()
+        }
+        if (action.joining) {
+            // Cancelling the visit may wake the ready waiter and finish this command inline.
+            mutable.update { it.copy(cancellingJoin = true) }
             joining?.microphone?.stop()
             joining?.close()
-            mutable.update { it.copy(cancellingJoin = true) }
+            rejoin?.let(calls::cancelReturn)
         }
-        if (current.busy?.joining == true || current.busy in setOf(
-                Operation.OpeningSavedSite, Operation.Connecting, Operation.Recovering, Operation.Unlocking)) command?.cancel()
+        if (action.joining || action in setOf(
+                Operation.OpeningSavedSite, Operation.Connecting, Operation.Recovering, Operation.Unlocking)) cancelling?.cancel()
     }
     fun signInManually(ticket: OperationTicket) {
         if (ticket !== current.ticket) return
@@ -285,12 +298,17 @@ internal class MainViewModel(
                     verify(me.admin == live.login.admin, "IDENTITY_CHANGED")
                     live.check()
                     mutable.update { it.copy(checkingOnWake = false) }
+                    resumeRoom()
                 }
             } catch (e: Exception) { if (isActive) ended(live, e, EndSource.wake) }
         }
     }
     fun leaveForeground() {
         if (current.busy == Operation.CheckingExit) cancelOperation(current.ticket)
+        rejoin?.let {
+            it.mute()
+            if (current.busy == Operation.Joining) cancelOperation(current.ticket)
+        }
         prompt = null
         recovery.pause()
         wake?.cancel()
@@ -991,6 +1009,7 @@ internal class MainViewModel(
                 }
                 currentCoroutineContext()[RecoveryProbe]?.enter(RecoveryStage.activation)
                 activate(opened, local, result, slot, paired, rememberAutoSignIn)
+                restoring?.let { calls.restoreMute(opened, local.ref, it.restriction(opened.site, local.ref)) }
             }
             if (restoring == null) finish() else recovery.runUnlocked {
                 withTimeout(15_000) { finish() }
@@ -1110,6 +1129,14 @@ internal class MainViewModel(
                     // even if a later lobby update restores the original values.
                     val plan = joining
                     if (plan != null && !current.cancellingJoin) plan.invalidReason(next.lobby)?.let { abort(plan, it) }
+                    rejoin?.let { pending ->
+                        try { pending.visit.check(session.api, session.local.ref, next) }
+                        catch (e: ChirpException) {
+                            calls.cancelReturn(pending)
+                            if (current.busy == Operation.Joining) command?.cancel()
+                            report(e.code)
+                        }
+                    }
                     mutable.update { it.copy(signed = next) }
                     checkRoomVerification(calls.state.value)
                     calls.setRoomInfo(next.lobby.rooms, next.lobby.maintenance.active)
@@ -1129,7 +1156,7 @@ internal class MainViewModel(
     }
 
     /** Stop media immediately. The owner decides whether to keep the old device just long enough to resume. */
-    private fun reset(keep: Boolean): Tunnel? {
+    private fun reset(keep: Boolean, restoring: Recovery? = null, keepRoom: Boolean = false): Tunnel? {
         account?.let { session ->
             session.observeEnd(EndSource.task, local = true)
             session.ending.report(foreground = recovery.active)
@@ -1147,7 +1174,11 @@ internal class MainViewModel(
         joining?.let(::forgetAttempt)
         selectedRoom = null
         completedJoin = null
-        account?.let { calls.endSession(it.api) }
+        if (!keepRoom) rejoin?.let(calls::cancelReturn)
+        account?.let {
+            val muted = calls.endSession(it.api, interrupted = keepRoom)
+            restoring?.mutedRoom = muted
+        }
         calls.audio.stopTest()
         account?.retire(keep)
         awaitingAdminReply = null
@@ -1181,21 +1212,28 @@ internal class MainViewModel(
         val transient = session.canRestore(error)
         val checkLastChange = awaitingAdminReply === session ||
             current.failure?.code in setOf("ADMIN_UNKNOWN", "RESTORED_CHANGE_UNKNOWN")
+        val local = session.local
+        val site = session.api.site
+        val previous = session.login.continuity
+        val original = Recovery(site, local.ref, previous, checkLastChange)
+        // Restoring login alone is also possible for other causes (such as expired directory
+        // authority). Only a verified transport interruption can carry the visit across it.
+        val keepRoom = transient && error.roomTransportFailure(session.api) &&
+            session.ending.cause?.recoverableRoomLoss(null) == true && !checkLastChange &&
+            current.signed?.allowed?.get(local.id) == local.ref && !current.maintenance.active &&
+            joining == null && current.switching == null && !current.cancellingJoin
         val interrupted = command
         command = null
         interrupted?.cancel()
-        reset(keep = transient)?.close()
+        reset(keep = transient, restoring = original.takeIf { transient }, keepRoom = keepRoom)?.close()
+        val preserved = rejoin
         mutable.update { it.copy(busy = null) }
         if (!transient) {
             report(error.clientFailure().code)
             clearLaunch(session.api.site)
             return
         }
-        val previous = session.login.continuity
-        val local = session.local
-        val site = session.api.site
         perform(Operation.Recovering) {
-            val original = Recovery(site, local.ref, previous, checkLastChange)
             val probe = RecoveryProbe(elapsed) { recovery.active }
             try {
                 try {
@@ -1224,6 +1262,8 @@ internal class MainViewModel(
                         }
                     }
                     verify(account?.local === local, "SESSION_ENDED")
+                    val restored = active()
+                    calls.restoreMute(restored.api, restored.local.ref, original.restriction(restored.api.site, restored.local.ref))
                     probe.enter(RecoveryStage.restored)
                     probe.report(LogOutcome.succeeded)
                     mutable.update(original::restored)
@@ -1243,7 +1283,10 @@ internal class MainViewModel(
                     mutable.update { it.copy(interrupted = true) }
                 }
             } finally {
-                if (account?.local !== local) local.close()
+                if (account?.local !== local) {
+                    if (rejoin === preserved) preserved?.let(calls::cancelReturn)
+                    local.close()
+                }
                 original.close()
             }
             pendingRecovery?.let { unlockInterrupted(it, probe) }
@@ -1747,6 +1790,7 @@ internal class MainViewModel(
         val source = calls.admission
         if (source != expected) return
         perform(if (source == null) Operation.Joining else Operation.CheckingRoom, room) {
+            rejoin?.let(calls::cancelReturn)
             startJoin(active(), room, source, password)
         }
     }
@@ -1795,9 +1839,15 @@ internal class MainViewModel(
                 verify(preview?.stillInSource(calls.state.value) == true, "GROUP_STATE_CHANGED")
                 calls.leaveAndWait(source)
             }) { checked, destination ->
-                calls.join(s.api, s.local, checked, destination, plan.microphone) {
-                    ensure(s)
-                    s.trust()
+                val visit = plan.visit(s.local.ref, ::roomReturnChanged)
+                try {
+                    calls.join(s.api, s.local, checked, destination, plan.microphone, visit) {
+                        ensure(s)
+                        s.trust()
+                    } ?: run { visit.close(); null }
+                } catch (e: Throwable) {
+                    visit.close()
+                    throw e
                 }
             } ?: return
             completedJoin = place.entry
@@ -1812,6 +1862,57 @@ internal class MainViewModel(
             if (failure.code in setOf("AUTHORIZATION_STALE", "SESSION_ENDED")) throw e
         } finally {
             forgetAttempt(plan)
+        }
+    }
+
+    private fun roomReturnChanged(visit: RoomVisit, next: RoomRejoin?) {
+        if (next == null && rejoin?.visit !== visit) return
+        if (next != null && (rejoin != null || joining != null || current.switching != null ||
+                current.cancellingJoin || deleting != null || current.maintenance.active)) {
+            visit.close()
+            return
+        }
+        rejoinExpiry?.cancel()
+        rejoinExpiry = null
+        rejoin = next
+        if (next == null) return
+        rejoinExpiry = viewModelScope.launch {
+            delay((next.deadline - elapsed()).coerceAtLeast(1))
+            if (rejoin === next) {
+                if (current.busy == Operation.Joining) cancelOperation(current.ticket)
+                else calls.cancelReturn(next)
+            }
+        }
+        // Let the release/reset which produced the observation finish claiming its jobs first.
+        viewModelScope.launch { yield(); resumeRoom() }
+    }
+
+    private fun resumeRoom() {
+        val plan = rejoin ?: return
+        val s = account ?: return
+        if (command != null || !recovery.active || current.checkingOnWake) return
+        if (!plan.canTry || !current.canJoin || joining != null || deleting != null) {
+            calls.cancelReturn(plan)
+            return
+        }
+        perform(Operation.Joining, plan.visit.target) {
+            try {
+                val place = calls.rejoin(s, plan) {
+                    account === s && rejoin === plan && recovery.active && !current.cancellingJoin &&
+                        !current.checkingOnWake && deleting == null
+                }
+                if (place != null && account === s && calls.admission == place) {
+                    completedJoin = place.entry
+                    mutable.update { it.copy(openedEntry = place.entry) }
+                }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (!s.api.isOpen && e.roomTransportFailure(s.api)) ended(s, e, EndSource.tunnel)
+                else throw e
+            } finally {
+                // A lost login transfers this same budget to conditional login recovery.
+                if (command === currentCoroutineContext().job && rejoin === plan) calls.cancelReturn(plan)
+            }
         }
     }
 

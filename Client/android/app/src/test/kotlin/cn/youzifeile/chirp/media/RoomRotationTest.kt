@@ -182,7 +182,7 @@ class RoomRotationTest {
             val loop = PermitLoop(true, 1)
             for ((i, step) in trace.withIndex()) {
                 if (i != 0) assertEquals(step[1], loop.next)
-                loop.begin()
+                loop.begin(step[1])
                 if (i != 3) {
                     loop.notifyChange()
                     assertTrue(loop.wake.tryReceive().isFailure)
@@ -197,7 +197,7 @@ class RoomRotationTest {
             assertEquals(4L, loop.sequence)
         }
         for (loop in listOf(PermitLoop(true, 0), PermitLoop(false, 1))) {
-            loop.begin()
+            loop.begin(0)
             loop.complete(0, 5, true, null)
             assertEquals(1000L, loop.next)
             assertFalse(loop.dueSoon(699, 3000))
@@ -205,12 +205,12 @@ class RoomRotationTest {
             assertTrue(loop.dueSoon(0, 1300))
         }
         for (loop in listOf(PermitLoop(true, 0), PermitLoop(false, 1), PermitLoop(true, 1))) {
-            loop.begin()
+            loop.begin(0)
             loop.complete(0, 5, false, null)
             loop.notifyChange()
             assertTrue(loop.wake.tryReceive().isFailure)
             assertEquals(1000L, loop.next)
-            loop.begin()
+            loop.begin(1000)
             loop.complete(1000, 1010, true, 2100L)
             assertEquals(1800L, loop.next)
         }

@@ -34,6 +34,8 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
     private var automatic = true
     private var started = false
     private var authorized = false
+    var hadPermission = false
+        private set
     var permission: Permission? = null
         private set
     var wanted = true
@@ -120,12 +122,16 @@ internal class CallMicrophone(private val login: Gateway, private val room: Stri
     fun result(ticket: Permission, granted: Boolean) {
         if (ticket !== permission) return
         permission = null
-        if (granted) authorized = true else stop()
+        if (granted) {
+            authorized = true
+            hadPermission = true
+        } else stop()
     }
 
     // Observe revocation even in a rebuild gap. A later system grant cannot
     // restore an old choice or complete an outstanding permission request.
     fun checkAccess(granted: Boolean) {
+        if (granted) hadPermission = true
         if (granted && permission == null) authorized = true
         if (!granted && authorized) stop()
     }

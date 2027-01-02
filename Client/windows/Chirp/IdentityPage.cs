@@ -112,7 +112,7 @@ public sealed partial class MainPage
         return result;
     }
 
-    private void RenderAccess(string siteDraft = "")
+    private void RenderAccess(string siteDraft = "", bool skippedRoom = false)
     {
         if (Online || closed || stopped || state == null) return;
         FrameworkElement content;
@@ -136,12 +136,26 @@ public sealed partial class MainPage
         {
             var expired = state.Bool("expired");
             var panel = AccessState(expired ? Gull.Identity : Gull.Laptop,
-                expired ? T("需要再次验证", "Verification needed") : T("正在恢复登录", "Reconnecting"),
+                expired ? T("需要再次验证", "Verification needed") : T("正在恢复登录", "Signing you back in"),
                 expired ? T("上次登录已过期。\n若账号还在其他设备上登录，请先在那里退出。", "Your sign-in expired. If you're still signed in elsewhere, sign out there first.") :
+                    roomReturn != null ? T("登录后将尝试重连原房间。\n", "We’ll try to rejoin your room after sign-in.\n") + ReturnMic(roomReturn.Open) :
+                    skippedRoom ? T("已取消房间重连。登录后将进入大厅。", "Room reconnection cancelled. You’ll go to the lobby after sign-in.") :
                     T("正在确认上次连接。\n通话已结束，登录后可重新加入。", "Checking your previous connection. Rejoin the room after signing in."));
             if (expired) panel.Children.Add(CenteredAction(NeedsTime(AccessButton(T("用 Windows Hello 恢复登录", "Resume with Windows Hello"), () => WithHello("resumeIdle"), true, "\uE72E"))));
             else panel.Children.Add(new ProgressRing { Width = 28, Height = 28, IsActive = true });
-            panel.Children.Add(CenteredAction(AccessButton(T("返回账号选择", "Back to accounts"), async () => AcceptState(await Rpc("stopReconnect")), glyph: "\uE72B")));
+            var back = CenteredAction(AccessButton(T("返回账号选择", "Back to accounts"),
+                async () => { StopReturning(); AcceptState(await Rpc("stopReconnect")); }, glyph: "\uE72B"));
+            if (roomReturn is { } pending)
+            {
+                var skip = CenteredAction(Identify(AccessButton(T("仅取消房间重连", "Skip rejoining the room"), () =>
+                {
+                    if (roomReturn == pending) { StopReturning(); RenderAccess(skippedRoom: true); }
+                    return Task.CompletedTask;
+                }), "CancelRoomReturn"));
+                if (english) skip.MinWidth = back.MinWidth = 192;
+                panel.Children.Add(skip);
+            }
+            panel.Children.Add(back);
             content = panel;
         }
         else if (state["site"] is { } site)

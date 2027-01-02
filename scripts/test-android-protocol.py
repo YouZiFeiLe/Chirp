@@ -25,7 +25,7 @@ SOURCE = Path("kotlin/cn/youzifeile/chirp")
 DATA = """Protocol Cbor LogEvent NetworkDiagnostics NativeCore StreamAdmission ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex AccountDeletion Authorization Friends TrustCleanup RoomVerification TrustSync
           SessionRepository Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
           AttachmentState AttachmentTransport"""
-MEDIA = """GroupIdentity RoomTrust SmoothJoin RoomWithdrawal CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
+MEDIA = """GroupIdentity RoomTrust SmoothJoin RoomWithdrawal RoomRejoin CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
            PreviewTransform CaptureSettings VoiceActivity TrackDiagnostic RoomCues CuePcm WarningGate"""
 PROFILE_TESTS = """data.ProtocolTest data.TunnelProfileTest data.LocalStorageTest data.LogEventTest data.NetworkDiagnosticsTest data.AttachmentCacheTest
                    data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.ExchangeLifecycleTest"""
@@ -35,7 +35,7 @@ TESTS = PROFILE_TESTS + " " + DIRECTORY_TESTS + " " + TRUST_TESTS + """
            data.IdentityVectorTest data.AdministrationTest data.AccountDeletionTest
            data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest
            media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest media.TrackDiagnosticTest media.MediaPermitTest media.RoomIdentityTest media.RoomChatTest media.SecureGroupTest
-           media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.RoomVerificationTest media.SmoothJoinTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"""
+           media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.RoomVerificationTest media.SmoothJoinTest media.RoomRejoinTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"""
 
 
 def run(*args):
@@ -86,7 +86,7 @@ def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, 
         selected = ("media.RoomIdentityTest media.RoomPresentationTest media.RoomChatTest media.TrackDiagnosticTest data.AttachmentCacheTest"
                     " data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest")
     if waiting_only:
-        selected = ("media.SmoothJoinTest media.CallMicrophoneTest media.CaptureSettingsTest media.SecureGroupTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"
+        selected = ("media.SmoothJoinTest media.RoomRejoinTest media.CallMicrophoneTest media.CaptureSettingsTest media.SecureGroupTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"
                     " data.AdministrationTest media.RoomIdentityTest")
     if reports_only:
         selected = ("media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.MediaPermitTest media.SecureGroupTest media.SmoothJoinTest"

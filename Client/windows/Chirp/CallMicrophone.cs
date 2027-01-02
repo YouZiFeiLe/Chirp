@@ -2,11 +2,17 @@ using System.Text.Json.Nodes;
 
 namespace Chirp;
 
-// Only carry a restriction. A previously open microphone follows the
-// normal *explicit* join path, including fresh admission and device checks.
-// There is no stored unmute command, capture token, password or auto-join.
+// A manual re-entry only carries a restriction. The short automatic return
+// also requires the engine's offer and a confirmed, retired capture below.
 internal sealed record RejoinMute(string Scope, string Account, string Device, string Room)
 {
+    internal static RejoinMute? For(JsonNode? state, string room)
+    {
+        var me = state?["me"];
+        var choice = new RejoinMute(state.Str("scope"), me.Str("account"), me.Str("id"), room);
+        return choice is { Scope.Length: > 0, Account.Length: > 0, Device.Length: > 0, Room.Length: > 0 } ? choice : null;
+    }
+
     internal static RejoinMute? Remember(JsonNode? state, int login, JsonNode? call, CallMicrophone? mic, string reason)
     {
         if (reason is not ("GROUP_LEASE_EXPIRED" or "CONNECTION_LOST" or "ROOM_STREAM_OVERFLOW" or
@@ -15,9 +21,7 @@ internal sealed record RejoinMute(string Scope, string Account, string Device, s
             mic == null || !mic.Matches(login, call)) return null;
         if (mic.On && !call.Bool("interrupted") && !call.Bool("exhausted") &&
             call?["muted"] != null && !call.Bool("muted")) return null;
-        var me = state?["me"];
-        var choice = new RejoinMute(state.Str("scope"), me.Str("account"), me.Str("id"), call.Str("room"));
-        return choice is { Scope.Length: > 0, Account.Length: > 0, Device.Length: > 0, Room.Length: > 0 } ? choice : null;
+        return For(state, call.Str("room"));
     }
 
     internal bool AppliesTo(JsonNode? state) => Scope == state.Str("scope") &&
@@ -28,6 +32,21 @@ internal sealed record RejoinMute(string Scope, string Account, string Device, s
 
     internal static bool OpenOnJoin(JsonNode? state, string room, RejoinMute? muted, bool suspended) =>
         !suspended && muted?.Matches(state, room) != true;
+}
+
+// The protocol process owns retries, password and deadlines. This one
+// dispatcher-owned choice can only become more restrictive while pending.
+internal sealed class RoomReturn(string id, RejoinMute owner, long until, bool open)
+{
+    internal string Id => id;
+    internal RejoinMute Owner => owner;
+    internal long Until => until;
+    internal bool Open { get; private set; } = open;
+    internal void Mute() => Open = false;
+    internal bool Matches(JsonNode? state, JsonNode? offer, long now) =>
+        id.Length == 32 && offer.Str("id") == id && owner.AppliesTo(state) && owner.Room == offer.Str("room") &&
+        offer.Num("number") is >= 1 and <= 3 && offer.Num("until") == until &&
+        now < until && until - now <= 60_000 && offer.Num("next") > 0 && offer.Num("next") < until;
 }
 
 // Owned by the UI dispatcher. Only a matched enter receipt constructs one.

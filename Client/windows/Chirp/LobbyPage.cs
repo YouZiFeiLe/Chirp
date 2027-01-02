@@ -33,6 +33,7 @@ public sealed partial class MainPage
         internal readonly string Previous = previous;
         internal bool Open = open;
         internal bool Cancelled, Reserving, Reporting;
+        internal long ReturnNumber;
         internal JsonNode? Snapshot;
         internal CallMicrophone? Receipt;
         internal bool WantsMic => Receipt?.Wanted ?? Open;
@@ -134,7 +135,7 @@ public sealed partial class MainPage
         page.Padding = new Thickness(26, 22, 26, 24);
         return page;
     }
-    private sealed record LobbyNavigation(Grid Brand, StackPanel Header, Grid Footer, Grid CallHost, Button Friends, Button Admin,
+    private sealed record LobbyNavigation(Grid Brand, StackPanel Header, Grid Footer, Grid CallHost, ContentControl ReturnProgress, Button Friends, Button Admin,
         InfoBadge AdminBadge, InfoBadge ProfileBadge, TextBlock Site, Button Profile, Button Settings, ContentControl Portrait, TextBlock Name);
 
     private LobbyNavigation LobbyLinks()
@@ -190,14 +191,16 @@ public sealed partial class MainPage
         }), "LobbySettings");
         var account = Line(profile, trailing: settings);
         account.Margin = new Thickness(0, 8, 5, 10);
-        var callHost = new Grid { Children = { ReturnCall } };
+        var progress = new ContentControl { IsTabStop = false, Visibility = Visibility.Collapsed,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var callHost = new Grid { Children = { ReturnCall, progress } };
         var footer = Split(callHost, account);
         footer.RowSpacing = 0;
         footer.Margin = new Thickness(4, 0, 4, 0);
         footer.Style = Design("ChirpRoomPane");
         footer.BorderThickness = new Thickness(0, 1, 0, 0);
         callHost.Margin = new Thickness(0, 6, 0, 0);
-        lobbyNavigation = new(brand, header, footer, callHost, friends, admin, due, reviews, site, profile, settings, portrait, name);
+        lobbyNavigation = new(brand, header, footer, callHost, progress, friends, admin, due, reviews, site, profile, settings, portrait, name);
         UpdateWorkspaceIdentity();
         UpdateAccountBadges();
         return lobbyNavigation;
@@ -555,7 +558,9 @@ public sealed partial class MainPage
             canJoin ? T("语音接通后默认开麦，候场期间不会采集声音。", "Your mic turns on when audio connects. It stays off while you wait.") :
             maintenance ? T($"暂停加入房间和发送新附件。{timing}。", $"Room entry and new uploads are paused. {timing}.") :
             exchange != null ? T("请先结束正在进行的核验。", "Finish the current verification first.") :
-            !capacity.CanRequest ? T("房间已满，有空位后再加入。", "This room is full. Join when a place opens up.") : joining != null ? EntryStatus(joining) :
+            !capacity.CanRequest ? T("房间已满，有空位后再加入。", "This room is full. Join when a place opens up.") :
+            joining is { ReturnNumber: > 0 } ? T("如要加入此房间，请先取消原房间的重连。", "Stop reconnecting to your previous room to join this one.") :
+            joining != null ? EntryStatus(joining) :
             T("请先取消原房间的候场申请。", "Cancel the current room request first.");
         var micIcon = mutedReturn || routeSuspended ? "\uEC54" : "\uE720";
         var icon = Glyph(current ? "\uE717" : canJoin ? micIcon : "\uE946", 16);
@@ -765,25 +770,27 @@ public sealed partial class MainPage
     }
 
     private string EntryStatus(EntryAttempt attempt) => attempt.Cancelled ? T("正在取消加入…", "Cancelling entry…") :
+        attempt.ReturnNumber != 0 ? ReturnStatus(attempt) :
         !attempt.Reserving ? T($"正在检查能否加入「{RoomName(attempt.Target)}」", $"Checking access to {RoomName(attempt.Target)}") :
         attempt.WantsMic ? T("正在加入，语音接通后将开麦。", "Joining. Your mic will turn on when audio connects.") :
         T("正在加入，麦克风将保持静音。", "Joining. Your mic will stay muted.");
 
     private Button CancelEntryButton(EntryAttempt attempt)
     {
-        var button = Identify(ActionButton(T("取消加入", "Cancel joining"),
+        var button = Identify(ActionButton(attempt.ReturnNumber != 0 ? T("取消重连", "Stop reconnecting") : T("取消加入", "Cancel joining"),
             () => joining == attempt ? CancelEntry() : Task.CompletedTask), "CancelEntry");
         button.IsEnabled = !attempt.Cancelled;
         return button;
     }
 
-    // Keep cancellation in the same place as Join. Only use the global
-    // banner while the user is looking at a different room or page.
+    // Keep cancellation in the same place as Join. On another page, use
+    // the idle call slot so an automatic return never covers its controls.
     private void PlaceEntryNotice()
     {
         if (joining is not { Reporting: true } attempt) return;
         var inline = section == "rooms" && selectedRoom == attempt.Target && roomList?.Items.Count > 0;
-        if (inline)
+        ShowReturnProgress(!inline && attempt.ReturnNumber > 0 ? attempt : null);
+        if (inline || attempt.ReturnNumber > 0)
         {
             EntryNotice.IsOpen = false;
             EntryNotice.ActionButton = null;
@@ -807,6 +814,7 @@ public sealed partial class MainPage
 
     private void RevokeEntryMic()
     {
+        roomReturn?.Mute();
         if (joining is not { } attempt) return;
         attempt.Revoke();
         if (attempt.Entry != "") StopMicrophone(attempt.Entry);
@@ -908,7 +916,9 @@ public sealed partial class MainPage
         if (joining != attempt || attempt.Cancelled || attempt.Login != sessionNumber || call != null ||
             attempt.Receipt is not { } receipt || attempt.Snapshot is not { } snapshot ||
             !receipt.Matches(sessionNumber, snapshot)) return;
+        if (attempt.ReturnNumber != 0 && (!RoomSecurity.MediaOpen(snapshot, AudioService.Now) || !CheckReturnDevices())) return;
         rejoinMute = null;
+        returnBlocked = false;
         callMic = receipt;
         ClearAttempt(attempt);
         UpdateCall(snapshot);
@@ -919,6 +929,7 @@ public sealed partial class MainPage
         if (joining != attempt) return;
         if (attempt.Receipt == null || attempt.Receipt != callMic) attempt.Revoke();
         joining = null;
+        ShowReturnProgress(null);
         EntryNotice.IsOpen = false;
         EntryNotice.ActionButton = null;
         RefreshLobby();
@@ -932,6 +943,11 @@ public sealed partial class MainPage
     private async Task CancelEntry()
     {
         if (joining is not { } attempt || attempt.Cancelled) return;
+        if (attempt.ReturnNumber != 0)
+        {
+            StopReturning();
+            return;
+        }
         attempt.Cancelled = true;
         RevokeEntryMic();
         var receipt = attempt.Receipt;
@@ -946,6 +962,7 @@ public sealed partial class MainPage
         }
     }
     private string LeaveWarning() => T("离开会停止传输，清空本次聊天、草稿和附件缓存。\n请先另存所需文件。", "Leaving clears this chat, draft and attachment cache, and stops transfers. Save any files you want to keep first.");
+    private bool confirmingLeave;
     private async Task<bool> ConfirmLeave()
     {
         var title = T("离开房间？", "Leave room?");
@@ -959,9 +976,16 @@ public sealed partial class MainPage
     private async Task Leave()
     {
         var entry = Entry;
-        if (entry == "") return;
-        if (call.Bool("formal") && !await ConfirmLeave()) return;
+        if (entry == "" || confirmingLeave) return;
+        if (roomReturn == null && call.Bool("formal"))
+        {
+            confirmingLeave = true;
+            try { if (!await ConfirmLeave()) return; }
+            finally { confirmingLeave = false; }
+        }
         if (Entry != entry) return;
+        returnBlocked = true;
+        roomReturn = null;
         audio.EndEntry(entry);
         MuteLocally();
         await CancelEntry();

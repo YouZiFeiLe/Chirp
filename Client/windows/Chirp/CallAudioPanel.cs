@@ -21,7 +21,16 @@ public sealed partial class MainPage
         var pending = changingListening || audio.Listen != call.Bool("listening") ||
             audio.Listen && (!audio.Playing || call.Rows("peers").Any(member =>
                 CallReception.Pending(Reception(member), audio.PeerVolume(member.Str("id")))));
+        var started = readiness.Started;
         readiness.Observe(AudioService.Now, HasPermit, MediaOpen && !pending, routeSuspended || call.Bool("interrupted"));
+        if (!started && readiness.Started)
+        {
+            // A completed call supersedes a failed return. An unrelated
+            // notice posted in the meantime has its own dismissal policy.
+            if (dismissOnConnection) Banner.IsOpen = false;
+            protocol?.Notify("roomReady", new { entry = Entry });
+            roomReturn = null;
+        }
     }
 
     private async Task RetryReception(string? member = null)

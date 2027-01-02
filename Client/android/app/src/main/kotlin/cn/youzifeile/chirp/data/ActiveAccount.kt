@@ -27,6 +27,25 @@ internal val Exception.interruption: Boolean get() = when (this) {
 /** A locally elapsed lease can be revalidated. A stale signature or version may never take this path. */
 internal class ExpiredAuthorization : ChirpException("AUTHORIZATION_STALE")
 
+// Re-entering a room has stricter requirements than restoring a login. Neither a server
+// response nor the normal end of an ordered stream is evidence of an interrupted transport.
+internal fun Exception.roomTransportFailure(tunnelLost: Boolean = false): Boolean = when (this) {
+    is ChirpException -> status == 0 && when (code) {
+        "CLIENT_NETWORK_FAILURE", "CLIENT_NETWORK_TIMEOUT", "CLIENT_NETWORK_UNAVAILABLE", "TUNNEL_INTERRUPTED" -> true
+        "TUNNEL_CLOSED", "GROUP_UNAVAILABLE" -> tunnelLost
+        else -> false
+    }
+    is java.io.EOFException, is okhttp3.internal.http2.StreamResetException -> tunnelLost
+    is SSLException, is ProtocolException, is CharacterCodingException -> false
+    is IOException, is TimeoutCancellationException -> true
+    else -> false
+}
+
+// Closing a session also cancels its H2 reads with IOExceptions. Only a transport
+// failure recorded by the outer socket can opt a closed login back into a room.
+internal fun Exception.roomTransportFailure(api: TunnelRequests) =
+    (api.isOpen || api.networkLost) && roomTransportFailure(api.networkLost)
+
 internal fun Directory.checkDeadline(elapsed: Long, wallMs: Long) {
     if (elapsed >= until || wallMs >= wallUntilMs) throw ExpiredAuthorization()
 }
@@ -108,7 +127,8 @@ internal class ActiveAccount(
     val ending = FirstEnd(elapsed)
     @Volatile var onEnding: (EndObservation) -> Unit = {}
     fun observeEnd(source: EndSource, error: Exception? = null, local: Boolean = false) {
-        val end = ending.observe(source, error?.clientFailure()?.code, local)
+        val end = ending.observe(source, error?.clientFailure()?.code, local,
+            network = error?.roomTransportFailure(api) == true)
         onEnding(end)
     }
     private var stopped = false

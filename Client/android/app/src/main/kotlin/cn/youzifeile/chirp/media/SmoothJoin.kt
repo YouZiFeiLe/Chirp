@@ -83,6 +83,11 @@ internal class RoomAttempt(
     var released = false
         private set
 
+    fun visit(owner: DeviceRef, changed: (RoomVisit, RoomRejoin?) -> Unit): RoomVisit {
+        verify(!closed && stage == Stage.Joining, "GROUP_STATE_CHANGED")
+        return RoomVisit(api.site, owner, target, secret.copyOf(), elapsed, changed)
+    }
+
     fun close() {
         closed = true
         secret.fill('\u0000')

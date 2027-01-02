@@ -244,17 +244,13 @@ public sealed partial class MainPage : Page
                 case "file" when Online && Entry != "" && value.Str("entry") == Entry: TransferUpdated(value!); break;
                 case "left" when value.Str("entry") != "" &&
                     (value.Str("entry") == Entry || value.Str("entry") == joining?.Entry):
-                    if (value.Str("entry") == Entry)
-                    {
-                        if (callMic is { On: true } mic && !audio.ClosedWithEntry(mic.Entry, mic.Epoch))
-                            mic.Mute();
-                        rejoinMute = RejoinMute.Remember(state, sessionNumber, call, callMic, value.Str("reason"));
-                        EndCall();
-                    }
-                    else if (joining is { } ended) ClearAttempt(ended);
-                    if (value.Str("reason") is { Length: > 0 } reason)
-                        Notice(Error(reason), reason is "TRUST_REPORT_INVALID" or
-                            "IDENTITY_CHANGED" or "IDENTITY_BLACKLISTED" or "AUTHORIZATION_STALE" ? InfoBarSeverity.Error : InfoBarSeverity.Warning);
+                    RoomEnded(value!);
+                    break;
+                case "rejoinStopped" when roomReturn != null && value.Str("id") == roomReturn.Id:
+                    StopReturning(notify: false);
+                    if (Online) Notice(ReturnError(value.Str("reason")), InfoBarSeverity.Warning,
+                        untilConnected: value.Str("reason") == "CONNECTION_LOST");
+                    else RenderAccess();
                     break;
                 case "warning": Notice(Error(value.Str("error")), InfoBarSeverity.Warning); break;
             }
@@ -278,6 +274,8 @@ public sealed partial class MainPage : Page
         if (closed || stopped || locking || lockedByOS || next is null || !order.Advance(next)) return;
         var wasOnline = me != null;
         if (wasOnline != (next["me"] != null)) LinkNotice.IsOpen = false;
+        if (roomReturn is { } pending && (!Online || next["me"] == null) &&
+            !pending.Matches(next, next["rejoin"], AudioService.Now)) StopReturning();
         if (rejoinMute?.AppliesTo(next) == false) rejoinMute = null;
         if (wasOnline && (next?["me"].Str("id") != me.Str("id") || next.Str("scope") != state.Str("scope")))
             ResetSession(reconnecting: next.Bool("reconnecting"));
@@ -310,6 +308,7 @@ public sealed partial class MainPage : Page
             LobbyUpdated();
             FriendsUpdated();
         }
+        if (!wasOnline && Online && roomReturn != null) StartReturning(state?["rejoin"]);
         ResumeCallback();
     }
 
@@ -434,7 +433,11 @@ public sealed partial class MainPage : Page
     }
     private void ResetSession(bool reconnecting = false)
     {
-        if (!reconnecting) rejoinMute = null;
+        if (!reconnecting)
+        {
+            rejoinMute = null;
+            roomReturn = null;
+        }
         sessionNumber++;
         DisarmLaunch();
         ClearSavedProgress();

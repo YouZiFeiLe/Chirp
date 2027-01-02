@@ -91,6 +91,13 @@ class GatewayIntegrationTest {
             runBlocking {
                 withTimeout(if (mixed != null) 450_000L else if (pair != null) 250_000L else if (background != null) 310_000L else if (rotation) 270_000L else 180_000L) {
                     val clock = localClock(http, site)
+                    if (args.getString("chirpRecordingRejoin") == "1") {
+                        require(recording && background == null && !captureRotation)
+                        account(http, site, clock, "Nimbus", null) { alice ->
+                            verifyRoomReturn(context, http, clock, alice, ::report)
+                        }
+                        return@withTimeout
+                    }
                     if (args.getString("chirpTelecomOnly") == "1") {
                         require(media && !frames && !telecom && !recording && pair == null && mixed == null && trio == null)
                         account(http, site, clock, "Nimbus", null) { alice ->

@@ -8,6 +8,7 @@ namespace Chirp;
 public sealed partial class MainPage
 {
     private long? dismissedMaintenance;
+    private bool dismissOnConnection;
     private readonly DispatcherTimer successTimer = new();
 
     private void SetupNotices()
@@ -101,7 +102,7 @@ public sealed partial class MainPage
     }
 
     private void Notice(string message, InfoBarSeverity severity = InfoBarSeverity.Informational,
-        ButtonBase? action = null, bool keepOpen = false)
+        ButtonBase? action = null, bool keepOpen = false, bool untilConnected = false)
     {
         if (closed || lockedByOS) return;
         var target = Dialogs.NoticeFor(XamlRoot) ?? Banner;
@@ -110,6 +111,7 @@ public sealed partial class MainPage
         target.Severity = severity;
         target.IsOpen = true;
         if (target != Banner) return;
+        dismissOnConnection = untilConnected;
         NoticeList.ChangeView(null, 0, null, true);
         successTimer.Stop();
         if (severity == InfoBarSeverity.Success && !keepOpen && action == null)
