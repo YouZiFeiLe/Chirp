@@ -36,7 +36,7 @@
 <p>
   <a href="https://getchirp.youzifeile.com/"><strong>📦 下载客户端</strong></a>
   &nbsp;·&nbsp;
-  <a href="deploy/README.md"><strong>🚀 部署自己的服务器</strong></a>
+  <a href="https://chirp.youzifeile.com/hosting/"><strong>🚀 部署自己的服务器</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/guide/first-call"><strong>🎙️ 用户使用说明</strong></a>
   <br>

@@ -36,7 +36,7 @@
 <p>
   <a href="https://getchirp.youzifeile.com/"><strong>📦 Download Clients</strong></a>
   &nbsp;·&nbsp;
-  <a href="../deploy/README.md"><strong>🚀 Deploy Your Server</strong></a>
+  <a href="https://chirp.youzifeile.com/en/hosting/"><strong>🚀 Deploy Your Server</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/en/guide/first-call"><strong>🎙️ User Guide</strong></a>
   <br>
