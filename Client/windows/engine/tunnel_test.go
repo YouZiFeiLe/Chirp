@@ -233,6 +233,9 @@ func TestRoomControlResponse(t *testing.T) {
 				} else if !errors.Is(err, tc.want) {
 					t.Fatal("unexpected control result", err)
 				}
+				if tc.code >= 400 && (!status(err, tc.code) || roomNetworkError(err)) {
+					t.Fatal("lost refusal on a partial response", err)
+				}
 				if tc.want != context.DeadlineExceeded && (ctx.Err() != nil || tc.code >= 400 && !status(err, tc.code)) {
 					t.Fatal("lost caller or service status", ctx.Err(), err)
 				}

@@ -55,7 +55,7 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     attachmentTicket(LogTable.network), attachmentCancel(LogTable.network), attachmentPause(LogTable.network),
     attachmentComplete(LogTable.network), attachmentReceived(LogTable.network),
     uploadChunk(LogTable.network), downloadChunk(LogTable.network), automaticUpdateCheck(LogTable.network),
-    join(LogTable.room), leave(LogTable.room), ended(LogTable.room), release(LogTable.room),
+    join(LogTable.room), leave(LogTable.room), ended(LogTable.room), release(LogTable.room), rejoin(LogTable.room),
     permitTiming(LogTable.room), eventWait(LogTable.room), controlSummary(LogTable.room),
     heartbeatTiming(LogTable.room), directoryTiming(LogTable.account), directorySummary(LogTable.account),
     recoveryResult(LogTable.account),

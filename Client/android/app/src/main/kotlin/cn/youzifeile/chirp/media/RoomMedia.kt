@@ -141,17 +141,30 @@ internal class RoomMedia(
     private var warningUntil = 0L
     private var recording = false
     private var keepPublication = false
+    private var confirmedTrack: LocalAudioTrack? = null
+    private var lastInputConfirmation: Long? = null
     private val module: JavaAudioDeviceModule
     var connected = false
         private set
     val available get() = connected && !retired && !transportClosed && room.state == Room.State.CONNECTED
     val micOn get() = !transportClosed && request.confirmed && gate.micAllowed && !gate.systemMuted && gate.remaining() > 0 &&
         capture.receivingFreshAudio && denoiser.reading.processing
-    // May only constrain the next explicit Join. A lease may have just ended,
-    // so this observation cannot grant capture or authorize an outgoing frame.
-    val confirmedInputAtStop get() = request.confirmed && !retired && recording && !held && !routing &&
-        !gate.systemMuted && !audio.state.value.changingPreset && audioMonitor.observedInputMatches() == true &&
-        capture.sameRecorder == true && capture.receivingFreshAudio && denoiser.reading.processing
+    // Expiry clears the processing meter on the recorder thread. A failed signal also
+    // disables AudioRecord there. Remember only a recent confirmation on this exact
+    // capture, never PCM or authority to send. stopRecording invalidates it immediately.
+    fun confirmedInputAtStop(end: EndObservation): Boolean {
+        if (!request.confirmed || retired || !recording || held || routing || gate.systemMuted ||
+            audio.state.value.changingPreset || denoiser.reading.failed) return false
+        val sameInput = audioMonitor.observedInputMatches() == true && capture.sameRecorder == true
+        if (sameInput && capture.receivingFreshAudio && denoiser.reading.processing) return true
+        val confirmed = lastInputConfirmation ?: return false
+        if (end.at - confirmed !in 0..500L || SystemClock.elapsedRealtime() - confirmed !in 0..500L) return false
+        return when {
+            transportClosed && end.network -> !audioMonitor.inputWasLost
+            end.source == EndSource.leaseExpired -> sameInput && capture.receivingFreshAudio
+            else -> false
+        }
+    }
     val handingOff get() = request.handingOff && request.current?.round == group.active &&
         recording && available && !held && !gate.systemMuted && gate.remaining() > 0 &&
         microphonePermitted && captureAllowed() && inputMatches()
@@ -300,7 +313,8 @@ internal class RoomMedia(
     override suspend fun signal(offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>, receive: (ByteArray) -> Unit) {
         verify(!retired && !transportClosed, "MEDIA_DISCONNECTED")
         withContext(StreamFailure { e ->
-            if (!retired) group.ending.observe(EndSource.signal, e.clientFailure("MEDIA_DISCONNECTED").code)
+            if (!retired) group.ending.observe(if (group.api.isOpen) EndSource.signal else EndSource.tunnel,
+                e.clientFailure("MEDIA_DISCONNECTED").code, network = e.roomTransportFailure(group.api))
         }) {
             group.api.signal(place.room, place.entry, offer, outgoing, receive)
         }
@@ -309,7 +323,8 @@ internal class RoomMedia(
         if (!retired) {
             // The network callback may precede its main-dispatcher teardown.
             // A queued permit refresh must not revive either direction.
-            group.ending.observe(EndSource.signal, "MEDIA_DISCONNECTED")
+            if (group.api.networkLost) group.ending.observe(EndSource.tunnel, "TUNNEL_CLOSED", network = true)
+            else group.ending.observe(EndSource.signal, "MEDIA_DISCONNECTED")
             transportClosed = true
             gate.revoke()
             module.setAudioRecordEnabled(false)
@@ -432,12 +447,18 @@ internal class RoomMedia(
         }
         guarded {
             while (isActive) {
+                // Let the terminal path snapshot the confirmed choice before the ordinary
+                // capture watchdog can mistake an expired permit for an input failure.
+                if (transportClosed) return@guarded
+                if (group.lease?.let { SystemClock.elapsedRealtime() >= it } == true) group.checkOnWake()
+                if (retired) return@guarded
                 request.current?.let {
                     if (!microphonePermitted) revokeMicrophone(it, "MICROPHONE_PERMISSION")
                     else if (!captureAllowed()) revokeMicrophone(it)
                     else if (request.confirmed && !inputMatches()) lostInput(it)
                     else if (request.confirmed && !audio.state.value.changingPreset && !micOn)
                         revokeMicrophone(it, "MICROPHONE_UNAVAILABLE", SenderStep.captureStalled)
+                    else if (micOn) lastInputConfirmation = SystemClock.elapsedRealtime()
                 }
                 // A live preset change temporarily clears the meter. Restore
                 // the native intent as soon as fresh processing resumes.
@@ -596,6 +617,7 @@ internal class RoomMedia(
     private fun microphone() = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
     private fun stopRecording() {
         gate.micAllowed = false
+        lastInputConfirmation = null
         publishing = null
         module.setAudioRecordEnabled(false)
         audioMonitor.stopObservingInput()
@@ -604,13 +626,17 @@ internal class RoomMedia(
         recording = false
     }
 
-    private fun stopMic() {
+    private fun stopMic(discard: Boolean = false) {
         stopRecording()
         if (!retired) intent()
         synchronized(txLock) { tx?.close(); tx = null; txRound = null }
-        if (!keepPublication) microphone()?.let { track ->
-            room.localParticipant.unpublishTrack(track)
-            track.dispose()
+        val track = microphone()
+        if (!keepPublication || discard || track !== confirmedTrack) {
+            confirmedTrack = null
+            if (track != null) {
+                room.localParticipant.unpublishTrack(track)
+                track.dispose()
+            }
         }
     }
 
@@ -713,7 +739,16 @@ internal class RoomMedia(
             if (!continuing) gate.micAllowed = false
             request.preparing()
             if (!continuing) intent()
-            val old = plan?.track ?: microphone()
+            var old = plan?.track ?: microphone()
+            // A cancelled ADD_TRACK can finish with a disabled track and no encryptor.
+            // Only a track confirmed by this recorder may cross a rotation. Retire a
+            // detached sender too, before installing the fresh track's frame callback.
+            if (!continuing && (old !== confirmedTrack || old?.enabled == false ||
+                    old == null && synchronized(txLock) { tx != null })) {
+                stopMic(discard = true)
+                if (!authorized()) return revokeMicrophone(attempt)
+                old = null
+            }
             val selection = plan?.selection ?: audio.settings.selected
             val route = plan?.route ?: audio.currentCallOutput()
             fun sameInput() = authorized() && recording && inputMatches() && microphone() === old &&
@@ -791,6 +826,8 @@ internal class RoomMedia(
                 val confirmed = room.localParticipant.processing()?.confirms(selection.preset, denoiser.reading) == true
                 if (!confirmed || !sameInput() || !capture.owns(owner) || !capture.receivingFreshAudio ||
                     !request.confirm(attempt)) return revokeMicrophone(attempt)
+                confirmedTrack = track
+                lastInputConfirmation = SystemClock.elapsedRealtime()
                 intent()
                 microphoneChanged(true, null)
                 return
@@ -828,6 +865,8 @@ internal class RoomMedia(
                         if (!microphonePermitted) return@withTimeout revokeMicrophone(attempt, "MICROPHONE_PERMISSION")
                         if (!audioMonitor.checkCapture() || !authorized()) return@withTimeout
                         if (!request.confirm(attempt)) return@withTimeout
+                        confirmedTrack = track
+                        lastInputConfirmation = SystemClock.elapsedRealtime()
                         intent()
                         microphoneChanged(true, null)
                         break

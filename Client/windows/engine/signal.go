@@ -152,10 +152,14 @@ func (s *signal) read(body io.ReadCloser) {
 	for s.ctx.Err() == nil {
 		m, e := readSignal(body)
 		if e != nil {
+			if s.ctx.Err() == nil && roomNetworkError(e) {
+				s.r.end("signal", e)
+			}
 			return
 		}
 		switch v := m.Message.(type) {
 		case *livekit.SignalResponse_RoomMoved, *livekit.SignalResponse_Reconnect, *livekit.SignalResponse_Join, *livekit.SignalResponse_Offer, *livekit.SignalResponse_Leave:
+			s.r.noReturn.Store(true)
 			return
 		case *livekit.SignalResponse_RefreshToken:
 			continue

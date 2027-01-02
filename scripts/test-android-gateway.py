@@ -183,7 +183,8 @@ def diagnostic(status):
 
 def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, peer_exit=False, rotation=False,
                telecom=False, recording=False, recording_rotation=False, signal=None, trio=None, nonce=None,
-               mixed=False, late_listener=False, background=None, pair=False, members=False, telecom_only=False):
+               mixed=False, late_listener=False, background=None, pair=False, members=False, telecom_only=False,
+               recording_rejoin=False):
     nonce = nonce or secrets.token_hex(16)
     marker = "INSTRUMENTATION_STATUS: chirp=" + nonce + " "
     steps = ["bootstrap", "accounts", "profile", "solo", "unverified-pair", "unverified-trio", "rebuild"]
@@ -218,6 +219,12 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
         steps = ["bootstrap", "accounts", "recording-live", "capture-route", "recording-rebuild", "recording-muted",
                  "rejoin-protected", "recording-manual", "recording-locked"]
         arguments = ["-e", "chirpRecording", "1"]
+    if recording_rejoin:
+        steps = ["bootstrap", "auto-live", "auto-lease", "auto-muted", "auto-login", "auto-login-open",
+                 "auto-startup", "auto-budget", "auto-cancel", "auto-refused", "auto-user",
+                 "auto-kick", "auto-permit-denied", "auto-absent", "auto-denied", "auto-stale", "auto-cues", "auto-command",
+                 "auto-command-cancel"]
+        arguments = ["-e", "chirpRecording", "1", "-e", "chirpRecordingRejoin", "1"]
     if background:
         steps = ["bootstrap", "accounts", "recording-live", "capture-background", "capture-background",
                  "capture-background"]
@@ -450,6 +457,8 @@ def main():
     capture = parser.add_mutually_exclusive_group()
     capture.add_argument("--recording", action="store_true",
                         help="Separate AudioRecord test, with --livekit only. Use a blank emulator without host audio.")
+    capture.add_argument("--recording-rejoin", action="store_true",
+                        help="Bounded room recovery and interrupted microphone publication. Same isolation as --recording.")
     capture.add_argument("--recording-background", choices=["rnnoise", "echo"],
                          help="Real background, lock and rotation windows on the same isolated AudioRecord fixture.")
     capture.add_argument("--recording-rotation", action="store_true",
@@ -491,7 +500,7 @@ def main():
         parser.error("--silent-frames requires --livekit")
     if args.telecom and not args.livekit:
         parser.error("--telecom requires --livekit")
-    recording = any((args.recording, args.recording_background, args.recording_rotation,
+    recording = any((args.recording, args.recording_rejoin, args.recording_background, args.recording_rotation,
                      args.recording_pair, args.mixed_recording_rotation))
     if args.telecom_only and (not args.livekit or recording or args.telecom or args.silent_frames):
         parser.error("Use --telecom-only with --livekit and without other scenarios")
@@ -556,7 +565,7 @@ def main():
                            frames=args.silent_frames, peer_exit=args.peer_exit, rotation=args.rotation,
                            telecom=args.telecom, recording=args.recording, recording_rotation=args.recording_rotation,
                            signal=args.signal, late_listener=args.late_listener, background=args.recording_background,
-                           members=args.member_changes, telecom_only=args.telecom_only)
+                           members=args.member_changes, telecom_only=args.telecom_only, recording_rejoin=args.recording_rejoin)
 
 
 if __name__ == "__main__":

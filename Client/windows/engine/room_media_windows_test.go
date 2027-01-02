@@ -512,6 +512,10 @@ func (m *mediaRoom) leave(i int) {
 }
 
 func (m *mediaRoom) end() {
+	m.endAfterCuts(nil)
+}
+
+func (m *mediaRoom) endAfterCuts(cuts []string) {
 	// Release all remaining seats before waiting for process exits. With
 	// the race detector each exit can take another second. Waiting between
 	// departures would stop draining the other control pipes mid-rebuild.
@@ -554,8 +558,35 @@ func (m *mediaRoom) end() {
 	if m.permits["applied"] == 0 {
 		m.t.Fatal("no permit applied")
 	}
-	for result := range m.permits {
+	// A deliberately severed TCP connection can interrupt one in-flight
+	// renewal. Match only that admission and its local terminal event.
+	// All other entries, including the replacement, remain strict.
+	ends := map[int]float64{}
+	for _, cut := range cuts {
+		id := m.trace.entries[cut]
+		for _, mark := range m.trace.marks {
+			if id != 0 && mark["entry"] == id && mark["kind"] == "ended" && mark["code"] == "CONNECTION_LOST" {
+				ends[id] = mark["us"].(float64)
+			}
+		}
+		if _, ok := ends[id]; !ok {
+			m.t.Fatal("missing departure for severed tunnel")
+		}
+	}
+	for _, mark := range m.trace.marks {
+		if mark["kind"] != "permit" {
+			continue
+		}
+		result := mark["result"].(string)
 		if strings.HasPrefix(result, "failed_") {
+			id := mark["entry"].(int)
+			if end, ok := ends[id]; ok && (result == "failed_CONNECTION_LOST_CONNECTION_LOST" || result == "failed_CONNECTION_LOST") {
+				if delta := mark["reply"].(float64) - end; delta >= -100_000 && delta <= 100_000 {
+					delete(ends, id)
+					m.t.Logf("in-flight renewal at injected disconnect, delta %.0f us", delta)
+					continue
+				}
+			}
 			m.t.Fatal("live renewal error", m.permits)
 		}
 	}
@@ -976,6 +1007,105 @@ func TestLiveKitSoak(t *testing.T) {
 		}
 	}
 	t.Log("three protocol children exited cleanly")
+}
+
+// Two independent protocol processes use the normal control pipe and the
+// loopback SFU. Cut only the last login's TCP connection. Its peer stays
+// in the password room, so both endpoints have to replace the old group.
+func TestLiveKitRejoin(t *testing.T) {
+	link := &rejoinListener{}
+	f := gatewayWithListener(t, func(raw net.Listener) net.Listener { link.Listener = raw; return link })
+	m := mediaRoomAt(t, f, 2, true)
+	m.join(0)
+	m.ready(1, 0)
+	m.join(1)
+	group := m.ready(2, 0)
+	a, b := m.clients[0], m.clients[1]
+	m.mic(0, true)
+	m.mic(1, true)
+	stop := m.play(2, false)
+	audio := func() {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+			m.mu.Lock()
+			ab := m.paths[mediaPath{group, a.entry, b.entry}]
+			ba := m.paths[mediaPath{group, b.entry, a.entry}]
+			ready := ab != nil && ba != nil && len(ab.sample) == 12 && len(ba.sample) == 12
+			m.mu.Unlock()
+			if ready {
+				m.decode(2, group, false)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("missing bidirectional audio")
+	}
+	audio()
+	var cuts []string
+	for _, open := range []bool{true, false} {
+		if !open {
+			m.mic(1, false)
+		}
+		b.rpc("roomReady", obj{"entry": b.entry})
+		session, old := b.rpc("state", nil)["loginSession"], b.entry
+		cuts = append(cuts, old)
+		var offer obj
+		b.onLeave = func(event obj) {
+			offer, _ = event["rejoin"].(obj)
+			if event["entry"] != old || event["reason"] != "CONNECTION_LOST" || offer["room"] != m.room || offer["number"] != float64(1) {
+				t.Fatal("missing or incorrect return offer", event["reason"])
+			}
+		}
+		start := ticks()
+		link.mu.Lock()
+		conn := link.connections[len(link.connections)-1]
+		link.mu.Unlock()
+		check(t, conn.Close())
+		b.await(func() bool { return offer != nil })
+		b.onLeave = nil
+		m.ready(1, 0)
+		var state obj
+		for ticks()-start < 15000 {
+			state = b.rpc("state", nil)
+			if state["me"] != nil && state["loginSession"] != session {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		current, _ := state["rejoin"].(obj)
+		if current["id"] != offer["id"] || state["me"] == nil || state["loginSession"] == session {
+			t.Fatal("login continuity failed", state["reason"])
+		}
+		if wait := int64(current["next"].(float64)) - ticks(); wait > 0 {
+			time.Sleep(time.Duration(wait+1) * time.Millisecond)
+		}
+		b.view = nil
+		receipt := b.rpc("rejoin", obj{"id": current["id"], "room": m.room, "index": 1, "session": state["loginSession"]})
+		b.entry, _ = receipt["entry"].(string)
+		if b.entry == "" || b.entry == old || receipt["room"] != m.room {
+			t.Fatal("invalid return receipt")
+		}
+		fresh := m.ready(2, 0)
+		if fresh == group || b.view["muted"] != true {
+			t.Fatal("reused group or opened microphone before host confirmation")
+		}
+		group = fresh
+		b.rpc("roomReady", obj{"entry": b.entry})
+		if !open {
+			time.Sleep(600 * time.Millisecond)
+			m.mu.Lock()
+			in, out := m.paths[mediaPath{group, a.entry, b.entry}], m.paths[mediaPath{group, b.entry, a.entry}]
+			m.mu.Unlock()
+			if in == nil || out != nil {
+				t.Fatal("muted return failed")
+			}
+		}
+		m.mic(1, true) // restore host choice or explicitly unmute after the check
+		audio()
+		t.Logf("fresh login, room and bidirectional Opus in %d ms, previously open=%t", ticks()-start, open)
+	}
+	stop()
+	m.endAfterCuts(cuts)
 }
 
 func TestLiveKitE01(t *testing.T) {

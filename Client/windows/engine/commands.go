@@ -102,6 +102,15 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		// Deletion itself ends /events. Read its final receipt under the
 		// command deadline, independently of login cancellation.
 		return e.deleteAccount(ctx, a)
+	case "rejoin":
+		return e.rejoin(ctx, a)
+	case "cancelRejoin":
+		if v := e.visit; v != nil && v.retry != nil && v.retry.id == a.ID {
+			if r := e.room.Load(); r == nil || !r.connected.Load() {
+				return nil, e.leave(ctx)
+			}
+		}
+		return nil, nil
 	case "stopReconnect", "cancelSAS", "leave":
 		// These operations can finish even after the session has ended.
 	default:
@@ -127,6 +136,7 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		}
 		return e.state(), nil
 	case "stopReconnect":
+		e.forgetVisit()
 		// Cancel may race with a successful reconnect or a click on Continue.
 		if l := e.l; l != nil && (l.automatic || l.fromSaved) {
 			e.disconnect(ctx, true)
@@ -419,13 +429,20 @@ func (e *application) immediate(c command) (bool, error) {
 			return true, noRoom
 		}
 		return true, r.securityAck(a)
+	case "roomReady":
+		if r == nil || r.entry != a.Entry {
+			return true, noRoom
+		}
+		return true, r.confirmConnected()
 	case "leave":
 		if r != nil && r.entry == a.Entry {
+			r.noReturn.Store(true)
 			_ = r.intent("", "interrupt", true)
 		}
 		return false, nil
 	case "shutdown", "logout", "lock":
 		if r != nil {
+			r.noReturn.Store(true)
 			r.stop(context.Canceled)
 		}
 		return false, nil
@@ -458,6 +475,9 @@ func (e *application) tick(ctx context.Context) {
 	}
 	if e.plan != nil && ticks() >= e.plan.until {
 		e.forgetPlan()
+	}
+	if v := e.visit; v != nil && v.retry != nil && e.room.Load() == nil && ticks() >= v.retry.until {
+		e.stopRejoin(offline)
 	}
 	if c := e.resume; c != nil && !c.expired && ticks() >= c.next && e.clock.require() == nil {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)

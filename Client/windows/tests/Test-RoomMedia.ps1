@@ -1,7 +1,7 @@
 # Requires Build-Native.ps1 -Test and a local LiveKit server binary.
 param(
     [Parameter(Mandatory)][string]$LiveKit,
-    [ValidateSet('E01','E02','Both','Soak','Mixed','Loss','WeakNetwork','WeakRotation','DTLS')][string]$Case = 'Both',
+    [ValidateSet('E01','E02','Both','Rejoin','Soak','Mixed','Loss','WeakNetwork','WeakRotation','DTLS')][string]$Case = 'Both',
     [ValidateSet(2,11,100)][int]$Rounds = 11,
     [string]$Serial,
     [int]$AdbPort,

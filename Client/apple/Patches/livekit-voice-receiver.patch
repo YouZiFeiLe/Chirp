@@ -272,19 +272,21 @@
                      let startBitrateKbps = (track is LocalVideoTrack)
                          ? Transport.startBitrateKbps(for: transInit.sendEncodings, isScreenShare: track.source == .screenShareVideo,
                                                       connectionSetupTime: publisher.connectionSetupTime)
-@@ -955,6 +979,12 @@
- 
-             add(publication: publication)
+@@ -953,6 +977,14 @@
+             let publication = LocalTrackPublication(info: trackInfo, participant: self)
+             await publication.set(track: track)
  
 +            if room.requiresAdmission {
++                // A failed publish rolls back the sender, not the publication map.
++                // Only expose a prepared track for subsequent microphone attempts.
 +                guard publication.isMuted, let manager = room.e2eeManager, let identity,
 +                      await manager.chirpPrepareLocalTrack(publication, identity: identity)
 +                else { throw LiveKitError(.encryptionFailed) }
 +            }
 +
+             add(publication: publication)
+ 
              // Notify didPublish
-             delegates.notify(label: { "localParticipant.didPublish \(publication)" }) {
-                 $0.participant?(self, didPublishTrack: publication)
 --- a/Sources/LiveKit/Participant/RemoteParticipant.swift
 +++ b/Sources/LiveKit/Participant/RemoteParticipant.swift
 @@ -135,13 +135,22 @@

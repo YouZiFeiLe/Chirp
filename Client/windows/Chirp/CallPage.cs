@@ -92,7 +92,7 @@ public sealed partial class MainPage
         bool chatOn = section == "stage" && stageColumns?.RightVisible == true;
         var chatLabel = chatOn ? T("收起聊天", "Hide chat") : T("展开聊天", "Show chat");
         chatButton.Update(chatOn || count == 0 ? chatLabel : T($"聊天 ({count})", $"Chat ({count})"), call.Bool("formal"));
-        leaveButton.Update(T("离开", "Leave"), true);
+        leaveButton.Update(roomReturn != null ? T("取消重连", "Cancel") : T("离开", "Leave"), true);
     }
     private void UpdateCall(JsonNode? value)
     {

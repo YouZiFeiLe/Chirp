@@ -38,8 +38,48 @@ internal class AudioReports {
     }
 }
 
+/** The busy cooldown spans rounds in one admission. Timing and ticket counts do not. */
+internal class PermitCadence {
+    private val tickets = ArrayDeque<Long>(7)
+    private val recent = ArrayDeque<Long>(4)
+    private var cooldown: Long? = null
+    private var successes = 0
+
+    fun resetRound() {
+        tickets.clear()
+        recent.clear()
+    }
+
+    fun ticket(start: Long) {
+        if (tickets.size == 7) tickets.removeFirst()
+        tickets.addLast(start)
+    }
+
+    fun failed(done: Long, busy: Boolean) {
+        recent.clear()
+        successes = 0
+        if (busy) cooldown = done + 10_000L
+    }
+
+    fun next(start: Long, done: Long, planned: Long): Long {
+        successes = minOf(3, successes + 1)
+        if (recent.size == 4) recent.removeFirst()
+        recent.addLast(done - start)
+        cooldown?.let {
+            if (successes < 3 || done < it) return planned
+            cooldown = null
+        }
+        // Weak-network policy A. Keep the original cadence for healthy links.
+        if (recent.none { it >= 500 } && recent.count { it >= 250 } < 2) return planned
+        val candidate = maxOf(start + 800, done + 150)
+        if (tickets.size == 7 && tickets.first() > candidate - 5_000) return planned
+        return minOf(planned, candidate)
+    }
+}
+
 /** An old request can never consume a new round's wakeup or install its reply. */
-internal class PermitLoop(continuous: Boolean, peers: Int) {
+internal class PermitLoop(continuous: Boolean, peers: Int, private val cadence: PermitCadence = PermitCadence()) {
+    init { cadence.resetRound() }
     lateinit var job: Job
     val wake = Channel<Unit>(Channel.CONFLATED)
     var completion = CompletableDeferred<Unit>()
@@ -61,18 +101,20 @@ internal class PermitLoop(continuous: Boolean, peers: Int) {
     fun dueSoon(now: Long, lease: Long?) =
         inFlight || next - now <= 300 || (lease ?: 0) - now <= 1300
 
-    fun begin(): Long {
+    fun begin(start: Long): Long {
         check(!inFlight)
+        cadence.ticket(start)
         wake.tryReceive()
         inFlight = true
         backoff = false
         return ++sequence
     }
 
-    fun complete(start: Long, done: Long, success: Boolean, evidence: Long?) {
+    fun complete(start: Long, done: Long, success: Boolean, evidence: Long?, busy: Boolean = false): Long {
         verify(inFlight && start in 0..done && done <= Long.MAX_VALUE - 1000)
         inFlight = false
         backoff = !success
+        val regular = ordinary
         if (quick > 1 && success) {
             quick--
             next = maxOf(done, start + (4 - quick) * 100L)
@@ -83,9 +125,13 @@ internal class PermitLoop(continuous: Boolean, peers: Int) {
             quick = 0
             if (backoff) wake.tryReceive()
         }
+        val baseline = next
+        if (!success) cadence.failed(done, busy)
+        else if (regular) next = cadence.next(start, done, baseline)
         val prior = completion
         completion = CompletableDeferred()
         prior.complete(Unit)
+        return baseline
     }
 }
 

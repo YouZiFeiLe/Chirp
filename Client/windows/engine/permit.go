@@ -84,7 +84,14 @@ func (r *admission) unbind() {
 	r.rx = nil
 }
 func (r *admission) allowed() bool {
-	return !r.suspended && ticks() < r.grant && r.authorizedRound()
+	return !r.suspended && ticks() < r.limitUntilReady(r.grant) && r.authorizedRound()
+}
+
+func (r *admission) limitUntilReady(deadline int64) int64 {
+	if r.readyBy != 0 && !r.connected.Load() {
+		return min(deadline, r.readyBy)
+	}
+	return deadline
 }
 
 // A local unmute during the first-permit gap is only intent. The recorder
@@ -103,7 +110,7 @@ func (r *admission) receiveDeadlines() (current, previous int64) {
 		return 0, 0
 	}
 	now := ticks()
-	cap := min(r.live.deadline, now+r.l.auth.Load().remaining())
+	cap := r.limitUntilReady(min(r.live.deadline, now+r.l.auth.Load().remaining()))
 	if r.grant > 0 {
 		cap = min(cap, r.grant)
 	}
@@ -437,6 +444,11 @@ func (r *admission) renewPermit(ctx context.Context, loop *permitLoop, sequence 
 	r.gate.Unlock()
 	ctx = loop.timing.trace(ctx)
 	e = r.l.t.post(ctx, "/room/group/permit", q, &p)
+	// Preserve a denial even if a concurrent expiry has already cancelled
+	// this loop before it gets the gate back.
+	if status(e, 403) || status(e, 401) {
+		r.noReturn.Store(true)
+	}
 	if loop.timing != nil {
 		loop.timing.reply = loop.timing.elapsed()
 	}

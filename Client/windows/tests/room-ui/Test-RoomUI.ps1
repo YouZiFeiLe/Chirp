@@ -1,11 +1,11 @@
 # Local, unlocked Windows desktop. Uses only a disposable test project.
-param([switch]$Contrast, [switch]$Microphone, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account, [switch]$Updates, [switch]$Desktop)
+param([switch]$Contrast, [switch]$Microphone, [switch]$Rejoin, [switch]$Sounds, [switch]$Security, [switch]$Platforms, [switch]$Account, [switch]$Updates, [switch]$Desktop)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $before = $env:WINAPP_UI_WORKFLOW_ID
 $oldTest = $env:CHIRP_ROOM_TEST
 $env:WINAPP_UI_WORKFLOW_ID = [guid]::NewGuid().ToString('N')
-$flags = @(if ($Contrast) { '--contrast' } elseif ($Microphone) { '--microphone' } elseif ($Sounds) { '--sounds' })
+$flags = @(if ($Contrast) { '--contrast' } elseif ($Microphone -or $Rejoin) { '--microphone' } elseif ($Sounds) { '--sounds' })
 $work = python -X utf8 "$PSScriptRoot/prepare.py" @flags
 if ($LASTEXITCODE) { throw 'Cannot prepare fixture' }
 $env:CHIRP_ROOM_TEST = $work
@@ -102,6 +102,10 @@ try {
     dotnet build $project -c Debug -p:Platform=x64
     if ($LASTEXITCODE) { throw 'Build failed' }
     Start-RoomFixture
+    if ($Rejoin) {
+        . "$PSScriptRoot/Test-Rejoin.ps1"
+        return
+    }
     if ($Desktop) {
         . "$PSScriptRoot/Test-Desktop.ps1"
         return

@@ -49,6 +49,8 @@ internal class LogEpoch private constructor(private val recorder: EventRecorder,
 internal data class EndObservation(
     val source: EndSource, val code: String?, val at: Long, val local: Boolean,
     val epoch: LogEpoch? = LogEpoch.capture(),
+    // Preserve transport evidence before clientFailure maps a clean stream EOF to a generic IO error.
+    val network: Boolean = false,
 )
 
 /** Shared by the IO observer and the owning actor. Cancellation of a sibling
@@ -57,8 +59,8 @@ internal class FirstEnd(private val elapsed: () -> Long) {
     private val first = AtomicReference<EndObservation?>()
     private val reported = AtomicBoolean()
     val cause get() = first.get()
-    fun observe(source: EndSource, code: String? = null, local: Boolean = false) =
-        observe(EndObservation(source, code, elapsed(), local))
+    fun observe(source: EndSource, code: String? = null, local: Boolean = false, network: Boolean = false) =
+        observe(EndObservation(source, code, elapsed(), local, network = network))
     fun observe(value: EndObservation): EndObservation {
         first.compareAndSet(null, value)
         return checkNotNull(cause)
@@ -142,6 +144,16 @@ internal inline fun <T> AtomicInteger?.counted(block: () -> T): T {
 
 internal sealed class NetworkDetail(val event: LogEvent) {
     abstract fun json(errorCode: String? = null): JsonObject
+
+    class Rejoin(val cause: EndSource, val attempt: Int, val loginRestored: Boolean, val elapsed: Long) :
+        NetworkDetail(LogEvent.rejoin) {
+        override fun json(errorCode: String?) = buildJsonObject {
+            put("cause", cause.name)
+            put("attempt", attempt)
+            put("loginRestored", loginRestored)
+            put("elapsedMS", elapsed)
+        }
+    }
 
     class End(val source: EndSource, val local: Boolean, val admitted: Boolean?, val remaining: Long?,
               val dispatch: Long, val foreground: Boolean?) :

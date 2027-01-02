@@ -216,7 +216,7 @@ internal fun ClientFailure.forMediaEntry(entered: Boolean): ClientFailure =
     if (!entered && code == "MEDIA_DISCONNECTED") ClientFailure("MEDIA_CONNECT_FAILED") else this
 
 internal class JoinRequest(val group: GroupSession, val room: LobbyRoom, val previous: Admission?,
-                           val microphone: CallMicrophone) {
+                           val microphone: CallMicrophone, val visit: RoomVisit?) {
     val admission get() = group.place
     // Opaque, process-local identifier for explicit service and notification intents.
     val actionId = randomBytes(16).hex()
@@ -247,6 +247,8 @@ internal class CallController(private val context: Context, settings: LocalSetti
     private var reservation: CallMicrophone? = null
     private val reserving get() = reservation != null
     private var foreground = false
+    private var inputGeneration = 0L
+    private var lastAudioInterruption = 0L
     private var pending: CallMicrophone? = null
     private var permissionDenied = false
     private val protection = MicrophoneProtection(context, stop = ::protect, screenOff = {
@@ -315,8 +317,30 @@ internal class CallController(private val context: Context, settings: LocalSetti
         choice.stop()
     }
 
+    private fun canReturn(plan: RoomRejoin) = foreground && !plan.visit.closed &&
+        plan.inputGeneration >= lastAudioInterruption && (!plan.hadPermission || granted()) &&
+        protection.audioSafe && !current.held
+
+    fun checkReturn(plan: RoomRejoin) = verify(canReturn(plan), "GROUP_STATE_CHANGED")
+
+    fun expectReturn(plan: RoomRejoin, choice: CallMicrophone) {
+        checkReturn(plan)
+        if (!plan.openMicrophone(inputGeneration) || !granted()) choice.stop()
+        expect(choice)
+    }
+
+    fun cancelReturn(plan: RoomRejoin) {
+        if (plan.visit.returning !== plan) return
+        plan.visit.close()
+        if (request?.visit === plan.visit) leave()
+    }
+
     suspend fun join(api: Gateway, local: LocalDevice, check: Preflight,
-                     destination: () -> LobbyRoom, choice: CallMicrophone, trust: () -> RoomTrust): Admission? {
+                     destination: () -> LobbyRoom, choice: CallMicrophone, trust: () -> RoomTrust) =
+        join(api, local, check, destination, choice, null, trust)
+
+    suspend fun join(api: Gateway, local: LocalDevice, check: Preflight,
+                     destination: () -> LobbyRoom, choice: CallMicrophone, visit: RoomVisit?, trust: () -> RoomTrust): Admission? {
         verify(request == null && !reserving && pending === choice, "GROUP_STATE_CHANGED")
         diagnostics.pending(choice, foreground, MicAction.checked)
         val previous = history?.takeIf { it.api === api }
@@ -326,10 +350,14 @@ internal class CallController(private val context: Context, settings: LocalSetti
             mutable.value = CallState()
         }
         verify(visits.last?.settled != false, "ROOM_RELEASE_UNKNOWN")
-        if (visits.mutedRoom == check.room) choice.stop()
+        val returning = visit?.returning
+        if (returning != null) {
+            checkReturn(returning)
+            verify(!returning.prior.belongsTo(api) || visits.last === returning.prior, "GROUP_STATE_CHANGED")
+        } else if (visits.mutedRoom == check.room) choice.stop()
         reservation = choice
         try {
-            return reserveAndStart(visits, local, check, destination, choice, trust)
+            return reserveAndStart(visits, local, check, destination, choice, visit, trust)
         } finally {
             forget(choice)
             if (reservation === choice) {
@@ -361,21 +389,27 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
 
     private suspend fun reserveAndStart(visits: RoomHistory, local: LocalDevice, check: Preflight,
-                                        destination: () -> LobbyRoom, choice: CallMicrophone, trust: () -> RoomTrust): Admission? {
+                                        destination: () -> LobbyRoom, choice: CallMicrophone, visit: RoomVisit?,
+                                        trust: () -> RoomTrust): Admission? {
         val api = visits.api
         audio.prepareForCall()
         prepared.await()
         val room = destination()
         verify(history === visits && request == null && pending === choice && api.isOpen && check.room == room.id,
             "GROUP_STATE_CHANGED")
-        val place = api.reserve(check, visits::remember) { abandon(visits, it) }
+        val returning = visit?.returning
+        val place = api.reserve(check, { visits.remember(it) && returning?.remember(it) != false }) { abandon(visits, it) }
         val next = try {
             val latest = destination()
             verify(history === visits && request == null && pending === choice && api.isOpen && latest.id == place.room,
                 "GROUP_STATE_CHANGED")
+            if (returning != null) {
+                checkReturn(returning)
+                if (!returning.openMicrophone(inputGeneration)) choice.stop()
+            }
             choice.bind(api, place)
             JoinRequest(GroupSession(api, place, local, trust(), SystemClock::elapsedRealtime, lifetime,
-                elapsedNanos = SystemClock::elapsedRealtimeNanos), latest, check.previous, choice)
+                elapsedNanos = SystemClock::elapsedRealtimeNanos), latest, check.previous, choice, visit)
         } catch (e: Throwable) {
             withContext(NonCancellable) { abandon(visits, place) }
             throw e
@@ -396,6 +430,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
     private fun start(next: JoinRequest) {
         val group = next.group
+        group.withdrawOnFailure = next.visit != null
         val place = next.admission
         val warning = WarningGate(next.scope, SystemClock::elapsedRealtime, { group.security.scope }) { until ->
             if (request === next && !next.releasing) {
@@ -480,6 +515,14 @@ internal class CallController(private val context: Context, settings: LocalSetti
         val playback = EntryReadiness(entered, permitted, connected, current.held,
             entered || (connected && permitted && media?.readyToListen() == true))
         val ready = playback.ready
+        val returning = call.visit?.returning
+        if (!entered && ready && returning != null) {
+            if (!returning.inTime || !canReturn(returning)) {
+                cancelReturn(returning)
+                return
+            }
+            if (!returning.openMicrophone(inputGeneration)) call.microphone.stop()
+        }
         if (!playback.awaitingAudio) {
             call.audioNotice?.cancel()
             call.audioNotice = null
@@ -543,7 +586,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
                 speaking = if (ready && (!changedRound || continuous) && !s.held) s.speaking.intersect(ids)
                     else emptySet()).reconcileSelection()
         }
-        if (ready && !entered) stage(CallStage.activated)
+        if (ready && !entered) {
+            stage(CallStage.activated)
+            call.visit?.activated()
+        }
         // The ordered admission can start signaling in parallel with the first permit.
         // EntryReadiness and the native voice gate still require a current grant.
         if (g.active != null && call.admitted.complete(Unit)) LogEvent.join.record()
@@ -816,7 +862,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         }
     }
 
-    private fun beginRelease(call: JoinRequest) {
+    private fun beginRelease(call: JoinRequest, unexpected: Boolean = false) {
         if (call.releasing) return
         call.group.observeEnd(if (call.forSwitch) EndSource.switching else EndSource.user, local = true)
         val end = checkNotNull(call.group.ending.cause)
@@ -826,8 +872,15 @@ internal class CallController(private val context: Context, settings: LocalSetti
         // grant, takeover, route transition or silent recorder cannot opt in.
         val activeMic = current.mayResumeMic && call.microphone.established && call.microphone.wanted &&
             call.muteKnown && call.microphone.permission == null && granted() && protection.allows(call.microphone) &&
-            media?.confirmedInputAtStop == true && service?.microphoneActive(call) == true
-        visits?.stopped(call.room.id, current.chatVisible, end.source, activeMic)
+            media?.confirmedInputAtStop(end) == true && service?.microphoneActive(call) == true
+        val entered = current.chatVisible
+        val admitted = current.admitted
+        val wanted = call.microphone.wanted
+        val permission = granted()
+        val recoverable = unexpected && !call.forSwitch && !current.maintenance && !current.held && protection.audioSafe &&
+            (permission || !call.microphone.hadPermission) && call.group.allowsRejoin &&
+            end.recoverableRoomLoss(call.error)
+        visits?.stopped(call.room.id, entered, end.source, activeMic)
         logMic(call, MicAction.leaving)
         call.releasing = true
         call.microphone.stop()
@@ -850,6 +903,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
             call.completed, ::exitChanged)
         visits?.last = exit
         call.release = exit.begin { probe -> call.group.withdraw(probe::receipt, probe::started) }
+        call.visit?.stopped(exit, end, recoverable, entered, admitted, activeMic, wanted, inputGeneration, permission)
     }
     private fun fail(call: JoinRequest, error: ClientFailure) {
         if (request !== call || call.releasing) return
@@ -859,13 +913,15 @@ internal class CallController(private val context: Context, settings: LocalSetti
             else -> EndSource.media
         }, error.code)
         call.error = error
-        leave()
+        stop(call, unexpected = true)
     }
 
     fun leave() {
-        val call = request ?: return
+        request?.let { stop(it, unexpected = false) }
+    }
+    private fun stop(call: JoinRequest, unexpected: Boolean) {
         if (call.releasing) return
-        beginRelease(call)
+        beginRelease(call, unexpected)
         work?.cancel() ?: finish(call, null)
     }
     fun leaveEntry(id: String?) { if (id != null && admission?.entry == id) leave() }
@@ -876,16 +932,22 @@ internal class CallController(private val context: Context, settings: LocalSetti
         request?.group?.takeIf { it.api === api }?.ending?.observe(end)
     }
 
-    fun endSession(api: Gateway) {
-        if (presentationOwner !== api) return
-        history = null
+    fun endSession(api: Gateway, interrupted: Boolean = false): String? {
+        if (presentationOwner !== api) return null
         reservation?.let(::forget)
         reservation = null
-        leave()
+        request?.let { stop(it, unexpected = interrupted) }
+        val muted = history?.mutedRoom
+        history = null
         request?.takeIf { it.finished }?.let(::detach)
         // Do not project an old room, its release error or a pending return
         // into the next sign-in. The release itself must still complete.
         mutable.value = if (request == null) CallState() else CallState(phase = CallPhase.Leaving)
+        return muted
+    }
+
+    fun restoreMute(api: Gateway, device: DeviceRef, muted: String?) {
+        if (muted != null && history == null) history = RoomHistory(api, device, muted)
     }
 
     suspend fun leaveAndWait(expected: Admission? = null): Boolean {
@@ -912,7 +974,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
             join.group.observeEnd(if (error?.code == AUDIO_TAKEN_OVER) EndSource.systemAudio else EndSource.service, error?.code)
             join.error = error
         }
-        beginRelease(join)
+        beginRelease(join, unexpected = error != null)
         if (presentationOwner !== join.group.api) {
             detach(join)
             mutable.value = CallState()
@@ -952,6 +1014,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
 
     private fun backgroundMicrophones(stopped: Boolean) {
+        inputGeneration++
         pending?.background(stopped)
         request?.let { call ->
             val wanted = call.microphone.wanted
@@ -962,6 +1025,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
 
     private fun protect(source: MicProtection) {
+        if (source != MicProtection.initialHandsetInputs && source != MicProtection.initialHandsetEndpoints)
+            inputGeneration++
+        if (source == MicProtection.systemMode || source == MicProtection.managerMute)
+            lastAudioInterruption = inputGeneration
         pending?.let { mic ->
             val keep = mic.acceptsRefresh(source)
             diagnostics.pending(mic, foreground, if (keep) MicAction.initialRefresh else MicAction.protectedInput, source)

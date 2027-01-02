@@ -32,6 +32,7 @@ type application struct {
 	l               *login
 	enroll          *enrollment
 	plan            *roomPlan
+	visit           *roomVisit
 	sas             *ceremony
 	admin           *adminIntent
 	resume          *continuity
@@ -104,6 +105,9 @@ func (e *application) state() obj {
 		out["reconnecting"] = !v.expired
 		out["expired"] = v.expired
 	}
+	if e.room.Load() == nil && e.visit != nil && e.visit.retry != nil && ticks() < e.visit.retry.until {
+		out["rejoin"] = e.visit.offer()
+	}
 	return out
 }
 func (e *application) open(ctx context.Context, s site) error {
@@ -157,12 +161,18 @@ func (e *application) forgetPlan() {
 	}
 }
 func (e *application) disconnect(ctx context.Context, logout bool) {
+	e.forgetVisit()
+	e.disconnectLogin(ctx, logout)
+}
+func (e *application) disconnectLogin(ctx context.Context, logout bool) {
 	e.cancelSAS()
 	e.admin.cancel()
 	e.admin = nil
 	e.forgetPlan()
 	e.abandonEnrollment()
-	e.leave(ctx)
+	if e.room.Load() != nil {
+		e.leave(ctx)
+	}
 	if l := e.l; l != nil {
 		l.cancel(context.Canceled)
 		if logout {
@@ -384,13 +394,20 @@ func (e *application) loginEnded() {
 	l := e.l
 	cause := context.Cause(l.ctx)
 	// Only reconnect when the previous authenticated login can be proven.
-	// Never carry over an admission, an approval, a room password or a draft.
+	// A room visit may follow this exact continuity check. It carries no
+	// admission, approval, keys, grants, media or drafts.
 	if transient(cause) && len(l.marker) == 32 {
 		e.resume = &continuity{account: hx(l.own.Account), device: hx(l.own.ID), previous: bytes.Clone(l.marker), next: ticks() + 1000}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	e.disconnect(ctx, false)
+	if e.room.Load() != nil {
+		e.roomEnded(ctx)
+	}
+	if e.resume == nil || !roomNetworkError(cause) {
+		e.forgetVisit()
+	}
+	e.disconnectLogin(ctx, false)
 	e.showSavedAfterDenial(cause, l.own)
 	v := e.state()
 	v["reason"] = errorCode(cause)
@@ -440,6 +457,7 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 	}
 	a := e.v.snapshot().Accounts[e.site.slot(key(v.account))]
 	if a == nil || a.Active == nil || hx(a.Active.ID) != v.device {
+		e.forgetVisit()
 		e.dropContinuity()
 		return changed
 	}
@@ -450,7 +468,13 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 	start := ticks()
 	err := e.login(ctx, a.Active, cond)
 	if err == nil {
+		if e.visit != nil && (idle || e.visit.retry == nil || !e.visit.matches(e.l) || ticks() >= e.visit.retry.until) {
+			e.forgetVisit()
+		}
 		return nil
+	}
+	if !roomNetworkError(err) {
+		e.forgetVisit()
 	}
 	var forgotten *forgottenLogin
 	if !idle && errors.As(err, &forgotten) && len(e.v.wrapped) > 0 {
@@ -460,6 +484,7 @@ func (e *application) reconnect(ctx context.Context, idle bool) error {
 	} else if !idle && transient(err) && v.retry(start, ticks(), err) {
 		return err
 	} else {
+		e.forgetVisit()
 		e.dropContinuity()
 		if !idle {
 			e.showSavedAfterDenial(err, a.Active)

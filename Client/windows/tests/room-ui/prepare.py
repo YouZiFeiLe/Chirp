@@ -52,6 +52,12 @@ edit("MainPage.xaml.cs", [
     ('        var reply = await (protocol ??', '        RequireSession(owner);',
      '        var reply = await FixtureRpc(op, args);\n')
 ])
+edit("RoomRejoin.cs", [
+    ('protocol?.Notify("cancelRejoin", new { id })', None, 'FixtureCancelReturn(id)'),
+])
+edit("CallAudioPanel.cs", [
+    ('protocol?.Notify("roomReady", new { entry = Entry });', None, 'if (testMicrophone) connectedEntries.Add(Entry);'),
+])
 # The isolated app must never open a system credential prompt or contact a
 # server. Exercise the real confirmation, target checks and result handling.
 edit("SettingsPage.cs", [

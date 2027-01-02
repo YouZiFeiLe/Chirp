@@ -31,6 +31,24 @@ internal class RoomWithdrawal(
     val cleanup: Job? get() = if (::inFlight.isInitialized) inFlight else null
     val settled get() = status == ExitStatus.Confirmed && drained?.isCompleted != false && inFlight.isCompleted
 
+    // Do not repeat a lost leave on a replacement login. Even there, a known absence,
+    // mismatched receipt or refusal on the old login rules out automatic entry.
+    suspend fun checkRejoin(login: Gateway, admitted: Boolean) {
+        val result = inFlight.await()
+        drained?.join()
+        currentCoroutineContext().ensureActive()
+        val error = result.exceptionOrNull()
+        if (error != null) {
+            if (login === api || api.isOpen || error !is Exception || !error.roomTransportFailure(api)) throw error
+            return
+        }
+        val kind = result.getOrThrow()
+        verify(kind != ReleasedPlace.absent && (!admitted || kind == ReleasedPlace.admission) &&
+            (login !== api || settled), "GROUP_STATE_CHANGED")
+    }
+
+    fun belongsTo(login: Gateway) = api === login
+
     fun begin(send: suspend (ReleaseProbe) -> ReleasedPlace = ::release): Deferred<Result<ReleasedPlace>> {
         check(attempts == 0)
         return issue(send)
@@ -86,12 +104,12 @@ internal class RoomWithdrawal(
     }
 }
 
-/** Process-local only. A new login replaces the history, even on the same site.
- * Remember a restriction, never a command to open a microphone. */
-internal class RoomHistory(val api: Gateway, private val device: DeviceRef) {
+/** A silent login for the exact device may inherit a mute restriction. Receipts and
+ * reservations stay on the login that issued them. */
+internal class RoomHistory(val api: Gateway, private val device: DeviceRef, muted: String? = null) {
     private val used = mutableSetOf<String>()
     var last: RoomWithdrawal? = null
-    var mutedRoom: String? = null
+    var mutedRoom: String? = muted
         private set
 
     fun matches(login: Gateway, local: DeviceRef) = login === api && device == local
@@ -103,7 +121,8 @@ internal class RoomHistory(val api: Gateway, private val device: DeviceRef) {
             !establishedCall && mutedRoom == room -> room
             source in setOf(EndSource.user, EndSource.logout, EndSource.task, EndSource.identity, EndSource.authorization) -> null
             !confirmedMic || source !in setOf(EndSource.roomStream, EndSource.heartbeat, EndSource.permit,
-                EndSource.leaseExpired, EndSource.roundExpired, EndSource.signal) -> room
+                EndSource.leaseExpired, EndSource.roundExpired, EndSource.signal, EndSource.tunnel,
+                EndSource.directoryStream, EndSource.directory, EndSource.wake) -> room
             else -> null
         }
     }

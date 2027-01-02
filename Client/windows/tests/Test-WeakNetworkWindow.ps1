@@ -55,6 +55,7 @@ try {
     Start-WindowSuite 'downloads' @('-SweepDownloads')
     Start-WindowSuite 'media' @('-Case', 'WeakNetwork', '-LongDownloads') -Media
     Start-WindowSuite 'rotation' @('-Case', 'WeakRotation') -Media
+    Start-WindowSuite 'rejoin' @('-Case', 'Rejoin') -Media
     while ($workers.Count -and $clock.Elapsed -lt $limit) {
         foreach ($worker in $workers.ToArray()) {
             if (!$worker.Process.HasExited -or !$worker.Output.IsCompleted -or !$worker.Errors.IsCompleted) { continue }

@@ -61,6 +61,12 @@ type admission struct {
 	wg                             sync.WaitGroup
 	released                       sync.Once
 	leaveError                     error
+	leaveKind                      string
+	readyBy                        int64       // only set for a new admission during recovery
+	rejoinDone                     func(error) // under gate, until playable or retired
+	endedAt                        atomic.Int64
+	connected                      atomic.Bool
+	noReturn                       atomic.Bool
 	events                         chan timedEvent
 	resume, expiry, dirty, waiting chan struct{}
 	preparation                    <-chan preparationResult
@@ -144,6 +150,7 @@ func (l *login) admission(room, entry string, media roomMedia, notify eventSink)
 }
 func (r *admission) address() obj { return obj{"room": r.room, "entry_id": r.entry} }
 func (r *admission) start() {
+	context.AfterFunc(r.ctx, func() { r.endedAt.Store(ticks()) })
 	r.l.active.Store(r)
 	stream, cancel := context.WithCancel(r.l.ctx)
 	r.streamCancel = cancel
@@ -204,9 +211,11 @@ func (r *admission) heartbeat() {
 	}
 }
 func (r *admission) release(ctx context.Context) error {
-	return r.l.releaseEntry(ctx, r.room, r.entry)
+	kind, err := r.l.releaseEntry(ctx, r.room, r.entry)
+	r.leaveKind = kind
+	return err
 }
-func (l *login) releaseEntry(ctx context.Context, room, entry string) error {
+func (l *login) releaseEntry(ctx context.Context, room, entry string) (string, error) {
 	var reply struct {
 		Entry    string `cbor:"entry_id"`
 		Released string `cbor:"released"`
@@ -217,12 +226,12 @@ func (l *login) releaseEntry(ctx context.Context, room, entry string) error {
 		e = l.t.post(ctx, "/room/leave", request, &reply)
 	}
 	if e != nil {
-		return e
+		return "", e
 	}
 	if reply.Entry != entry || reply.Released != "admission" && reply.Released != "reservation" && reply.Released != "absent" {
-		return changed
+		return "", changed
 	}
-	return nil
+	return reply.Released, nil
 }
 func (r *admission) leave(ctx context.Context) error {
 	r.released.Do(func() {
@@ -236,7 +245,12 @@ func (r *admission) leave(ctx context.Context) error {
 		r.security = securityState{}
 		r.grant, r.grace = 0, 0
 		r.wantMic, r.mic = false, false
+		done := r.rejoinDone
+		r.rejoinDone = nil
 		r.gate.Unlock()
+		if done != nil {
+			done(context.Cause(r.ctx))
+		}
 		// Keep the subscription until the removal transaction has identified the
 		// exact entry, even if an application turned formal while cancelling.
 		r.leaveError = r.release(ctx)
